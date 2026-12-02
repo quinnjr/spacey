@@ -260,15 +260,15 @@ Week 8:  Testing, edge cases, Test262 compliance
 
 | Feature | Primary File(s) |
 |---------|-----------------|
-| Property Descriptors | `src/runtime/object.rs`, `src/runtime/value.rs` |
-| Object Methods | `src/builtins/object.rs` |
-| Array Methods | `src/builtins/array.rs` |
-| JSON | `src/builtins/json.rs` (new) |
+| Property Descriptors | `src/machine/object.rs`, `src/machine/property.rs` |
+| Object Methods | `src/machine/builtins/object.rs` |
+| Array Methods | `src/machine/builtins/array.rs` |
+| JSON | `src/machine/builtins/json.rs` (new) |
 | Strict Mode (syntax) | `src/parser/parser.rs`, `src/lexer/scanner.rs` |
-| Strict Mode (runtime) | `src/vm/interpreter.rs`, `src/runtime/context.rs` |
-| Function.bind | `src/builtins/function.rs` |
-| String.trim | `src/builtins/string.rs` |
-| Date enhancements | `src/builtins/date.rs` |
+| Strict Mode (runtime) | `src/machine/interp.rs`, `src/machine/function.rs` |
+| Function.bind | `src/machine/builtins/function.rs` |
+| String.trim | `src/machine/builtins/string.rs` |
+| Date enhancements | `src/machine/builtins/date.rs` |
 
 ---
 
