@@ -468,7 +468,7 @@ impl Context {
             compiler.compile_script(&program)
         });
         // Invalid regular-expression literals are early errors (ES5 7.8.5).
-        let compiled = match compiled {
+        let compiled = match compiled.map(Arc::new) {
             Ok(template) => match crate::machine::builtins::regexp::check_literals(self, &template)
             {
                 Ok(Ok(())) => Ok(template),
@@ -481,7 +481,7 @@ impl Context {
             Err(e) => Err(compile_error_message(&e).to_owned()),
         };
         let template = match compiled {
-            Ok(template) => Arc::new(template),
+            Ok(template) => template,
             Err(message) => {
                 self.leave_rust_call();
                 let error = self.new_error(ErrorKind::Syntax, &message);
@@ -784,11 +784,15 @@ impl Context {
     }
 
     /// Executes one instruction of the top frame.
-    fn step(&mut self, template: &FunctionTemplate, instruction: &Instruction) -> JsResult<Flow> {
+    fn step(
+        &mut self,
+        template: &Arc<FunctionTemplate>,
+        instruction: &Instruction,
+    ) -> JsResult<Flow> {
         let op = instruction.opcode;
         match op {
             OpCode::LoadConst => {
-                let v = self.load_constant(&template.code.constants[index_operand(instruction)])?;
+                let v = self.load_constant(template, index_operand(instruction))?;
                 self.push(v);
             }
             OpCode::LoadUndefined => self.push(Value::UNDEFINED),
@@ -1078,8 +1082,8 @@ impl Context {
         }
     }
 
-    fn load_constant(&mut self, constant: &Constant) -> JsResult<Value> {
-        match constant {
+    fn load_constant(&mut self, template: &Arc<FunctionTemplate>, index: usize) -> JsResult<Value> {
+        match &template.code.constants[index] {
             Constant::Number(n) => Ok(Value::number(*n)),
             Constant::String(s) => Ok(Value::string(self.intern(s))),
             Constant::StringUnits(units) => Ok(Value::string(self.intern_units(units))),
@@ -1089,8 +1093,8 @@ impl Context {
                 )),
                 Err(_) => Err(self.throw_error(ErrorKind::Syntax, "Invalid BigInt literal")),
             },
-            Constant::RegExp { pattern, flags } => {
-                crate::machine::builtins::regexp::regexp_from_literal(self, pattern, flags)
+            Constant::RegExp { .. } => {
+                crate::machine::builtins::regexp::regexp_from_literal(self, template, index)
             }
             Constant::Function(_) => Err(self.throw_named_error(
                 "InternalError",

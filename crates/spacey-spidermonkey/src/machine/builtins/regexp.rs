@@ -16,7 +16,9 @@
 //! Regular-expression literals are compiled when their script is (an
 //! invalid one is a `SyntaxError` before anything runs, see
 //! [`check_literals`]) and give a fresh object each time they are
-//! evaluated (ES5 7.8.5).
+//! evaluated (ES5 7.8.5). The compiled program is kept with its literal
+//! (see [`LiteralTable`]) for as long as the code holding it lives, so a
+//! literal is compiled once.
 //!
 //! # Budgets
 //!
@@ -52,16 +54,16 @@
 //! one followed a non-empty search (`"abc".match(/$/g)`).
 
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
+
+use rustc_hash::FxHashMap;
 
 use crate::compiler::{Constant, FunctionTemplate};
 use crate::machine::builtins::{
     define_constructor, define_method, new_string_from_units, range_error, to_integer, type_error,
 };
 use crate::machine::realm::Intrinsic;
-use rustc_hash::FxHashMap;
-
-use crate::machine::regex::Captures;
-use crate::machine::regex::{CompileError, Exec, MatchError, PatternError, Regex};
+use crate::machine::regex::{Captures, CompileError, Exec, MatchError, PatternError, Regex};
 use crate::machine::{
     CallArgs, Context, ErrorKind, Gc, JsResult, JsString, NativeFn, Object, ObjectKind,
     PropertyDescriptor, RegExpData, Thrown, Value,
@@ -77,39 +79,46 @@ pub(crate) const DEFAULT_STEP_LIMIT: u64 = 10_000_000_000;
 /// The message of the `RangeError` a too costly match throws.
 const TOO_COMPLEX: &str = "regular expression too complex";
 
-/// The most compiled literals the context keeps.
-const MAX_CACHED_LITERALS: usize = 256;
+/// The fewest entries the literal table holds before it drops the
+/// entries of dead code.
+const MIN_PRUNE: usize = 64;
 
-/// The context's cache of compiled regular-expression literals, keyed by
-/// flags, `/` and pattern; past [`MAX_CACHED_LITERALS`] entries the least
-/// recently used one goes.
+/// The fewest bytes [`Context::set_regexp_backtrack_limit`] accepts.
+pub(crate) const MIN_BACKTRACK_BYTES: usize = 64 << 10;
+
+/// The compiled programs of regular-expression literals, by the code that
+/// holds them: the address of their function template and their constant
+/// index. Each entry keeps a weak reference to its template, which both
+/// tells whether the template is alive and keeps its address from being
+/// reused while the entry exists; entries of dead templates are dropped
+/// whenever the table has doubled since the last time.
 #[derive(Default)]
-pub(crate) struct LiteralCache {
-    entries: FxHashMap<String, (Rc<Regex>, u64)>,
-    clock: u64,
+pub(crate) struct LiteralTable {
+    entries: FxHashMap<(usize, usize), (Weak<FunctionTemplate>, Rc<Regex>)>,
+    prune_at: usize,
 }
 
-impl LiteralCache {
-    fn get(&mut self, key: &str) -> Option<Rc<Regex>> {
-        self.clock += 1;
-        let (regex, used) = self.entries.get_mut(key)?;
-        *used = self.clock;
-        Some(Rc::clone(regex))
+impl LiteralTable {
+    fn get(&self, template: &FunctionTemplate, index: usize) -> Option<Rc<Regex>> {
+        let key = (std::ptr::from_ref(template) as usize, index);
+        let (owner, regex) = self.entries.get(&key)?;
+        (owner.strong_count() > 0).then(|| Rc::clone(regex))
     }
 
-    fn insert(&mut self, key: String, regex: Rc<Regex>) {
-        if self.entries.len() >= MAX_CACHED_LITERALS {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(k, _)| k.clone());
-            if let Some(oldest) = oldest {
-                self.entries.remove(&oldest);
-            }
+    fn insert(&mut self, template: &Arc<FunctionTemplate>, index: usize, regex: Rc<Regex>) {
+        if self.entries.len() >= self.prune_at {
+            self.entries
+                .retain(|_, (owner, _)| owner.strong_count() > 0);
+            self.prune_at = (2 * self.entries.len()).max(MIN_PRUNE);
         }
-        self.clock += 1;
-        self.entries.insert(key, (regex, self.clock));
+        let key = (Arc::as_ptr(template) as usize, index);
+        self.entries.insert(key, (Arc::downgrade(template), regex));
+    }
+
+    /// The number of entries, live or not yet pruned.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
@@ -139,7 +148,9 @@ impl Context {
     /// Sets the most bytes the backtracking stacks of one match may take
     /// (256 MiB by default); a match that needs more throws `RangeError:
     /// regular expression too complex`. A backtracking point takes 20
-    /// bytes, an undone capture or counter 8.
+    /// bytes, an undone capture or counter 8. Values below 64 KiB are
+    /// raised to 64 KiB, which leaves room for any ordinary small pattern
+    /// (some three thousand nested choices or loop iterations).
     ///
     /// # Examples
     ///
@@ -147,9 +158,11 @@ impl Context {
     /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
     ///
     /// let mut cx = Context::new();
-    /// cx.set_regexp_backtrack_limit(1024);
+    /// cx.set_regexp_backtrack_limit(0); // raised to 64 KiB
     /// let origin = ScriptOrigin { name: "re.js", line: 1 };
-    /// let script = "/^(?:ab)*$/.test(new Array(1001).join('ab'));";
+    /// let small = "/(a|b)(c)/.test('bc');";
+    /// assert_eq!(cx.evaluate(small, &origin).unwrap(), Value::boolean(true));
+    /// let script = "/^(?:ab)*$/.test(new Array(10001).join('ab'));";
     /// assert!(cx.evaluate(script, &origin).is_err());
     /// assert!(cx.take_exception().is_some());
     ///
@@ -157,7 +170,7 @@ impl Context {
     /// assert_eq!(cx.evaluate(script, &origin).unwrap(), Value::boolean(true));
     /// ```
     pub fn set_regexp_backtrack_limit(&mut self, bytes: usize) {
-        self.regexp_backtrack_limit = bytes;
+        self.regexp_backtrack_limit = bytes.max(MIN_BACKTRACK_BYTES);
     }
 }
 
@@ -307,41 +320,52 @@ fn units_of(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// The compiled form of the literal `/pattern/flags`, from the context's
-/// cache or compiled and cached: `Err` when the step hook threw,
-/// `Ok(Err(message))` for an invalid literal.
+/// The `/pattern/flags` of constant `index` of `template`.
+fn literal_parts(template: &FunctionTemplate, index: usize) -> (&str, &str) {
+    match &template.code.constants[index] {
+        Constant::RegExp { pattern, flags } => (pattern, flags),
+        _ => unreachable!("the constant is a regular-expression literal"),
+    }
+}
+
+/// The compiled program of the literal at constant `index` of `template`,
+/// from the context's [`LiteralTable`] or compiled and recorded there:
+/// `Err` when the step hook threw, `Ok(Err(message))` for an invalid
+/// literal.
 fn compile_literal(
     cx: &mut Context,
-    pattern: &str,
-    flags: &str,
+    template: &Arc<FunctionTemplate>,
+    index: usize,
 ) -> JsResult<Result<Rc<Regex>, String>> {
-    let key = format!("{flags}/{pattern}");
-    if let Some(regex) = cx.regexp_cache.get(&key) {
+    if let Some(regex) = cx.regexp_literals.get(template, index) {
         return Ok(Ok(regex));
     }
+    let (pattern, flags) = literal_parts(template, index);
     let regex = match compile(cx, &units_of(pattern), &units_of(flags))? {
         Ok(regex) => Rc::new(regex),
         Err(e) => return Ok(Err(e.0)),
     };
-    cx.regexp_cache.insert(key, Rc::clone(&regex));
+    cx.regexp_literals
+        .insert(template, index, Rc::clone(&regex));
     Ok(Ok(regex))
 }
 
 /// Compiles every regular-expression literal of `template` and of the
 /// functions nested in it, so that an invalid one is reported before the
-/// script runs (ES5 7.8.5: the error is an early error). `Ok(Err(message))`
-/// carries the message of the `SyntaxError` for the first invalid literal;
-/// `Err` means the step hook threw while compiling.
+/// script runs (ES5 7.8.5: the error is an early error), and records the
+/// programs for [`regexp_from_literal`]. `Ok(Err(message))` carries the
+/// message of the `SyntaxError` for the first invalid literal; `Err` means
+/// the step hook threw while compiling.
 pub(crate) fn check_literals(
     cx: &mut Context,
-    template: &FunctionTemplate,
+    template: &Arc<FunctionTemplate>,
 ) -> JsResult<Result<(), String>> {
     let mut pending = vec![template];
     while let Some(t) = pending.pop() {
-        for constant in &t.code.constants {
+        for (index, constant) in t.code.constants.iter().enumerate() {
             match constant {
-                Constant::RegExp { pattern, flags } => {
-                    if let Err(message) = compile_literal(cx, pattern, flags)? {
+                Constant::RegExp { .. } => {
+                    if let Err(message) = compile_literal(cx, t, index)? {
                         return Ok(Err(message));
                     }
                 }
@@ -353,14 +377,19 @@ pub(crate) fn check_literals(
     Ok(Ok(()))
 }
 
-/// Evaluates the literal `/pattern/flags`: a new `RegExp` object each time.
+/// Evaluates the literal at constant `index` of `template`: a new
+/// `RegExp` object each time, sharing the program compiled once.
 ///
 /// # Errors
 ///
 /// A `SyntaxError` for an invalid pattern or flags (normally caught by
 /// [`check_literals`] first).
-pub(crate) fn regexp_from_literal(cx: &mut Context, pattern: &str, flags: &str) -> JsResult<Value> {
-    match compile_literal(cx, pattern, flags)? {
+pub(crate) fn regexp_from_literal(
+    cx: &mut Context,
+    template: &Arc<FunctionTemplate>,
+    index: usize,
+) -> JsResult<Value> {
+    match compile_literal(cx, template, index)? {
         Ok(regex) => Ok(Value::object(new_regexp(cx, regex))),
         Err(message) => Err(cx.throw_error(ErrorKind::Syntax, &message)),
     }
@@ -781,7 +810,7 @@ fn split_pieces(exec: &mut Exec<'_>, size: usize, lim: usize) -> Result<Captures
 mod tests {
     use std::rc::Rc;
 
-    use super::{DEFAULT_STEP_LIMIT, MAX_CACHED_LITERALS, compile_literal};
+    use super::{DEFAULT_STEP_LIMIT, MIN_BACKTRACK_BYTES};
     use crate::machine::interp::tests::{eval, eval_in, ok, ok_gc};
     use crate::machine::{Context, ScriptOrigin};
 
@@ -1073,17 +1102,56 @@ mod tests {
     }
 
     #[test]
-    fn test_regexp_literal_cache_keeps_recent_entries() {
+    fn test_regexp_literals_compile_once_per_template() {
         let mut cx = Context::new();
-        let hot = compile_literal(&mut cx, "hot", "").unwrap().unwrap();
-        for i in 0..2 * MAX_CACHED_LITERALS {
-            compile_literal(&mut cx, &format!("p{i}"), "")
-                .unwrap()
-                .unwrap();
-            let again = compile_literal(&mut cx, "hot", "").unwrap().unwrap();
-            assert!(Rc::ptr_eq(&hot, &again));
+        let src = "function f(i) { return /a+/g; }
+                   var seen = [], ok = true;
+                   for (var i = 0; i < 1000; i++) {
+                       var r = f(i); r.lastIndex = i;
+                       for (var j = 0; j < seen.length; j++) { if (seen[j] === r) ok = false; }
+                       if (seen.length < 5) seen.push(r);
+                   }
+                   ok && f(0).lastIndex === 0 && seen[0].lastIndex === 0 && seen[4].lastIndex === 4;";
+        assert_eq!(eval_in(&mut cx, src).unwrap(), "true");
+        assert_eq!(cx.regexp_literals.len(), 1);
+        let first = {
+            let (owner, regex) = cx.regexp_literals.entries.values().next().unwrap();
+            assert!(owner.strong_count() > 0);
+            Rc::clone(regex)
+        };
+        eval_in(&mut cx, "f(1).test(\"aa\");").unwrap();
+        let again = cx
+            .regexp_literals
+            .entries
+            .values()
+            .next()
+            .unwrap()
+            .1
+            .clone();
+        assert!(Rc::ptr_eq(&first, &again));
+        // Many distinct literals, each compiled once; dead scripts' entries
+        // are dropped as the table grows.
+        let many: String = (0..1000).map(|i| format!("/p{i}/;")).collect();
+        for _ in 0..3 {
+            eval_in(&mut cx, &many).unwrap();
         }
-        assert_eq!(cx.regexp_cache.entries.len(), MAX_CACHED_LITERALS);
+        assert!(
+            cx.regexp_literals.len() <= 4 * 1001,
+            "{}",
+            cx.regexp_literals.len()
+        );
+        assert!(cx.regexp_literals.len() >= 1001);
+    }
+
+    #[test]
+    fn test_regexp_backtrack_limit_has_a_floor() {
+        let mut cx = Context::new();
+        cx.set_regexp_backtrack_limit(0);
+        assert_eq!(cx.regexp_backtrack_limit, MIN_BACKTRACK_BYTES);
+        let src = "/(a|b)(c)(?:d|e)*/.exec(\"bcde\").join();";
+        assert_eq!(eval_in(&mut cx, src).unwrap(), "bcde,b,c");
+        cx.set_regexp_backtrack_limit(1);
+        assert_eq!(eval_in(&mut cx, src).unwrap(), "bcde,b,c");
     }
 
     #[test]
@@ -1107,7 +1175,7 @@ mod tests {
     fn test_regexp_backtrack_limit_throws_range_error() {
         let mut cx = Context::new();
         cx.set_regexp_backtrack_limit(1000);
-        let src = "/(?:ab)*$/.test(new Array(1000).join(\"ab\"));";
+        let src = "/(?:ab)*$/.test(new Array(10000).join(\"ab\"));";
         assert_eq!(error_name_in(&mut cx, src), "RangeError");
     }
 

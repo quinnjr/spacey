@@ -17,7 +17,7 @@
 use std::panic::AssertUnwindSafe;
 
 use crate::machine::builtins::console::ConsoleSink;
-use crate::machine::builtins::regexp::LiteralCache;
+use crate::machine::builtins::regexp::LiteralTable;
 use crate::machine::exception::{ErrorKind, JsResult, Thrown};
 use crate::machine::interp::VmState;
 use crate::machine::realm::{Intrinsic, Realm};
@@ -153,8 +153,8 @@ pub struct Context {
     /// The most bytes a match's backtracking stacks may take (see
     /// [`Context::set_regexp_backtrack_limit`]).
     pub(crate) regexp_backtrack_limit: usize,
-    /// Compiled regular-expression literals.
-    pub(crate) regexp_cache: LiteralCache,
+    /// Compiled regular-expression literals, by the code holding them.
+    pub(crate) regexp_literals: LiteralTable,
 }
 
 impl Context {
@@ -187,7 +187,7 @@ impl Context {
             local_offset: None,
             regexp_step_limit: crate::machine::builtins::regexp::DEFAULT_STEP_LIMIT,
             regexp_backtrack_limit: crate::machine::regex::DEFAULT_BACKTRACK_BYTES,
-            regexp_cache: LiteralCache::default(),
+            regexp_literals: LiteralTable::default(),
         };
         cx.define_global_values();
         crate::machine::builtins::install(&mut cx);
@@ -895,7 +895,7 @@ impl Context {
             local_offset: _,
             regexp_step_limit: _,
             regexp_backtrack_limit: _,
-            regexp_cache: _,
+            regexp_literals: _,
         } = self;
         heap.collect_with(
             &mut |t| {
