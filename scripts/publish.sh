@@ -97,13 +97,11 @@ LAYER_1=(
 # Layer 2: Depends on Layer 1 only or no internal deps
 LAYER_2=(
     "crates/spacey-spidermonkey"
-    "crates/spacey-npm"
 )
 
 # Layer 3: Depends on Layer 2
 LAYER_3=(
     "crates/spacey-servo"
-    "crates/spacey-node"
 )
 
 # Layer 4: Root crate
@@ -245,6 +243,4 @@ echo "   https://crates.io/crates/spacey"
 echo "   https://crates.io/crates/spacey-macros"
 echo "   https://crates.io/crates/spacey-spidermonkey"
 echo "   https://crates.io/crates/spacey-servo"
-echo "   https://crates.io/crates/spacey-node"
-echo "   https://crates.io/crates/spacey-npm"
 echo ""

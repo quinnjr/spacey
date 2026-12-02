@@ -39,11 +39,6 @@ jobs:
             cargo install spacey
             ```
 
-            ### From npm
-            ```bash
-            npm install spacey-node
-            ```
-
   build-binaries:
     name: Build (${{ matrix.target }})
     needs: create-release
@@ -115,43 +110,6 @@ jobs:
           asset_path: spacey-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
           asset_name: spacey-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
           asset_content_type: application/octet-stream
-
-  publish-npm:
-    name: Publish to npm
-    needs: create-release
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v3
-        with:
-          version: 9
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-action@stable
-        with:
-          toolchain: nightly
-
-      - name: Install dependencies
-        working-directory: crates/spacey-node
-        run: pnpm install
-
-      - name: Build
-        working-directory: crates/spacey-node
-        run: pnpm build
-
-      - name: Publish to npm
-        working-directory: crates/spacey-node
-        run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   publish-crates:
     name: Publish to crates.io

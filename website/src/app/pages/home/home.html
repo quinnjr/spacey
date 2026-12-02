@@ -120,7 +120,6 @@
         <span class="px-4 py-2 rounded-lg text-sm font-medium" style="background: rgba(255, 113, 57, 0.1); color: #ff7139;">Rust 2024</span>
         <span class="px-4 py-2 rounded-lg text-sm font-medium" style="background: rgba(144, 89, 255, 0.1); color: #9059ff;">ES3 Compatible</span>
         <span class="px-4 py-2 rounded-lg text-sm font-medium" style="background: rgba(59, 130, 246, 0.1); color: #60a5fa;">TypeScript Support</span>
-        <span class="px-4 py-2 rounded-lg text-sm font-medium" style="background: rgba(16, 185, 129, 0.1); color: #10b981;">Node.js APIs</span>
         <span class="px-4 py-2 rounded-lg text-sm font-medium" style="background: rgba(245, 158, 11, 0.1); color: #f59e0b;">Async/Tokio</span>
       </div>
     </div>
@@ -163,7 +162,7 @@
             <fa-icon [icon]="faCubes" class="text-2xl" style="color: #3b82f6;"></fa-icon>
           </div>
           <h3 class="text-xl font-semibold mb-2">Modular Design</h3>
-          <p style="color: var(--color-text-muted);">Clean architecture with separate crates for engine, runtime, and Node.js compatibility.</p>
+          <p style="color: var(--color-text-muted);">Clean architecture with separate crates for the engine, shared macros, and browser integration.</p>
         </div>
 
         <!-- Feature Card 4 -->
@@ -189,8 +188,8 @@
           <div class="w-12 h-12 mb-4 rounded-xl flex items-center justify-center transition-colors" style="background: rgba(236, 72, 153, 0.1);">
             <fa-icon [icon]="faGlobe" class="text-2xl" style="color: #ec4899;"></fa-icon>
           </div>
-          <h3 class="text-xl font-semibold mb-2">Node.js Compatible</h3>
-          <p style="color: var(--color-text-muted);">Full Node.js API layer with CommonJS, ES Modules, and async I/O through Tokio.</p>
+          <h3 class="text-xl font-semibold mb-2">Built for Servo</h3>
+          <p style="color: var(--color-text-muted);">Developed alongside the Servo browser engine, with a dedicated integration crate for embedding the engine in the browser.</p>
         </div>
       </div>
     </div>
@@ -284,18 +283,10 @@
               <div class="font-mono mb-2" style="color: #3b82f6;">spacey-servo</div>
               <div class="text-xs" style="color: var(--color-text-muted);">Servo browser integration</div>
             </div>
-            <div class="p-4 rounded-xl" style="background: rgba(245, 158, 11, 0.05); border: 1px solid rgba(245, 158, 11, 0.2);">
-              <div class="font-mono mb-2" style="color: #f59e0b;">spacey-node</div>
-              <div class="text-xs" style="color: var(--color-text-muted);">Node.js compatibility layer</div>
-            </div>
-            <div class="p-4 rounded-xl" style="background: rgba(16, 185, 129, 0.05); border: 1px solid rgba(16, 185, 129, 0.2);">
-              <div class="font-mono mb-2" style="color: #10b981;">spacey-npm</div>
-              <div class="text-xs" style="color: var(--color-text-muted);">NPM-compatible package manager</div>
-            </div>
             <a routerLink="/crates" class="p-4 rounded-xl flex items-center justify-center transition-all hover:scale-105" style="background: rgba(236, 72, 153, 0.05); border: 1px solid rgba(236, 72, 153, 0.2);">
               <div class="text-center">
                 <div class="font-mono mb-1" style="color: #ec4899;">View All →</div>
-                <div class="text-xs" style="color: var(--color-text-muted);">6 crates on crates.io</div>
+                <div class="text-xs" style="color: var(--color-text-muted);">4 crates on crates.io</div>
               </div>
             </a>
           </div>
@@ -387,29 +378,6 @@ console.log(greet({{ '{' }} name: <span style="color: #10b981;">"World"</span>, 
           </div>
         </div>
 
-        <!-- Node.js Example -->
-        <div class="space-y-6">
-          <h3 class="text-xl font-semibold flex items-center gap-2">
-            <span class="w-8 h-8 rounded-lg flex items-center justify-center text-sm font-bold" style="background: rgba(16, 185, 129, 0.2); color: #10b981;">4</span>
-            Node.js Compatibility
-          </h3>
-          <div class="rounded-xl overflow-hidden" style="background: var(--color-surface); border: 1px solid var(--color-border);">
-            <div class="flex items-center justify-between px-4 py-2" style="background: var(--color-surface-muted); border-bottom: 1px solid var(--color-border);">
-              <span class="text-xs font-mono" style="color: var(--color-text-muted);">server.js</span>
-              <button class="text-xs transition-colors hover:text-white" style="color: var(--color-text-muted);" (click)="copyCode('node')">Copy</button>
-            </div>
-            <pre class="p-4 overflow-x-auto text-sm"><code style="color: var(--color-text-muted);"><span style="color: #9059ff;">const</span> fs = <span style="color: #ff7139;">require</span>(<span style="color: #10b981;">'node:fs'</span>);
-<span style="color: #9059ff;">const</span> path = <span style="color: #ff7139;">require</span>(<span style="color: #10b981;">'node:path'</span>);
-
-<span style="color: #6b7280;">// ES Modules also supported</span>
-<span style="color: #9059ff;">import</span> {{ '{' }} readFile {{ '}' }} <span style="color: #9059ff;">from</span> <span style="color: #10b981;">'node:fs/promises'</span>;
-
-<span style="color: #9059ff;">async function</span> <span style="color: #ff7139;">main</span>() {{ '{' }}
-    <span style="color: #9059ff;">const</span> data = <span style="color: #9059ff;">await</span> readFile(<span style="color: #10b981;">'./data.json'</span>);
-    console.log(data);
-{{ '}' }}</code></pre>
-          </div>
-        </div>
       </div>
     </div>
   </section>

@@ -361,7 +361,6 @@ Use the crate or module name as scope when applicable:
 - `gc` - Garbage collector changes
 - `repl` - REPL interface changes
 - `cli` - CLI argument handling
-- `node` - Node.js bindings (spacey-node)
 
 ### Subject Line Rules
 

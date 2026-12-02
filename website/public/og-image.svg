@@ -41,7 +41,6 @@
   <text x="100" y="480" font-family="Inter, sans-serif" font-size="18" fill="#ff7139">✓ Memory Safe</text>
   <text x="320" y="480" font-family="Inter, sans-serif" font-size="18" fill="#9059ff">✓ ES3 Compatible</text>
   <text x="540" y="480" font-family="Inter, sans-serif" font-size="18" fill="#3b82f6">✓ TypeScript Native</text>
-  <text x="790" y="480" font-family="Inter, sans-serif" font-size="18" fill="#10b981">✓ Node.js APIs</text>
 
   <!-- Bottom bar -->
   <rect x="100" y="550" width="1000" height="4" rx="2" fill="url(#accent)"/>

@@ -26,7 +26,6 @@ Servo currently uses Mozilla's SpiderMonkey JavaScript engine via FFI bindings. 
 
 - Full ES3 (ECMAScript 3rd Edition) compliance
 - Native TypeScript parsing and execution (no transpilation)
-- Node.js-compatible API layer
 - Generational garbage collector
 - Bytecode compilation
 - Async I/O via Tokio
@@ -45,8 +44,6 @@ Source Code → Lexer → Parser → Compiler → VM
 - `spacey-spidermonkey` - Core JavaScript engine library
 - `spacey-macros` - Developer-friendly utility macros
 - `spacey-servo` - Servo browser integration layer
-- `spacey-node` - Node.js compatibility runtime
-- `spacey-npm` - Fast, async NPM package manager
 
 All crates are available on crates.io: https://crates.io/crates/spacey
 

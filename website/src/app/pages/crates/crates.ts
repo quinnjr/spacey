@@ -11,11 +11,9 @@ import {
   faArrowRight,
   faBars,
   faXmark,
-  faBox,
   faCube,
   faCubes,
   faGear,
-  faServer,
   faCode,
   faWandMagicSparkles,
   faGlobe,
@@ -54,11 +52,9 @@ export class CratesComponent {
   faArrowRight = faArrowRight;
   faBars = faBars;
   faXmark = faXmark;
-  faBox = faBox;
   faCube = faCube;
   faCubes = faCubes;
   faGear = faGear;
-  faServer = faServer;
   faCode = faCode;
   faWandMagicSparkles = faWandMagicSparkles;
   faGlobe = faGlobe;
@@ -181,59 +177,6 @@ fn main() {
 }`,
       cratesIoUrl: 'https://crates.io/crates/spacey-servo',
       docsRsUrl: 'https://docs.rs/spacey-servo'
-    },
-    {
-      name: 'spacey-node',
-      description: 'Node.js-compatible runtime',
-      longDescription: 'A Node.js-compatible runtime built on Spacey. Run your Node.js applications with a pure Rust JavaScript engine. Supports CommonJS, ES Modules, and core Node.js APIs.',
-      icon: this.faServer,
-      color: '#f59e0b',
-      features: [
-        'CommonJS require()',
-        'ES Module import/export',
-        'node:fs, node:path, node:crypto',
-        'node:http server',
-        'Async I/O via Tokio',
-        'npm package resolution'
-      ],
-      dependencies: ['spacey-spidermonkey'],
-      usage: `cargo install spacey-node
-
-# Run a Node.js script
-spacey-node server.js
-
-# Start REPL with Node.js APIs
-spacey-node`,
-      cratesIoUrl: 'https://crates.io/crates/spacey-node',
-      docsRsUrl: 'https://docs.rs/spacey-node'
-    },
-    {
-      name: 'spacey-npm',
-      description: 'Fast, async NPM package manager',
-      longDescription: 'A blazing-fast, multi-threaded npm-compatible package manager written in Rust. Downloads packages in parallel, uses efficient caching, and provides a snappy CLI.',
-      icon: this.faBox,
-      color: '#ec4899',
-      features: [
-        'Parallel downloads',
-        'Lock file support',
-        'npm registry compatible',
-        'Workspace support',
-        'Offline caching',
-        'Semantic version resolution'
-      ],
-      dependencies: [],
-      usage: `cargo install spacey-npm
-
-# Install dependencies
-snpm install
-
-# Add a package
-snpm add lodash
-
-# Run a script
-snpm run build`,
-      cratesIoUrl: 'https://crates.io/crates/spacey-npm',
-      docsRsUrl: 'https://docs.rs/spacey-npm'
     }
   ];
 
@@ -251,9 +194,7 @@ snpm run build`,
   }
 
   copyInstall(crateName: string) {
-    const command = crateName === 'spacey-npm'
-      ? `cargo install spacey-npm`
-      : `cargo add ${crateName}`;
+    const command = `cargo add ${crateName}`;
 
     navigator.clipboard.writeText(command);
     this.copiedCrate.set(crateName);

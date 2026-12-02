@@ -111,56 +111,10 @@ spacey/
 │   │   ├── gc/                 # Garbage collection
 │   │   └── builtins/           # Built-in objects
 │   │
-│   ├── spacey-node/            # Node.js compatibility
-│   │   ├── modules/            # fs, path, http, etc.
-│   │   ├── module_system/      # CommonJS, ESM
-│   │   ├── runtime/            # NodeRuntime
-│   │   └── typescript/         # TS utilities
-│   │
-│   ├── spacey-npm/             # Package manager
-│   │   ├── cli/                # Command handling
-│   │   ├── installer/          # Package installation
-│   │   ├── store/              # Content-addressable store
-│   │   └── peer_deps/          # Peer dependency management
-│   │
 │   └── spacey-macros/          # Proc macros for DX
 │
 └── docs/                       # Documentation site
 ```
-
-### Node.js Compatibility Layer
-
-The `spacey-node` crate provides Node.js API compatibility:
-
-#### Supported Features
-- **Module Systems**: CommonJS `require()`, ES Modules `import/export`
-- **Globals**: `process`, `Buffer`, `__dirname`, `__filename`, `global`, `console`
-- **Timers**: `setTimeout`, `setInterval`, `setImmediate`, `clearTimeout`
-- **Microtasks**: `queueMicrotask`, `process.nextTick`
-- **Promises**: Full Promise support including `Promise.all`, `Promise.race`, `Promise.allSettled`, `Promise.any`
-
-#### Built-in Modules
-- `fs` / `fs/promises` - File system operations
-- `path` - Path manipulation
-- `http` / `https` - HTTP client/server
-- `crypto` - Cryptographic functions
-- `buffer` - Binary data handling
-- `stream` - Stream processing
-- `events` - Event emitter
-- `url` - URL parsing
-- `util` - Utilities
-- And 40+ more Node.js core modules
-
-### Package Manager (spacey-npm / snpm)
-
-NPM-compatible package manager with enhanced features:
-
-- **CLI Compatibility**: `install`, `add`, `remove`, `init`, `run`, `test`, etc.
-- **Async Downloads**: Tokio-based concurrent package fetching
-- **Content-Addressable Store**: pnpm-style deduplication
-- **Symlink Installation**: Efficient node_modules structure
-- **Peer Dependencies**: Auto-detection, conflict resolution
-- **Dual Lockfiles**: Both `snpm.toml` and `package-lock.json`
 
 ## Servo Integration Strategy
 
@@ -227,13 +181,10 @@ Servo uses SpiderMonkey through:
 - VM interpreter
 - Generational garbage collector
 - ES3 built-in objects
-- Node.js compatibility layer
 - TypeScript native execution
-- Package manager (snpm)
 
 ### In Progress 🔄
 - ES5 features (strict mode, JSON)
-- Additional Node.js APIs
 - Performance optimization
 
 ### Planned 📋

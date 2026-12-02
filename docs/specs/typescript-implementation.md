@@ -143,38 +143,9 @@ Parse and skip entire type declarations:
 - [x] String enums: `enum Color { Red = "RED" }` → compiled to JS object (no reverse mapping)
 - [x] Enums with explicit values: `enum Status { Active = 1, Inactive = 0 }`
 
-### Phase 7: Node Runtime Integration ✅
-
-**File: `crates/spacey-node/src/`**
-
-- [x] Recognize `.ts`, `.tsx`, `.mts`, `.cts` extensions
-- [x] Enable TypeScript parsing mode for these files
-- [x] `is_typescript_file()` helper function
-- [x] `is_jsx_file()` helper function
-- [x] `eval_typescript()` method on `NodeRuntime`
-
-### Phase 8: CLI Integration ✅
-
-- [x] Run `.ts` files directly: `spacey-node app.ts`
-- [x] `--typescript` / `-T` flag to force TS parsing
-- [x] `--eval-ts` for evaluating TypeScript from command line
-
 ---
 
 ## Usage
-
-### Running TypeScript Files
-
-```bash
-# TypeScript files are automatically detected and executed
-spacey-node server.ts
-
-# Force TypeScript mode for any file
-spacey-node --typescript script.js
-
-# Evaluate TypeScript inline
-spacey-node --eval-ts "const x: number = 42; console.log(x)"
-```
 
 ### Programmatic Usage
 
@@ -188,20 +159,6 @@ let result = engine.eval_typescript("const x: number = 42; x;")?;
 
 // Or use auto-detection with files
 let result = engine.eval_file_auto(Path::new("script.ts"))?;
-```
-
-```rust
-use spacey_node::NodeRuntime;
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let mut runtime = NodeRuntime::new(vec![]);
-
-    // TypeScript files are automatically handled
-    runtime.run_file(Path::new("server.ts")).await?;
-
-    Ok(())
-}
 ```
 
 ---

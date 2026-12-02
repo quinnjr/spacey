@@ -41,8 +41,8 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 │  └─────────────────────────────────────────────────────┘   │
 │                                                             │
 │  ┌─────────────────────────────────────────────────────┐   │
-│  │              spacey-node (optional)                  │   │
-│  │         Node.js bindings via napi-rs                │   │
+│  │                   spacey-servo                       │   │
+│  │        Servo browser engine integration             │   │
 │  └─────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -53,7 +53,8 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 |-------|-------------|
 | `spacey` | CLI and REPL interface |
 | `spacey-spidermonkey` | Core JavaScript engine library |
-| `spacey-node` | Node.js native addon bindings |
+| `spacey-servo` | Servo browser integration |
+| `spacey-macros` | Procedural macros shared by the workspace |
 
 ## Current Status
 
@@ -91,14 +92,6 @@ cargo test
 cargo run
 ```
 
-### Node.js Bindings (Optional)
-
-```bash
-cd crates/spacey-node
-pnpm install
-pnpm build
-```
-
 ## Usage
 
 ### As a Library (Rust)
@@ -114,16 +107,6 @@ fn main() {
         Err(e) => eprintln!("Error: {}", e),
     }
 }
-```
-
-### From Node.js
-
-```javascript
-const spacey = require('spacey-node');
-
-const engine = new spacey.Engine();
-const result = engine.eval('Math.sqrt(16)');
-console.log(result); // { valueType: 'number', value: '4' }
 ```
 
 ## Servo Integration

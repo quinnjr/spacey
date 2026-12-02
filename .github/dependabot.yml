@@ -18,17 +18,6 @@ updates:
           - "minor"
           - "patch"
 
-  # npm dependencies for spacey-node
-  - package-ecosystem: "npm"
-    directory: "/crates/spacey-node"
-    schedule:
-      interval: "weekly"
-    commit-message:
-      prefix: "deps(npm):"
-    labels:
-      - "dependencies"
-      - "javascript"
-
   # GitHub Actions
   - package-ecosystem: "github-actions"
     directory: "/"

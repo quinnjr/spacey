@@ -19,7 +19,7 @@ import {
   faCopy,
   faChartLine
 } from '@fortawesome/free-solid-svg-icons';
-import { faGithub, faRust, faNode } from '@fortawesome/free-brands-svg-icons';
+import { faGithub, faRust } from '@fortawesome/free-brands-svg-icons';
 
 interface Star {
   id: number;
@@ -62,7 +62,6 @@ export class HomeComponent {
   faEnvelope = faEnvelope;
   faCopy = faCopy;
   faRust = faRust;
-  faNode = faNode;
   faChartLine = faChartLine;
 
   // Generate random stars for the background
@@ -82,7 +81,6 @@ export class HomeComponent {
     { name: 'Built-in Objects', description: 'Object, Array, String, Number, Date, RegExp, Math', status: 'complete' },
     { name: 'Garbage Collector', description: 'Generational GC with incremental marking', status: 'complete' },
     { name: 'TypeScript Support', description: 'Native TS parsing without transpilation', status: 'complete' },
-    { name: 'Node.js APIs', description: 'CommonJS, ESM, fs, path, http, and more', status: 'complete' },
     { name: 'ES5 Compliance', description: 'Strict mode, getters/setters, JSON', status: 'in-progress' },
     { name: 'ES6+ Features', description: 'Classes, generators, async/await', status: 'planned' },
     { name: 'JIT Compiler', description: 'Just-in-time compilation for hot paths', status: 'planned' },
@@ -94,7 +92,7 @@ export class HomeComponent {
     library.addIcons(
       faGithub, faShieldHalved, faBolt, faCubes, faWandMagicSparkles,
       faFlask, faGlobe, faCheck, faSpinner, faClock, faBars, faXmark,
-      faArrowRight, faEnvelope, faCopy, faRust, faNode, faChartLine
+      faArrowRight, faEnvelope, faCopy, faRust, faChartLine
     );
   }
 
@@ -128,17 +126,7 @@ const greet = (user: User): string => {
     return \`Hello, \${user.name}!\`;
 };
 
-console.log(greet({ name: "World", age: 42 }));`,
-      node: `const fs = require('node:fs');
-const path = require('node:path');
-
-// ES Modules also supported
-import { readFile } from 'node:fs/promises';
-
-async function main() {
-    const data = await readFile('./data.json');
-    console.log(data);
-}`
+console.log(greet({ name: "World", age: 42 }));`
     };
 
     const code = codeBlocks[section];
