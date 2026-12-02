@@ -163,8 +163,30 @@ jobs:
           fail_ci_if_error: false
 
   miri:
-    name: Miri (heap)
+    name: Miri (${{ matrix.group.name }})
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # One entry per group of modules with unsafe code or the scoped
+        # API's tests, so the groups run in parallel. `machine::scope::tests`
+        # selects only scope.rs's own tests.
+        group:
+          - name: heap
+            filters: machine::heap machine::roots machine::string machine::host
+          - name: scope
+            filters: machine::scope::tests
+          - name: object
+            filters: machine::scope::object
+          - name: global
+            filters: machine::scope::global
+          - name: class
+            filters: machine::scope::class
+          - name: embedder
+            filters: machine::scope::embedder
+          - name: function and interface
+            filters: machine::scope::function machine::scope::interface
     steps:
       - uses: actions/checkout@v4
 
@@ -174,16 +196,24 @@ jobs:
           toolchain: nightly
           components: miri
 
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-miri-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-miri-
+
       - name: Set up Miri
         run: cargo +nightly miri setup
 
-      - name: Run heap tests under Miri
-        # Of the scoped API's tests, only the fast modules: the full
-        # machine::scope filter takes Miri over 20 minutes.
+      - name: Run tests under Miri
         run: >-
           cargo +nightly miri test -p spacey-spidermonkey --lib --
-          machine::heap machine::roots machine::string machine::host
-          machine::scope::function machine::scope::interface
+          ${{ matrix.group.filters }}
         env:
           # Context::new seeds Math.random from the system clock, which
           # Miri's isolation forbids.

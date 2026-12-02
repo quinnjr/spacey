@@ -1193,6 +1193,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "runs out of memory only after the 10 s wall-clock safety net fires under Miri"
+    )]
     fn test_heap_limit_terminates_runaway_allocation() {
         let mut cx = Context::new();
         let limit = cx.heap_bytes() + (4 << 20);
@@ -1214,6 +1218,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "runs out of memory only after the 10 s wall-clock safety net fires under Miri"
+    )]
     #[cfg_attr(
         spacey_gc_zeal,
         ignore = "a collection per loop iteration over 100,000 live objects outlasts the 10 s watchdog under zeal"
@@ -1252,6 +1260,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "runs out of memory only after the 10 s wall-clock safety net fires under Miri"
+    )]
     #[cfg_attr(
         spacey_gc_zeal,
         ignore = "a collection per loop iteration over 100,000 live objects outlasts the 10 s watchdog under zeal"
