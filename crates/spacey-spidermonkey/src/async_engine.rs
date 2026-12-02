@@ -143,7 +143,9 @@ struct Job {
 /// [`AsyncEngine::interrupt_handle`] would), so the engine is free for the
 /// next script. A script already finished is not undone. With an interrupt
 /// handler set on the engine's context, the handler decides, as for any
-/// interrupt.
+/// interrupt. A request from [`AsyncEngine::interrupt_handle`] that arrives
+/// in the same instant as a cancellation may be cleared along with it; it
+/// would have stopped the cancelled script anyway.
 ///
 /// # Blocking
 ///
@@ -197,6 +199,9 @@ struct CancelGuard<'a> {
     id: u64,
     running: &'a Mutex<Running>,
     interrupt: &'a InterruptHandle,
+    /// The job's reply channel, owned here so that it is closed before
+    /// the running state is checked.
+    result: oneshot::Receiver<Result<OwnedValue, Error>>,
     done: bool,
 }
 
@@ -205,10 +210,13 @@ impl Drop for CancelGuard<'_> {
         if self.done {
             return;
         }
-        // A job not yet started is skipped by the engine thread, which
-        // sees its reply channel closed. A running one is interrupted. The
-        // lock keeps the request from reaching a later job: the thread
-        // takes it when the job ends and drops a request made for it.
+        // Close the reply channel first, then check under the lock. The
+        // thread marks a job running and checks the channel in one
+        // critical section, so either it sees the channel closed and
+        // skips the job, or this sees the job running and interrupts it.
+        // The lock also keeps the request from reaching a later job: the
+        // thread takes it when the job ends and drops a request made for it.
+        self.result.close();
         let mut running = lock(self.running);
         if running.job == self.id {
             running.cancelled = self.id;
@@ -256,7 +264,15 @@ impl AsyncEngine {
                         let _ = job.reply.send(Err(Error::Terminated));
                         continue;
                     }
-                    lock(&thread_running).job = job.id;
+                    {
+                        // Mark the job running and re-check its channel in
+                        // one critical section (see `CancelGuard::drop`).
+                        let mut running = lock(&thread_running);
+                        if job.reply.is_closed() {
+                            continue;
+                        }
+                        running.job = job.id;
+                    }
                     let result = run_job(&mut engine, &job.source, &job.name);
                     {
                         let mut running = lock(&thread_running);
@@ -417,6 +433,7 @@ impl AsyncEngine {
             id,
             running: &self.running,
             interrupt: &self.interrupt,
+            result,
             done: false,
         };
         jobs.send(Job {
@@ -426,7 +443,7 @@ impl AsyncEngine {
             reply,
         })
         .map_err(|_| stopped())?;
-        let result = result.await;
+        let result = (&mut guard.result).await;
         guard.done = true;
         result.map_err(|_| stopped())?
     }
