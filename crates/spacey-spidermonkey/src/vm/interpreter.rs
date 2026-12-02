@@ -1014,7 +1014,21 @@ impl VM {
                     self.pop()?;
                 }
                 OpCode::WithBase | OpCode::LoadException => self.stack.push(Value::Undefined),
-                OpCode::PopWith | OpCode::NormalCompletion | OpCode::EndFinally => {}
+                OpCode::PopWith => {}
+                // LEGACY(task-16): the two completion-record slots the
+                // compiler counts in a finally block (break/continue out of
+                // the block pop them). `Leave` and `Return` skip both
+                // opcodes in this VM, so these stay balanced, except that a
+                // `Leave` out of a finally block crossing another finally
+                // leaks two slots (the VM ignores its `depth`).
+                OpCode::NormalCompletion => {
+                    self.stack.push(Value::Undefined);
+                    self.stack.push(Value::Undefined);
+                }
+                OpCode::EndFinally => {
+                    self.stack.pop();
+                    self.stack.pop();
+                }
 
                 OpCode::Return => {
                     result = self.pop().unwrap_or(Value::Undefined);
@@ -1796,7 +1810,21 @@ impl VM {
                     self.pop()?;
                 }
                 OpCode::WithBase | OpCode::LoadException => self.stack.push(Value::Undefined),
-                OpCode::PopWith | OpCode::NormalCompletion | OpCode::EndFinally => {}
+                OpCode::PopWith => {}
+                // LEGACY(task-16): the two completion-record slots the
+                // compiler counts in a finally block (break/continue out of
+                // the block pop them). `Leave` and `Return` skip both
+                // opcodes in this VM, so these stay balanced, except that a
+                // `Leave` out of a finally block crossing another finally
+                // leaks two slots (the VM ignores its `depth`).
+                OpCode::NormalCompletion => {
+                    self.stack.push(Value::Undefined);
+                    self.stack.push(Value::Undefined);
+                }
+                OpCode::EndFinally => {
+                    self.stack.pop();
+                    self.stack.pop();
+                }
 
                 OpCode::LoadConst => {
                     if let Some(Operand::Constant(idx)) = &instruction.operand {
@@ -3222,6 +3250,38 @@ mod tests {
                  switch (n) { case 1: n = 10; break; default: n = 20; } n;"
             ),
             "10"
+        );
+    }
+
+    #[test]
+    fn test_legacy_continue_in_finally_keeps_for_in_state() {
+        assert_eq!(
+            eval_string(
+                "var n = 0; for (var k in {a: 1, b: 2, c: 3}) { try { n = n + 1; } finally { continue; } } n;"
+            ),
+            "3"
+        );
+    }
+
+    #[test]
+    fn test_legacy_break_in_finally_inside_function() {
+        assert_eq!(
+            eval_string(
+                "function f() { var n = 0; while (true) { try { n = 1; } finally { break; } } return n; } f();"
+            ),
+            "1"
+        );
+    }
+
+    #[test]
+    fn test_legacy_break_in_finally_inside_call_argument() {
+        assert_eq!(
+            eval_string(
+                "function g(a, b) { return a + b; } \
+                 function f() { var n = 0; while (true) { try { n = 1; } finally { break; } } return n; } \
+                 g(10, f());"
+            ),
+            "11"
         );
     }
 }
