@@ -221,6 +221,12 @@ impl<T> PartialEq for Gc<T> {
 
 impl<T> Eq for Gc<T> {}
 
+impl<T> std::hash::Hash for Gc<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.ptr.hash(state);
+    }
+}
+
 impl<T> Deref for Gc<T> {
     type Target = T;
 

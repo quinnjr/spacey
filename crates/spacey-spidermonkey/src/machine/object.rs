@@ -4,24 +4,1328 @@
 //
 // Copyright (c) 2025 Joseph R. Quinn
 
-//! JavaScript objects. A placeholder until the object model lands.
+//! JavaScript objects: prototype, extensibility and own properties.
+//!
+//! Objects are reached through `Gc<Object>`, which only gives `&Object`, so
+//! every mutating method takes `&self` and the state sits behind `Cell` and
+//! `RefCell`. No method holds a borrow across a call that could run user code
+//! or a collector trace: each borrow is released before the method returns.
+//!
+//! Own properties follow ES5 8.12 (`[[GetOwnProperty]]`, `[[DefineOwnProperty]]`,
+//! `[[Delete]]`) and, for arrays, 15.4.5.1. Array elements are a dense
+//! `Vec<Value>` while indices are contiguous from 0 and below
+//! [`MAX_DENSE_ELEMENTS`]; every other index lives in the property map, so an
+//! array's `length` is never bounded by its storage.
 
-use crate::machine::{Trace, Tracer};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 
-/// A JavaScript object. Currently an empty placeholder.
+use rustc_hash::FxHashMap;
+
+use crate::machine::{Gc, JsString, PropertyDescriptor, PropertyKey, Trace, Tracer, Value};
+
+/// The most elements an array keeps in dense storage.
+pub const MAX_DENSE_ELEMENTS: usize = 1_048_576;
+
+/// Placeholder for function internals, filled in by a later task.
+#[derive(Clone, Debug, Default)]
+pub struct FunctionData {}
+
+/// Placeholder for regular-expression internals, filled in by a later task.
+#[derive(Clone, Debug, Default)]
+pub struct RegExpData {}
+
+/// Placeholder for embedder data, filled in by a later task.
+#[derive(Clone, Debug, Default)]
+pub struct HostData {}
+
+/// The exotic or wrapper behaviour of an object, with its internal payload.
 ///
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{Heap, Object, Value};
+/// use spacey_spidermonkey::machine::{Object, ObjectKind};
+///
+/// let o = Object::new(None, ObjectKind::Number(1.0));
+/// assert!(matches!(*o.kind(), ObjectKind::Number(_)));
+/// ```
+#[derive(Debug)]
+pub enum ObjectKind {
+    /// A plain object.
+    Ordinary,
+    /// An array, with the `length` rules of ES5 15.4.5.1.
+    Array,
+    /// A function object.
+    Function(FunctionData),
+    /// An error object.
+    Error,
+    /// A `Boolean` wrapper.
+    Boolean(bool),
+    /// A `Number` wrapper.
+    Number(f64),
+    /// A `String` wrapper.
+    String(Gc<JsString>),
+    /// A `Date`, holding its time value.
+    Date(f64),
+    /// A regular expression.
+    RegExp(RegExpData),
+    /// An arguments object.
+    Arguments,
+    /// An object owned by the embedder.
+    Host(HostData),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Slot {
+    Data { value: Value, writable: bool },
+    Accessor { get: Value, set: Value },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Property {
+    slot: Slot,
+    enumerable: bool,
+    configurable: bool,
+}
+
+impl Property {
+    fn to_descriptor(self) -> PropertyDescriptor {
+        let base = PropertyDescriptor {
+            enumerable: Some(self.enumerable),
+            configurable: Some(self.configurable),
+            ..PropertyDescriptor::default()
+        };
+        match self.slot {
+            Slot::Data { value, writable } => PropertyDescriptor {
+                value: Some(value),
+                writable: Some(writable),
+                ..base
+            },
+            Slot::Accessor { get, set } => PropertyDescriptor {
+                get: Some(get),
+                set: Some(set),
+                ..base
+            },
+        }
+    }
+
+    /// An ordinary element: a data property with every attribute true.
+    fn dense_value(self) -> Option<Value> {
+        match self.slot {
+            Slot::Data {
+                value,
+                writable: true,
+            } if self.enumerable && self.configurable => Some(value),
+            _ => None,
+        }
+    }
+
+    fn element(value: Value) -> Property {
+        Property {
+            slot: Slot::Data {
+                value,
+                writable: true,
+            },
+            enumerable: true,
+            configurable: true,
+        }
+    }
+}
+
+/// ES5 8.12.9 steps 1-12: the property `desc` turns `current` into, or `None`
+/// when the definition is rejected.
+fn validate_and_apply(
+    current: Option<Property>,
+    extensible: bool,
+    desc: &PropertyDescriptor,
+) -> Option<Property> {
+    if desc.is_accessor_descriptor() && desc.is_data_descriptor() {
+        return None;
+    }
+    let Some(cur) = current else {
+        if !extensible {
+            return None;
+        }
+        let slot = if desc.is_accessor_descriptor() {
+            Slot::Accessor {
+                get: desc.get.unwrap_or(Value::UNDEFINED),
+                set: desc.set.unwrap_or(Value::UNDEFINED),
+            }
+        } else {
+            Slot::Data {
+                value: desc.value.unwrap_or(Value::UNDEFINED),
+                writable: desc.writable.unwrap_or(false),
+            }
+        };
+        return Some(Property {
+            slot,
+            enumerable: desc.enumerable.unwrap_or(false),
+            configurable: desc.configurable.unwrap_or(false),
+        });
+    };
+
+    if !cur.configurable {
+        if desc.configurable == Some(true) {
+            return None;
+        }
+        if desc.enumerable.is_some_and(|e| e != cur.enumerable) {
+            return None;
+        }
+        match cur.slot {
+            Slot::Data { value, writable } => {
+                if desc.is_accessor_descriptor() {
+                    return None;
+                }
+                if !writable {
+                    if desc.writable == Some(true) {
+                        return None;
+                    }
+                    if desc.value.is_some_and(|v| v != value) {
+                        return None;
+                    }
+                }
+            }
+            Slot::Accessor { get, set } => {
+                if desc.is_data_descriptor() {
+                    return None;
+                }
+                if desc.get.is_some_and(|g| g != get) || desc.set.is_some_and(|s| s != set) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let slot = match cur.slot {
+        Slot::Data { .. } if desc.is_accessor_descriptor() => Slot::Accessor {
+            get: desc.get.unwrap_or(Value::UNDEFINED),
+            set: desc.set.unwrap_or(Value::UNDEFINED),
+        },
+        Slot::Accessor { .. } if desc.is_data_descriptor() => Slot::Data {
+            value: desc.value.unwrap_or(Value::UNDEFINED),
+            writable: desc.writable.unwrap_or(false),
+        },
+        Slot::Data { value, writable } => Slot::Data {
+            value: desc.value.unwrap_or(value),
+            writable: desc.writable.unwrap_or(writable),
+        },
+        Slot::Accessor { get, set } => Slot::Accessor {
+            get: desc.get.unwrap_or(get),
+            set: desc.set.unwrap_or(set),
+        },
+    };
+    Some(Property {
+        slot,
+        enumerable: desc.enumerable.unwrap_or(cur.enumerable),
+        configurable: desc.configurable.unwrap_or(cur.configurable),
+    })
+}
+
+/// Insertion-ordered property storage with tombstones for deletions.
+#[derive(Default)]
+struct PropertyMap {
+    positions: FxHashMap<PropertyKey, usize>,
+    entries: Vec<Option<(PropertyKey, Property)>>,
+}
+
+impl PropertyMap {
+    fn get(&self, key: PropertyKey) -> Option<Property> {
+        let pos = *self.positions.get(&key)?;
+        self.entries[pos].map(|(_, p)| p)
+    }
+
+    fn contains(&self, key: PropertyKey) -> bool {
+        self.positions.contains_key(&key)
+    }
+
+    fn insert(&mut self, key: PropertyKey, prop: Property) {
+        if let Some(&pos) = self.positions.get(&key) {
+            self.entries[pos] = Some((key, prop));
+        } else {
+            self.positions.insert(key, self.entries.len());
+            self.entries.push(Some((key, prop)));
+        }
+    }
+
+    fn remove(&mut self, key: PropertyKey) -> Option<Property> {
+        let pos = self.positions.remove(&key)?;
+        let removed = self.entries[pos].take().map(|(_, p)| p);
+        let tombstones = self.entries.len() - self.positions.len();
+        if tombstones > 16 && tombstones > self.positions.len() {
+            self.entries.retain(Option::is_some);
+            for (i, entry) in self.entries.iter().enumerate() {
+                if let Some((k, _)) = entry {
+                    self.positions.insert(*k, i);
+                }
+            }
+        }
+        removed
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &(PropertyKey, Property)> {
+        self.entries.iter().flatten()
+    }
+}
+
+#[derive(Default)]
+struct Props {
+    /// Array elements `0..elements.len()`; no map key is below `elements.len()`.
+    elements: Vec<Value>,
+    map: PropertyMap,
+}
+
+/// A JavaScript object.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{
+///     Heap, Interner, Object, ObjectKind, PropertyDescriptor, PropertyKey, Value,
+/// };
 ///
 /// let mut heap = Heap::new();
-/// let o = heap.alloc(Object::default());
-/// assert!(Value::object(o).is_object());
+/// let mut interner = Interner::new();
+/// let o = heap.alloc(Object::new(None, ObjectKind::Ordinary));
+/// let key = PropertyKey::String(interner.intern(&mut heap, "x"));
+/// let desc = PropertyDescriptor::data(Value::number(1.0), true, true, true);
+/// assert!(o.define_own_property(key, desc));
+/// assert_eq!(o.get_own_property(key).unwrap().value, Some(Value::number(1.0)));
 /// ```
-#[derive(Debug, Default)]
-pub struct Object {}
+pub struct Object {
+    proto: Cell<Option<Gc<Object>>>,
+    extensible: Cell<bool>,
+    kind: RefCell<ObjectKind>,
+    props: RefCell<Props>,
+    /// The `length` of an array object; unused otherwise.
+    array_length: Cell<u32>,
+    array_length_writable: Cell<bool>,
+}
+
+impl std::fmt::Debug for Object {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Object")
+            .field("kind", &self.kind)
+            .field("extensible", &self.extensible.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Object {
+    /// An extensible ordinary object with no prototype.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Object;
+    ///
+    /// assert!(Object::default().prototype().is_none());
+    /// ```
+    fn default() -> Object {
+        Object::new(None, ObjectKind::Ordinary)
+    }
+}
+
+fn is_length_key(key: PropertyKey) -> bool {
+    matches!(key, PropertyKey::String(s) if s.code_units() == [108, 101, 110, 103, 116, 104])
+}
+
+impl Object {
+    /// Creates an extensible object with the given prototype and kind.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Object, ObjectKind};
+    ///
+    /// let o = Object::new(None, ObjectKind::Array);
+    /// assert!(o.is_extensible());
+    /// ```
+    pub fn new(proto: Option<Gc<Object>>, kind: ObjectKind) -> Object {
+        Object {
+            proto: Cell::new(proto),
+            extensible: Cell::new(true),
+            kind: RefCell::new(kind),
+            props: RefCell::new(Props::default()),
+            array_length: Cell::new(0),
+            array_length_writable: Cell::new(true),
+        }
+    }
+
+    /// Borrows the object's kind.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the kind is currently mutably borrowed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Object, ObjectKind};
+    ///
+    /// assert!(matches!(*Object::default().kind(), ObjectKind::Ordinary));
+    /// ```
+    pub fn kind(&self) -> Ref<'_, ObjectKind> {
+        self.kind.borrow()
+    }
+
+    /// Mutably borrows the object's kind, for updating internal payloads.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the kind is currently borrowed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Object, ObjectKind};
+    ///
+    /// let o = Object::new(None, ObjectKind::Date(0.0));
+    /// *o.kind_mut() = ObjectKind::Date(5.0);
+    /// assert!(matches!(*o.kind(), ObjectKind::Date(t) if t == 5.0));
+    /// ```
+    pub fn kind_mut(&self) -> RefMut<'_, ObjectKind> {
+        self.kind.borrow_mut()
+    }
+
+    fn is_array(&self) -> bool {
+        matches!(*self.kind.borrow(), ObjectKind::Array)
+    }
+
+    /// The object's prototype.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Heap, Object, ObjectKind};
+    ///
+    /// let mut heap = Heap::new();
+    /// let proto = heap.alloc(Object::default());
+    /// let o = Object::new(Some(proto), ObjectKind::Ordinary);
+    /// assert_eq!(o.prototype(), Some(proto));
+    /// ```
+    pub fn prototype(&self) -> Option<Gc<Object>> {
+        self.proto.get()
+    }
+
+    /// Sets the prototype; false if that would make a cycle or the object is
+    /// non-extensible (setting the current prototype always succeeds).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Heap, Object};
+    ///
+    /// let mut heap = Heap::new();
+    /// let a = heap.alloc(Object::default());
+    /// let b = heap.alloc(Object::default());
+    /// assert!(b.set_prototype(Some(a)));
+    /// assert!(!a.set_prototype(Some(b)));
+    /// ```
+    pub fn set_prototype(&self, proto: Option<Gc<Object>>) -> bool {
+        if proto == self.proto.get() {
+            return true;
+        }
+        if !self.extensible.get() {
+            return false;
+        }
+        let mut cursor = proto;
+        while let Some(p) = cursor {
+            if std::ptr::eq(&*p, self) {
+                return false;
+            }
+            cursor = p.proto.get();
+        }
+        self.proto.set(proto);
+        true
+    }
+
+    /// Whether new properties may be added.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Object;
+    ///
+    /// assert!(Object::default().is_extensible());
+    /// ```
+    pub fn is_extensible(&self) -> bool {
+        self.extensible.get()
+    }
+
+    /// Forbids adding properties or changing the prototype, for good.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Object;
+    ///
+    /// let o = Object::default();
+    /// o.prevent_extensions();
+    /// assert!(!o.is_extensible());
+    /// ```
+    pub fn prevent_extensions(&self) {
+        self.extensible.set(false);
+    }
+
+    fn lookup(&self, key: PropertyKey) -> Option<Property> {
+        if self.is_array() {
+            if is_length_key(key) {
+                return Some(self.length_property());
+            }
+            if let PropertyKey::Index(i) = key
+                && let Some(v) = self.props.borrow().elements.get(i as usize)
+            {
+                return Some(Property::element(*v));
+            }
+        }
+        self.props.borrow().map.get(key)
+    }
+
+    fn length_property(&self) -> Property {
+        Property {
+            slot: Slot::Data {
+                value: Value::number(f64::from(self.array_length.get())),
+                writable: self.array_length_writable.get(),
+            },
+            enumerable: false,
+            configurable: false,
+        }
+    }
+
+    /// Stores `prop` under `key`, choosing dense or map storage.
+    fn store(&self, key: PropertyKey, prop: Property) {
+        let mut props = self.props.borrow_mut();
+        if let (true, PropertyKey::Index(i)) = (self.is_array(), key) {
+            let i = i as usize;
+            let dense = prop.dense_value();
+            if i < props.elements.len() {
+                match dense {
+                    Some(v) => props.elements[i] = v,
+                    None => {
+                        Self::spill_from(&mut props, i);
+                        props.map.insert(key, prop);
+                    }
+                }
+                return;
+            }
+            if let Some(v) = dense
+                && i == props.elements.len()
+                && i < MAX_DENSE_ELEMENTS
+                && !props.map.contains(key)
+            {
+                props.elements.push(v);
+                return;
+            }
+        }
+        props.map.insert(key, prop);
+    }
+
+    /// Moves dense elements `from..` into the map and shortens the dense part.
+    fn spill_from(props: &mut Props, from: usize) {
+        let tail = props.elements.split_off(from);
+        for (offset, v) in tail.into_iter().enumerate() {
+            let index = (from + offset) as u32;
+            props
+                .map
+                .insert(PropertyKey::Index(index), Property::element(v));
+        }
+    }
+
+    /// `[[GetOwnProperty]]`: the complete descriptor of an own property.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Object, PropertyKey};
+    ///
+    /// assert!(Object::default().get_own_property(PropertyKey::Index(0)).is_none());
+    /// ```
+    pub fn get_own_property(&self, key: PropertyKey) -> Option<PropertyDescriptor> {
+        self.lookup(key).map(Property::to_descriptor)
+    }
+
+    /// `[[DefineOwnProperty]]` (ES5 8.12.9, and 15.4.5.1 for arrays); false
+    /// when the definition is rejected. Array `length` values must already be
+    /// numbers.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Object, PropertyDescriptor, PropertyKey, Value};
+    ///
+    /// let o = Object::default();
+    /// let key = PropertyKey::Index(0);
+    /// assert!(o.define_own_property(key, PropertyDescriptor::data(Value::TRUE, false, false, false)));
+    /// let other = PropertyDescriptor::data(Value::FALSE, false, false, false);
+    /// assert!(!o.define_own_property(key, other));
+    /// ```
+    pub fn define_own_property(&self, key: PropertyKey, desc: PropertyDescriptor) -> bool {
+        if self.is_array() {
+            if is_length_key(key) {
+                return self.define_array_length(desc);
+            }
+            if let PropertyKey::Index(i) = key
+                && i < u32::MAX
+            {
+                return self.define_array_index(i, desc);
+            }
+        }
+        self.define_ordinary(key, desc)
+    }
+
+    fn define_ordinary(&self, key: PropertyKey, desc: PropertyDescriptor) -> bool {
+        let Some(next) = validate_and_apply(self.lookup(key), self.extensible.get(), &desc) else {
+            return false;
+        };
+        self.store(key, next);
+        true
+    }
+
+    fn define_array_index(&self, index: u32, desc: PropertyDescriptor) -> bool {
+        let old_len = self.array_length.get();
+        if index >= old_len && !self.array_length_writable.get() {
+            return false;
+        }
+        if !self.define_ordinary(PropertyKey::Index(index), desc) {
+            return false;
+        }
+        if index >= old_len {
+            self.array_length.set(index + 1);
+        }
+        true
+    }
+
+    fn define_array_length(&self, desc: PropertyDescriptor) -> bool {
+        let Some(next) = validate_and_apply(Some(self.length_property()), false, &desc) else {
+            return false;
+        };
+        let Slot::Data { writable, .. } = next.slot else {
+            return false;
+        };
+        let Some(value) = desc.value else {
+            self.array_length_writable.set(writable);
+            return true;
+        };
+        let new_len = match value.as_number() {
+            Some(n) if n >= 0.0 && n <= f64::from(u32::MAX) && n.fract() == 0.0 => n as u32,
+            _ => return false,
+        };
+        let old_len = self.array_length.get();
+        if new_len >= old_len {
+            self.array_length.set(new_len);
+            self.array_length_writable.set(writable);
+            return true;
+        }
+        // Truncating; validation above rejected this when length is read-only.
+        let stopped_at = self.truncate_elements(new_len);
+        self.array_length.set(stopped_at.map_or(new_len, |i| i + 1));
+        self.array_length_writable.set(writable);
+        stopped_at.is_none()
+    }
+
+    /// Deletes elements `new_len..` from the top down; returns the index of
+    /// the first non-configurable element that stopped it.
+    fn truncate_elements(&self, new_len: u32) -> Option<u32> {
+        let mut props = self.props.borrow_mut();
+        let mut sparse: Vec<u32> = props
+            .map
+            .iter()
+            .filter_map(|(k, _)| match k {
+                PropertyKey::Index(i) if *i >= new_len => Some(*i),
+                _ => None,
+            })
+            .collect();
+        sparse.sort_unstable_by(|a, b| b.cmp(a));
+        for i in sparse {
+            let key = PropertyKey::Index(i);
+            if props.map.get(key).is_some_and(|p| !p.configurable) {
+                return Some(i);
+            }
+            props.map.remove(key);
+        }
+        props.elements.truncate(new_len as usize);
+        None
+    }
+
+    /// `[[Delete]]` for own properties: true if the property is gone
+    /// afterwards, false if it is non-configurable.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Object, PropertyDescriptor, PropertyKey, Value};
+    ///
+    /// let o = Object::default();
+    /// let key = PropertyKey::Index(0);
+    /// o.define_own_property(key, PropertyDescriptor::data(Value::TRUE, true, true, true));
+    /// assert!(o.delete_own(key));
+    /// assert!(o.get_own_property(key).is_none());
+    /// ```
+    pub fn delete_own(&self, key: PropertyKey) -> bool {
+        match self.lookup(key) {
+            None => true,
+            Some(p) if !p.configurable => false,
+            Some(_) => {
+                let mut props = self.props.borrow_mut();
+                if let (true, PropertyKey::Index(i)) = (self.is_array(), key) {
+                    let i = i as usize;
+                    if i < props.elements.len() {
+                        Self::spill_from(&mut props, i + 1);
+                        props.elements.pop();
+                        return true;
+                    }
+                }
+                props.map.remove(key);
+                true
+            }
+        }
+    }
+
+    /// The own keys: indices ascending, then strings in insertion order, then
+    /// symbols in insertion order.
+    ///
+    /// An array's `length` is virtual and is not listed: an object has no
+    /// interner to make the key from, so the caller that owns one (which can
+    /// tell arrays by [`Object::kind`]) reports it, first among the strings.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Object, PropertyDescriptor, PropertyKey, Value};
+    ///
+    /// let o = Object::default();
+    /// for i in [2, 1] {
+    ///     o.define_own_property(
+    ///         PropertyKey::Index(i),
+    ///         PropertyDescriptor::data(Value::TRUE, true, true, true),
+    ///     );
+    /// }
+    /// assert_eq!(o.own_keys(), vec![PropertyKey::Index(1), PropertyKey::Index(2)]);
+    /// ```
+    pub fn own_keys(&self) -> Vec<PropertyKey> {
+        let props = self.props.borrow();
+        let mut indices: Vec<u32> = (0..props.elements.len() as u32).collect();
+        let mut strings = Vec::new();
+        let mut symbols = Vec::new();
+        let mut sparse = Vec::new();
+        for (key, _) in props.map.iter() {
+            match key {
+                PropertyKey::Index(i) => sparse.push(*i),
+                PropertyKey::String(_) => strings.push(*key),
+                PropertyKey::Symbol(_) => symbols.push(*key),
+            }
+        }
+        sparse.sort_unstable();
+        indices.extend(sparse);
+        let mut keys: Vec<PropertyKey> = indices.into_iter().map(PropertyKey::Index).collect();
+        keys.extend(strings);
+        keys.extend(symbols);
+        keys
+    }
+}
 
 impl Trace for Object {
-    fn trace(&self, _tracer: &mut Tracer) {}
+    fn trace(&self, tracer: &mut Tracer) {
+        if let Some(p) = self.proto.get() {
+            tracer.mark(p);
+        }
+        match &*self.kind.borrow() {
+            ObjectKind::String(s) => tracer.mark(*s),
+            ObjectKind::Ordinary
+            | ObjectKind::Array
+            | ObjectKind::Function(_)
+            | ObjectKind::Error
+            | ObjectKind::Boolean(_)
+            | ObjectKind::Number(_)
+            | ObjectKind::Date(_)
+            | ObjectKind::RegExp(_)
+            | ObjectKind::Arguments
+            | ObjectKind::Host(_) => {}
+        }
+        let props = self.props.borrow();
+        for v in &props.elements {
+            tracer.mark_value(*v);
+        }
+        for (key, prop) in props.map.iter() {
+            match key {
+                PropertyKey::String(s) => tracer.mark(*s),
+                PropertyKey::Symbol(s) => tracer.mark(*s),
+                PropertyKey::Index(_) => {}
+            }
+            match prop.slot {
+                Slot::Data { value, .. } => tracer.mark_value(value),
+                Slot::Accessor { get, set } => {
+                    tracer.mark_value(get);
+                    tracer.mark_value(set);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::{Heap, Interner, JsString, Symbol};
+
+    struct Env {
+        heap: Heap,
+        interner: Interner,
+    }
+
+    impl Env {
+        fn new() -> Env {
+            Env {
+                heap: Heap::new(),
+                interner: Interner::new(),
+            }
+        }
+
+        fn key(&mut self, s: &str) -> PropertyKey {
+            PropertyKey::String(self.interner.intern(&mut self.heap, s))
+        }
+
+        fn obj(&mut self, kind: ObjectKind) -> Gc<Object> {
+            self.heap.alloc(Object::new(None, kind))
+        }
+    }
+
+    fn num(n: f64) -> Value {
+        Value::number(n)
+    }
+
+    fn data(v: f64, w: bool, e: bool, c: bool) -> PropertyDescriptor {
+        PropertyDescriptor::data(num(v), w, e, c)
+    }
+
+    #[test]
+    fn test_define_then_get_data_property() {
+        let mut env = Env::new();
+        let o = env.obj(ObjectKind::Ordinary);
+        let k = env.key("x");
+        let desc = PropertyDescriptor {
+            value: Some(num(1.0)),
+            ..Default::default()
+        };
+        assert!(o.define_own_property(k, desc));
+        let got = o.get_own_property(k).unwrap();
+        assert_eq!(got.value, Some(num(1.0)));
+        assert_eq!(got.writable, Some(false));
+        assert_eq!(got.enumerable, Some(false));
+        assert_eq!(got.configurable, Some(false));
+        assert!(got.get.is_none() && got.set.is_none());
+        let missing = env.key("y");
+        assert!(o.get_own_property(missing).is_none());
+    }
+
+    #[test]
+    fn test_define_rejects_change_to_non_configurable() {
+        let mut env = Env::new();
+        let o = env.obj(ObjectKind::Ordinary);
+        let k = env.key("x");
+        assert!(o.define_own_property(k, data(1.0, false, false, false)));
+        assert!(!o.define_own_property(k, data(2.0, false, false, false)));
+        assert!(o.define_own_property(k, data(1.0, false, false, false)));
+        assert!(!o.define_own_property(k, data(1.0, true, false, false)));
+        assert!(!o.define_own_property(k, data(1.0, false, true, false)));
+        assert!(!o.define_own_property(k, data(1.0, false, false, true)));
+        let acc = PropertyDescriptor::accessor(Value::UNDEFINED, Value::UNDEFINED, false, false);
+        assert!(!o.define_own_property(k, acc));
+        assert_eq!(o.get_own_property(k).unwrap().value, Some(num(1.0)));
+    }
+
+    #[test]
+    fn test_non_configurable_writable_data_can_change_value_and_lock() {
+        let mut env = Env::new();
+        let o = env.obj(ObjectKind::Ordinary);
+        let k = env.key("x");
+        assert!(o.define_own_property(k, data(1.0, true, false, false)));
+        let d = PropertyDescriptor {
+            value: Some(num(2.0)),
+            writable: Some(false),
+            ..Default::default()
+        };
+        assert!(o.define_own_property(k, d));
+        assert_eq!(o.get_own_property(k).unwrap().value, Some(num(2.0)));
+        assert!(!o.define_own_property(k, data(3.0, false, false, false)));
+    }
+
+    #[test]
+    fn test_same_value_distinguishes_signed_zero_and_equates_nan() {
+        let mut env = Env::new();
+        let o = env.obj(ObjectKind::Ordinary);
+        let k = env.key("x");
+        assert!(o.define_own_property(k, data(0.0, false, false, false)));
+        assert!(!o.define_own_property(k, data(-0.0, false, false, false)));
+        let n = env.key("n");
+        assert!(o.define_own_property(n, data(f64::NAN, false, false, false)));
+        assert!(o.define_own_property(n, data(f64::NAN, false, false, false)));
+    }
+
+    #[test]
+    fn test_accessor_and_data_are_exclusive() {
+        let mut env = Env::new();
+        let o = env.obj(ObjectKind::Ordinary);
+        let getter = Value::object(env.obj(ObjectKind::Ordinary));
+        let k = env.key("x");
+        assert!(o.define_own_property(k, data(1.0, true, true, true)));
+        let acc = PropertyDescriptor {
+            get: Some(getter),
+            ..Default::default()
+        };
+        assert!(o.define_own_property(k, acc));
+        let got = o.get_own_property(k).unwrap();
+        assert_eq!(got.get, Some(getter));
+        assert_eq!(got.set, Some(Value::UNDEFINED));
+        assert!(got.value.is_none() && got.writable.is_none());
+        assert_eq!(got.enumerable, Some(true));
+        assert_eq!(got.configurable, Some(true));
+
+        // Mixed data and accessor fields are invalid.
+        let mixed = PropertyDescriptor {
+            value: Some(num(1.0)),
+            get: Some(getter),
+            ..Default::default()
+        };
+        assert!(!o.define_own_property(k, mixed));
+
+        // Converting back works while configurable, keeping enumerable.
+        assert!(o.define_own_property(
+            k,
+            PropertyDescriptor {
+                value: Some(num(5.0)),
+                ..Default::default()
+            }
+        ));
+        let got = o.get_own_property(k).unwrap();
+        assert_eq!(got.value, Some(num(5.0)));
+        assert_eq!(got.writable, Some(false));
+        assert!(got.get.is_none());
+
+        // A non-configurable accessor cannot become data, nor change its getter.
+        let k2 = env.key("y");
+        let acc = PropertyDescriptor::accessor(getter, Value::UNDEFINED, false, false);
+        assert!(o.define_own_property(k2, acc));
+        assert!(!o.define_own_property(k2, data(1.0, true, false, false)));
+        let other = Value::object(env.obj(ObjectKind::Ordinary));
+        let changed = PropertyDescriptor {
+            get: Some(other),
+            ..Default::default()
+        };
+        assert!(!o.define_own_property(k2, changed));
+        let same = PropertyDescriptor {
+            get: Some(getter),
+            set: Some(Value::UNDEFINED),
+            ..Default::default()
+        };
+        assert!(o.define_own_property(k2, same));
+    }
+
+    #[test]
+    fn test_define_empty_descriptor_on_existing_is_noop_true() {
+        let mut env = Env::new();
+        let o = env.obj(ObjectKind::Ordinary);
+        let k = env.key("x");
+        assert!(o.define_own_property(k, data(1.0, false, false, false)));
+        assert!(o.define_own_property(k, PropertyDescriptor::default()));
+    }
+
+    #[test]
+    fn test_own_keys_order() {
+        let mut env = Env::new();
+        let o = env.obj(ObjectKind::Ordinary);
+        let (a, b) = (env.key("b"), env.key("a"));
+        let sym = PropertyKey::Symbol(env.heap.alloc(Symbol::default()));
+        let all = data(0.0, true, true, true);
+        for k in [a, PropertyKey::Index(2), b, PropertyKey::Index(1), sym] {
+            assert!(o.define_own_property(k, all));
+        }
+        let keys = o.own_keys();
+        assert_eq!(
+            keys,
+            vec![PropertyKey::Index(1), PropertyKey::Index(2), a, b, sym]
+        );
+    }
+
+    #[test]
+    fn test_delete_own_respects_configurable_and_keeps_order() {
+        let mut env = Env::new();
+        let o = env.obj(ObjectKind::Ordinary);
+        let (a, b, c) = (env.key("a"), env.key("b"), env.key("c"));
+        assert!(o.define_own_property(a, data(1.0, true, true, true)));
+        assert!(o.define_own_property(b, data(2.0, true, true, false)));
+        assert!(o.define_own_property(c, data(3.0, true, true, true)));
+        assert!(o.delete_own(a));
+        assert!(!o.delete_own(b));
+        assert!(o.delete_own(a), "deleting a missing key succeeds");
+        assert!(o.define_own_property(a, data(4.0, true, true, true)));
+        assert_eq!(o.own_keys(), vec![b, c, a]);
+    }
+
+    #[test]
+    fn test_many_deletes_compact_and_preserve_order() {
+        let mut env = Env::new();
+        let o = env.obj(ObjectKind::Ordinary);
+        let keys: Vec<_> = (0..200).map(|i| env.key(&format!("k{i}"))).collect();
+        for k in &keys {
+            assert!(o.define_own_property(*k, data(0.0, true, true, true)));
+        }
+        for k in &keys[..190] {
+            assert!(o.delete_own(*k));
+        }
+        assert_eq!(o.own_keys(), keys[190..].to_vec());
+        assert!(o.get_own_property(keys[195]).is_some());
+        assert!(o.get_own_property(keys[3]).is_none());
+    }
+
+    #[test]
+    fn test_set_prototype_rejects_cycle() {
+        let mut env = Env::new();
+        let a = env.obj(ObjectKind::Ordinary);
+        let b = env.obj(ObjectKind::Ordinary);
+        assert!(b.set_prototype(Some(a)));
+        assert_eq!(b.prototype(), Some(a));
+        assert!(!a.set_prototype(Some(b)));
+        assert!(!a.set_prototype(Some(a)));
+        assert!(a.prototype().is_none());
+        assert!(b.set_prototype(None));
+        assert!(b.prototype().is_none());
+    }
+
+    #[test]
+    fn test_set_prototype_on_non_extensible() {
+        let mut env = Env::new();
+        let a = env.obj(ObjectKind::Ordinary);
+        let b = env.obj(ObjectKind::Ordinary);
+        a.prevent_extensions();
+        assert!(!a.set_prototype(Some(b)));
+        assert!(a.set_prototype(None), "same prototype is allowed");
+    }
+
+    #[test]
+    fn test_non_extensible_rejects_new_property() {
+        let mut env = Env::new();
+        let o = env.obj(ObjectKind::Ordinary);
+        let (x, y) = (env.key("x"), env.key("y"));
+        assert!(o.is_extensible());
+        assert!(o.define_own_property(x, data(1.0, true, true, true)));
+        o.prevent_extensions();
+        assert!(!o.is_extensible());
+        assert!(!o.define_own_property(y, data(1.0, true, true, true)));
+        assert!(o.define_own_property(x, data(2.0, true, true, true)));
+        assert!(o.get_own_property(y).is_none());
+    }
+
+    #[test]
+    fn test_array_length_is_own_data_property() {
+        let mut env = Env::new();
+        let arr = env.obj(ObjectKind::Array);
+        let length = env.key("length");
+        let d = arr.get_own_property(length).unwrap();
+        assert_eq!(d.value, Some(num(0.0)));
+        assert_eq!(d.writable, Some(true));
+        assert_eq!(d.enumerable, Some(false));
+        assert_eq!(d.configurable, Some(false));
+        assert!(arr.own_keys().is_empty(), "length is virtual");
+        assert!(!arr.delete_own(length));
+        let plain = env.obj(ObjectKind::Ordinary);
+        assert!(plain.get_own_property(length).is_none());
+    }
+
+    #[test]
+    fn test_array_index_define_grows_length_and_stays_dense() {
+        let mut env = Env::new();
+        let arr = env.obj(ObjectKind::Array);
+        let length = env.key("length");
+        for i in 0..3 {
+            assert!(
+                arr.define_own_property(PropertyKey::Index(i), data(i as f64, true, true, true))
+            );
+        }
+        assert_eq!(arr.get_own_property(length).unwrap().value, Some(num(3.0)));
+        assert_eq!(arr.props.borrow().elements.len(), 3);
+        let d = arr.get_own_property(PropertyKey::Index(1)).unwrap();
+        assert_eq!(d.value, Some(num(1.0)));
+        assert_eq!(d.configurable, Some(true));
+        // Overwrite in place keeps it dense.
+        assert!(arr.define_own_property(PropertyKey::Index(1), data(9.0, true, true, true)));
+        assert_eq!(arr.props.borrow().elements.len(), 3);
+        // A hole goes to the map, the length still follows.
+        assert!(arr.define_own_property(PropertyKey::Index(10), data(1.0, true, true, true)));
+        assert_eq!(arr.props.borrow().elements.len(), 3);
+        assert_eq!(arr.get_own_property(length).unwrap().value, Some(num(11.0)));
+        // Filling in the gap reaches the sparse entry without duplicating it.
+        for i in 3..11 {
+            assert!(arr.define_own_property(PropertyKey::Index(i), data(0.0, true, true, true)));
+        }
+        let keys = arr.own_keys();
+        assert_eq!(keys.len(), 11);
+        assert_eq!(keys[10], PropertyKey::Index(10));
+    }
+
+    #[test]
+    fn test_array_non_default_element_leaves_dense_storage() {
+        let mut env = Env::new();
+        let arr = env.obj(ObjectKind::Array);
+        for i in 0..4 {
+            assert!(
+                arr.define_own_property(PropertyKey::Index(i), data(i as f64, true, true, true))
+            );
+        }
+        assert!(arr.define_own_property(PropertyKey::Index(1), data(1.0, false, true, false)));
+        assert_eq!(arr.props.borrow().elements.len(), 1);
+        for i in 0..4 {
+            let d = arr.get_own_property(PropertyKey::Index(i)).unwrap();
+            assert_eq!(d.value, Some(num(i as f64)));
+        }
+        assert!(!arr.delete_own(PropertyKey::Index(1)));
+        assert!(arr.delete_own(PropertyKey::Index(2)));
+        assert!(arr.get_own_property(PropertyKey::Index(2)).is_none());
+        assert!(arr.get_own_property(PropertyKey::Index(3)).is_some());
+        // Deleting the last dense element and a middle one.
+        assert!(arr.delete_own(PropertyKey::Index(0)));
+        assert!(arr.get_own_property(PropertyKey::Index(0)).is_none());
+    }
+
+    #[test]
+    fn test_array_delete_middle_of_dense_keeps_other_elements() {
+        let mut env = Env::new();
+        let arr = env.obj(ObjectKind::Array);
+        for i in 0..5 {
+            assert!(
+                arr.define_own_property(PropertyKey::Index(i), data(i as f64, true, true, true))
+            );
+        }
+        assert!(arr.delete_own(PropertyKey::Index(2)));
+        assert!(arr.delete_own(PropertyKey::Index(4)));
+        let got: Vec<_> = (0..5)
+            .map(|i| {
+                arr.get_own_property(PropertyKey::Index(i))
+                    .and_then(|d| d.value)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![Some(num(0.0)), Some(num(1.0)), None, Some(num(3.0)), None]
+        );
+    }
+
+    #[test]
+    fn test_array_length_truncates() {
+        let mut env = Env::new();
+        let arr = env.obj(ObjectKind::Array);
+        let length = env.key("length");
+        for i in 0..5 {
+            assert!(
+                arr.define_own_property(PropertyKey::Index(i), data(i as f64, true, true, true))
+            );
+        }
+        let set = PropertyDescriptor {
+            value: Some(num(2.0)),
+            ..Default::default()
+        };
+        assert!(arr.define_own_property(length, set));
+        assert_eq!(arr.get_own_property(length).unwrap().value, Some(num(2.0)));
+        for i in 2..5 {
+            assert!(arr.get_own_property(PropertyKey::Index(i)).is_none());
+        }
+        assert!(arr.get_own_property(PropertyKey::Index(1)).is_some());
+        assert_eq!(arr.own_keys().len(), 2);
+        // Growing the length adds no elements.
+        let grow = PropertyDescriptor {
+            value: Some(num(10.0)),
+            ..Default::default()
+        };
+        assert!(arr.define_own_property(length, grow));
+        assert_eq!(arr.get_own_property(length).unwrap().value, Some(num(10.0)));
+        assert_eq!(arr.own_keys().len(), 2);
+    }
+
+    #[test]
+    fn test_array_length_truncation_stops_at_non_configurable_element() {
+        let mut env = Env::new();
+        let arr = env.obj(ObjectKind::Array);
+        let length = env.key("length");
+        for i in 0..5 {
+            let configurable = i != 2;
+            assert!(arr.define_own_property(
+                PropertyKey::Index(i),
+                data(i as f64, true, true, configurable)
+            ));
+        }
+        let set = PropertyDescriptor {
+            value: Some(num(0.0)),
+            writable: Some(false),
+            ..Default::default()
+        };
+        assert!(!arr.define_own_property(length, set));
+        let d = arr.get_own_property(length).unwrap();
+        assert_eq!(d.value, Some(num(3.0)));
+        assert_eq!(d.writable, Some(false));
+        assert!(arr.get_own_property(PropertyKey::Index(2)).is_some());
+        assert!(arr.get_own_property(PropertyKey::Index(3)).is_none());
+        // Non-writable length rejects growth by index and by value.
+        assert!(!arr.define_own_property(PropertyKey::Index(3), data(0.0, true, true, true)));
+        let grow = PropertyDescriptor {
+            value: Some(num(9.0)),
+            ..Default::default()
+        };
+        assert!(!arr.define_own_property(length, grow));
+    }
+
+    #[test]
+    fn test_array_length_rejects_invalid_values_and_attributes() {
+        let mut env = Env::new();
+        let arr = env.obj(ObjectKind::Array);
+        let length = env.key("length");
+        for bad in [-1.0, 1.5, 4294967296.0, f64::NAN] {
+            let d = PropertyDescriptor {
+                value: Some(num(bad)),
+                ..Default::default()
+            };
+            assert!(!arr.define_own_property(length, d), "{bad}");
+        }
+        let not_number = PropertyDescriptor {
+            value: Some(Value::UNDEFINED),
+            ..Default::default()
+        };
+        assert!(!arr.define_own_property(length, not_number));
+        let enumerable = PropertyDescriptor {
+            enumerable: Some(true),
+            ..Default::default()
+        };
+        assert!(!arr.define_own_property(length, enumerable));
+        let lock = PropertyDescriptor {
+            writable: Some(false),
+            ..Default::default()
+        };
+        assert!(arr.define_own_property(length, lock));
+        assert_eq!(arr.get_own_property(length).unwrap().writable, Some(false));
+    }
+
+    #[test]
+    fn test_array_sparse_index_uses_constant_memory() {
+        let mut env = Env::new();
+        let arr = env.obj(ObjectKind::Array);
+        let length = env.key("length");
+        let before = env.heap.bytes_allocated();
+        assert!(
+            arr.define_own_property(PropertyKey::Index(4294967294), data(1.0, true, true, true))
+        );
+        assert_eq!(
+            arr.get_own_property(length).unwrap().value,
+            Some(num(4294967295.0))
+        );
+        assert!(env.heap.bytes_allocated() - before < 4096);
+        assert_eq!(arr.props.borrow().elements.capacity(), 0);
+        assert!(arr.props.borrow().elements.is_empty());
+        assert!(
+            arr.get_own_property(PropertyKey::Index(4294967294))
+                .is_some()
+        );
+        // Truncating removes the sparse entry.
+        let set = PropertyDescriptor {
+            value: Some(num(5.0)),
+            ..Default::default()
+        };
+        assert!(arr.define_own_property(length, set));
+        assert!(
+            arr.get_own_property(PropertyKey::Index(4294967294))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_array_dense_storage_is_capped() {
+        let mut env = Env::new();
+        let arr = env.obj(ObjectKind::Array);
+        let all = data(0.0, true, true, true);
+        for i in 0..MAX_DENSE_ELEMENTS as u32 {
+            assert!(arr.define_own_property(PropertyKey::Index(i), all));
+        }
+        assert!(arr.define_own_property(PropertyKey::Index(MAX_DENSE_ELEMENTS as u32), all));
+        assert_eq!(arr.props.borrow().elements.len(), MAX_DENSE_ELEMENTS);
+        assert!(
+            arr.get_own_property(PropertyKey::Index(MAX_DENSE_ELEMENTS as u32))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_index_u32_max_is_ordinary_on_array() {
+        let mut env = Env::new();
+        let arr = env.obj(ObjectKind::Array);
+        let length = env.key("length");
+        assert!(arr.define_own_property(PropertyKey::Index(u32::MAX), data(1.0, true, true, true)));
+        assert_eq!(arr.get_own_property(length).unwrap().value, Some(num(0.0)));
+    }
+
+    #[test]
+    fn test_non_array_index_keys_live_in_map() {
+        let mut env = Env::new();
+        let o = env.obj(ObjectKind::Ordinary);
+        assert!(o.define_own_property(PropertyKey::Index(0), data(1.0, true, true, true)));
+        assert!(o.props.borrow().elements.is_empty());
+        assert!(o.get_own_property(PropertyKey::Index(0)).is_some());
+        assert!(o.delete_own(PropertyKey::Index(0)));
+    }
+
+    #[test]
+    fn test_kind_accessors() {
+        let mut env = Env::new();
+        let s = env.heap.alloc(JsString::from_str("hi"));
+        let o = env.obj(ObjectKind::String(s));
+        assert!(matches!(*o.kind(), ObjectKind::String(_)));
+        *o.kind_mut() = ObjectKind::Number(2.0);
+        assert!(matches!(*o.kind(), ObjectKind::Number(n) if n == 2.0));
+        let d = Object::default();
+        assert!(matches!(*d.kind(), ObjectKind::Ordinary));
+    }
+
+    #[test]
+    fn test_trace_marks_everything_an_object_references() {
+        let mut env = Env::new();
+        let proto = env.obj(ObjectKind::Ordinary);
+        let o = env.heap.alloc(Object::new(Some(proto), ObjectKind::Array));
+        let name = env.key("name");
+        let sym = env.heap.alloc(Symbol::default());
+        let val = env.heap.alloc(JsString::from_str("val"));
+        let getter = env.obj(ObjectKind::Ordinary);
+        let setter = env.obj(ObjectKind::Ordinary);
+        let elem = env.obj(ObjectKind::Ordinary);
+        let wrapped = env.heap.alloc(JsString::from_str("w"));
+        let wrapper = env
+            .heap
+            .alloc(Object::new(None, ObjectKind::String(wrapped)));
+        assert!(o.define_own_property(
+            name,
+            PropertyDescriptor::data(Value::string(val), true, true, true)
+        ));
+        assert!(o.define_own_property(
+            PropertyKey::Symbol(sym),
+            PropertyDescriptor::accessor(Value::object(getter), Value::object(setter), true, true)
+        ));
+        assert!(o.define_own_property(
+            PropertyKey::Index(0),
+            PropertyDescriptor::data(Value::object(elem), true, true, true)
+        ));
+        let garbage = env.obj(ObjectKind::Ordinary);
+        let live_before = env.heap.live_count();
+        env.heap.collect(&mut |t| {
+            t.mark(o);
+            t.mark(wrapper);
+        });
+        assert_eq!(
+            env.heap.live_count(),
+            live_before - 1,
+            "only garbage is freed"
+        );
+        let _ = garbage;
+        assert_eq!(
+            o.get_own_property(name).unwrap().value,
+            Some(Value::string(val))
+        );
+        assert_eq!(val.to_rust_string_lossy(), "val");
+        assert_eq!(wrapped.to_rust_string_lossy(), "w");
+        assert_eq!(proto.own_keys().len(), 0);
+    }
 }
