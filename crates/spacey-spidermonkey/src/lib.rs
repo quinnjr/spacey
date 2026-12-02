@@ -54,6 +54,7 @@ pub mod builtins;
 pub mod compiler;
 pub mod gc;
 pub mod lexer;
+pub mod machine;
 pub mod parser;
 pub mod runtime;
 pub mod vm;

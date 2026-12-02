@@ -1,0 +1,22 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Copyright (c) 2025 Joseph R. Quinn
+
+//! The rebuilt VM core: NaN-boxed values and a tracing garbage-collected heap.
+//!
+//! Everything in this module tree belongs to a single runtime on a single
+//! thread, so [`Value`] and [`Gc`] are deliberately `!Send`.
+
+pub mod bigint;
+pub mod heap;
+pub mod object;
+pub mod string;
+pub mod value;
+
+pub use bigint::BigInt;
+pub use heap::{Gc, Heap, Trace, Tracer};
+pub use object::Object;
+pub use string::{JsString, Symbol};
+pub use value::Value;
