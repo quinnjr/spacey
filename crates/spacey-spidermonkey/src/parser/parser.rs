@@ -1461,12 +1461,25 @@ impl<'a> Parser<'a> {
         let mut properties = Vec::new();
 
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
-            let key = self.expect_identifier()?;
+            // PropertyName (ES3 11.1.5): an identifier, string or number.
+            let key = match &self.current.kind {
+                TokenKind::String(s) => {
+                    let key = PropertyKey::Literal(Literal::String(s.clone()));
+                    self.advance();
+                    key
+                }
+                TokenKind::Number(n) => {
+                    let key = PropertyKey::Literal(Literal::Number(*n));
+                    self.advance();
+                    key
+                }
+                _ => PropertyKey::Identifier(self.expect_identifier()?),
+            };
             self.expect(&TokenKind::Colon)?;
             let value = self.parse_expression()?;
 
             properties.push(Property {
-                key: PropertyKey::Identifier(key),
+                key,
                 value,
                 shorthand: false,
             });
@@ -2327,6 +2340,26 @@ mod tests {
         parse_ok("let x = {};");
         parse_ok("let x = { a: 1 };");
         parse_ok("let x = { a: 1, b: 2 };");
+    }
+
+    #[test]
+    fn test_parse_object_literal_string_and_number_keys() {
+        let Statement::Expression(stmt) = parse_stmt("({'a': 1, 2: 3, b: 4});") else {
+            panic!("expected an expression statement");
+        };
+        let Expression::Object(obj) = stmt.expression else {
+            panic!("expected an object literal");
+        };
+        let keys: Vec<_> = obj.properties.into_iter().map(|p| p.key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                PropertyKey::Literal(Literal::String("a".into())),
+                PropertyKey::Literal(Literal::Number(2.0)),
+                PropertyKey::Identifier(Identifier { name: "b".into() }),
+            ]
+        );
+        assert!(matches!(parse_err("({true: 1});"), Error::SyntaxError(_)));
     }
 
     #[test]

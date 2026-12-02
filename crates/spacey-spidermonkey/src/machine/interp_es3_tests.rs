@@ -487,3 +487,22 @@ fn test_member_assignment_evaluates_object_then_key_then_value() {
                log + ',' + o.k + o.p;";
     assert_eq!(ok(src), "okvow,vw");
 }
+
+#[test]
+fn test_object_literal_string_and_number_keys() {
+    assert_eq!(
+        ok("var o = {\"a\": 1, 1.5: 2, 0: 3, 'b c': 4};
+            o.a + ',' + o['1.5'] + ',' + o[0] + ',' + o['b c'];"),
+        "1,2,3,4"
+    );
+    // Numeric keys are named by ToString of the number.
+    assert_eq!(
+        ok("var o = {1e21: 'x', 0x10: 'y', 0.5: 'z'}; o['1e+21'] + o[16] + o['0.5'];"),
+        "xyz"
+    );
+    // Index keys enumerate first, ascending.
+    assert_eq!(
+        ok("var s = ''; for (var k in {b: 1, 2: 1, a: 1, '1': 1}) s += k; s;"),
+        "12ba"
+    );
+}

@@ -1797,7 +1797,7 @@ impl Compiler {
                 PropertyKey::Identifier(id) => id.name.clone(),
                 PropertyKey::Literal(lit) => match lit {
                     Literal::String(s) => s.clone(),
-                    Literal::Number(n) => n.to_string(),
+                    Literal::Number(n) => crate::machine::convert::number_to_string(*n),
                     _ => return Err(Error::SyntaxError("Invalid property key".into())),
                 },
                 PropertyKey::Computed(_) => {
