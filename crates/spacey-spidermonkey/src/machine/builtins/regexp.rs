@@ -389,8 +389,10 @@ fn to_regexp(cx: &mut Context, v: Value) -> JsResult<(Gc<Object>, Rc<Regex>)> {
 
 /// Every match of the global `r` in `s`, found the way
 /// `String.prototype.match` finds them (ES5 15.5.4.10 step 8): `lastIndex`
-/// starts at 0, each `exec` moves it, an empty match bumps it by one, and
-/// the final failed `exec` leaves it at 0.
+/// starts at 0, each `exec` moves it, an empty match moves it one past its
+/// end (as ES2015 21.2.5.6 does: ES5.1's `previousLastIndex` test let an
+/// empty match found after a non-empty search be found twice), and the
+/// final failed `exec` leaves it at 0.
 fn global_matches(
     cx: &mut Context,
     r: Gc<Object>,
@@ -399,15 +401,11 @@ fn global_matches(
     used: &mut u64,
 ) -> JsResult<Vec<Captures>> {
     set_last_index(cx, r, 0.0)?;
-    let mut previous = 0.0;
     let mut matches = Vec::new();
     while let Some(caps) = builtin_exec(cx, r, regex, s, used)? {
-        let this_index = get_last_index(cx, r)?;
-        if this_index == previous {
-            previous = this_index + 1.0;
-            set_last_index(cx, r, previous)?;
-        } else {
-            previous = this_index;
+        let (start, end) = caps[0].expect("a match has a whole-match range");
+        if start == end {
+            set_last_index(cx, r, end as f64 + 1.0)?;
         }
         matches.push(caps);
     }
@@ -890,6 +888,25 @@ mod tests {
         assert_eq!(
             eval_in(&mut cx, src),
             Ok("regular expression too complex".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_global_empty_matches_are_found_once() {
+        assert_eq!(
+            ok("\"1234567\".replace(/\\B(?=(\\d{3})+(?!\\d))/g, \",\");"),
+            "1,234,567"
+        );
+        assert_eq!(ok("\"l1\\nl2\".replace(/^/gm, \"  \");"), "  l1\n  l2");
+        assert_eq!(
+            ok("var m = \"abc\".match(/$/g); m.length + \":\" + m[0];"),
+            "1:"
+        );
+        assert_eq!(ok("\"aXbX\".replace(/(?=X)/g, \"|\");"), "a|Xb|X");
+        assert_eq!(ok("\"abc\".replace(/x*/g, \"-\");"), "-a-b-c-");
+        assert_eq!(
+            ok("var r = /a*/g; \"baa\".match(r).join(\",\") + \"|\" + r.lastIndex;"),
+            ",aa,|0"
         );
     }
 
