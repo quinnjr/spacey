@@ -36,7 +36,7 @@ use crate::machine::{
 
 use self::sealed::Sealed;
 
-mod sealed {
+pub(in crate::machine::scope) mod sealed {
     use crate::machine::PropertyKey;
     use crate::machine::scope::Scope;
 

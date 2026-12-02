@@ -68,6 +68,7 @@ use std::ops::Deref;
 use std::ptr::NonNull;
 
 use crate::machine::Value;
+use crate::machine::roots::ContextId;
 
 /// The most bytes of dead cells a heap keeps quarantined in debug builds
 /// (see the [module documentation](self)).
@@ -432,6 +433,8 @@ pub struct Tracer {
     worklist: Vec<NonNull<GcHeader>>,
     /// The epoch of the collection in progress; never 0.
     epoch: u64,
+    /// The context whose heap is being collected, if the heap has one.
+    context: Option<ContextId>,
     /// Keeps the tracer `!Send` like the handles it marks.
     _not_send: PhantomData<*const ()>,
 }
@@ -472,6 +475,11 @@ impl Tracer {
             mark_epoch.set(self.epoch);
             self.worklist.push(header);
         }
+    }
+
+    /// The context whose heap this tracer collects, if it has one.
+    pub(crate) fn context(&self) -> Option<ContextId> {
+        self.context
     }
 
     /// Marks the cell a [`Value`] references, if it references one.
@@ -522,6 +530,23 @@ impl Marks {
         // sweep has not run yet; its header is at offset zero.
         unsafe { gc.header().as_ref().mark_epoch.get() == self.epoch }
     }
+
+    /// Whether the cell `v` references survives this collection; `true` for
+    /// a value that references no cell. Only meaningful for values whose
+    /// cells were live when the collection began.
+    pub(crate) fn is_value_marked(&self, v: Value) -> bool {
+        if let Some(o) = v.as_object() {
+            self.is_marked(o)
+        } else if let Some(s) = v.as_string() {
+            self.is_marked(s)
+        } else if let Some(s) = v.as_symbol() {
+            self.is_marked(s)
+        } else if let Some(b) = v.as_bigint_gc() {
+            self.is_marked(b)
+        } else {
+            true
+        }
+    }
 }
 
 /// The garbage-collected heap of one runtime.
@@ -539,6 +564,8 @@ pub(crate) struct Heap {
     external: usize,
     /// The epoch of the latest collection; 0 before the first.
     epoch: u64,
+    /// The context that owns the heap; `None` for a bare test heap.
+    owner: Option<ContextId>,
     /// Swept cells whose values were dropped but whose memory is kept,
     /// oldest first (see the [module documentation](self)).
     #[cfg(debug_assertions)]
@@ -557,11 +584,18 @@ impl Heap {
             bytes: 0,
             external: 0,
             epoch: 0,
+            owner: None,
             #[cfg(debug_assertions)]
             quarantine: VecDeque::new(),
             #[cfg(debug_assertions)]
             quarantine_bytes: 0,
         }
+    }
+
+    /// Records the context that owns the heap, so its tracers can tell
+    /// that context's handles from others'.
+    pub(crate) fn set_owner(&mut self, owner: ContextId) {
+        self.owner = Some(owner);
     }
 
     /// Moves `value` into a new cell and returns its handle. Never collects.
@@ -618,6 +652,7 @@ impl Heap {
         let mut tracer = Tracer {
             worklist: Vec::new(),
             epoch: self.epoch,
+            context: self.owner,
             _not_send: PhantomData,
         };
         roots(&mut tracer);

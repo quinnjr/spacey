@@ -14,9 +14,47 @@
 //!
 //! The safe embedding API is built on the root stack: every
 //! [`Local`](crate::machine::Local) a [`Scope`](crate::machine::Scope)
-//! hands out is a [`Handle`] whose lifetime the compiler tracks.
+//! hands out is a [`Handle`] whose lifetime the compiler tracks, and
+//! every [`Global`](crate::machine::Global), [`Weak`](crate::machine::Weak)
+//! and [`PinnedKey`](crate::machine::PinnedKey) is a slot of the context's
+//! handle table.
+//!
+//! Each context has an identity, and every handle carries the id of the
+//! context that made it: a handle used with another context panics with a
+//! message saying it was used with a different context, instead of reading
+//! that context's slot.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::machine::heap::Marks;
 use crate::machine::{Tracer, Value};
+
+/// The identity of one [`Context`](crate::machine::Context), unique in the
+/// process: ids are never reused, and making more than `u32::MAX`
+/// contexts panics rather than repeat one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ContextId(u32);
+
+impl ContextId {
+    /// A new id, unequal to every id handed out before.
+    ///
+    /// # Panics
+    ///
+    /// Panics once the ids are exhausted.
+    pub(crate) fn fresh() -> ContextId {
+        // A 64-bit counter cannot wrap, so once the 32-bit ids run out
+        // every later call panics instead of repeating one.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        ContextId(u32::try_from(id).expect("too many contexts"))
+    }
+}
+
+/// The message of the panic on using a handle with a context other than
+/// the one that made it.
+const FOREIGN_HANDLE: &str = "handle used with a different context";
 
 /// A scoped root: an index into the context's root stack.
 ///
@@ -24,7 +62,8 @@ use crate::machine::{Tracer, Value};
 /// it was made in returns. It also carries a stamp that is unique to the
 /// root it was made for (a 32-bit counter, so unique until four billion
 /// more roots have been pushed), and using it after its scope exited
-/// panics, even when a newer root now sits at the same depth.
+/// panics, even when a newer root now sits at the same depth. Using it
+/// with a context other than the one that made it panics too.
 ///
 /// # Examples
 ///
@@ -42,6 +81,7 @@ use crate::machine::{Tracer, Value};
 pub struct Handle {
     index: u32,
     stamp: u32,
+    context: ContextId,
 }
 
 /// A root that lives until it is explicitly released.
@@ -72,30 +112,53 @@ pub struct Persistent {
 /// The message of the panic on using a handle whose scope has exited.
 const STALE_HANDLE: &str = "handle used after its root scope exited";
 
+/// The message of the panic on using a released slot of the handle table.
+const STALE_SLOT: &str = "handle table slot used after release";
+
 /// The message of the panic on using a released persistent root.
 const STALE_PERSISTENT: &str = "persistent root used after unpersist";
 
 /// The stack of scoped roots.
-#[derive(Default)]
 pub(crate) struct RootStack {
     /// Each root and the stamp of the handle made for it.
     values: Vec<(Value, u32)>,
     /// The stamp of the next root pushed.
     next_stamp: u32,
+    /// The context the stack belongs to.
+    context: ContextId,
 }
 
 impl RootStack {
+    /// An empty stack for the context `context`.
+    pub(crate) fn new(context: ContextId) -> RootStack {
+        RootStack {
+            values: Vec::new(),
+            next_stamp: 0,
+            context,
+        }
+    }
+
     /// Roots `value` and returns its handle.
     pub(crate) fn push(&mut self, value: Value) -> Handle {
         let index = u32::try_from(self.values.len()).expect("root stack overflow");
         let stamp = self.next_stamp;
         self.next_stamp = stamp.wrapping_add(1);
         self.values.push((value, stamp));
-        Handle { index, stamp }
+        Handle {
+            index,
+            stamp,
+            context: self.context,
+        }
+    }
+
+    /// Panics if `handle` was made by another context's stack.
+    fn check_context(&self, handle: Handle) {
+        assert!(handle.context == self.context, "{FOREIGN_HANDLE}");
     }
 
     /// The slot behind `handle`, if its scope has not exited.
     fn slot(&mut self, handle: Handle) -> &mut (Value, u32) {
+        self.check_context(handle);
         match self.values.get_mut(handle.index as usize) {
             Some(slot) if slot.1 == handle.stamp => slot,
             _ => panic!("{STALE_HANDLE}"),
@@ -106,8 +169,10 @@ impl RootStack {
     ///
     /// # Panics
     ///
-    /// Panics if `handle`'s scope has already been exited.
+    /// Panics if `handle`'s scope has already been exited, or if it was
+    /// made by another context.
     pub(crate) fn get(&self, handle: Handle) -> Value {
+        self.check_context(handle);
         match self.values.get(handle.index as usize) {
             Some(&(value, stamp)) if stamp == handle.stamp => value,
             _ => panic!("{STALE_HANDLE}"),
@@ -118,7 +183,8 @@ impl RootStack {
     ///
     /// # Panics
     ///
-    /// Panics if `handle`'s scope has already been exited.
+    /// Panics if `handle`'s scope has already been exited, or if it was
+    /// made by another context.
     pub(crate) fn set(&mut self, handle: Handle, value: Value) {
         self.slot(handle).0 = value;
     }
@@ -226,6 +292,240 @@ impl PersistentRoots {
     }
 }
 
+/// One slot of the [`HandleTable`]: its index and the generation of the
+/// slot it was made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotRef {
+    index: u32,
+    generation: u32,
+}
+
+/// A callback to run once a weak handle's target has been collected.
+pub(crate) type WeakCallback = Box<dyn FnOnce()>;
+
+/// What a slot of the [`HandleTable`] holds.
+enum Slot {
+    /// Released, or never used.
+    Free,
+    /// A root.
+    Strong(Value),
+    /// A weak reference: `target` is cleared once a collection finds it
+    /// unmarked, and `on_collected` is queued to run then.
+    Weak {
+        target: Option<Value>,
+        on_collected: Option<WeakCallback>,
+    },
+}
+
+/// A slot and its generation, bumped each time it is released.
+struct Entry {
+    slot: Slot,
+    generation: u32,
+}
+
+/// The slots of a [`HandleTable`] and the free list.
+#[derive(Default)]
+struct Slots {
+    entries: Vec<Entry>,
+    free: Vec<u32>,
+}
+
+impl Slots {
+    /// The live entry `r` names.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `r` has been released; the handle types release their slot
+    /// only in `Drop`, so this does not happen through them.
+    fn live(&mut self, r: SlotRef) -> &mut Entry {
+        match self.entries.get_mut(r.index as usize) {
+            Some(e) if e.generation == r.generation && !matches!(e.slot, Slot::Free) => e,
+            _ => panic!("{STALE_SLOT}"),
+        }
+    }
+
+    /// Frees the slot `r` names and returns what it held, for the caller
+    /// to drop once the table is no longer borrowed.
+    fn remove(&mut self, r: SlotRef) -> Slot {
+        let entry = self.live(r);
+        let old = std::mem::replace(&mut entry.slot, Slot::Free);
+        // A slot whose generation would wrap is retired, so a stale
+        // reference can never match a later handle in it.
+        if let Some(next) = entry.generation.checked_add(1) {
+            entry.generation = next;
+            self.free.push(r.index);
+        }
+        old
+    }
+}
+
+/// The slots behind a context's [`Global`](crate::machine::Global),
+/// [`Weak`](crate::machine::Weak) and
+/// [`PinnedKey`](crate::machine::PinnedKey) handles.
+///
+/// The context owns the table through an `Rc` and every handle holds a
+/// `std::rc::Weak` to it, so a handle can release its slot on drop without
+/// the context, and a handle dropped after its context is a no-op.
+///
+/// Borrows of the slots are short and never span a call into code outside
+/// this table: marking only pushes onto the tracer's worklist, and a slot's
+/// old contents (which may own a weak callback, and through it other
+/// handles) are dropped after the borrow ends. A release that still finds
+/// the slots borrowed is deferred to the next insert or collection instead
+/// of panicking.
+pub(crate) struct HandleTable {
+    context: ContextId,
+    slots: RefCell<Slots>,
+    /// Releases that found `slots` borrowed.
+    deferred: RefCell<Vec<SlotRef>>,
+    /// Callbacks of cleared weak handles, waiting for the end of the
+    /// collection that cleared them.
+    callbacks: RefCell<VecDeque<WeakCallback>>,
+}
+
+impl HandleTable {
+    /// An empty table for the context `context`.
+    pub(crate) fn new(context: ContextId) -> HandleTable {
+        HandleTable {
+            context,
+            slots: RefCell::default(),
+            deferred: RefCell::default(),
+            callbacks: RefCell::default(),
+        }
+    }
+
+    /// The context the table belongs to.
+    pub(crate) fn context(&self) -> ContextId {
+        self.context
+    }
+
+    /// Stores `slot` and names it.
+    fn insert(&self, slot: Slot) -> SlotRef {
+        self.flush_deferred();
+        let mut slots = self.slots.borrow_mut();
+        if let Some(index) = slots.free.pop() {
+            let entry = &mut slots.entries[index as usize];
+            entry.slot = slot;
+            return SlotRef {
+                index,
+                generation: entry.generation,
+            };
+        }
+        let index = u32::try_from(slots.entries.len()).expect("too many handles");
+        slots.entries.push(Entry {
+            slot,
+            generation: 0,
+        });
+        SlotRef {
+            index,
+            generation: 0,
+        }
+    }
+
+    /// Roots `value` until the slot is released.
+    pub(crate) fn insert_strong(&self, value: Value) -> SlotRef {
+        self.insert(Slot::Strong(value))
+    }
+
+    /// Refers to `value` without rooting it; `on_collected` runs after the
+    /// collection that clears it.
+    pub(crate) fn insert_weak(&self, value: Value, on_collected: Option<WeakCallback>) -> SlotRef {
+        self.insert(Slot::Weak {
+            target: Some(value),
+            on_collected,
+        })
+    }
+
+    /// The value in the slot `r` names: the root, or a weak slot's target
+    /// unless it has been cleared.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `r` has been released.
+    pub(crate) fn get(&self, r: SlotRef) -> Option<Value> {
+        let slots = self.slots.borrow();
+        match slots.entries.get(r.index as usize) {
+            Some(e) if e.generation == r.generation => match &e.slot {
+                Slot::Strong(v) => Some(*v),
+                Slot::Weak { target, .. } => *target,
+                Slot::Free => panic!("{STALE_SLOT}"),
+            },
+            _ => panic!("{STALE_SLOT}"),
+        }
+    }
+
+    /// Releases the slot `r` names, at once, or at the next insert or
+    /// collection if the slots are borrowed right now.
+    pub(crate) fn release(&self, r: SlotRef) {
+        let Ok(mut slots) = self.slots.try_borrow_mut() else {
+            self.deferred.borrow_mut().push(r);
+            return;
+        };
+        let old = slots.remove(r);
+        drop(slots);
+        // A weak callback that never ran is dropped here, unborrowed: it
+        // may own other handles of this table.
+        drop(old);
+    }
+
+    /// Performs the releases that were deferred.
+    fn flush_deferred(&self) {
+        let deferred = std::mem::take(&mut *self.deferred.borrow_mut());
+        for r in deferred {
+            self.release(r);
+        }
+    }
+
+    /// Marks every root in the table.
+    pub(crate) fn trace(&self, tracer: &mut Tracer) {
+        self.flush_deferred();
+        for entry in &self.slots.borrow().entries {
+            if let Slot::Strong(v) = entry.slot {
+                tracer.mark_value(v);
+            }
+        }
+    }
+
+    /// Clears every weak slot whose target `marks` reports dead, and queues
+    /// its callback for [`HandleTable::run_callbacks`]. Call after marking
+    /// and before the sweep.
+    pub(crate) fn clear_unmarked(&self, marks: &Marks) {
+        let mut slots = self.slots.borrow_mut();
+        for entry in &mut slots.entries {
+            if let Slot::Weak {
+                target,
+                on_collected,
+            } = &mut entry.slot
+                && target.is_some_and(|v| !marks.is_value_marked(v))
+            {
+                *target = None;
+                if let Some(callback) = on_collected.take() {
+                    self.callbacks.borrow_mut().push_back(callback);
+                }
+            }
+        }
+    }
+
+    /// Runs the queued callbacks of cleared weak slots, oldest first. Call
+    /// only once a collection has finished. If one panics, the rest stay
+    /// queued for the next call.
+    pub(crate) fn run_callbacks(&self) {
+        loop {
+            let next = self.callbacks.borrow_mut().pop_front();
+            let Some(callback) = next else { break };
+            callback();
+        }
+    }
+
+    /// Runs `f` while the slots are borrowed, as they are while the table
+    /// is being traced.
+    #[cfg(test)]
+    pub(crate) fn while_borrowed<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _borrow = self.slots.borrow();
+        f()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,7 +533,7 @@ mod tests {
 
     #[test]
     fn test_root_stack_push_get_and_truncate() {
-        let mut stack = RootStack::default();
+        let mut stack = RootStack::new(ContextId::fresh());
         let a = stack.push(Value::number(1.0));
         let depth = stack.len();
         let b = stack.push(Value::number(2.0));
@@ -247,7 +547,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "handle used after its root scope exited")]
     fn test_root_stack_get_after_truncate_panics() {
-        let mut stack = RootStack::default();
+        let mut stack = RootStack::new(ContextId::fresh());
         let h = stack.push(Value::NULL);
         stack.truncate(0);
         let _ = stack.get(h);
@@ -282,7 +582,7 @@ mod tests {
     #[test]
     fn test_roots_trace_marks_their_values() {
         let mut heap = Heap::new();
-        let mut stack = RootStack::default();
+        let mut stack = RootStack::new(ContextId::fresh());
         let mut persistent = PersistentRoots::default();
         stack.push(Value::object(heap.alloc(Object::default())));
         let released = persistent.insert(Value::object(heap.alloc(Object::default())));
@@ -299,7 +599,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "handle used after its root scope exited")]
     fn test_root_stack_stale_handle_panics_when_depth_is_reused() {
-        let mut stack = RootStack::default();
+        let mut stack = RootStack::new(ContextId::fresh());
         let stale = stack.push(Value::number(1.0));
         stack.truncate(0);
         let fresh = stack.push(Value::number(2.0));
@@ -310,7 +610,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "handle used after its root scope exited")]
     fn test_root_stack_set_through_stale_handle_panics() {
-        let mut stack = RootStack::default();
+        let mut stack = RootStack::new(ContextId::fresh());
         let stale = stack.push(Value::NULL);
         stack.truncate(0);
         stack.push(Value::NULL);

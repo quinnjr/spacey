@@ -18,6 +18,7 @@
 
 use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
 
 #[cfg(doc)]
 use crate::machine::HostClass;
@@ -28,7 +29,9 @@ use crate::machine::function::FunctionImpl;
 use crate::machine::interp::VmState;
 use crate::machine::interrupt::InterruptState;
 use crate::machine::realm::{Intrinsic, Realm};
-use crate::machine::roots::{Handle, Persistent, PersistentRoots, RootStack};
+use crate::machine::roots::{
+    ContextId, Handle, HandleTable, Persistent, PersistentRoots, RootStack,
+};
 use crate::machine::{
     FunctionData, Gc, Heap, Interner, JsString, Object, ObjectKind, PropertyDescriptor,
     PropertyKey, Symbol, Tracer, Value,
@@ -208,6 +211,11 @@ pub struct Context {
     pub(crate) vm: VmState,
     root_stack: RootStack,
     persistent: PersistentRoots,
+    /// The identity every handle of this context carries.
+    id: ContextId,
+    /// The slots of the context's `Global`, `Weak` and `PinnedKey` handles,
+    /// shared with the handles so that they can release them on drop.
+    handles: Rc<HandleTable>,
     pending_exception: Option<Value>,
     embedder_tracer: Option<EmbedderTracer>,
     /// The state of `Math.random`'s generator (xorshift64*), never zero.
@@ -251,7 +259,9 @@ impl Context {
     /// assert!(!ctx.has_pending_exception());
     /// ```
     pub fn new() -> Context {
+        let id = ContextId::fresh();
         let mut heap = Heap::new();
+        heap.set_owner(id);
         let realm = Realm::new(&mut heap);
         let well_known = WellKnown::ALL.map(|which| {
             let description = heap.alloc(JsString::from_str(&which.description()));
@@ -267,8 +277,10 @@ impl Context {
             default_realm: realm,
             realm_stack: Vec::new(),
             vm: VmState::new(),
-            root_stack: RootStack::default(),
+            root_stack: RootStack::new(id),
             persistent: PersistentRoots::default(),
+            id,
+            handles: Rc::new(HandleTable::new(id)),
             pending_exception: None,
             embedder_tracer: None,
             random_state: random_seed(),
@@ -1250,7 +1262,10 @@ impl Context {
     }
 
     /// Frees everything unreachable from the roots and drops dead entries
-    /// from the intern table.
+    /// from the intern table. Weak handles whose targets were unreachable
+    /// are cleared, and once the collection has finished their callbacks
+    /// run (see [`Scope::weak_with_callback`](crate::machine::Scope::weak_with_callback));
+    /// a panicking callback's panic comes out of this call.
     ///
     /// While an interrupt handler runs on behalf of a built-in that was
     /// paused in one of its loops (see [`Context::set_interrupt_handler`]),
@@ -1287,6 +1302,8 @@ impl Context {
             vm,
             root_stack,
             persistent,
+            id: _,
+            handles,
             pending_exception,
             embedder_tracer,
             random_state: _,
@@ -1314,6 +1331,7 @@ impl Context {
                 vm.trace(t);
                 root_stack.trace(t);
                 persistent.trace(t);
+                handles.trace(t);
                 if let Some(v) = *pending_exception {
                     t.mark_value(v);
                 }
@@ -1321,9 +1339,25 @@ impl Context {
                     f(t);
                 }
             },
-            &mut |marks| interner.trace_weak(&|s| marks.is_marked(s)),
+            &mut |marks| {
+                handles.clear_unmarked(marks);
+                interner.trace_weak(&|s| marks.is_marked(s));
+            },
         );
         vm.collected(heap.total_bytes());
+        // The collection has finished and nothing of it is borrowed; the
+        // callbacks get no scope, so they cannot reach the context.
+        handles.run_callbacks();
+    }
+
+    /// The identity every handle of this context carries.
+    pub(crate) fn id(&self) -> ContextId {
+        self.id
+    }
+
+    /// The table of the context's `Global`, `Weak` and `PinnedKey` slots.
+    pub(crate) fn handles(&self) -> &Rc<HandleTable> {
+        &self.handles
     }
 
     /// The bytes of memory the heap accounts for: its cells and the

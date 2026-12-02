@@ -20,7 +20,11 @@
 //! scope they are called on. A local whose slot has been released cannot
 //! be named by safe code; if one is used anyway, the root stack's stamp
 //! check panics with "handle used after its root scope exited" instead of
-//! reading memory.
+//! reading memory. A local used with a scope of another context panics
+//! with "handle used with a different context".
+//!
+//! To keep a value beyond its scope, use a [`Global`], which roots it, or
+//! a [`Weak`], which does not.
 //!
 //! # Examples
 //!
@@ -44,8 +48,10 @@ use crate::machine::{
     Context, Handle, JsResult, JsString, ScriptOrigin, Value, WellKnown, same_value,
 };
 
+mod global;
 mod object;
 
+pub use global::{Global, PinnedKey, Weak};
 pub use object::{Descriptor, IntoKey, Key};
 
 mod sealed {
