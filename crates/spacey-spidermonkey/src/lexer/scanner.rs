@@ -7,6 +7,9 @@ pub struct Scanner<'a> {
     source: &'a str,
     chars: std::iter::Peekable<std::str::CharIndices<'a>>,
     current_pos: usize,
+    /// The byte offset in `source` where `chars` starts; its indices are
+    /// relative to it.
+    base: usize,
     /// Enable TypeScript syntax support
     typescript_mode: bool,
 }
@@ -18,6 +21,7 @@ impl<'a> Scanner<'a> {
             source,
             chars: source.char_indices().peekable(),
             current_pos: 0,
+            base: 0,
             typescript_mode: false,
         }
     }
@@ -28,6 +32,7 @@ impl<'a> Scanner<'a> {
             source,
             chars: source.char_indices().peekable(),
             current_pos: 0,
+            base: 0,
             typescript_mode: true,
         }
     }
@@ -52,8 +57,8 @@ impl<'a> Scanner<'a> {
             Scanner::new(self.source)
         };
         scanner_copy.current_pos = self.current_pos;
+        scanner_copy.base = self.current_pos;
         scanner_copy.chars = self.source[self.current_pos..].char_indices().peekable();
-        // Adjust positions in the cloned iterator
         scanner_copy.next_token()
     }
 
@@ -123,7 +128,7 @@ impl<'a> Scanner<'a> {
     fn advance(&mut self) -> Option<(usize, char)> {
         let result = self.chars.next();
         if let Some((pos, ch)) = result {
-            self.current_pos = pos + ch.len_utf8();
+            self.current_pos = self.base + pos + ch.len_utf8();
         }
         result
     }
@@ -330,6 +335,7 @@ impl<'a> Scanner<'a> {
 
         // Create a new iterator from the slash position + 1
         self.chars = self.source[slash_start + 1..].char_indices().peekable();
+        self.base = slash_start + 1;
         self.current_pos = slash_start + 1;
 
         self.scan_regex_literal()
@@ -903,6 +909,23 @@ impl<'a> Iterator for Scanner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_rescan_as_regex_keeps_absolute_positions() {
+        let source = "x(/a/g, y)";
+        let mut scanner = Scanner::new(source);
+        scanner.next_token();
+        scanner.next_token();
+        let slash = scanner.next_token();
+        assert!(matches!(slash.kind, TokenKind::Slash));
+        let regex = scanner.rescan_as_regex(slash.span.start);
+        assert_eq!((regex.span.start, regex.span.end), (2, 6));
+        let comma = scanner.next_token();
+        assert_eq!((comma.span.start, comma.span.end), (6, 7));
+        assert_eq!(scanner.peek_token().span.start, 8);
+        let y = scanner.next_token();
+        assert_eq!(&source[y.span.start..y.span.end], "y");
+    }
 
     #[test]
     fn test_simple_tokens() {
