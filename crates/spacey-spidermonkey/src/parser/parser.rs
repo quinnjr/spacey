@@ -85,6 +85,10 @@ pub struct Parser<'a> {
     /// The height of the chains built by the innermost chain loops so far
     /// (see [`MAX_CHAIN_HEIGHT`]).
     chain_height: usize,
+    /// Whether the `in` operator may be parsed here: false at the top level
+    /// of a `for` initialiser (ES3's *ExpressionNoIn*), true again inside
+    /// brackets, arguments and functions.
+    in_allowed: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -100,6 +104,7 @@ impl<'a> Parser<'a> {
             previous: Token::new(TokenKind::Eof, crate::lexer::Span::new(0, 0)),
             stack_budget: DEFAULT_STACK_BUDGET,
             chain_height: 0,
+            in_allowed: true,
         }
     }
 
@@ -115,6 +120,7 @@ impl<'a> Parser<'a> {
             previous: Token::new(TokenKind::Eof, crate::lexer::Span::new(0, 0)),
             stack_budget: DEFAULT_STACK_BUDGET,
             chain_height: 0,
+            in_allowed: true,
         }
     }
 
@@ -163,6 +169,19 @@ impl<'a> Parser<'a> {
     /// Ends a chain loop started with [`Parser::chain_start`].
     fn chain_end(&mut self, saved: usize) {
         self.chain_height = self.chain_height.max(saved);
+    }
+
+    /// Runs `f` with the `in` operator allowed (`allowed`) or not, then
+    /// restores the previous rule.
+    fn with_in_allowed<T>(
+        &mut self,
+        allowed: bool,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let saved = std::mem::replace(&mut self.in_allowed, allowed);
+        let result = f(self);
+        self.in_allowed = saved;
+        result
     }
 
     /// Parses the source code into a Program AST node.
@@ -583,7 +602,7 @@ impl<'a> Parser<'a> {
             self.current.kind,
             TokenKind::Var | TokenKind::Let | TokenKind::Const
         ) {
-            let decl = self.parse_variable_declaration_no_semi()?;
+            let decl = self.with_in_allowed(false, Self::parse_variable_declaration_no_semi)?;
 
             // Check if this is for-in or for-of
             if self.check(&TokenKind::In) {
@@ -639,7 +658,7 @@ impl<'a> Parser<'a> {
         let init = if self.check(&TokenKind::Semicolon) {
             None
         } else {
-            let expr = self.parse_expression()?;
+            let expr = self.with_in_allowed(false, Self::parse_expression)?;
 
             // Check if this is for-in or for-of with expression
             if self.check(&TokenKind::In) {
@@ -887,7 +906,7 @@ impl<'a> Parser<'a> {
 
         if self.check(&TokenKind::Question) {
             self.advance(); // consume '?'
-            let consequent = self.parse_assignment()?;
+            let consequent = self.with_in_allowed(true, Self::parse_assignment)?;
             self.expect(&TokenKind::Colon)?;
             let alternate = self.parse_assignment()?;
 
@@ -909,7 +928,7 @@ impl<'a> Parser<'a> {
         let saved = self.chain_start();
         let mut left = self.parse_unary()?;
         while let Some((operator, precedence)) = binary_operator(&self.current.kind) {
-            if precedence < min_precedence {
+            if precedence < min_precedence || (operator == BinaryOperator::In && !self.in_allowed) {
                 break;
             }
             self.advance();
@@ -996,7 +1015,7 @@ impl<'a> Parser<'a> {
                 });
             } else if self.check(&TokenKind::LeftBracket) {
                 self.advance();
-                let property = self.parse_expression()?;
+                let property = self.with_in_allowed(true, Self::parse_expression)?;
                 self.expect(&TokenKind::RightBracket)?;
                 self.chain_link()?;
                 expr = Expression::Member(MemberExpression {
@@ -1041,6 +1060,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_arguments(&mut self) -> Result<Vec<Expression>, Error> {
+        self.with_in_allowed(true, Self::parse_argument_list)
+    }
+
+    fn parse_argument_list(&mut self) -> Result<Vec<Expression>, Error> {
         let mut args = Vec::new();
 
         if !self.check(&TokenKind::RightParen) {
@@ -1094,10 +1117,11 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Expression::This)
             }
-            TokenKind::Function => self.parse_function_expression(),
-            TokenKind::LeftParen => self.parse_parenthesized_or_arrow(),
-            TokenKind::LeftBracket => self.parse_array_literal(),
-            TokenKind::LeftBrace => self.parse_object_literal(),
+            // `in` is allowed again inside brackets and functions.
+            TokenKind::Function => self.with_in_allowed(true, Self::parse_function_expression),
+            TokenKind::LeftParen => self.with_in_allowed(true, Self::parse_parenthesized_or_arrow),
+            TokenKind::LeftBracket => self.with_in_allowed(true, Self::parse_array_literal),
+            TokenKind::LeftBrace => self.with_in_allowed(true, Self::parse_object_literal),
             TokenKind::New => self.parse_new_expression(),
             TokenKind::RegExp { pattern, flags } => {
                 let p = pattern.clone();
@@ -1430,7 +1454,7 @@ impl<'a> Parser<'a> {
                 });
             } else if self.check(&TokenKind::LeftBracket) {
                 self.advance();
-                let property = self.parse_expression()?;
+                let property = self.with_in_allowed(true, Self::parse_expression)?;
                 self.expect(&TokenKind::RightBracket)?;
                 self.chain_link()?;
                 expr = Expression::Member(MemberExpression {
@@ -2216,6 +2240,31 @@ mod tests {
         parse_ok("for (let i = 0; i < 10; i = i + 1) { }");
         parse_ok("for (;;) break;");
         parse_ok("for (i = 0; i < n;) { i = i + 1; }");
+    }
+
+    #[test]
+    fn test_parse_for_in_left_sides() {
+        for src in ["for (k in q) ;", "for (o.p in q) ;", "for (a[i] in q) ;"] {
+            let Statement::ForIn(for_in) = parse_stmt(src) else {
+                panic!("{src}: expected for-in");
+            };
+            assert!(matches!(for_in.left, ForInLeft::Expression(_)), "{src}");
+            let q = Expression::Identifier(Identifier { name: "q".into() });
+            assert_eq!(for_in.right, q, "{src}");
+        }
+        let Statement::ForIn(for_in) = parse_stmt("for (var k = 1 in o) ;") else {
+            panic!("expected for-in");
+        };
+        assert!(matches!(for_in.left, ForInLeft::Declaration(_)));
+        // `in` inside parentheses stays an operator.
+        assert!(matches!(
+            parse_stmt("for (var t = ('a' in b); ;) ;"),
+            Statement::For(_)
+        ));
+        assert!(matches!(
+            parse_err("for (var t = a in b; ;) ;"),
+            Error::SyntaxError(_)
+        ));
     }
 
     #[test]

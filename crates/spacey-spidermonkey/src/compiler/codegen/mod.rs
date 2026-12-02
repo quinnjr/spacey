@@ -1221,6 +1221,18 @@ impl Compiler {
         body: &Statement,
         line: u32,
     ) -> Result<(), Error> {
+        // `for (var k = init in o)` (ES3 12.6.4) runs the initialiser first.
+        if let ForInLeft::Declaration(decl) = left
+            && decl.kind == VariableKind::Var
+            && let Some(VariableDeclarator {
+                id,
+                init: Some(init),
+            }) = decl.declarations.first()
+        {
+            self.compile_expression(init)?;
+            self.emit_store_name(&id.name)?;
+        }
+
         let held = self.state.held + 2;
         self.enter_loop(JumpScope::Loop, held, held);
 
@@ -1279,7 +1291,9 @@ impl Compiler {
                 self.emit(Instruction::simple(OpCode::Pop));
             }
             ForInLeft::Expression(_) => {
-                self.emit(Instruction::simple(OpCode::Pop));
+                return Err(Error::SyntaxError(
+                    "Invalid left-hand side in for-in".into(),
+                ));
             }
         }
 

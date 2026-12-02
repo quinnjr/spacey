@@ -563,3 +563,55 @@ fn test_restricted_productions_end_at_line_terminator() {
     assert_eq!(ok("var a = 1, b = 1\na\n++b\na + ',' + b"), "1,2");
     assert_eq!(ok("var a = 1, b = 1\na\n--\nb\na + ',' + b"), "1,0");
 }
+
+#[test]
+fn test_for_in_with_identifier_and_member_targets() {
+    assert_eq!(
+        ok("var k; var s = ''; for (k in {a: 1, b: 2}) s += k; s + k;"),
+        "abb"
+    );
+    // An undeclared name becomes a global.
+    assert_eq!(ok("for (fresh in {q: 1}) ; fresh;"), "q");
+    assert_eq!(
+        ok("var o = {}; var s = ''; for (o.p in {x: 1, y: 2}) s += o.p; s;"),
+        "xy"
+    );
+    assert_eq!(
+        ok("var a = []; var i = 0; for (a[i++] in {x: 1, y: 2}) ; a[0] + a[1] + i;"),
+        "xy2"
+    );
+    // A variable declaration with an initialiser runs it first.
+    assert_eq!(ok("for (var k = 'z' in {}) ; k;"), "z");
+    assert_eq!(ok("var k = 'x'; for (k in {}) ; k;"), "x");
+    let e = err("for (1 in {}) {}");
+    assert!(e.starts_with("SyntaxError"), "{e}");
+}
+
+#[test]
+fn test_for_initialiser_does_not_take_in_operator() {
+    // `in` is allowed where it is nested in brackets, calls or functions.
+    assert_eq!(ok("for (var t = ('a' in {a: 1}); false;) {} t;"), "true");
+    assert_eq!(ok("var t; for (t = ('a' in {a: 1}); false;) {} t;"), "true");
+    assert_eq!(
+        ok("for (var x = 1, y = ['b' in {b: 1}]; false;) {} y[0];"),
+        "true"
+    );
+    assert_eq!(
+        ok("for (var f = function () { return 'a' in {a: 1}; }; false;) {} f();"),
+        "true"
+    );
+    assert_eq!(
+        ok("function id(v) { return v; } for (var t = id('a' in {a: 1}); false;) {} t;"),
+        "true"
+    );
+    // ... but not at the top level of the initialiser.
+    let e = err("for (var t = 'a' in {a: 1}; false;) {}");
+    assert!(e.starts_with("SyntaxError"), "{e}");
+    // The test and update clauses and the body take `in` as usual.
+    assert_eq!(
+        ok(
+            "var n = 0; for (var i = 0; 'x' in {x: 1} && i < 2; i++) n += ('x' in {x: 1}) ? 1 : 0; n;"
+        ),
+        "2"
+    );
+}
