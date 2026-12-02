@@ -790,3 +790,21 @@ fn test_try_finally_completion_value() {
         "1"
     );
 }
+
+#[test]
+fn test_hoisted_function_sees_script_let_and_const() {
+    assert_eq!(ok("function f() { return x; } let x = 4; f();"), "4");
+    assert_eq!(ok("function g() { return c; } const c = 5; g();"), "5");
+    assert_eq!(ok("let y = 1; function h() { y = 2; } h(); y;"), "2");
+}
+
+#[test]
+fn test_hoisted_function_sees_function_level_let() {
+    assert_eq!(
+        ok("(function () { function f() { return z; } let z = 'z'; return f(); })();"),
+        "z"
+    );
+    // Redeclaring a hoisted-visible let is still an error.
+    let e = err("function f() {} let d = 1; let d = 2;");
+    assert!(e.starts_with("SyntaxError"), "{e}");
+}

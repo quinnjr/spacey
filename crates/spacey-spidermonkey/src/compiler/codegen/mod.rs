@@ -112,6 +112,9 @@ struct FunctionState {
     is_function: bool,
     /// The line table (see [`FunctionTemplate::lines`])
     lines: Vec<(u32, u32)>,
+    /// Slots of the body's top-level `let`/`const` bindings, declared ahead
+    /// by hoisting and not yet reached by their declaration.
+    predeclared: Vec<usize>,
 }
 
 /// A function whose compilation is suspended while an inner one compiles.
@@ -492,6 +495,22 @@ impl Compiler {
                     OpCode::StoreGlobal,
                     Operand::Property(idx),
                 ));
+            }
+        }
+
+        // The body's top-level `let`/`const` bindings are declared before
+        // the hoisted functions are compiled, so those functions capture
+        // them instead of resolving the names to globals.
+        let lexical = statements.iter().filter(|_| !func_decls.is_empty());
+        for stmt in lexical {
+            if let Statement::VariableDeclaration(decl) = stmt
+                && decl.kind != VariableKind::Var
+            {
+                for declarator in &decl.declarations {
+                    let mutable = decl.kind != VariableKind::Const;
+                    let slot = self.scope.declare(declarator.id.name.clone(), mutable)?;
+                    self.state.predeclared.push(slot);
+                }
             }
         }
 
@@ -1132,7 +1151,18 @@ impl Compiler {
                         self.emit(Instruction::simple(OpCode::LoadUndefined));
                     }
                 }
-                let slot = self.scope.declare(name.clone(), mutable)?;
+                let predeclared = self
+                    .scope
+                    .resolve(name)
+                    .filter(|_| self.scope.declared_here(name))
+                    .and_then(|slot| {
+                        let at = self.state.predeclared.iter().position(|&s| s == slot)?;
+                        Some(self.state.predeclared.swap_remove(at))
+                    });
+                let slot = match predeclared {
+                    Some(slot) => slot,
+                    None => self.scope.declare(name.clone(), mutable)?,
+                };
                 self.emit(Instruction::with_operand(
                     OpCode::StoreLocal,
                     Operand::Local(slot as u16),
