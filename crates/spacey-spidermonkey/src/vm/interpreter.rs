@@ -2716,6 +2716,27 @@ impl VM {
             }
             // The old VM's property access converts keys itself.
             OpCode::ToPropertyKey => Ok(OpCode::Nop),
+            // LEGACY(task-16): an object literal's property, stored the way
+            // the old VM's `SetProperty` stored it, leaving `[obj]`.
+            OpCode::DefineField => {
+                let name = if let Some(Operand::Property(idx)) = &instruction.operand {
+                    Some(Value::from(&bytecode.constants[*idx as usize]))
+                } else {
+                    Some(self.pop()?)
+                };
+                let name = match name {
+                    Some(Value::String(s)) => Some(s),
+                    Some(Value::Number(n)) => Some(n.to_string()),
+                    _ => None,
+                };
+                let value = self.pop()?;
+                if let (Some(name), Some(Value::Object(idx))) = (name, self.stack.last())
+                    && let Some(obj) = self.heap.get_mut(*idx)
+                {
+                    obj.set(&name, value);
+                }
+                Ok(OpCode::Nop)
+            }
             OpCode::DeleteGlobal => {
                 if let Some(Operand::Property(idx)) = &instruction.operand
                     && let Value::String(name) = Value::from(&bytecode.constants[*idx as usize])

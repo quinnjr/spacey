@@ -1025,6 +1025,7 @@ impl Context {
                 }
             }
             OpCode::DeleteProperty => self.op_delete_property(template, instruction)?,
+            OpCode::DefineField => self.op_define_field(template, instruction)?,
             OpCode::In => self.op_in()?,
             OpCode::PushWith => {
                 // The value stays on the stack until its wrapper is rooted.
@@ -1413,6 +1414,37 @@ impl Context {
         }
         self.pop_n(base_depth + 1);
         self.push(Value::boolean(deleted));
+        Ok(())
+    }
+
+    /// `DefineField` (ES5 11.1.5): `[obj, value] -> [obj]` with a name
+    /// operand, `[obj, value, key] -> [obj]` without. Defines an own data
+    /// property, writable, enumerable and configurable, on the object
+    /// literal being built.
+    fn op_define_field(
+        &mut self,
+        template: &FunctionTemplate,
+        instruction: &Instruction,
+    ) -> JsResult<()> {
+        let named = instruction.operand.is_some();
+        let (object_depth, value_depth) = if named { (1, 0) } else { (2, 1) };
+        let key = if named {
+            self.key(property_name(template, instruction))
+        } else {
+            self.key_operand(0)?
+        };
+        let object = self
+            .peek(object_depth)
+            .as_object()
+            .expect("DefineField applies to the object literal being built");
+        let value = self.peek(value_depth);
+        let desc = PropertyDescriptor::data(value, true, true, true);
+        let defined = self.define_property(object, key, desc)?;
+        debug_assert!(
+            defined,
+            "a fresh ordinary object accepts its literal's properties"
+        );
+        self.pop_n(object_depth);
         Ok(())
     }
 
@@ -1850,6 +1882,44 @@ pub(crate) mod tests {
         assert_eq!(thrown_name("\"a\nb\";"), "SyntaxError");
         assert_eq!(thrown_name("'a\rb';"), "SyntaxError");
         assert_eq!(ok("\"a\\\nb\";"), "ab");
+    }
+
+    #[test]
+    fn test_array_literal_defines_elements() {
+        let src = "var hit = 0; \
+                   Object.defineProperty(Array.prototype, 2, {set: function () { hit++; }}); \
+                   var a = [1, , 3]; \
+                   hit + \":\" + a.hasOwnProperty(2) + \":\" + a.length + \":\" + (1 in a);";
+        assert_eq!(ok(src), "0:true:3:false");
+        let src = "\"use strict\"; Object.defineProperty(Array.prototype, 1, {value: 0}); \
+                   var a = [, 2]; a[1] + \":\" + a.length + \":\" + (0 in a);";
+        assert_eq!(ok(src), "2:2:false");
+        assert_eq!(
+            ok("var a = [, , ]; a.length + \":\" + (0 in a) + (1 in a);"),
+            "2:falsefalse"
+        );
+    }
+
+    #[test]
+    fn test_object_literal_defines_properties() {
+        let src = "var hit = 0; \
+                   Object.defineProperty(Object.prototype, \"x\", {set: function () { hit = 1; }}); \
+                   var o = {x: 1}; hit + \":\" + o.hasOwnProperty(\"x\") + \":\" + o.x;";
+        assert_eq!(ok(src), "0:true:1");
+        let src = "\"use strict\"; Object.defineProperty(Object.prototype, \"y\", {value: 0}); \
+                   var o = {y: 2, 3: 4}; o.y + \":\" + o[3];";
+        assert_eq!(ok(src), "2:4");
+        let src = "var hit = 0; \
+                   Object.defineProperty(Object.prototype, \"\\ud800\", {set: function () { hit = 1; }}); \
+                   var o = {\"\\ud800\": 5}; hit + \":\" + o[\"\\ud800\"];";
+        assert_eq!(ok(src), "0:5");
+        assert_eq!(
+            ok("({a: 1, b: 2, a: 3}).a + Object.keys({a: 1, b: 2, a: 3}).join();"),
+            "3a,b"
+        );
+        let src = "var d = Object.getOwnPropertyDescriptor({k: 1}, \"k\"); \
+                   d.writable + \",\" + d.enumerable + \",\" + d.configurable;";
+        assert_eq!(ok(src), "true,true,true");
     }
 
     #[test]

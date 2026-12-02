@@ -1947,69 +1947,56 @@ impl Compiler {
         self.compile_property_get(&member.property)
     }
 
-    /// An array literal. The elements before the first hole (elision) are
-    /// pushed and made into the array by `NewArray`; each later element is
-    /// stored at its index, so holes stay absent, and a trailing hole sets
-    /// `length`.
+    /// An array literal (ES5 11.1.4). `NewArray` makes the array from
+    /// every element, with `undefined` standing in for each elision; the
+    /// stand-ins are then deleted, so the holes are absent and `length`
+    /// counts them. Deleting from the fresh array runs no script, and the
+    /// elements are defined, never assigned, so nothing on
+    /// `Array.prototype` is consulted.
     fn compile_array(&mut self, arr: &ArrayExpression) -> Result<(), Error> {
-        let len = arr.elements.len();
-        let first_hole = arr.elements.iter().position(Option::is_none).unwrap_or(len);
-        for expr in arr.elements[..first_hole].iter().flatten() {
-            self.compile_expression(expr)?;
+        for elem in &arr.elements {
+            if let Some(expr) = elem {
+                self.compile_expression(expr)?;
+            } else {
+                self.emit(Instruction::simple(OpCode::LoadUndefined));
+            }
         }
 
         self.emit(Instruction::with_operand(
             OpCode::NewArray,
-            Operand::ArgCount(count_operand(first_hole)?),
+            Operand::ArgCount(count_operand(arr.elements.len())?),
         ));
 
-        for (index, elem) in arr.elements.iter().enumerate().skip(first_hole) {
-            let Some(expr) = elem else {
+        for (index, elem) in arr.elements.iter().enumerate() {
+            if elem.is_some() {
                 continue;
-            };
-            // [arr] -> [arr, arr, value, index] -> SetProperty -> [arr, value] -> [arr]
+            }
+            // [arr] -> [arr, arr, index] -> DeleteProperty -> [arr, true] -> [arr]
             self.emit(Instruction::simple(OpCode::Dup));
-            self.compile_expression(expr)?;
             let index = self.bytecode.add_constant(Constant::Number(index as f64));
             self.emit(Instruction::with_operand(
                 OpCode::LoadConst,
                 Operand::Constant(index),
             ));
-            self.emit(Instruction::simple(OpCode::SetProperty));
-            self.emit(Instruction::simple(OpCode::Pop));
-        }
-        if arr.elements.last().is_some_and(Option::is_none) {
-            // [arr] -> [arr, arr, len] -> SetProperty length -> [arr, len] -> [arr]
-            self.emit(Instruction::simple(OpCode::Dup));
-            let len = self.bytecode.add_constant(Constant::Number(len as f64));
-            self.emit(Instruction::with_operand(
-                OpCode::LoadConst,
-                Operand::Constant(len),
-            ));
-            let length = self.string_constant("length");
-            self.emit(Instruction::with_operand(
-                OpCode::SetProperty,
-                Operand::Property(length),
-            ));
+            self.emit(Instruction::simple(OpCode::DeleteProperty));
             self.emit(Instruction::simple(OpCode::Pop));
         }
 
         Ok(())
     }
 
+    /// An object literal (ES5 11.1.5): each property is defined on the
+    /// new object with `DefineField`, never assigned.
     fn compile_object(&mut self, obj: &ObjectExpression) -> Result<(), Error> {
         self.emit(Instruction::simple(OpCode::NewObject));
 
         for prop in &obj.properties {
-            // [obj] -> [obj, obj]
-            self.emit(Instruction::simple(OpCode::Dup));
-
             let key_name = match &prop.key {
                 PropertyKey::Identifier(id) => id.name.clone(),
                 PropertyKey::Literal(Literal::StringUnits(units)) => {
                     // Not a Rust string, so not a name operand: the key is
-                    // pushed and set like a computed member.
-                    // [obj, obj, value, key] -> SetProperty -> [obj, value]
+                    // pushed.
+                    // [obj, value, key] -> DefineField -> [obj]
                     self.compile_expression(&prop.value)?;
                     let key_idx = self
                         .bytecode
@@ -2018,8 +2005,7 @@ impl Compiler {
                         OpCode::LoadConst,
                         Operand::Constant(key_idx),
                     ));
-                    self.emit(Instruction::simple(OpCode::SetProperty));
-                    self.emit(Instruction::simple(OpCode::Pop));
+                    self.emit(Instruction::simple(OpCode::DefineField));
                     continue;
                 }
                 PropertyKey::Literal(lit) => match lit {
@@ -2034,14 +2020,13 @@ impl Compiler {
                 }
             };
 
-            // [obj, obj, value] -> SetProperty -> [obj, value] -> Pop -> [obj]
+            // [obj, value] -> DefineField(name) -> [obj]
             self.compile_expression(&prop.value)?;
             let key_idx = self.string_constant(&key_name);
             self.emit(Instruction::with_operand(
-                OpCode::SetProperty,
+                OpCode::DefineField,
                 Operand::Property(key_idx),
             ));
-            self.emit(Instruction::simple(OpCode::Pop));
         }
 
         Ok(())

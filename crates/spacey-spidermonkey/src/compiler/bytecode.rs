@@ -587,6 +587,14 @@ pub enum OpCode {
     /// property is non-configurable, which strict code turns into a
     /// `TypeError`.
     DeleteProperty,
+    /// Define a property of an object literal (ES5 11.1.5):
+    /// `Property(name)`: `[obj, value] -> [obj]`; no operand:
+    /// `[obj, value, key] -> [obj]`. The property becomes an own data
+    /// property, writable, enumerable and configurable, by
+    /// `[[DefineOwnProperty]]`: setters and read-only properties on the
+    /// prototype chain play no part, and a repeated name replaces the
+    /// earlier one.
+    DefineField,
 
     // Control flow
     /// Unconditional jump: `Jump(target)`, stack unchanged. Never crosses a
