@@ -158,10 +158,34 @@ jobs:
           files: lcov.info
           fail_ci_if_error: false
 
+  miri:
+    name: Miri (heap)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly
+          components: miri
+
+      - name: Set up Miri
+        run: cargo +nightly miri setup
+
+      - name: Run heap tests under Miri
+        run: >-
+          cargo +nightly miri test -p spacey-spidermonkey --lib --
+          machine::heap machine::roots machine::string machine::host
+        env:
+          # Context::new seeds Math.random from the system clock, which
+          # Miri's isolation forbids.
+          MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-disable-isolation
+
   # Ensure all jobs pass before merging
   ci-success:
     name: CI Success
-    needs: [check, fmt, clippy, test, docs]
+    needs: [check, fmt, clippy, test, docs, miri]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -171,7 +195,8 @@ jobs:
              [[ "${{ needs.fmt.result }}" != "success" ]] || \
              [[ "${{ needs.clippy.result }}" != "success" ]] || \
              [[ "${{ needs.test.result }}" != "success" ]] || \
-             [[ "${{ needs.docs.result }}" != "success" ]]; then
+             [[ "${{ needs.docs.result }}" != "success" ]] || \
+             [[ "${{ needs.miri.result }}" != "success" ]]; then
             echo "One or more jobs failed"
             exit 1
           fi
