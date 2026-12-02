@@ -438,9 +438,68 @@ impl fmt::Debug for Value {
     }
 }
 
+/// The SameValue algorithm (ES5 9.12): strings and BigInts compare by
+/// content, numbers by value with NaN equal to itself and `+0` different from
+/// `-0`, and every other kind by identity.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{same_value, Heap, JsString, Value};
+///
+/// let mut heap = Heap::new();
+/// let a = Value::string(heap.alloc(JsString::from_str("hi")));
+/// let b = Value::string(heap.alloc(JsString::from_str("hi")));
+/// assert_ne!(a, b); // different cells
+/// assert!(same_value(a, b));
+/// assert!(same_value(Value::number(f64::NAN), Value::number(f64::NAN)));
+/// assert!(!same_value(Value::number(0.0), Value::number(-0.0)));
+/// ```
+pub fn same_value(a: Value, b: Value) -> bool {
+    if let (Some(x), Some(y)) = (a.as_string(), b.as_string()) {
+        return x == y || x.code_units() == y.code_units();
+    }
+    if let (Some(x), Some(y)) = (a.as_bigint_gc(), b.as_bigint_gc()) {
+        return x == y || x.get() == y.get();
+    }
+    // Numbers are canonicalised bits (NaN is one value, -0 differs from +0);
+    // symbols, objects and the singletons compare by identity.
+    a == b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_same_value_compares_strings_and_bigints_by_content() {
+        let mut heap = crate::machine::Heap::new();
+        let s1 = Value::string(heap.alloc(JsString::from_str("ab")));
+        let s2 = Value::string(heap.alloc(JsString::from_str("ab")));
+        let s3 = Value::string(heap.alloc(JsString::from_str("ac")));
+        assert!(same_value(s1, s2) && same_value(s1, s1) && !same_value(s1, s3));
+        let b1 = Value::bigint(heap.alloc(BigInt::new(7.into())));
+        let b2 = Value::bigint(heap.alloc(BigInt::new(7.into())));
+        let b3 = Value::bigint(heap.alloc(BigInt::new(8.into())));
+        assert!(same_value(b1, b2) && same_value(b1, b1) && !same_value(b1, b3));
+        assert!(!same_value(s1, b1));
+    }
+
+    #[test]
+    fn test_same_value_numbers_symbols_and_objects() {
+        let mut heap = crate::machine::Heap::new();
+        assert!(same_value(Value::number(f64::NAN), Value::number(f64::NAN)));
+        assert!(!same_value(Value::number(0.0), Value::number(-0.0)));
+        assert!(same_value(Value::number(1.5), Value::number(1.5)));
+        let o1 = Value::object(heap.alloc(Object::default()));
+        let o2 = Value::object(heap.alloc(Object::default()));
+        assert!(same_value(o1, o1) && !same_value(o1, o2));
+        let y1 = Value::symbol(heap.alloc(Symbol::default()));
+        let y2 = Value::symbol(heap.alloc(Symbol::default()));
+        assert!(same_value(y1, y1) && !same_value(y1, y2));
+        assert!(same_value(Value::UNDEFINED, Value::UNDEFINED));
+        assert!(!same_value(Value::UNDEFINED, Value::NULL));
+    }
     use crate::machine::{BigInt, Heap, JsString, Object, Symbol};
 
     fn singletons() -> [Value; 4] {

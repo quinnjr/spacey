@@ -21,4 +21,4 @@ pub use heap::{Gc, Heap, Marks, Trace, Tracer};
 pub use object::{FunctionData, HostData, Object, ObjectKind, RegExpData};
 pub use property::{PropertyDescriptor, PropertyKey};
 pub use string::{Interner, JsString, Symbol};
-pub use value::Value;
+pub use value::{Value, same_value};

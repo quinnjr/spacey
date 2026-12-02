@@ -21,7 +21,9 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 
 use rustc_hash::FxHashMap;
 
-use crate::machine::{Gc, JsString, PropertyDescriptor, PropertyKey, Trace, Tracer, Value};
+use crate::machine::{
+    Gc, JsString, PropertyDescriptor, PropertyKey, Trace, Tracer, Value, same_value,
+};
 
 /// The most elements an array keeps in dense storage.
 pub const MAX_DENSE_ELEMENTS: usize = 1_048_576;
@@ -179,7 +181,7 @@ fn validate_and_apply(
                     if desc.writable == Some(true) {
                         return None;
                     }
-                    if desc.value.is_some_and(|v| v != value) {
+                    if desc.value.is_some_and(|v| !same_value(v, value)) {
                         return None;
                     }
                 }
@@ -188,7 +190,9 @@ fn validate_and_apply(
                 if desc.is_data_descriptor() {
                     return None;
                 }
-                if desc.get.is_some_and(|g| g != get) || desc.set.is_some_and(|s| s != set) {
+                if desc.get.is_some_and(|g| !same_value(g, get))
+                    || desc.set.is_some_and(|s| !same_value(s, set))
+                {
                     return None;
                 }
             }
@@ -859,6 +863,28 @@ mod tests {
         let n = env.key("n");
         assert!(o.define_own_property(n, data(f64::NAN, false, false, false)));
         assert!(o.define_own_property(n, data(f64::NAN, false, false, false)));
+    }
+
+    #[test]
+    fn test_define_equal_string_in_distinct_cell_is_same_value() {
+        let mut env = Env::new();
+        let o = env.obj(ObjectKind::Ordinary);
+        let k = env.key("x");
+        let s1 = Value::string(env.heap.alloc(JsString::from_str("same")));
+        let s2 = Value::string(env.heap.alloc(JsString::from_str("same")));
+        let s3 = Value::string(env.heap.alloc(JsString::from_str("diff")));
+        assert!(o.define_own_property(k, PropertyDescriptor::data(s1, false, false, false)));
+        assert!(o.define_own_property(k, PropertyDescriptor::data(s2, false, false, false)));
+        assert!(!o.define_own_property(k, PropertyDescriptor::data(s3, false, false, false)));
+        // Accessor functions compare the same way.
+        let k2 = env.key("y");
+        let acc = PropertyDescriptor::accessor(s1, Value::UNDEFINED, false, false);
+        assert!(o.define_own_property(k2, acc));
+        let same = PropertyDescriptor {
+            get: Some(s2),
+            ..Default::default()
+        };
+        assert!(o.define_own_property(k2, same));
     }
 
     #[test]
