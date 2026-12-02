@@ -126,6 +126,11 @@ pub type HostQueryFn = fn(&mut Context, Gc<Object>, PropertyKey) -> JsResult<Opt
 
 /// A [`HostClass::own_keys`] hook: appends the object's extra own keys.
 ///
+/// The engine roots the keys only after the hook returns, so a hook that
+/// creates keys (interning strings, making symbols) and then runs script
+/// or anything else that can collect must root the keys it has appended
+/// first, for example with [`Context::root`].
+///
 /// # Examples
 ///
 /// ```
