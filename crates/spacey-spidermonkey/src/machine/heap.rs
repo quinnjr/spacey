@@ -687,6 +687,12 @@ impl Heap {
         self.live
     }
 
+    /// How many collections have run on this heap.
+    #[cfg(test)]
+    pub(crate) fn collections(&self) -> u64 {
+        self.epoch
+    }
+
     /// The bytes held by the cells currently on the heap.
     ///
     /// # Examples

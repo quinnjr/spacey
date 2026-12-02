@@ -285,6 +285,11 @@ pub(crate) struct VmState {
     pub(crate) with_stack: Vec<Gc<Object>>,
     /// A safepoint collects once the heap holds this many bytes.
     gc_threshold: usize,
+    /// Collect at every `gc_zeal`th collection point; 0 for never (see
+    /// [`Context::set_gc_zeal`]).
+    pub(crate) gc_zeal: u32,
+    /// Collection points passed since the last zealous collection.
+    gc_zeal_count: u32,
     /// The most frames that may be active.
     pub(crate) max_frames: usize,
     /// Stack bytes that calls from Rust may use (see
@@ -302,6 +307,8 @@ impl VmState {
             locals: Vec::new(),
             with_stack: Vec::new(),
             gc_threshold: MIN_GC_THRESHOLD,
+            gc_zeal: 0,
+            gc_zeal_count: 0,
             max_frames: DEFAULT_STACK_LIMIT,
             stack_budget: DEFAULT_STACK_BUDGET,
             rust_depth: 0,
@@ -842,9 +849,58 @@ impl Context {
     /// Collects if the heap has doubled since the last collection. Called
     /// only where every live value is on the stack or in a local.
     fn safepoint(&mut self) {
+        if self.zeal_point() {
+            return;
+        }
         if self.heap.bytes_allocated() >= self.vm.gc_threshold {
             self.collect_garbage();
         }
+    }
+
+    /// Counts a collection point for [`Context::set_gc_zeal`] and collects
+    /// if this is the one; returns whether it collected. Call only where
+    /// every live value is rooted.
+    #[inline]
+    pub(crate) fn zeal_point(&mut self) -> bool {
+        if self.vm.gc_zeal == 0 {
+            return false;
+        }
+        self.vm.gc_zeal_count += 1;
+        if self.vm.gc_zeal_count < self.vm.gc_zeal {
+            return false;
+        }
+        self.vm.gc_zeal_count = 0;
+        self.collect_garbage();
+        true
+    }
+
+    /// Makes the engine collect garbage at every `n`th collection point (0,
+    /// the default, turns this off): every `n`th backward jump or entry
+    /// into a script function in the interpreter, and every `n`th call
+    /// from Rust into a function ([`Context::call`], accessors,
+    /// conversions, callbacks of built-ins), the points where the engine
+    /// may already collect. It adds no collection points.
+    ///
+    /// A testing aid: with `n = 1`, a value some Rust code forgot to root
+    /// is freed at the first chance, so the bug shows up at once (in a
+    /// debug build, as a panic; see [`crate::machine::heap`]) instead of
+    /// when a collection happens to run. It makes scripts much slower.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// cx.set_gc_zeal(1);
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// let src = "var a = []; for (var i = 0; i < 10; i++) a.push({ i: i }); a[9].i;";
+    /// assert_eq!(cx.evaluate(src, &origin).unwrap(), Value::number(9.0));
+    /// cx.set_gc_zeal(0);
+    /// ```
+    pub fn set_gc_zeal(&mut self, n: u32) {
+        self.vm.gc_zeal = n;
+        self.vm.gc_zeal_count = 0;
     }
 
     /// Executes one instruction of the top frame.
@@ -1769,6 +1825,36 @@ pub(crate) mod tests {
         let global = cx.global();
         crate::machine::builtins::define_method(&mut cx, global, "gc", 0, force_gc);
         eval_in(&mut cx, src).unwrap_or_else(|e| panic!("{src:?} threw {e}"))
+    }
+
+    #[test]
+    fn test_gc_zeal_collects_at_every_nth_collection_point() {
+        let mut cx = Context::new();
+        let src = "var a = []; for (var i = 0; i < 30; i++) a.push({ i: i }); a[29].i;";
+        cx.set_gc_zeal(0);
+        let before = cx.heap.collections();
+        assert_eq!(eval_in(&mut cx, src), Ok("29".to_string()));
+        assert_eq!(
+            cx.heap.collections(),
+            before,
+            "no zeal, small heap: no collection"
+        );
+        cx.set_gc_zeal(1);
+        let before = cx.heap.collections();
+        assert_eq!(eval_in(&mut cx, src), Ok("29".to_string()));
+        let every = cx.heap.collections() - before;
+        assert!(every >= 30, "one per back edge at least: {every}");
+        cx.set_gc_zeal(10);
+        let before = cx.heap.collections();
+        assert_eq!(eval_in(&mut cx, src), Ok("29".to_string()));
+        let tenth = cx.heap.collections() - before;
+        assert!((2..=every / 5).contains(&tenth), "{tenth} vs {every}");
+        // Calls from Rust count too: `sort`'s comparator runs from Rust.
+        cx.set_gc_zeal(1);
+        let before = cx.heap.collections();
+        let sorted = "[3, 1, 2].sort(function (x, y) { return x - y; }).join();";
+        assert_eq!(eval_in(&mut cx, sorted), Ok("1,2,3".to_string()));
+        assert!(cx.heap.collections() > before);
     }
 
     #[test]

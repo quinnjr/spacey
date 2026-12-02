@@ -279,6 +279,15 @@ impl Context {
         };
         cx.define_global_values();
         crate::machine::builtins::install(&mut cx);
+        // The unit tests run with `SPACEY_GC_ZEAL=n` set collect at every
+        // nth collection point (see `Context::set_gc_zeal`).
+        #[cfg(test)]
+        if let Some(n) = std::env::var("SPACEY_GC_ZEAL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            cx.set_gc_zeal(n);
+        }
         cx
     }
 
