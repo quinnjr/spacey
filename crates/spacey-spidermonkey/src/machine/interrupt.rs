@@ -15,7 +15,8 @@
 //! The engine looks at the flag at its safepoints: every backward jump and
 //! every entry into a script function in the interpreter, every call from
 //! Rust into script ([`Context::call`], accessors, conversions, callbacks of
-//! built-ins), and inside the built-in loops whose length script controls
+//! built-ins), while parsing and compiling the source given to
+//! [`Context::evaluate`], `eval` and `Function`, and inside the built-in loops whose length script controls
 //! without calling back into script (the regular-expression compiler and
 //! matcher, the array methods' element walks, `for`-`in` and the own-keys
 //! loops of `Object`, `Function.prototype.apply`, bound-function chains).
@@ -1146,5 +1147,46 @@ mod tests {
         let before = cx.heap_live_count();
         eval_in(&mut cx, "for (var j = 0; j < 100000; j++) ({});").unwrap();
         assert!(cx.heap_live_count() < before, "collections resume");
+    }
+
+    /// A script with `n` declarations after an assignment to `ran`.
+    fn huge_script(n: usize) -> String {
+        let mut src = String::from("ran = true;\n");
+        for i in 0..n {
+            src.push_str(&format!("var v{i} = {i};\n"));
+        }
+        src
+    }
+
+    #[test]
+    fn test_interrupt_pending_before_huge_source_terminates_during_compile() {
+        let mut cx = Context::new();
+        cx.interrupt_handle().request();
+        // Straight-line code has no safepoint: only the compiler's poll
+        // can see the request before the script runs.
+        assert_eq!(cx.evaluate(&huge_script(20_000), &ORIGIN), Err(Thrown));
+        assert!(cx.take_exception().is_none());
+        assert!(cx.was_terminated());
+        assert_eq!(eval_in(&mut cx, "typeof ran;"), Ok("undefined".into()));
+    }
+
+    #[test]
+    fn test_interrupt_handler_runs_during_compile_and_may_continue() {
+        let mut cx = Context::new();
+        let calls = Rc::new(Cell::new(0));
+        let seen = calls.clone();
+        cx.set_interrupt_handler(Some(Box::new(move |cx| {
+            seen.set(seen.get() + 1);
+            // The handler may run script while the compiler waits.
+            eval_in(cx, "var during = 1;").unwrap();
+            true
+        })));
+        cx.interrupt_handle().request();
+        assert_eq!(
+            eval_in(&mut cx, &huge_script(20_000)),
+            Ok("undefined".into())
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(eval_in(&mut cx, "ran && during;"), Ok("1".into()));
     }
 }

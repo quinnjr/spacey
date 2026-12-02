@@ -1,5 +1,7 @@
 //! Scope management for variable resolution during compilation.
 
+use rustc_hash::FxHashMap;
+
 use crate::Error;
 
 /// The most local slots a function may have: slot numbers and
@@ -24,10 +26,17 @@ pub struct Local {
 }
 
 /// A scope for variable resolution.
+///
+/// Lookups by name are hash lookups: `by_name` lists, for each name, the
+/// positions in `locals` that declare it, in order, so the innermost
+/// declaration is the last. Every change to `locals` goes through the
+/// methods here, which keep the two in step.
 #[derive(Debug, Default)]
 pub struct Scope {
-    /// Local variables in this scope
-    pub locals: Vec<Local>,
+    /// Local variables in this scope, ordered by depth (outermost first).
+    locals: Vec<Local>,
+    /// The positions in `locals` of each name's declarations, ascending.
+    by_name: FxHashMap<String, Vec<usize>>,
     /// Current scope depth (0 = global)
     pub depth: usize,
     /// Number of slots handed out so far; slots are never reused, so this is
@@ -43,6 +52,7 @@ impl Scope {
     pub fn new() -> Self {
         Self {
             locals: Vec::new(),
+            by_name: FxHashMap::default(),
             depth: 0,
             slot_count: 0,
             with_depth: 0,
@@ -57,8 +67,13 @@ impl Scope {
     /// End the current scope and return the number of locals to pop.
     pub fn end_scope(&mut self) -> usize {
         let mut count = 0;
-        while !self.locals.is_empty() && self.locals.last().unwrap().depth == self.depth {
-            self.locals.pop();
+        while self
+            .locals
+            .last()
+            .is_some_and(|local| local.depth == self.depth)
+        {
+            let local = self.locals.pop().expect("checked above");
+            self.unindex(&local.name);
             count += 1;
         }
         self.depth -= 1;
@@ -75,26 +90,40 @@ impl Scope {
             )));
         }
         let slot = self.next_slot()?;
-        self.locals
-            .push(self.local(name, mutable, slot, self.depth));
+        self.push(self.local(name, mutable, slot, self.depth));
         Ok(slot)
     }
 
     /// Whether `name` is declared at the current depth.
     pub fn declared_here(&self, name: &str) -> bool {
-        // Locals are ordered by depth, and deeper ones are gone.
-        self.locals
-            .iter()
-            .rev()
-            .take_while(|local| local.depth >= self.depth)
-            .any(|local| local.name == name)
+        // Locals are ordered by depth and deeper ones are gone, so the
+        // innermost declaration of `name` is at the current depth if any is.
+        self.resolve_local(name)
+            .is_some_and(|local| local.depth >= self.depth)
+    }
+
+    /// Appends `local`, the innermost declaration of its name.
+    fn push(&mut self, local: Local) {
+        let at = self.locals.len();
+        self.by_name.entry(local.name.clone()).or_default().push(at);
+        self.locals.push(local);
+    }
+
+    /// Forgets the innermost declaration of `name`, just popped.
+    fn unindex(&mut self, name: &str) {
+        if let Some(positions) = self.by_name.get_mut(name) {
+            positions.pop();
+            if positions.is_empty() {
+                self.by_name.remove(name);
+            }
+        }
     }
 
     /// Declare a parameter, returning its slot. A repeated name is allowed
     /// (non-strict code): the later parameter shadows the earlier one.
     pub fn declare_param(&mut self, name: String) -> Result<usize, Error> {
         let slot = self.next_slot()?;
-        self.locals.push(self.local(name, true, slot, self.depth));
+        self.push(self.local(name, true, slot, self.depth));
         Ok(slot)
     }
 
@@ -111,7 +140,17 @@ impl Scope {
             .rposition(|local| local.depth <= depth)
             .map_or(0, |i| i + 1);
         let local = self.local(name, mutable, slot, depth);
-        self.locals.insert(at, local);
+        if at == self.locals.len() {
+            self.push(local);
+        } else {
+            // Rare (once per named function expression, before its body):
+            // rebuild the index, whose later positions all shift.
+            self.locals.insert(at, local);
+            self.by_name.clear();
+            for (i, local) in self.locals.iter().enumerate() {
+                self.by_name.entry(local.name.clone()).or_default().push(i);
+            }
+        }
         Ok(slot)
     }
 
@@ -155,7 +194,8 @@ impl Scope {
 
     /// Resolve a local variable by name, returning its declaration.
     pub fn resolve_local(&self, name: &str) -> Option<&Local> {
-        self.locals.iter().rev().find(|local| local.name == name)
+        let &at = self.by_name.get(name)?.last()?;
+        Some(&self.locals[at])
     }
 
     /// Check if a variable is a local (vs global).

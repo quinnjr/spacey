@@ -23,6 +23,8 @@
 
 use std::cell::Cell;
 
+use crate::Error;
+
 /// The default stack budget in bytes, chosen so that hostile nesting fails
 /// cleanly on a thread with a 2 MiB stack even in a debug build.
 ///
@@ -92,6 +94,47 @@ pub(crate) fn stack_used() -> usize {
 /// active [`StackScope`].
 pub(crate) fn exceeds(budget: usize) -> bool {
     stack_used() > budget
+}
+
+/// How many guarded entry points pass between two calls of an
+/// [`InterruptPoll`]'s check.
+const INTERRUPT_POLL_EVERY: u32 = 256;
+
+/// An optional check the parser and compiler call at every
+/// [`INTERRUPT_POLL_EVERY`]th recursive entry point (where they also guard
+/// the stack), so that a long compilation can be interrupted. The check
+/// returns `false` to abort, which fails with [`Error::Terminated`].
+#[derive(Default)]
+pub(crate) struct InterruptPoll<'a> {
+    check: Option<&'a mut dyn FnMut() -> bool>,
+    countdown: u32,
+}
+
+impl<'a> InterruptPoll<'a> {
+    /// Installs `check`.
+    pub(crate) fn set(&mut self, check: &'a mut dyn FnMut() -> bool) {
+        self.check = Some(check);
+        self.countdown = INTERRUPT_POLL_EVERY;
+    }
+
+    /// Counts one entry point, calling the check every
+    /// [`INTERRUPT_POLL_EVERY`]th time.
+    #[inline]
+    pub(crate) fn poll(&mut self) -> Result<(), Error> {
+        let Some(check) = self.check.as_mut() else {
+            return Ok(());
+        };
+        self.countdown -= 1;
+        if self.countdown > 0 {
+            return Ok(());
+        }
+        self.countdown = INTERRUPT_POLL_EVERY;
+        if check() {
+            Ok(())
+        } else {
+            Err(Error::Terminated)
+        }
+    }
 }
 
 #[cfg(test)]

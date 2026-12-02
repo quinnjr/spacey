@@ -47,12 +47,14 @@ pub use scope::{Local, Scope};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use rustc_hash::FxHashSet;
+
 use crate::Error;
 use crate::ast::*;
 use crate::compiler::bytecode::{
     Bytecode, Capture, Constant, FunctionTemplate, Handler, Instruction, OpCode, Operand,
 };
-use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, StackScope};
+use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, InterruptPoll, StackScope};
 
 /// What a `break`/`continue` context belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,8 +175,18 @@ enum FunctionKind {
     Arrow,
 }
 
+/// The hoisted `var` names of a body: each once, in source order.
+#[derive(Default)]
+struct VarNames {
+    order: Vec<String>,
+    seen: FxHashSet<String>,
+}
+
 /// Compiles AST to bytecode.
-pub struct Compiler {
+///
+/// The lifetime is that of an interrupt check the engine may install while
+/// it compiles; a compiler made with [`Compiler::new`] has none.
+pub struct Compiler<'i> {
     /// The bytecode being generated for the current function
     pub bytecode: Bytecode,
     /// Current scope for variable resolution
@@ -185,9 +197,11 @@ pub struct Compiler {
     enclosing: Vec<EnclosingFrame>,
     /// Stack bytes the compiler may use (see [`crate::stack_budget`]).
     stack_budget: usize,
+    /// Polled with the stack guard, to interrupt a long compilation.
+    interrupt: InterruptPoll<'i>,
 }
 
-impl Compiler {
+impl<'i> Compiler<'i> {
     /// Creates a new compiler.
     ///
     /// # Examples
@@ -205,7 +219,15 @@ impl Compiler {
             state: FunctionState::default(),
             enclosing: Vec::new(),
             stack_budget: DEFAULT_STACK_BUDGET,
+            interrupt: InterruptPoll::default(),
         }
+    }
+
+    /// Makes the compiler call `check` now and then while it works (see
+    /// `InterruptPoll`); when it returns `false`, compilation fails with
+    /// [`Error::Terminated`].
+    pub(crate) fn set_interrupt_check(&mut self, check: &'i mut dyn FnMut() -> bool) {
+        self.interrupt.set(check);
     }
 
     /// Sets how many bytes of Rust stack the compiler may use, measured
@@ -240,7 +262,8 @@ impl Compiler {
 
     /// Fails with a `SyntaxError` once the stack budget is spent; called at
     /// every recursive entry point.
-    fn guard_stack(&self) -> Result<(), Error> {
+    fn guard_stack(&mut self) -> Result<(), Error> {
+        self.interrupt.poll()?;
         if stack_budget::exceeds(self.stack_budget) {
             return Err(Error::SyntaxError("nesting too deep".into()));
         }
@@ -346,21 +369,22 @@ impl Compiler {
     // Hoisting (ES3 Section 10.1.3)
     // ========================================================================
 
-    /// Collects hoisted `var` names and function declarations, in source order.
+    /// Collects hoisted `var` names (each once) and function declarations,
+    /// in source order.
     fn collect_hoisted(statements: &[Statement]) -> (Vec<String>, Vec<&FunctionDeclaration>) {
-        let mut var_names = Vec::new();
+        let mut var_names = VarNames::default();
         let mut func_decls = Vec::new();
         for stmt in statements {
             Self::collect_hoisted_from_statement(stmt, &mut var_names, &mut func_decls);
         }
-        (var_names, func_decls)
+        (var_names.order, func_decls)
     }
 
-    fn push_var_names(decl: &VariableDeclaration, var_names: &mut Vec<String>) {
+    fn push_var_names(decl: &VariableDeclaration, var_names: &mut VarNames) {
         if decl.kind == VariableKind::Var {
             for declarator in &decl.declarations {
-                if !var_names.contains(&declarator.id.name) {
-                    var_names.push(declarator.id.name.clone());
+                if var_names.seen.insert(declarator.id.name.clone()) {
+                    var_names.order.push(declarator.id.name.clone());
                 }
             }
         }
@@ -369,7 +393,7 @@ impl Compiler {
     /// Recursively collect hoisted declarations from a statement.
     fn collect_hoisted_from_statement<'a>(
         stmt: &'a Statement,
-        var_names: &mut Vec<String>,
+        var_names: &mut VarNames,
         func_decls: &mut Vec<&'a FunctionDeclaration>,
     ) {
         match stmt {
@@ -475,14 +499,13 @@ impl Compiler {
                 ));
             }
         } else {
-            let mut declared: Vec<&str> = Vec::new();
+            let mut declared: FxHashSet<&str> = FxHashSet::default();
             let names = var_names
                 .iter()
                 .map(String::as_str)
                 .chain(func_decls.iter().map(|f| f.id.name.as_str()));
             for name in names {
-                if !declared.contains(&name) {
-                    declared.push(name);
+                if declared.insert(name) {
                     let idx = self.string_constant(name);
                     self.emit(Instruction::with_operand(
                         OpCode::DeclareGlobalVar,
@@ -2352,7 +2375,7 @@ fn count_operand(len: usize) -> Result<u32, Error> {
     u32::try_from(len).map_err(|_| Error::SyntaxError("too many arguments or elements".into()))
 }
 
-impl Default for Compiler {
+impl Default for Compiler<'_> {
     fn default() -> Self {
         Self::new()
     }

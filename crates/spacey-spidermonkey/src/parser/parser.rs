@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::ast::*;
 use crate::lexer::{Scanner, Token, TokenKind};
-use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, StackScope};
+use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, InterruptPoll, StackScope};
 
 /// The tallest expression chain the parser builds without recursing, such
 /// as `a + b + c` or `a.b.c` (each operator adds one level).
@@ -118,6 +118,8 @@ pub struct Parser<'a> {
     /// Whether the code being parsed is strict (ES5 10.1.1), as far as the
     /// parser needs to know: strict code may not use octal escapes.
     strict: bool,
+    /// Polled with the stack guard, to interrupt a long parse.
+    interrupt: InterruptPoll<'a>,
 }
 
 impl<'a> Parser<'a> {
@@ -135,6 +137,7 @@ impl<'a> Parser<'a> {
             chain_height: 0,
             in_allowed: true,
             strict: false,
+            interrupt: InterruptPoll::default(),
         }
     }
 
@@ -152,7 +155,15 @@ impl<'a> Parser<'a> {
             chain_height: 0,
             in_allowed: true,
             strict: false,
+            interrupt: InterruptPoll::default(),
         }
+    }
+
+    /// Makes the parser call `check` now and then while it works (see
+    /// `InterruptPoll`); when it returns `false`, parsing fails with
+    /// [`Error::Terminated`].
+    pub(crate) fn set_interrupt_check(&mut self, check: &'a mut dyn FnMut() -> bool) {
+        self.interrupt.set(check);
     }
 
     /// Sets how many bytes of Rust stack the parser may use, measured from
@@ -174,9 +185,11 @@ impl<'a> Parser<'a> {
         self.stack_budget = bytes;
     }
 
-    /// Fails with a `SyntaxError` once the stack budget is spent; called at
+    /// Fails with a `SyntaxError` once the stack budget is spent, and with
+    /// [`Error::Terminated`] when the interrupt check says so; called at
     /// every recursive entry point.
-    fn guard_stack(&self) -> Result<(), Error> {
+    fn guard_stack(&mut self) -> Result<(), Error> {
+        self.interrupt.poll()?;
         if stack_budget::exceeds(self.stack_budget) {
             return Err(Error::SyntaxError("nesting too deep".into()));
         }

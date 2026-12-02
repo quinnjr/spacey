@@ -1345,3 +1345,96 @@ fn test_too_many_local_slots_is_syntax_error() {
     };
     assert_eq!(f.local_count, u16::MAX);
 }
+
+/// `n` `var` statements, at the top level or in a function body.
+fn many_vars(n: usize, in_function: bool) -> String {
+    let vars: String = (0..n).map(|i| format!("var v{i} = {i};\n")).collect();
+    if in_function {
+        format!("function f() {{\n{vars}return v0; }}")
+    } else {
+        vars
+    }
+}
+
+#[test]
+fn test_many_declarations_compile_in_linear_time() {
+    // Per-scope name lookups were linear scans, which made 40,000
+    // declarations take seconds (quadratic); they are hash lookups now.
+    for in_function in [false, true] {
+        let src = many_vars(40_000, in_function);
+        let start = std::time::Instant::now();
+        let code = compile_source(&src).unwrap();
+        let took = start.elapsed();
+        assert!(!code.instructions.is_empty());
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "40,000 declarations (in a function: {in_function}) took {took:?}"
+        );
+    }
+}
+
+#[test]
+fn test_hoisting_keeps_declaration_order_and_slots() {
+    let src = "function f(a) { var b; var a; function c() {} var b, d; return d; }";
+    let script = compile_source(src).unwrap();
+    let Some(f) = script.constants.iter().find_map(|c| match c {
+        Constant::Function(f) => Some(f),
+        _ => None,
+    }) else {
+        panic!("a function constant");
+    };
+    // `a` is the parameter's slot; `b`, `d` and `c` follow in order.
+    assert_eq!(f.local_count, 4);
+    let program = Parser::new("var x, y, x; function y() {} var z;")
+        .parse_program()
+        .unwrap();
+    let code = Compiler::new().compile(&program).unwrap();
+    let declared: Vec<&str> = code
+        .instructions
+        .iter()
+        .filter(|i| i.opcode == OpCode::DeclareGlobalVar)
+        .map(|i| match i.operand {
+            Some(Operand::Property(idx)) => match &code.constants[idx as usize] {
+                Constant::String(s) => s.as_str(),
+                other => panic!("{other:?}"),
+            },
+            ref other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(declared, ["x", "y", "z"]);
+}
+
+#[test]
+fn test_interrupt_check_aborts_parse_and_compile() {
+    let src = many_vars(5_000, true);
+    // Parsing: the check runs, and `false` aborts.
+    let mut calls = 0;
+    let mut stop = || {
+        calls += 1;
+        false
+    };
+    let mut parser = Parser::new(&src);
+    parser.set_interrupt_check(&mut stop);
+    assert!(matches!(parser.parse_program(), Err(Error::Terminated)));
+    drop(parser);
+    assert_eq!(calls, 1);
+    // Compiling: a check that says go on lets it finish.
+    let program = Parser::new(&src).parse_program().unwrap();
+    let mut calls = 0;
+    let mut go_on = || {
+        calls += 1;
+        true
+    };
+    let mut compiler = Compiler::new();
+    compiler.set_interrupt_check(&mut go_on);
+    assert!(compiler.compile_script(&program).is_ok());
+    drop(compiler);
+    assert!(calls > 1, "{calls}");
+    let mut stop = || false;
+    let mut compiler = Compiler::new();
+    compiler.set_interrupt_check(&mut stop);
+    assert!(matches!(
+        compiler.compile_script(&program),
+        Err(Error::Terminated)
+    ));
+}

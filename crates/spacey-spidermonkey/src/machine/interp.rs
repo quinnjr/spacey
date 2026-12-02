@@ -523,14 +523,28 @@ impl Context {
         let _scope = StackScope::enter();
         self.enter_rust_call()?;
         let budget = self.vm.stack_budget;
-        let mut parser = Parser::new(source);
-        parser.set_typescript_mode(typescript);
-        parser.set_stack_budget(budget);
-        let compiled = parser.parse_program().and_then(|program| {
-            let mut compiler = Compiler::new();
-            compiler.set_stack_budget(budget);
-            compiler.compile_script(&program)
-        });
+        let compiled = {
+            // Parsing and compiling poll for interrupts like a safepoint:
+            // they hold no heap values, so the handler may run script and
+            // collect. A termination aborts them.
+            let mut check = || self.poll_interrupt().is_ok();
+            let mut parser = Parser::new(source);
+            parser.set_typescript_mode(typescript);
+            parser.set_stack_budget(budget);
+            parser.set_interrupt_check(&mut check);
+            let program = parser.parse_program();
+            drop(parser);
+            program.and_then(|program| {
+                let mut compiler = Compiler::new();
+                compiler.set_stack_budget(budget);
+                compiler.set_interrupt_check(&mut check);
+                compiler.compile_script(&program)
+            })
+        };
+        if self.interrupt.terminating {
+            self.leave_rust_call();
+            return Err(Thrown);
+        }
         // Invalid regular-expression literals are early errors (ES5 7.8.5).
         let compiled = match compiled.map(Arc::new) {
             Ok(template) => match crate::machine::builtins::regexp::check_literals(self, &template)
