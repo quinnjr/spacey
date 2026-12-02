@@ -142,6 +142,11 @@ mod tests {
     use super::*;
 
     #[inline(never)]
+    /// Measures the stack used from `n + 1` frames below the caller. Never
+    /// inlined, so that even `recurse(0)` measures from a frame of its own:
+    /// in release builds a measurement taken in the caller's frame can
+    /// equal the base the caller's scope recorded.
+    #[inline(never)]
     fn recurse(n: usize) -> usize {
         let pad = std::hint::black_box([0u8; 256]);
         if n == 0 {
@@ -162,9 +167,9 @@ mod tests {
         {
             let nested = StackScope::enter();
             assert!(!nested.owner);
-            assert!(stack_used() > 0);
+            assert!(recurse(0) > 0);
         }
-        assert!(stack_used() > 0, "the nested scope keeps the base");
+        assert!(recurse(0) > 0, "the nested scope keeps the base");
         drop(scope);
         assert_eq!(stack_used(), 0);
         assert!(!exceeds(0));

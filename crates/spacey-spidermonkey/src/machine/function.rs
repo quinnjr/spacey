@@ -1737,7 +1737,14 @@ mod tests {
         let mut cx = Context::new();
         cx.set_stack_budget(0);
         let e = eval_err(&mut cx, "1;");
-        assert!(e.starts_with("RangeError"), "{e}");
+        // The budget covers parsing too, and whether the parser's guard
+        // (a `SyntaxError`) or the interpreter's (a `RangeError`) trips
+        // first depends on how the build lays out frames; either way a
+        // budget of 0 rejects the script.
+        assert!(
+            e.starts_with("RangeError") || e == "SyntaxError: nesting too deep",
+            "{e}"
+        );
         cx.set_stack_budget(crate::stack_budget::DEFAULT_STACK_BUDGET);
         assert_eq!(eval_in(&mut cx, "[[1]][0][0];"), Ok("1".to_owned()));
     }
