@@ -484,7 +484,8 @@ impl<'a> Scanner<'a> {
                     TokenKind::QuestionQuestion
                 }
             }
-            Some('.') => {
+            // `?.` is not optional chaining before a digit (`a?.5:1`).
+            Some('.') if !self.peek_next().is_some_and(|c| c.is_ascii_digit()) => {
                 self.advance();
                 TokenKind::QuestionDot
             }
@@ -1088,6 +1089,21 @@ mod tests {
             assert_eq!((token.span.start, token.span.end), (0, src.len()), "{src}");
             assert!(matches!(scanner.next_token().kind, TokenKind::Eof));
         }
+    }
+
+    #[test]
+    fn test_scan_question_before_leading_dot_number_is_conditional() {
+        let mut scanner = Scanner::new("a?.5:1 a?.b");
+        let kinds: Vec<TokenKind> = std::iter::from_fn(|| {
+            let t = scanner.next_token();
+            (!matches!(t.kind, TokenKind::Eof)).then_some(t.kind)
+        })
+        .collect();
+        assert!(matches!(kinds[1], TokenKind::Question), "{:?}", kinds[1]);
+        assert!(matches!(kinds[2], TokenKind::Number(n) if n == 0.5));
+        assert!(matches!(kinds[3], TokenKind::Colon));
+        assert!(matches!(kinds[6], TokenKind::QuestionDot), "{:?}", kinds[6]);
+        assert_eq!(kinds.len(), 8);
     }
 
     #[test]
