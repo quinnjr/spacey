@@ -40,12 +40,18 @@
 //! answers `true` once. A native function that ignores the error of a
 //! callback cannot stop the termination: the engine checks again when it
 //! returns.
+//!
+//! Running out of memory (see `Scope::set_heap_limit`) terminates the
+//! script the same way, except that the outermost call then leaves
+//! `RangeError: Out of memory` pending: after `Err(Thrown)` and
+//! [`Context::was_terminated`], a pending exception means the heap limit
+//! ended the script, none means an interrupt did.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::machine::{Context, Gc, JsResult, Realm, Thrown};
+use crate::machine::{Context, ErrorKind, Gc, JsResult, Realm, Thrown};
 
 /// A callback run when an interrupt is requested; see
 /// [`Context::set_interrupt_handler`]. It returns `true` to continue the
@@ -112,6 +118,8 @@ pub(crate) struct InterruptState {
     in_handler: bool,
     /// Whether the running script is being terminated.
     pub(crate) terminating: bool,
+    /// Whether the termination under way is for running out of memory.
+    out_of_memory: bool,
     /// Whether the last outermost call was terminated, until asked.
     terminated: bool,
     /// While positive, [`Context::collect_garbage`] does nothing.
@@ -294,6 +302,14 @@ impl Context {
         Thrown
     }
 
+    /// Terminates the running script for running out of memory: as an
+    /// interrupt does, except that the outermost entry leaves
+    /// `RangeError: Out of memory` pending (see [`Context::end_entry`]).
+    pub(crate) fn terminate_out_of_memory(&mut self) -> Thrown {
+        self.interrupt.out_of_memory = true;
+        self.terminate()
+    }
+
     /// Starts an entry from Rust into the VM ([`Context::evaluate`], a call
     /// from Rust, [`Context::enter_realm`]); an outermost one forgets an
     /// earlier termination.
@@ -350,6 +366,11 @@ impl Context {
             self.interrupt.terminating = false;
             self.interrupt.terminated = true;
             self.clear_pending_exception();
+            if std::mem::take(&mut self.interrupt.out_of_memory) {
+                // Allocation never collects nor checks the limit, so
+                // the error is made even though the heap is full.
+                let _ = self.throw_error(ErrorKind::Range, "Out of memory");
+            }
         }
         Err(Thrown)
     }
@@ -376,6 +397,7 @@ impl Context {
         self.clear_pending_exception();
         if entry.rust_depth == 0 {
             self.interrupt.terminating = false;
+            self.interrupt.out_of_memory = false;
         }
     }
 }

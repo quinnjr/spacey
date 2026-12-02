@@ -566,6 +566,9 @@ pub(crate) struct Heap {
     epoch: u64,
     /// The context that owns the heap; `None` for a bare test heap.
     owner: Option<ContextId>,
+    /// The most bytes ([`Heap::total_bytes`]) the heap may hold at a
+    /// collection point; `None` for no limit.
+    limit: Option<usize>,
     /// Swept cells whose values were dropped but whose memory is kept,
     /// oldest first (see the [module documentation](self)).
     #[cfg(debug_assertions)]
@@ -585,6 +588,7 @@ impl Heap {
             external: 0,
             epoch: 0,
             owner: None,
+            limit: None,
             #[cfg(debug_assertions)]
             quarantine: VecDeque::new(),
             #[cfg(debug_assertions)]
@@ -780,6 +784,24 @@ impl Heap {
         self.bytes.saturating_add(self.external_bytes())
     }
 
+    /// The heap limit: the most bytes ([`Heap::total_bytes`]) the heap may
+    /// hold at a collection point, or `None`.
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    /// Sets (or with `None`, removes) the heap limit.
+    pub(crate) fn set_limit(&mut self, limit: Option<usize>) {
+        self.limit = limit;
+    }
+
+    /// Whether the heap holds more than its limit.
+    #[inline]
+    pub(crate) fn over_limit(&self) -> bool {
+        self.limit.is_some_and(|limit| self.total_bytes() > limit)
+    }
+
     /// How many collections have run on this heap.
     #[cfg(test)]
     pub(crate) fn collections(&self) -> u64 {
@@ -898,6 +920,20 @@ mod tests {
         assert_eq!(heap.bytes_allocated(), 2 * one);
         heap.collect(&mut |t| t.mark(a));
         assert_eq!(heap.bytes_allocated(), one);
+    }
+
+    #[test]
+    fn test_heap_over_limit_compares_total_bytes() {
+        let mut heap = Heap::new();
+        assert_eq!(heap.limit(), None);
+        let _a = heap.alloc(Leaf(1));
+        assert!(!heap.over_limit(), "no limit");
+        let total = heap.total_bytes();
+        heap.set_limit(Some(total));
+        assert!(!heap.over_limit(), "at the limit is not over it");
+        heap.set_limit(Some(total - 1));
+        assert!(heap.over_limit());
+        assert_eq!(heap.limit(), Some(total - 1));
     }
 
     #[test]

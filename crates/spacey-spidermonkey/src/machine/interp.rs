@@ -650,14 +650,14 @@ impl Context {
             let flow = match self.step(&template, instruction) {
                 // Backward jumps and entries into functions are safepoints:
                 // everything live is in a frame, a local or on the stack.
-                Ok(Flow::Jump(target)) if target <= pc => {
-                    self.safepoint();
-                    self.poll_interrupt().map(|()| Flow::Jump(target))
-                }
-                Ok(Flow::Enter) => {
-                    self.safepoint();
-                    self.poll_interrupt().map(|()| Flow::Enter)
-                }
+                Ok(Flow::Jump(target)) if target <= pc => self
+                    .safepoint()
+                    .and_then(|()| self.poll_interrupt())
+                    .map(|()| Flow::Jump(target)),
+                Ok(Flow::Enter) => self
+                    .safepoint()
+                    .and_then(|()| self.poll_interrupt())
+                    .map(|()| Flow::Enter),
                 other => other,
             };
             match flow {
@@ -860,14 +860,53 @@ impl Context {
     }
 
     /// Collects if the heap (its cells and the buffers they own) has
-    /// doubled since the last collection. Called
-    /// only where every live value is on the stack or in a local.
-    fn safepoint(&mut self) {
-        if self.zeal_point() {
-            return;
-        }
-        if self.heap.total_bytes() >= self.vm.gc_threshold {
+    /// doubled since the last collection, then enforces the heap limit
+    /// (see [`Context::check_heap_limit`]). Called only where every live
+    /// value is on the stack or in a local.
+    fn safepoint(&mut self) -> JsResult<()> {
+        if !self.zeal_point() && self.heap.total_bytes() >= self.vm.gc_threshold {
             self.collect_garbage();
+        }
+        self.check_heap_limit()
+    }
+
+    /// Enforces the heap limit at a collection point, where every live
+    /// value is rooted: if the heap is over its limit, collects; if it is
+    /// still over, asks the out-of-memory hook for a new limit, and
+    /// without one at or above the heap's size terminates the running
+    /// script for running out of memory.
+    ///
+    /// Allocation never collects nor checks the limit, so one allocation
+    /// may take the heap past it; that is caught here, at the next
+    /// collection point. While collection is deferred (an interrupt
+    /// handler running inside a built-in's loop) the limit is not
+    /// enforced, since nothing could be freed.
+    #[inline]
+    pub(crate) fn check_heap_limit(&mut self) -> JsResult<()> {
+        if !self.heap.over_limit() {
+            return Ok(());
+        }
+        self.heap_over_limit()
+    }
+
+    /// [`Context::check_heap_limit`] once the heap is over its limit.
+    #[cold]
+    fn heap_over_limit(&mut self) -> JsResult<()> {
+        if self.interrupt.gc_deferred > 0 || self.interrupt.terminating {
+            return Ok(());
+        }
+        self.collect_garbage();
+        if !self.heap.over_limit() {
+            return Ok(());
+        }
+        let size = self.heap.total_bytes();
+        let raised = self.out_of_memory_hook.as_mut().and_then(|hook| hook(size));
+        match raised {
+            Some(limit) if limit >= size => {
+                self.heap.set_limit(Some(limit));
+                Ok(())
+            }
+            _ => Err(self.terminate_out_of_memory()),
         }
     }
 

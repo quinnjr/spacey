@@ -213,7 +213,9 @@ impl Engine {
     /// [`Error::InternalError`] when it is an error of that name, carrying
     /// its message, and as [`Error::Thrown`] otherwise. Source that does not
     /// parse is a `SyntaxError`. A script terminated through an
-    /// [`InterruptHandle`] is [`Error::Terminated`].
+    /// [`InterruptHandle`] is [`Error::Terminated`]; one terminated for
+    /// going over the heap limit (see `Scope::set_heap_limit`) is
+    /// `Error::RangeError("Out of memory")`.
     ///
     /// Reporting the error may run script (the `name` and `message` getters
     /// or `toString` of the thrown object), so a hostile thrown value can
@@ -422,11 +424,20 @@ impl Engine {
         }
     }
 
+    /// The [`Error`] for a termination: an out-of-memory termination
+    /// leaves its `RangeError` pending, an interrupt leaves nothing.
+    fn termination_error(&mut self) -> Error {
+        match self.context.take_exception() {
+            Some(_) => Error::RangeError("Out of memory".to_owned()),
+            None => Error::Terminated,
+        }
+    }
+
     /// The [`Error`] for the exception (or termination) that ended the last
     /// script.
     fn take_error(&mut self) -> Error {
         if self.context.was_terminated() {
-            return Error::Terminated;
+            return self.termination_error();
         }
         let Some(exception) = self.context.take_exception() else {
             return Error::InternalError("the script failed without an exception".to_owned());
@@ -435,7 +446,7 @@ impl Engine {
         // Building the report runs script (`name` and `message` getters),
         // which can itself be terminated.
         if self.context.was_terminated() {
-            return Error::Terminated;
+            return self.termination_error();
         }
         match report.name.as_str() {
             "SyntaxError" => Error::SyntaxError(report.message),
@@ -653,6 +664,19 @@ mod tests {
         engine.context().interrupt_handle().request();
         assert_eq!(engine.eval("while (true) {}"), Err(Error::Terminated));
         assert_eq!(engine.eval("2;").unwrap().as_number(), Some(2.0));
+    }
+
+    #[test]
+    fn test_eval_out_of_memory_is_range_error() {
+        let mut engine = Engine::new();
+        let limit = engine.context().heap_bytes() + (1 << 20);
+        engine.context().scope(|s| s.set_heap_limit(Some(limit)));
+        assert_eq!(
+            engine.eval("var a = []; while (true) a.push({});"),
+            Err(Error::RangeError("Out of memory".to_owned()))
+        );
+        assert!(!engine.context().has_pending_exception());
+        assert_eq!(engine.eval("a = null; 2;").unwrap().as_number(), Some(2.0));
     }
 
     /// Requests termination of the running script.

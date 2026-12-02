@@ -4,7 +4,7 @@
 //
 // Copyright (c) 2025 Joseph R. Quinn
 
-//! Realms and embedder data.
+//! Realms, embedder data, uncaught errors and the heap limit.
 //!
 //! A realm is a global object with its own complete set of built-ins; the
 //! realms of a context share its heap, so objects pass freely between
@@ -44,7 +44,7 @@ use std::ptr;
 use crate::machine::realm::check_data_slot;
 use crate::machine::scope::class::typed_parts;
 use crate::machine::scope::{Global, HostObject, Local, Obj, Scope};
-use crate::machine::{Gc, Realm, Value};
+use crate::machine::{ErrorReport, Gc, Realm, Value};
 
 /// The number of embedder data slots of the context and of each realm.
 ///
@@ -465,15 +465,203 @@ impl<'s> Scope<'s> {
     }
 }
 
+/// Uncaught errors and memory.
+impl<'s> Scope<'s> {
+    /// Sets (or with `None`, removes) the hook [`Scope::report_exception`]
+    /// gives the [`ErrorReport`] of an uncaught exception, as a browser
+    /// reports a script's error to its console. The hook gets no scope, so
+    /// it cannot run script or reach the context.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::cell::RefCell;
+    /// use std::rc::Rc;
+    ///
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let log = Rc::new(RefCell::new(String::new()));
+    /// let sink = log.clone();
+    /// let origin = ScriptOrigin { name: "page.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     s.set_uncaught_error_hook(Some(Box::new(move |r| {
+    ///         *sink.borrow_mut() = format!("{}:{} {}: {}", r.origin, r.line, r.name, r.message);
+    ///     })));
+    ///     if s.evaluate("\nnull.x;", &origin).is_err() {
+    ///         let e = s.take_exception().unwrap();
+    ///         s.report_exception(e);
+    ///     }
+    /// });
+    /// assert!(log.borrow().starts_with("page.js:2 TypeError: "));
+    /// ```
+    #[allow(
+        clippy::type_complexity,
+        reason = "spelled out so the docs show the hook's type"
+    )]
+    pub fn set_uncaught_error_hook(&mut self, hook: Option<Box<dyn FnMut(&ErrorReport)>>) {
+        let old = std::mem::replace(&mut self.cx.uncaught_error_hook, hook);
+        drop(old);
+    }
+
+    /// Reports `exception` as uncaught: builds its [`ErrorReport`] (see
+    /// [`Scope::error_report`]; this may run script, such as a `message`
+    /// getter) and gives it to the hook set with
+    /// [`Scope::set_uncaught_error_hook`]. Without a hook it does nothing
+    /// and runs no script.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let v = s.string("ignored");
+    ///     // No hook: nothing happens.
+    ///     s.report_exception(v.value());
+    /// });
+    /// ```
+    pub fn report_exception(&mut self, exception: Local<'_>) {
+        if self.cx.uncaught_error_hook.is_none() {
+            return;
+        }
+        let report = self.error_report(exception);
+        // Building the report may have run script that changed the hook.
+        if let Some(hook) = self.cx.uncaught_error_hook.as_mut() {
+            hook(&report);
+        }
+    }
+
+    /// Sets (or with `None`, removes) the heap limit: the most bytes the
+    /// heap may hold ([`Scope::heap_bytes`], counting the buffers its cells
+    /// own, such as string contents).
+    ///
+    /// The limit is enforced at collection points (backward jumps, entries
+    /// into script functions and calls from Rust into script): when the
+    /// heap is over it, the engine collects; if it is still over, it calls
+    /// the hook set with [`Scope::set_out_of_memory_hook`], which may raise
+    /// the limit. Otherwise the running script is terminated as an
+    /// interrupt terminates it (no `catch` or `finally` runs), and the
+    /// outermost call returns `Err` with `RangeError: Out of memory`
+    /// pending and [`Context::was_terminated`](crate::machine::Context::was_terminated)
+    /// answering `true`; an interrupt's termination leaves no exception
+    /// pending. The context stays usable.
+    ///
+    /// Allocation never collects nor checks the limit: one allocation may
+    /// take the heap past it, and is caught at the next collection point.
+    /// Straight-line code with no collection point is not stopped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     let limit = s.heap_bytes() + (1 << 20);
+    ///     s.set_heap_limit(Some(limit));
+    ///     let src = "var a = []; try { while (true) a.push({}); } catch (e) { 'caught'; }";
+    ///     assert!(s.evaluate(src, &origin).is_err());
+    ///     let e = s.take_exception().unwrap();
+    ///     assert_eq!(s.error_report(e).message, "Out of memory");
+    /// });
+    /// assert!(cx.was_terminated());
+    /// ```
+    pub fn set_heap_limit(&mut self, bytes: Option<usize>) {
+        self.cx.heap.set_limit(bytes);
+    }
+
+    /// Sets (or with `None`, removes) the hook called when the heap is
+    /// still over its limit after a collection (see
+    /// [`Scope::set_heap_limit`]). It gets the heap's size in bytes and
+    /// returns a new limit to let the script go on, or `None` to terminate
+    /// it; a limit below the heap's size counts as `None`. The hook gets no
+    /// scope, so it cannot run script or reach the context.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     let limit = s.heap_bytes() + (1 << 20);
+    ///     s.set_heap_limit(Some(limit));
+    ///     // Allow 64 MiB more, once.
+    ///     let mut raised = false;
+    ///     s.set_out_of_memory_hook(Some(Box::new(move |size| {
+    ///         (!std::mem::replace(&mut raised, true)).then_some(size + (64 << 20))
+    ///     })));
+    ///     let src = "var a = []; for (var i = 0; i < 50000; i++) a.push({}); a.length;";
+    ///     let v = s.evaluate(src, &origin).unwrap();
+    ///     assert_eq!(s.as_number(v), Some(50000.0));
+    /// });
+    /// ```
+    pub fn set_out_of_memory_hook(&mut self, hook: Option<Box<dyn FnMut(usize) -> Option<usize>>>) {
+        let old = std::mem::replace(&mut self.cx.out_of_memory_hook, hook);
+        drop(old);
+    }
+
+    /// The bytes of memory the heap accounts for: its cells and the
+    /// buffers they own (string contents, property tables, array
+    /// elements); what the heap limit is compared with.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let before = s.heap_bytes();
+    ///     let _text = s.string(&"x".repeat(1000));
+    ///     assert!(s.heap_bytes() >= before + 2000);
+    /// });
+    /// ```
+    pub fn heap_bytes(&self) -> usize {
+        self.cx.heap_bytes()
+    }
+
+    /// Collects garbage now. Every [`Local`] of every open scope, and
+    /// every [`Global`], stays valid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let kept = s.string("kept");
+    ///     s.nested(|n| {
+    ///         n.new_object();
+    ///     });
+    ///     let before = s.heap_bytes();
+    ///     s.collect_garbage();
+    ///     assert!(s.heap_bytes() < before);
+    ///     assert_eq!(s.to_rust_string(kept.value()).unwrap(), "kept");
+    /// });
+    /// ```
+    pub fn collect_garbage(&mut self) {
+        self.cx.collect_garbage();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::rc::Rc;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::machine::context::UncaughtErrorHook;
     use crate::machine::scope::{Class, HostObject, Key, Local, Obj, Scope};
-    use crate::machine::{Context, JsResult, ScriptOrigin};
+    use crate::machine::{Context, ErrorReport, JsResult, ScriptOrigin, Thrown};
 
     const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
         name: "embedder.js",
@@ -857,5 +1045,224 @@ mod tests {
         assert!(realm == copy);
         let late = realm.clone();
         drop((realm, copy, late));
+    }
+
+    // The uncaught-error hook and the heap limit.
+
+    /// What the tests' uncaught-error hooks record of a report.
+    type Seen = (String, String, String, u32);
+
+    /// A hook that records every report it is given.
+    fn recording_hook() -> (UncaughtErrorHook, Rc<RefCell<Vec<Seen>>>) {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        let hook: UncaughtErrorHook = Box::new(move |r: &ErrorReport| {
+            sink.borrow_mut()
+                .push((r.name.clone(), r.message.clone(), r.origin.clone(), r.line));
+        });
+        (hook, seen)
+    }
+
+    /// Runs `src` with a safety net: an interrupt after ten seconds, so a
+    /// limit that never fires fails the test instead of hanging it.
+    fn evaluate_guarded(cx: &mut Context, src: &str) -> JsResult<Value> {
+        let handle = cx.interrupt_handle();
+        let (done, wait) = mpsc::channel::<()>();
+        let net = std::thread::spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_secs(10)) {
+                handle.request();
+            }
+        });
+        let result = cx.evaluate(src, &ORIGIN);
+        let _ = done.send(());
+        net.join().unwrap();
+        result
+    }
+
+    /// Checks that the last evaluation was terminated for running out of
+    /// memory (an interrupt would leave no exception pending) and that the
+    /// context is at rest.
+    fn assert_out_of_memory(cx: &mut Context, result: JsResult<Value>) {
+        assert_eq!(result, Err(Thrown));
+        assert!(cx.was_terminated(), "terminated");
+        let report = cx.scope(|s| {
+            let e = s.take_exception().expect("RangeError: Out of memory");
+            s.error_report(e)
+        });
+        assert_eq!(
+            (report.name.as_str(), report.message.as_str()),
+            ("RangeError", "Out of memory")
+        );
+        assert!(cx.vm.frames.is_empty() && cx.vm.stack.is_empty());
+        assert_eq!(cx.vm.rust_depth, 0);
+        assert!(!cx.interrupt.terminating);
+        assert_eq!(cx.root_depth(), 0);
+    }
+
+    fn global_number(cx: &mut Context, name: &str) -> Option<f64> {
+        cx.scope(|s| {
+            let g = s.global_object();
+            let v = s.get(g, name).unwrap();
+            s.as_number(v)
+        })
+    }
+
+    #[test]
+    fn test_report_exception_calls_hook_with_message_and_line() {
+        let mut cx = Context::new();
+        let (hook, seen) = recording_hook();
+        cx.scope(|s| {
+            s.set_uncaught_error_hook(Some(hook));
+            let src = "var x = 1;\n\nthrow new TypeError('bad thing');";
+            assert!(s.evaluate(src, &ORIGIN).is_err());
+            let e = s.take_exception().unwrap();
+            s.report_exception(e);
+            // A thrown value that is not an error is reported as text.
+            let v = s.string("plain");
+            s.report_exception(v.value());
+        });
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                (
+                    "TypeError".to_owned(),
+                    "bad thing".to_owned(),
+                    "embedder.js".to_owned(),
+                    3
+                ),
+                (String::new(), "plain".to_owned(), String::new(), 0),
+            ]
+        );
+        // Removing the hook stops the reports.
+        cx.scope(|s| {
+            s.set_uncaught_error_hook(None);
+            let v = s.number(1.0);
+            s.report_exception(v);
+        });
+        assert_eq!(seen.borrow().len(), 2);
+    }
+
+    #[test]
+    fn test_no_hook_is_silent() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            // Building a report would read `message`, running its getter.
+            let src = "var read = 0; var e = new Error('m'); \
+                       Object.defineProperty(e, 'message', \
+                           {get: function () { read++; return 'm'; }}); e;";
+            let e = s.evaluate(src, &ORIGIN).unwrap();
+            s.report_exception(e);
+            assert_eq!(eval_string(s, "read;"), "0");
+            assert!(!s.cx().has_pending_exception());
+            // With a hook, the same report reads it.
+            s.set_uncaught_error_hook(Some(Box::new(|_| {})));
+            s.report_exception(e);
+            assert_eq!(eval_string(s, "read;"), "1");
+        });
+    }
+
+    #[test]
+    fn test_heap_limit_terminates_runaway_allocation() {
+        let mut cx = Context::new();
+        let limit = cx.heap_bytes() + (4 << 20);
+        cx.scope(|s| s.set_heap_limit(Some(limit)));
+        let start = Instant::now();
+        let r = evaluate_guarded(&mut cx, "var a=[]; while(true) a.push({})");
+        assert!(start.elapsed() < Duration::from_secs(10), "not the net");
+        assert_out_of_memory(&mut cx, r);
+        // Neither `catch` nor `finally` sees the termination.
+        let r = evaluate_guarded(
+            &mut cx,
+            "var caught, fin; \
+             try { a = []; while (true) a.push({}); } \
+             catch (e) { caught = 1; } finally { fin = 1; }",
+        );
+        assert_out_of_memory(&mut cx, r);
+        assert_eq!(global_number(&mut cx, "caught"), None);
+        assert_eq!(global_number(&mut cx, "fin"), None);
+    }
+
+    #[test]
+    fn test_oom_hook_can_raise_limit() {
+        let mut cx = Context::new();
+        let limit = cx.heap_bytes() + (1 << 20);
+        let sizes = Rc::new(RefCell::new(Vec::new()));
+        let seen = sizes.clone();
+        cx.scope(|s| {
+            s.set_heap_limit(Some(limit));
+            s.set_out_of_memory_hook(Some(Box::new(move |size| {
+                seen.borrow_mut().push(size);
+                Some(size + (64 << 20))
+            })));
+        });
+        let src = "var a = []; for (var i = 0; i < 100000; i++) a.push({i: i}); a.length;";
+        let r = evaluate_guarded(&mut cx, src);
+        assert!(r.is_ok());
+        assert!(!cx.was_terminated());
+        assert_eq!(sizes.borrow().len(), 1, "the raised limit holds");
+        assert!(sizes.borrow()[0] > limit);
+        assert!(cx.heap_bytes() > limit);
+        // A hook that answers a limit below the live size gives no new
+        // limit: the script is terminated.
+        cx.scope(|s| {
+            s.set_heap_limit(Some(limit));
+            s.set_out_of_memory_hook(Some(Box::new(|size| Some(size / 2))));
+        });
+        let r = evaluate_guarded(&mut cx, "while (true) a.push({});");
+        assert_out_of_memory(&mut cx, r);
+        // Nor does one that answers `None`.
+        cx.scope(|s| s.set_out_of_memory_hook(Some(Box::new(|_| None))));
+        let r = evaluate_guarded(&mut cx, "while (true) a.push({});");
+        assert_out_of_memory(&mut cx, r);
+    }
+
+    #[test]
+    fn test_context_usable_after_out_of_memory() {
+        let mut cx = Context::new();
+        let limit = cx.heap_bytes() + (2 << 20);
+        let (hook, seen) = recording_hook();
+        cx.scope(|s| {
+            s.set_heap_limit(Some(limit));
+            s.set_uncaught_error_hook(Some(hook));
+        });
+        let r = evaluate_guarded(&mut cx, "var a = []; while (true) a.push({});");
+        assert_eq!(r, Err(Thrown));
+        assert!(cx.was_terminated());
+        // The embedder reports the termination like any uncaught error.
+        cx.scope(|s| {
+            let e = s.take_exception().unwrap();
+            s.report_exception(e);
+        });
+        assert_eq!(seen.borrow()[0].0, "RangeError");
+        assert_eq!(seen.borrow()[0].1, "Out of memory");
+        // Dropping what the script held frees the heap below the limit.
+        cx.scope(|s| {
+            assert!(s.heap_bytes() > limit);
+            s.evaluate("a = null;", &ORIGIN).unwrap();
+            s.collect_garbage();
+            assert!(s.heap_bytes() < limit);
+            let src = "var b = []; for (var i = 0; i < 1000; i++) b.push({}); \
+                       try { null.x; } catch (e) { b.length + e.name; }";
+            assert_eq!(eval_string(s, src), "1000TypeError");
+        });
+        assert!(!cx.was_terminated());
+        // Without a limit the same allocation runs to the end.
+        cx.scope(|s| s.set_heap_limit(None));
+        let src = "var c = []; for (var i = 0; i < 100000; i++) c.push({}); c.length;";
+        assert_eq!(evaluate_guarded(&mut cx, src), Ok(Value::number(100000.0)));
+    }
+
+    #[test]
+    fn test_heap_limit_counts_external_string_bytes() {
+        let mut cx = Context::new();
+        let limit = cx.heap_bytes() + (1 << 20);
+        let cells = cx.heap_live_count();
+        cx.scope(|s| s.set_heap_limit(Some(limit)));
+        // 2^21 code units, 4 MiB of string buffer, in a few dozen cells.
+        let src = "var s = 'x'; for (var i = 0; i < 21; i++) s += s; while (true) {}";
+        let r = evaluate_guarded(&mut cx, src);
+        assert_out_of_memory(&mut cx, r);
+        assert!(cx.heap_live_count() < cells + 1000);
+        assert!(cx.heap.bytes_allocated() < limit, "the cells alone fit");
     }
 }

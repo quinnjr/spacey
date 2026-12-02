@@ -721,7 +721,7 @@ impl Context {
         // A call is a safepoint: the caller has rooted what it holds, and
         // the call's slots are on the stack.
         self.zeal_point();
-        let result = match self.poll_interrupt() {
+        let result = match self.check_heap_limit().and_then(|()| self.poll_interrupt()) {
             Err(thrown) => Err(thrown),
             Ok(()) => match self.begin_call(base, construct) {
                 Ok(Called::Returned(v)) => Ok(v),

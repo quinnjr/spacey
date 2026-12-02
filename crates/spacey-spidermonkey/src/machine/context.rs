@@ -23,7 +23,7 @@ use std::rc::Rc;
 use crate::machine::HostClass;
 use crate::machine::builtins::console::ConsoleSink;
 use crate::machine::builtins::regexp::LiteralTable;
-use crate::machine::exception::{ErrorKind, JsResult, Thrown};
+use crate::machine::exception::{ErrorKind, ErrorReport, JsResult, Thrown};
 use crate::machine::function::FunctionImpl;
 use crate::machine::host::is_host_global;
 use crate::machine::interp::VmState;
@@ -246,7 +246,19 @@ pub struct Context {
     /// The embedder's data slots (see `Scope::set_context_data`). Not
     /// traced: they hold no engine values.
     pub(crate) embedder_data: EmbedderData,
+    /// Called by `Scope::report_exception`; gets no context.
+    pub(crate) uncaught_error_hook: Option<UncaughtErrorHook>,
+    /// Called when the heap is over its limit after a collection; gets no
+    /// context (see `Scope::set_out_of_memory_hook`).
+    pub(crate) out_of_memory_hook: Option<OutOfMemoryHook>,
 }
+
+/// The hook `Scope::report_exception` calls.
+pub(crate) type UncaughtErrorHook = Box<dyn FnMut(&ErrorReport)>;
+
+/// The hook called when the heap is still over its limit after a
+/// collection.
+pub(crate) type OutOfMemoryHook = Box<dyn FnMut(usize) -> Option<usize>>;
 
 impl Context {
     /// Creates a runtime with a fresh realm, its first, current until
@@ -296,6 +308,8 @@ impl Context {
             interrupt: InterruptState::default(),
             max_string_length: crate::machine::string::MAX_STRING_LENGTH,
             embedder_data: Default::default(),
+            uncaught_error_hook: None,
+            out_of_memory_hook: None,
         };
         cx.define_global_values();
         crate::machine::builtins::install(&mut cx);
@@ -1379,6 +1393,9 @@ impl Context {
             max_string_length: _,
             // Embedder data holds no GC values.
             embedder_data: _,
+            // The hooks hold no GC values.
+            uncaught_error_hook: _,
+            out_of_memory_hook: _,
         } = self;
         heap.collect_with(
             &mut |t| {
