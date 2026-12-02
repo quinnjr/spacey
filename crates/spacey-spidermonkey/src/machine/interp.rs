@@ -288,7 +288,7 @@ impl VmState {
         }
     }
 
-    /// Marks the frames, the operand stack and the locals.
+    /// Marks the frames, the operand stack, the locals and the with-stack.
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
         for frame in &self.frames {
             tracer.mark_value(frame.this);
@@ -1433,23 +1433,21 @@ impl Context {
             panic!("WithBase names a string constant");
         };
         let key = self.key(name);
+        // The chain is the frame's with objects, innermost first, then the
+        // ones the running closure recorded. Every object of it is rooted:
+        // the frame's by the with-stack, the closure's by the callee. It is
+        // walked by index, without copying it: `has` can run script, but
+        // frames it pushes restore the with-stack above `top` on return.
         let frame = self.current_frame();
-        // Every object of the chain is rooted: the frame's in the with-stack,
-        // the closure's by the callee.
-        let mut chain: Vec<Gc<Object>> = self.vm.with_stack[frame.with_base..]
-            .iter()
-            .rev()
-            .copied()
-            .collect();
-        let count = usize::from(count);
-        if chain.len() < count && frame.callee.is_some() {
-            chain.extend_from_slice(&crate::machine::function::closure_withs(frame));
-        }
-        debug_assert!(
-            chain.len() >= count,
-            "WithBase counts more with objects than exist"
-        );
-        for o in chain.into_iter().take(count) {
+        let (base, top) = (frame.with_base, self.vm.with_stack.len());
+        let own = top - base;
+        for i in 0..usize::from(count) {
+            let o = if i < own {
+                self.vm.with_stack[top - 1 - i]
+            } else {
+                crate::machine::function::closure_with(self.current_frame(), i - own)
+                    .expect("WithBase counts more with objects than exist")
+            };
             if self.has(o, key)? {
                 self.push(Value::object(o));
                 return Ok(());

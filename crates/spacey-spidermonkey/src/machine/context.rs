@@ -462,6 +462,12 @@ impl Context {
     /// `[[OwnPropertyKeys]]`: indices ascending, then strings in insertion
     /// order (an array's `length` first), then symbols.
     ///
+    /// The interpreter's `ForInInit` relies on this and `get_own_property`
+    /// not running script (nor collecting): it walks the prototype chain
+    /// with them while the names it gathers are rooted only through the
+    /// properties they name. An exotic object whose keys come from script
+    /// must change `ForInInit` first.
+    ///
     /// # Errors
     ///
     /// Never fails yet; exotic objects may throw later.

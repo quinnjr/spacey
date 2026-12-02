@@ -898,6 +898,20 @@ impl Context {
     }
 }
 
+/// With object `index` (innermost first) recorded by the closure running in
+/// `frame`, if it recorded that many.
+pub(crate) fn closure_with(frame: &Frame, index: usize) -> Option<Gc<Object>> {
+    let callee = frame
+        .callee
+        .expect("recorded with objects exist only in function frames");
+    match &*callee.kind() {
+        ObjectKind::Function(FunctionData {
+            imp: FunctionImpl::Script { withs, .. },
+        }) => withs.get(index).copied(),
+        _ => panic!("a function frame runs a script function"),
+    }
+}
+
 /// The `with` objects the closure running in `frame` recorded when it was
 /// created, innermost first.
 pub(crate) fn closure_withs(frame: &Frame) -> Box<[Gc<Object>]> {
