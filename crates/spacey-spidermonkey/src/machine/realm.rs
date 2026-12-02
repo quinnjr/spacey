@@ -173,10 +173,13 @@ fn function_prototype_call(
 /// realm. A realm is a heap cell: it lives while something reaches it,
 /// namely the context (its first realm, the current realm and the realms
 /// entered with [`Context::enter_realm`]), a function created in it (see
-/// [`Context::realm_of`]), a host object created in it, or its global
-/// object, which refers back to it. To keep a realm across collections,
-/// keep its global object alive, for example with
-/// [`Context::persist`](Context::persist)`(Value::object(realm.global()))`.
+/// [`Context::realm_of`]), a callable host object created in it, or its
+/// global object, which refers back to it. A `Gc<Realm>` held in a Rust
+/// variable is not a root: if nothing else reaches the realm, it dangles
+/// after the next collection. To keep a realm across collections, keep its
+/// global object alive, for example with
+/// [`Context::persist`](Context::persist)`(Value::object(realm.global()))`,
+/// and get the realm back with [`Context::realm_of`] on the global.
 ///
 /// # Examples
 ///
@@ -189,6 +192,15 @@ fn function_prototype_call(
 /// let v = cx.enter_realm(realm, |cx| cx.evaluate("var x = 1; x;", &origin));
 /// assert_eq!(v.unwrap(), Value::number(1.0));
 /// assert_ne!(realm.global(), cx.global());
+///
+/// // Keep it across collections through its global object.
+/// let kept = cx.persist(Value::object(realm.global()));
+/// cx.collect_garbage();
+/// let global = cx.persisted(kept).as_object().unwrap();
+/// let realm = cx.realm_of(global);
+/// let v = cx.enter_realm(realm, |cx| cx.evaluate("x + 1;", &origin));
+/// assert_eq!(v.unwrap(), Value::number(2.0));
+/// cx.unpersist(kept);
 /// ```
 pub struct Realm {
     /// The global object, whose prototype is `Object.prototype`.
@@ -849,4 +861,47 @@ mod tests {
         name: "realm.js",
         line: 1,
     };
+
+    #[test]
+    fn test_non_callable_host_object_does_not_keep_its_realm() {
+        use crate::machine::HostClass;
+        static PLAIN: HostClass = HostClass {
+            name: "Plain",
+            slot_count: 0,
+            finalize: None,
+            trace: None,
+            get: None,
+            set: None,
+            delete: None,
+            has: None,
+            own_keys: None,
+            call: None,
+            construct: None,
+        };
+        let mut cx = Context::new();
+        cx.collect_garbage();
+        let base = cx.heap_live_count();
+        let transient = cx.create_realm();
+        let h = cx.enter_realm(transient, |cx| {
+            cx.new_host_object(&PLAIN, None, std::ptr::null_mut())
+        });
+        let p = cx.persist(Value::object(h));
+        cx.collect_garbage();
+        assert_eq!(
+            cx.heap_live_count(),
+            base + 1,
+            "only the host object is left"
+        );
+        assert_eq!(cx.realm_of(h), cx.current_realm());
+        cx.unpersist(p);
+    }
+
+    #[test]
+    fn test_realm_of_global_object_is_its_realm() {
+        let mut cx = Context::new();
+        let realm = cx.create_realm();
+        assert_eq!(cx.realm_of(realm.global()), realm);
+        let first = cx.current_realm();
+        assert_eq!(cx.realm_of(cx.global()), first);
+    }
 }

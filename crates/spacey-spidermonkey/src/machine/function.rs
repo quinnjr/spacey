@@ -714,7 +714,9 @@ impl Context {
                         } else {
                             class.call
                         };
-                        hook.map(|f| Target::Host(f, class.name, data.realm()))
+                        // A class with a hook records its object's realm.
+                        let realm = data.realm().unwrap_or(self.realm);
+                        hook.map(|f| Target::Host(f, class.name, realm))
                     }
                     _ => None,
                 },

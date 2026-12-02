@@ -21,6 +21,15 @@
 //! the embedder all use; [`HostClass`] says what each hook means. Calls and
 //! `new` dispatch to [`HostClass::call`] and [`HostClass::construct`].
 //!
+//! # Realms
+//!
+//! A host object of a class with a `call` or `construct` hook records the
+//! realm current when it was created and keeps it alive; those hooks run
+//! in that realm, as a native function runs in its own (see
+//! [`Context::realm_of`]). Any other host object is realm-agnostic: it
+//! records no realm and keeps none alive, and its property hooks run in
+//! whatever realm is current.
+//!
 //! # Re-entrancy and the collector
 //!
 //! Every hook except [`HostClass::trace`] and [`HostClass::finalize`]
@@ -61,7 +70,7 @@ use std::fmt;
 use crate::machine::builtins::root_key;
 use crate::machine::{
     Context, Gc, JsResult, NativeFn, Object, ObjectKind, PropertyDescriptor, PropertyKey, Realm,
-    Tracer, Value,
+    Thrown, Tracer, Value,
 };
 
 /// A [`HostClass::get`] hook: the value of a property, or `None` to fall
@@ -350,9 +359,10 @@ pub struct HostData {
     class: &'static HostClass,
     private: *mut c_void,
     slots: Box<[Cell<Value>]>,
-    /// The realm the object was created in, which its `call` and
-    /// `construct` hooks run in.
-    realm: Gc<Realm>,
+    /// For a class with a `call` or `construct` hook, the realm the object
+    /// was created in, which those hooks run in; `None` otherwise, so that
+    /// a host object does not keep a realm alive.
+    realm: Option<Gc<Realm>>,
 }
 
 impl HostData {
@@ -361,14 +371,17 @@ impl HostData {
         self.class
     }
 
-    /// The realm the object was created in.
-    pub(crate) fn realm(&self) -> Gc<Realm> {
+    /// The realm a callable host object was created in; `None` for a class
+    /// without `call` and `construct` hooks.
+    pub(crate) fn realm(&self) -> Option<Gc<Realm>> {
         self.realm
     }
 
     /// Marks the slots, then lets the class mark what the private holds.
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
-        tracer.mark(self.realm);
+        if let Some(realm) = self.realm {
+            tracer.mark(realm);
+        }
         for slot in &self.slots {
             tracer.mark_value(slot.get());
         }
@@ -472,7 +485,7 @@ impl Context {
             class,
             private,
             slots,
-            realm: self.realm,
+            realm: (class.call.is_some() || class.construct.is_some()).then_some(self.realm),
         };
         self.heap.alloc(Object::new(proto, ObjectKind::Host(data)))
     }
@@ -598,14 +611,16 @@ impl Context {
     }
 
     /// Runs a hook with `roots` and `key` rooted, dropping the roots
-    /// afterwards (also when the hook unwinds).
-    fn run_hook<R>(
+    /// afterwards (also when the hook unwinds). A hook that ignored the
+    /// termination of a script it ran still fails (see
+    /// [`crate::machine::interrupt`]).
+    fn run_hook<T>(
         &mut self,
         roots: &[Value],
         key: Option<PropertyKey>,
-        hook: impl FnOnce(&mut Context) -> R,
-    ) -> R {
-        self.root_scope(|cx| {
+        hook: impl FnOnce(&mut Context) -> JsResult<T>,
+    ) -> JsResult<T> {
+        let result = self.root_scope(|cx| {
             for &v in roots {
                 cx.root(v);
             }
@@ -613,7 +628,11 @@ impl Context {
                 root_key(cx, key);
             }
             hook(cx)
-        })
+        });
+        if self.interrupt.terminating {
+            return Err(Thrown);
+        }
+        result
     }
 
     /// The `get` hook of `holder`, reached while reading `key` from

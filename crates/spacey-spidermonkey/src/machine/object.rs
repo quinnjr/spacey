@@ -70,6 +70,7 @@ pub struct RegExpData {
 /// assert!(matches!(*o.kind(), ObjectKind::Number(_)));
 /// ```
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ObjectKind {
     /// A plain object.
     Ordinary,

@@ -28,8 +28,8 @@
 //! a call it may also collect; while it runs on behalf of a built-in paused
 //! inside one of its loops, collection is deferred (see
 //! [`Context::collect_garbage`]). Requests made while the handler runs are
-//! deferred until it returns. An exception the handler leaves pending is
-//! discarded. The handler returns `true` to let the script continue and
+//! deferred until it returns, so script the handler runs cannot be
+//! interrupted. An exception the handler leaves pending is discarded. The handler returns `true` to let the script continue and
 //! `false` to terminate it; without a handler the script is terminated.
 //!
 //! Termination unwinds every frame without running `catch` or `finally`
@@ -117,10 +117,20 @@ pub(crate) struct InterruptState {
     pub(crate) gc_deferred: u32,
 }
 
-/// What [`Context::begin_entry`] saved, for [`Context::end_entry`].
+/// The state of the VM when Rust entered it ([`Context::begin_entry`]),
+/// restored by [`Context::end_entry`] when a panic unwinds out of the
+/// entry.
 pub(crate) struct Entry {
     realm: Gc<Realm>,
     realm_depth: usize,
+    rust_depth: usize,
+    frames: usize,
+    stack: usize,
+    locals: usize,
+    with_stack: usize,
+    roots: usize,
+    gc_deferred: u32,
+    in_handler: bool,
 }
 
 impl Context {
@@ -143,6 +153,14 @@ impl Context {
     /// Sets (or with `None`, removes) the callback run when an interrupt is
     /// requested; see the [module documentation](crate::machine::interrupt).
     /// It returns `true` to continue and `false` to terminate the script.
+    ///
+    /// Script the handler runs cannot itself be interrupted (requests wait
+    /// until the handler returns), so bounding it is the embedder's
+    /// responsibility. When the handler runs from inside a built-in's loop,
+    /// collection is deferred until it returns (see
+    /// [`Context::collect_garbage`]): keep handlers cheap. A panic in the
+    /// handler unwinds out of `evaluate` or `call`, which first restore the
+    /// VM to its state at entry.
     ///
     /// # Examples
     ///
@@ -275,32 +293,54 @@ impl Context {
         Thrown
     }
 
-    /// Starts an entry from Rust into script ([`Context::evaluate`] or a
-    /// call from Rust); an outermost one forgets an earlier termination.
+    /// Starts an entry from Rust into the VM ([`Context::evaluate`], a call
+    /// from Rust, [`Context::enter_realm`]); an outermost one forgets an
+    /// earlier termination.
     pub(crate) fn begin_entry(&mut self) -> Entry {
         if self.vm.rust_depth == 0 {
             self.interrupt.terminated = false;
         }
+        self.capture_entry()
+    }
+
+    /// The VM's state now, to restore if a panic unwinds (see
+    /// [`Context::restore_after_unwind`]).
+    pub(crate) fn capture_entry(&self) -> Entry {
         Entry {
             realm: self.realm,
             realm_depth: self.realm_stack.len(),
+            rust_depth: self.vm.rust_depth,
+            frames: self.vm.frames.len(),
+            stack: self.vm.stack.len(),
+            locals: self.vm.locals.len(),
+            with_stack: self.vm.with_stack.len(),
+            roots: self.root_depth(),
+            gc_deferred: self.interrupt.gc_deferred,
+            in_handler: self.interrupt.in_handler,
         }
     }
 
-    /// Ends the entry `entry` with `result` (`Err` if it unwound, which is
-    /// resumed): restores the realm, and while terminating returns
-    /// `Err(Thrown)` whatever the result, the outermost entry ending the
-    /// termination.
+    /// Ends the entry `entry` with `result`: restores the realm, and while
+    /// terminating returns `Err(Thrown)` whatever the result, the outermost
+    /// entry ending the termination. If the entry unwound (`Err` payload),
+    /// everything the VM pushed since `entry` is dropped first (frames,
+    /// operands, locals, `with` objects, scoped roots, realm switches, Rust
+    /// call depth, the interrupt handler's state and the pending exception;
+    /// an outermost entry also ends a termination), and the unwind resumed,
+    /// so a panic in a native function, a host hook, the interrupt handler or
+    /// a console sink leaves the context usable.
     pub(crate) fn end_entry<T>(
         &mut self,
         entry: Entry,
         result: std::thread::Result<JsResult<T>>,
     ) -> JsResult<T> {
-        self.realm = entry.realm;
-        self.realm_stack.truncate(entry.realm_depth);
+        self.restore_realm(&entry);
         let result = match result {
             Ok(result) => result,
-            Err(payload) => std::panic::resume_unwind(payload),
+            Err(payload) => {
+                self.restore_after_unwind(&entry);
+                std::panic::resume_unwind(payload)
+            }
         };
         if !self.interrupt.terminating {
             return result;
@@ -311,6 +351,31 @@ impl Context {
             self.clear_pending_exception();
         }
         Err(Thrown)
+    }
+
+    /// Makes the realm current at `entry` current again, dropping the realm
+    /// switches made since.
+    pub(crate) fn restore_realm(&mut self, entry: &Entry) {
+        self.realm = entry.realm;
+        self.realm_stack.truncate(entry.realm_depth);
+    }
+
+    /// Drops what the VM pushed since `entry` and makes its realm current
+    /// again (see [`Context::end_entry`]).
+    pub(crate) fn restore_after_unwind(&mut self, entry: &Entry) {
+        self.restore_realm(entry);
+        self.vm.frames.truncate(entry.frames);
+        self.vm.stack.truncate(entry.stack);
+        self.vm.locals.truncate(entry.locals);
+        self.vm.with_stack.truncate(entry.with_stack);
+        self.vm.rust_depth = entry.rust_depth;
+        self.truncate_roots(entry.roots);
+        self.interrupt.gc_deferred = entry.gc_deferred;
+        self.interrupt.in_handler = entry.in_handler;
+        self.clear_pending_exception();
+        if entry.rust_depth == 0 {
+            self.interrupt.terminating = false;
+        }
     }
 }
 
@@ -375,6 +440,8 @@ mod tests {
         assert!(!cx.has_pending_exception());
         assert!(!cx.interrupt.terminating);
         assert_eq!(cx.interrupt.gc_deferred, 0);
+        assert!(!cx.interrupt.in_handler);
+        assert_eq!(cx.root_depth(), 0);
     }
 
     fn global(cx: &mut Context, name: &str) -> Value {
@@ -822,5 +889,262 @@ mod tests {
         handle.request();
         assert_eq!(spinning.join().unwrap(), (true, true));
         assert_eq!(finishing.join().unwrap(), (Some(4999950000.0), false));
+    }
+
+    // Panics unwinding through the engine.
+
+    /// Panics without running the panic hook, so nothing is printed.
+    fn quiet_panic() -> ! {
+        std::panic::resume_unwind(Box::new("test unwind"))
+    }
+
+    fn panicking_native(_cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+        quiet_panic()
+    }
+
+    /// Runs `f`, which must panic, then checks that the context is fully
+    /// usable: at rest, runs a script, can be terminated, runs a script.
+    fn usable_after_panic(cx: &mut Context, f: impl FnOnce(&mut Context)) {
+        let r = std::panic::catch_unwind(AssertUnwindSafe(|| f(cx)));
+        assert!(r.is_err(), "the closure panicked");
+        assert_resting(cx);
+        cx.set_interrupt_handler(None);
+        assert_eq!(eval_in(cx, "2 + 2;"), Ok("4".into()));
+        terminate(cx, "while (true) {}");
+        assert_eq!(
+            eval_in(cx, "var w = 1; with ({}) { w + 2; }"),
+            Ok("3".into())
+        );
+        assert!(!cx.was_terminated());
+        assert_resting(cx);
+    }
+
+    #[test]
+    fn test_panic_in_native_from_nested_script_restores_vm() {
+        let mut cx = Context::new();
+        define(&mut cx, "boom", panicking_native);
+        define(&mut cx, "native", native_call);
+        usable_after_panic(&mut cx, |cx| {
+            let _ = cx.evaluate(
+                "function f(o) { with (o) { try { return native(function () { \
+                     var a = [1, 2]; boom(); }); } finally { } } } \
+                 [0].map(function () { return f({}); });",
+                &ORIGIN,
+            );
+        });
+        // Nested inside an entry made by Rust code that catches the panic.
+        usable_after_panic(&mut cx, |cx| {
+            let f = cx.evaluate("(function () { boom(); });", &ORIGIN).unwrap();
+            cx.root_scope(|cx| {
+                cx.root(f);
+                let _ = cx.call(f, Value::UNDEFINED, &[]);
+            });
+        });
+    }
+
+    fn panicking_get(
+        _cx: &mut Context,
+        _o: Gc<Object>,
+        _key: PropertyKey,
+    ) -> JsResult<Option<Value>> {
+        quiet_panic()
+    }
+
+    #[test]
+    fn test_panic_in_host_get_hook_restores_vm() {
+        static PANICKY: HostClass = HostClass {
+            name: "Panicky",
+            slot_count: 0,
+            finalize: None,
+            trace: None,
+            get: Some(panicking_get),
+            set: None,
+            delete: None,
+            has: None,
+            own_keys: None,
+            call: None,
+            construct: None,
+        };
+        let mut cx = Context::new();
+        let h = cx.new_host_object(&PANICKY, None, std::ptr::null_mut());
+        let key = cx.key("h");
+        cx.set(cx.global(), key, Value::object(h)).unwrap();
+        usable_after_panic(&mut cx, |cx| {
+            let _ = cx.evaluate(
+                "(function () { return [1].map(function () { return h.x; }); })();",
+                &ORIGIN,
+            );
+        });
+    }
+
+    #[test]
+    fn test_panic_in_interrupt_handler_restores_vm() {
+        // At an interpreter safepoint.
+        let mut cx = Context::new();
+        cx.set_interrupt_handler(Some(Box::new(|_| quiet_panic())));
+        cx.interrupt_handle().request();
+        usable_after_panic(&mut cx, |cx| {
+            let _ = cx.evaluate("function f() { while (true) {} } f();", &ORIGIN);
+        });
+        // Inside a built-in loop, with collection deferred.
+        let mut cx = Context::new();
+        eval_in(
+            &mut cx,
+            "var a = []; for (var i = 0; i < 1000; i++) a.push('k' + (999 - i));",
+        )
+        .unwrap();
+        cx.set_interrupt_handler(Some(Box::new(|cx| {
+            assert_eq!(cx.interrupt.gc_deferred, 1);
+            quiet_panic()
+        })));
+        cx.interrupt_handle().request();
+        usable_after_panic(&mut cx, |cx| {
+            let _ = cx.evaluate("a.sort();", &ORIGIN);
+        });
+    }
+
+    #[test]
+    fn test_panic_in_console_sink_restores_vm() {
+        let mut cx = Context::new();
+        cx.set_console_sink(Some(Box::new(|_, _| quiet_panic())));
+        usable_after_panic(&mut cx, |cx| {
+            let _ = cx.evaluate("(function () { console.log('x'); })();", &ORIGIN);
+        });
+    }
+
+    #[test]
+    fn test_panic_in_entered_realm_restores_vm() {
+        let mut cx = Context::new();
+        define(&mut cx, "boom", panicking_native);
+        let realm = cx.create_realm();
+        let boom = global(&mut cx, "boom");
+        let key = cx.key("boom");
+        cx.set(realm.global(), key, boom).unwrap();
+        usable_after_panic(&mut cx, |cx| {
+            cx.enter_realm(realm, |cx| {
+                let _ = cx.evaluate("(function () { boom(); })();", &ORIGIN);
+            });
+        });
+    }
+
+    /// Calls its argument, ignores what it throws, then evaluates
+    /// `ran = 1;` and ignores what that returns.
+    fn swallow_then_evaluate(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+        let _ = cx.call(args.get(0), Value::UNDEFINED, &[]);
+        let _ = cx.evaluate("ran = 1;", &ORIGIN);
+        let ran_too = cx.new_native_function("noop", 0, |_, _| Ok(Value::UNDEFINED), &[]);
+        let _ = cx.call(Value::object(ran_too), Value::UNDEFINED, &[]);
+        Ok(Value::UNDEFINED)
+    }
+
+    /// A `get` hook that calls the global `spin`, ignores its error and
+    /// answers 1.
+    fn swallowing_get(
+        cx: &mut Context,
+        _o: Gc<Object>,
+        key: PropertyKey,
+    ) -> JsResult<Option<Value>> {
+        if !matches!(key, PropertyKey::String(s) if s.to_rust_string_lossy() == "x") {
+            return Ok(None);
+        }
+        let spin = global(cx, "spin");
+        let _ = cx.call(spin, Value::UNDEFINED, &[]);
+        cx.take_exception();
+        Ok(Some(Value::number(1.0)))
+    }
+
+    #[test]
+    fn test_straight_line_code_does_not_run_after_swallowed_termination() {
+        static SWALLOWING: HostClass = HostClass {
+            name: "Swallowing",
+            slot_count: 0,
+            finalize: None,
+            trace: None,
+            get: Some(swallowing_get),
+            set: None,
+            delete: None,
+            has: None,
+            own_keys: None,
+            call: None,
+            construct: None,
+        };
+        let mut cx = Context::new();
+        define(&mut cx, "swallowThenEvaluate", swallow_then_evaluate);
+        terminate(
+            &mut cx,
+            "var ran; swallowThenEvaluate(function () { while (true) {} });",
+        );
+        assert_eq!(global(&mut cx, "ran"), Value::UNDEFINED);
+        let h = cx.new_host_object(&SWALLOWING, None, std::ptr::null_mut());
+        let key = cx.key("h");
+        cx.set(cx.global(), key, Value::object(h)).unwrap();
+        terminate(
+            &mut cx,
+            "var after; function spin() { while (true) {} } var r = h.x; after = r;",
+        );
+        assert_eq!(global(&mut cx, "after"), Value::UNDEFINED);
+    }
+
+    #[test]
+    fn test_handler_inside_default_sort_collects_and_runs_script() {
+        let mut cx = Context::new();
+        eval_in(
+            &mut cx,
+            "var a = []; for (var i = 0; i < 20000; i++) a.push('k' + (i * 7919) % 20011);",
+        )
+        .unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let seen = calls.clone();
+        cx.set_interrupt_handler(Some(Box::new(move |cx| {
+            seen.set(seen.get() + 1);
+            assert_eq!(cx.interrupt.gc_deferred, 1, "called from inside the sort");
+            cx.evaluate(
+                "var junk = []; for (var j = 0; j < 2000; j++) junk.push({s: 'x' + j}); \
+                 junk = null;",
+                &ORIGIN,
+            )
+            .unwrap();
+            cx.collect_garbage();
+            true
+        })));
+        cx.interrupt_handle().request();
+        let r = eval_in(
+            &mut cx,
+            "a.sort(); var ok = a.length === 20000; \
+             for (var i = 1; i < a.length; i++) if (!(a[i - 1] <= a[i])) ok = false; ok;",
+        );
+        assert_eq!(r, Ok("true".into()));
+        assert_eq!(calls.get(), 1);
+        // The deferred garbage goes at the next real collection.
+        cx.collect_garbage();
+        assert_resting(&cx);
+    }
+
+    #[test]
+    fn test_threshold_collection_suppressed_while_deferred() {
+        let mut cx = Context::new();
+        eval_in(&mut cx, "var a = ['b', 'a'];").unwrap();
+        let drops = Rc::new(Cell::new(false));
+        let seen = drops.clone();
+        cx.set_interrupt_handler(Some(Box::new(move |cx| {
+            let before = cx.heap_live_count();
+            // Far past the safepoint threshold: a loop of garbage whose back
+            // edges would collect.
+            for _ in 0..20 {
+                cx.evaluate("for (var j = 0; j < 5000; j++) ({p: [j]});", &ORIGIN)
+                    .unwrap();
+                if cx.heap_live_count() < before {
+                    seen.set(true);
+                }
+            }
+            assert!(cx.heap_live_count() > before + 100_000, "nothing was freed");
+            true
+        })));
+        cx.interrupt_handle().request();
+        assert_eq!(eval_in(&mut cx, "a.sort().join();"), Ok("a,b".into()));
+        assert!(!drops.get(), "a collection ran while deferred");
+        let before = cx.heap_live_count();
+        eval_in(&mut cx, "for (var j = 0; j < 100000; j++) ({});").unwrap();
+        assert!(cx.heap_live_count() < before, "collections resume");
     }
 }

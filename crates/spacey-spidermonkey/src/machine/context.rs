@@ -315,7 +315,21 @@ impl Context {
     /// Creates a realm with its own global object and a complete set of
     /// built-ins, sharing this context's heap. The realm is not entered;
     /// see [`Context::enter_realm`]. It is not rooted either: it lives
-    /// while something reaches it (see [`Realm`]).
+    /// while something reaches it (see [`Realm`]), and the returned
+    /// `Gc<Realm>` dangles after a collection unless something does. Keep
+    /// its global object (with [`Context::persist`], say) and recover the
+    /// realm with [`Context::realm_of`]:
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// let realm = cx.create_realm();
+    /// let kept = cx.persist(Value::object(realm.global()));
+    /// cx.collect_garbage();
+    /// let global = cx.persisted(kept).as_object().unwrap();
+    /// assert_eq!(cx.realm_of(global).global(), global);
+    /// ```
     ///
     /// # Examples
     ///
@@ -359,7 +373,9 @@ impl Context {
     }
 
     /// Runs `f` with `realm` as the current realm, then makes the previous
-    /// realm current again, also when `f` unwinds. Calls nest.
+    /// realm current again. Calls nest. If `f` unwinds, everything the VM
+    /// pushed since the call is dropped too (as [`Context::evaluate`] does)
+    /// and the unwind resumed.
     ///
     /// # Examples
     ///
@@ -374,24 +390,31 @@ impl Context {
     /// });
     /// ```
     pub fn enter_realm<R>(&mut self, realm: Gc<Realm>, f: impl FnOnce(&mut Context) -> R) -> R {
-        let depth = self.realm_stack.len();
+        let entry = self.capture_entry();
         self.realm_stack.push(self.realm);
         self.realm = realm;
         // A drop guard cannot reach the context while `f` holds it, so catch
         // the unwind, restore, and resume it (as `root_scope` does).
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| f(self)));
-        self.realm = self.realm_stack[depth];
-        self.realm_stack.truncate(depth);
         match result {
-            Ok(value) => value,
-            Err(payload) => std::panic::resume_unwind(payload),
+            Ok(value) => {
+                self.restore_realm(&entry);
+                value
+            }
+            Err(payload) => {
+                self.restore_after_unwind(&entry);
+                std::panic::resume_unwind(payload)
+            }
         }
     }
 
-    /// The realm `function` runs in: the realm a script, native or host
-    /// object was created in; for a bound function, its target's realm (as
-    /// ES2015 7.3.22 GetFunctionRealm). Any other object gives the current
-    /// realm.
+    /// The realm `function` runs in: the realm a script or native function,
+    /// or a host object whose class has a `call` or `construct` hook, was
+    /// created in; for a bound function, its target's realm (as ES2015
+    /// 7.3.22 GetFunctionRealm). A realm's global object gives that realm,
+    /// so an embedder that keeps a global can get its realm back. Any other
+    /// object (including a host object without those hooks, which records
+    /// no realm) gives the current realm.
     ///
     /// # Examples
     ///
@@ -413,7 +436,8 @@ impl Context {
                     ..
                 }) => *target,
                 ObjectKind::Function(data) => return data.realm,
-                ObjectKind::Host(data) => return data.realm(),
+                ObjectKind::Host(data) => return data.realm().unwrap_or(self.realm),
+                ObjectKind::Global(realm) => return *realm,
                 _ => return self.realm,
             };
             f = next;
@@ -1085,6 +1109,16 @@ impl Context {
         self.root_stack.push(value)
     }
 
+    /// How many scoped roots are on the root stack.
+    pub(crate) fn root_depth(&self) -> usize {
+        self.root_stack.len()
+    }
+
+    /// Drops every scoped root pushed since the stack was `depth` deep.
+    pub(crate) fn truncate_roots(&mut self, depth: usize) {
+        self.root_stack.truncate(depth);
+    }
+
     /// Replaces the value behind a scoped root, for a value a native keeps
     /// updating across script (an accumulator, say).
     pub(crate) fn set_rooted(&mut self, handle: Handle, value: Value) {
@@ -1190,8 +1224,11 @@ impl Context {
     ///
     /// While an interrupt handler runs on behalf of a built-in that was
     /// paused in one of its loops (see [`Context::set_interrupt_handler`]),
-    /// this does nothing: that built-in holds values the collector cannot
-    /// see, and the next safepoint collects instead.
+    /// this does nothing, and neither do the safepoints of script the
+    /// handler runs: that built-in holds values the collector cannot see,
+    /// and the first safepoint after the handler returns collects instead.
+    /// A handler that allocates heavily on every interrupt can therefore
+    /// grow memory without bound; keep handlers cheap.
     ///
     /// # Examples
     ///

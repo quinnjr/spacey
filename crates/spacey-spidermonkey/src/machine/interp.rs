@@ -483,6 +483,10 @@ impl Context {
 
     /// [`Context::evaluate`] without the bookkeeping of an entry.
     fn evaluate_inner(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
+        if self.interrupt.terminating {
+            // A native ignored a termination and evaluates more code.
+            return Err(Thrown);
+        }
         let _scope = StackScope::enter();
         self.enter_rust_call()?;
         let budget = self.vm.stack_budget;

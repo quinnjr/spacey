@@ -730,20 +730,20 @@ fn sort(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
                 keyed.push((s, v));
             }
             // The comparisons run no script: one in every `SORT_POLL` polls
-            // for interrupts, and after a termination the rest answer at
-            // once.
+            // for interrupts until a poll fails. The sort then finishes
+            // without polling (answering consistently, as `sort_by` needs a
+            // total order; the rest is bounded and runs no script), and the
+            // failure is returned.
             let mut compared = 0u32;
             let mut failed = None;
             keyed.sort_by(|a, b| {
-                if failed.is_some() {
-                    return std::cmp::Ordering::Equal;
-                }
-                compared = compared.wrapping_add(1);
-                if compared.is_multiple_of(SORT_POLL)
-                    && let Err(thrown) = cx.check_interrupt()
-                {
-                    failed = Some(thrown);
-                    return std::cmp::Ordering::Equal;
+                if failed.is_none() {
+                    compared = compared.wrapping_add(1);
+                    if compared.is_multiple_of(SORT_POLL)
+                        && let Err(thrown) = cx.check_interrupt()
+                    {
+                        failed = Some(thrown);
+                    }
                 }
                 a.0.code_units().cmp(b.0.code_units())
             });
