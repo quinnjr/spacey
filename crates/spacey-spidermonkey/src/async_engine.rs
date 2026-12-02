@@ -24,8 +24,8 @@ use tokio::sync::oneshot;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use crate::compiler::Compiler;
@@ -121,6 +121,8 @@ impl std::fmt::Display for OwnedValue {
 
 /// A script for the engine thread to run.
 struct Job {
+    /// Identifies the job for cancellation; never 0.
+    id: u64,
     source: String,
     /// The origin name for error reports.
     name: String,
@@ -133,8 +135,23 @@ struct Job {
 /// in the order they were queued, and share the engine's global state.
 /// Awaiting a result does not block the async executor.
 ///
-/// Dropping the engine terminates the script that is running, if any,
-/// discards the scripts still queued and joins the thread.
+/// # Cancellation
+///
+/// Dropping an `eval` future before it completes cancels its script: if
+/// the script has not started, it never runs; if it is running, it is
+/// interrupted through the engine's [`InterruptHandle`] (as
+/// [`AsyncEngine::interrupt_handle`] would), so the engine is free for the
+/// next script. A script already finished is not undone. With an interrupt
+/// handler set on the engine's context, the handler decides, as for any
+/// interrupt.
+///
+/// # Blocking
+///
+/// [`AsyncEngine::new`] blocks briefly (about a millisecond) while the
+/// thread creates the context. Dropping the engine terminates the script
+/// that is running, if any, discards the scripts still queued and joins
+/// the thread; it blocks until the running script reaches its next
+/// safepoint (a loop iteration or a call), which is normally immediate.
 ///
 /// # Examples
 ///
@@ -157,7 +174,47 @@ pub struct AsyncEngine {
     interrupt: InterruptHandle,
     /// Set when dropping: the thread discards queued scripts.
     closing: Arc<AtomicBool>,
+    /// Which job runs and which one was cancelled while running.
+    running: Arc<Mutex<Running>>,
+    /// The id of the next job.
+    next_id: AtomicU64,
     thread: Option<JoinHandle<()>>,
+}
+
+/// The job the engine thread is running, shared with the futures waiting
+/// for jobs so that a cancelled one can interrupt its own script only.
+#[derive(Default)]
+struct Running {
+    /// The id of the running job; 0 when none runs.
+    job: u64,
+    /// The id of a running job whose future was dropped and which was
+    /// interrupted for that reason; 0 if none.
+    cancelled: u64,
+}
+
+/// Cancels a job when the future waiting for it is dropped early.
+struct CancelGuard<'a> {
+    id: u64,
+    running: &'a Mutex<Running>,
+    interrupt: &'a InterruptHandle,
+    done: bool,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // A job not yet started is skipped by the engine thread, which
+        // sees its reply channel closed. A running one is interrupted. The
+        // lock keeps the request from reaching a later job: the thread
+        // takes it when the job ends and drops a request made for it.
+        let mut running = lock(self.running);
+        if running.job == self.id {
+            running.cancelled = self.id;
+            self.interrupt.request();
+        }
+    }
 }
 
 #[cfg(feature = "async")]
@@ -182,17 +239,35 @@ impl AsyncEngine {
         let (handle_tx, handle_rx) = mpsc::channel();
         let closing = Arc::new(AtomicBool::new(false));
         let thread_closing = Arc::clone(&closing);
+        let running = Arc::new(Mutex::new(Running::default()));
+        let thread_running = Arc::clone(&running);
         let thread = std::thread::Builder::new()
             .name("spacey-engine".to_owned())
             .spawn(move || {
                 let mut engine = Engine::new();
                 let _ = handle_tx.send(engine.context().interrupt_handle());
+
                 for job in queue {
-                    let result = if thread_closing.load(Ordering::Acquire) {
-                        Err(Error::Terminated)
-                    } else {
-                        run_job(&mut engine, &job.source, &job.name)
-                    };
+                    if job.reply.is_closed() {
+                        // Cancelled before it started.
+                        continue;
+                    }
+                    if thread_closing.load(Ordering::Acquire) {
+                        let _ = job.reply.send(Err(Error::Terminated));
+                        continue;
+                    }
+                    lock(&thread_running).job = job.id;
+                    let result = run_job(&mut engine, &job.source, &job.name);
+                    {
+                        let mut running = lock(&thread_running);
+                        running.job = 0;
+                        if running.cancelled == job.id {
+                            // The script may have ended before seeing the
+                            // cancelling request: keep it from the next one.
+                            running.cancelled = 0;
+                            engine.context().clear_interrupt();
+                        }
+                    }
                     // The caller may have stopped waiting.
                     let _ = job.reply.send(result);
                 }
@@ -205,12 +280,17 @@ impl AsyncEngine {
             jobs: Some(jobs),
             interrupt,
             closing,
+            running,
+            next_id: AtomicU64::new(1),
             thread: Some(thread),
         }
     }
 
     /// Evaluates JavaScript source code as global code on the engine
     /// thread and returns its completion value.
+    ///
+    /// Dropping the returned future before it completes cancels the
+    /// script (see [Cancellation](AsyncEngine#cancellation)).
     ///
     /// # Errors
     ///
@@ -332,14 +412,30 @@ impl AsyncEngine {
         let stopped = || Error::InternalError("the engine thread has stopped".to_owned());
         let (reply, result) = oneshot::channel();
         let jobs = self.jobs.as_ref().ok_or_else(stopped)?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = CancelGuard {
+            id,
+            running: &self.running,
+            interrupt: &self.interrupt,
+            done: false,
+        };
         jobs.send(Job {
+            id,
             source,
             name,
             reply,
         })
         .map_err(|_| stopped())?;
-        result.await.map_err(|_| stopped())?
+        let result = result.await;
+        guard.done = true;
+        result.map_err(|_| stopped())?
     }
+}
+
+/// Locks the shared running state, ignoring poisoning (the state stays
+/// consistent: each update is a single field store).
+fn lock(m: &Mutex<Running>) -> std::sync::MutexGuard<'_, Running> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Runs one script on the engine thread.
@@ -709,6 +805,43 @@ mod tests {
         stopper.await.unwrap();
         // The engine keeps working.
         assert_eq!(engine.eval("7;").await, Ok(OwnedValue::Number(7.0)));
+    }
+
+    #[tokio::test]
+    async fn test_async_cancelled_running_eval_is_interrupted() {
+        let engine = AsyncEngine::new();
+        let abandoned =
+            tokio::time::timeout(Duration::from_millis(50), engine.eval("while (true) {}")).await;
+        assert!(abandoned.is_err());
+        // The engine is free again: no interrupt request from outside.
+        let next = tokio::time::timeout(Duration::from_secs(10), engine.eval("6 * 7;")).await;
+        assert_eq!(
+            next.expect("the engine is free"),
+            Ok(OwnedValue::Number(42.0))
+        );
+        // The cancelling request did not linger for the script after it.
+        assert_eq!(
+            engine.eval("for (var i = 0; i < 1000; i++) {} i;").await,
+            Ok(OwnedValue::Number(1000.0))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_async_cancelled_queued_eval_never_runs() {
+        use futures::FutureExt;
+
+        let engine = AsyncEngine::new();
+        let busy = "var t0 = Date.now(); while (Date.now() - t0 < 200) {} 1;";
+        let mut first = Box::pin(engine.eval(busy));
+        // The first poll queues the script.
+        assert!(futures::poll!(&mut first).is_pending());
+        // Queued behind it, then abandoned before it can start.
+        assert!(engine.eval("var ran = true;").now_or_never().is_none());
+        assert_eq!(first.await, Ok(OwnedValue::Number(1.0)));
+        assert_eq!(
+            engine.eval("typeof ran;").await,
+            Ok(OwnedValue::String("undefined".to_owned()))
+        );
     }
 
     #[tokio::test]
