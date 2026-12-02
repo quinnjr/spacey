@@ -137,6 +137,7 @@ impl Context {
             embedder_tracer: None,
         };
         cx.define_global_values();
+        crate::machine::builtins::install(&mut cx);
         cx
     }
 
@@ -537,10 +538,9 @@ impl Context {
         Thrown
     }
 
-    /// Throws a new error of `kind` with `message`.
-    ///
-    /// For now the error is a plain object with own `name` and `message`
-    /// properties.
+    /// Throws a new error of `kind` with `message` (see
+    /// [`Context::new_error`]). Script `catch` clauses catch it like a
+    /// `throw` statement's value.
     ///
     /// # Examples
     ///
@@ -555,25 +555,26 @@ impl Context {
     /// assert_eq!(m.as_string().unwrap().to_rust_string_lossy(), "nope");
     /// ```
     pub fn throw_error(&mut self, kind: ErrorKind, message: &str) -> Thrown {
-        self.throw_named_error(kind.name(), message)
+        let error = self.new_error(kind, message);
+        self.throw(Value::object(error))
     }
 
-    /// Throws a plain object with own `name` and `message` properties; used
-    /// for error names that have no [`ErrorKind`], such as the interpreter's
-    /// `InternalError`.
+    /// Throws an `Error` with an own `name`; used for error names that have
+    /// no [`ErrorKind`], such as the interpreter's `InternalError`.
     pub(crate) fn throw_named_error(&mut self, name: &str, message: &str) -> Thrown {
         // Allocation never collects, so nothing here needs rooting.
-        let error = self.new_object();
-        let name_key = self.key("name");
-        let message_key = self.key("message");
+        let error = self.new_error(ErrorKind::Error, message);
         let name = self.new_string(name);
-        let message = self.new_string(message);
-        for (key, value) in [(name_key, name), (message_key, message)] {
-            let defined =
-                error.define_own_property(key, PropertyDescriptor::data(value, true, false, true));
-            debug_assert!(defined, "a fresh object accepts new properties");
-        }
+        crate::machine::builtins::define_hidden(self, error, "name", name);
         self.throw(Value::object(error))
+    }
+
+    /// Whether the exception being propagated can be caught by script: a
+    /// value is pending. An `Err(Thrown)` without one (none is made yet;
+    /// terminating a running script will) unwinds through every `catch` and
+    /// `finally`.
+    pub(crate) fn exception_is_catchable(&self) -> bool {
+        self.pending_exception.is_some()
     }
 
     /// Whether an exception is pending.

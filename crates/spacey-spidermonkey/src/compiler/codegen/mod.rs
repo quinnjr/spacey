@@ -110,6 +110,8 @@ struct FunctionState {
     uses_arguments: bool,
     /// Whether this is function code (as opposed to script code)
     is_function: bool,
+    /// The line table (see [`FunctionTemplate::lines`])
+    lines: Vec<(u32, u32)>,
 }
 
 /// A function whose compilation is suspended while an inner one compiles.
@@ -561,6 +563,7 @@ impl Compiler {
             captured_locals: state.captured_locals.into_iter().collect(),
             strict: state.strict,
             uses_arguments: state.uses_arguments,
+            lines: state.lines,
             // LEGACY(task-16): names for the old VM.
             legacy_capture_names: state.capture_names,
         }
@@ -891,6 +894,7 @@ impl Compiler {
 
     fn compile_statement(&mut self, stmt: &Statement, keep_value: bool) -> Result<(), Error> {
         self.guard_stack()?;
+        self.mark_line(stmt.line());
         match stmt {
             Statement::Expression(expr) => {
                 self.compile_expression(&expr.expression)?;
@@ -909,17 +913,7 @@ impl Compiler {
                 self.emit(Instruction::simple(OpCode::Return));
                 return Ok(());
             }
-            Statement::Block(block) => {
-                let block_len = block.body.len();
-                for (i, stmt) in block.body.iter().enumerate() {
-                    let is_last = keep_value && i == block_len - 1;
-                    self.compile_statement(stmt, is_last)?;
-                }
-                if block.body.is_empty() && keep_value {
-                    self.emit(Instruction::simple(OpCode::LoadUndefined));
-                }
-                return Ok(());
-            }
+            Statement::Block(block) => return self.compile_statement_list(&block.body, keep_value),
             Statement::If(if_stmt) => return self.compile_if_statement(if_stmt, keep_value),
             Statement::Throw(throw_stmt) => {
                 self.compile_expression(&throw_stmt.argument)?;
@@ -942,7 +936,13 @@ impl Compiler {
             }
             Statement::DoWhile(do_while) => self.compile_do_while_statement(do_while)?,
             Statement::Switch(switch_stmt) => self.compile_switch_statement(switch_stmt)?,
-            Statement::Try(try_stmt) => self.compile_try_statement(try_stmt)?,
+            // A `finally` block expects its completion record at the
+            // handler's stack depth on every path, so only a `try` without
+            // one can leave its value on the stack.
+            Statement::Try(try_stmt) if keep_value && try_stmt.finalizer.is_none() => {
+                return self.compile_try_statement(try_stmt, true);
+            }
+            Statement::Try(try_stmt) => self.compile_try_statement(try_stmt, false)?,
             // Function declarations are instantiated when hoisted.
             Statement::FunctionDeclaration(_) | Statement::Empty => {}
             Statement::With(with_stmt) => self.compile_with_statement(with_stmt)?,
@@ -954,6 +954,37 @@ impl Compiler {
         }
         // Statements without a value produce undefined
         if keep_value {
+            self.emit(Instruction::simple(OpCode::LoadUndefined));
+        }
+        Ok(())
+    }
+
+    /// Records that the instructions emitted from now on belong to `line`;
+    /// a `line` of 0 (unknown) leaves the line table unchanged.
+    fn mark_line(&mut self, line: u32) {
+        if line == 0 {
+            return;
+        }
+        let pc = u32::try_from(self.bytecode.instructions.len()).expect("code too long");
+        let lines = &mut self.state.lines;
+        match lines.last_mut() {
+            Some(last) if last.1 == line => {}
+            Some(last) if last.0 == pc => last.1 = line,
+            _ => lines.push((pc, line)),
+        }
+    }
+
+    /// Compiles statements in order; with `keep_value`, the last one leaves
+    /// its value on the stack (`undefined` for an empty list).
+    fn compile_statement_list(
+        &mut self,
+        body: &[Statement],
+        keep_value: bool,
+    ) -> Result<(), Error> {
+        for (i, stmt) in body.iter().enumerate() {
+            self.compile_statement(stmt, keep_value && i == body.len() - 1)?;
+        }
+        if body.is_empty() && keep_value {
             self.emit(Instruction::simple(OpCode::LoadUndefined));
         }
         Ok(())
@@ -1342,7 +1373,15 @@ impl Compiler {
     ///                 EndFinally
     /// after:
     /// ```
-    fn compile_try_statement(&mut self, try_stmt: &TryStatement) -> Result<(), Error> {
+    ///
+    /// With `keep_value` (only for a `try` without `finally`), the try block
+    /// and the catch block each leave the value of their last statement.
+    fn compile_try_statement(
+        &mut self,
+        try_stmt: &TryStatement,
+        keep_value: bool,
+    ) -> Result<(), Error> {
+        debug_assert!(!keep_value || try_stmt.finalizer.is_none());
         let depth = self.state.held;
         let has_finally = try_stmt.finalizer.is_some();
         let start = self.bytecode.instructions.len();
@@ -1352,9 +1391,7 @@ impl Compiler {
         if has_finally {
             self.state.cleanups += 1;
         }
-        for stmt in &try_stmt.block.body {
-            self.compile_statement(stmt, false)?;
-        }
+        self.compile_statement_list(&try_stmt.block.body, keep_value)?;
         if has_finally {
             self.emit(Instruction::simple(OpCode::NormalCompletion));
             if try_stmt.handler.is_some() {
@@ -1370,7 +1407,7 @@ impl Compiler {
         if let Some(handler) = &try_stmt.handler {
             catch_target = Some(end as u32);
             self.scope.begin_scope();
-            let result = self.compile_catch_clause(handler);
+            let result = self.compile_catch_clause(handler, keep_value);
             self.scope.end_scope();
             result?;
             if has_finally {
@@ -1410,7 +1447,11 @@ impl Compiler {
     }
 
     /// Binds the catch parameter to a fresh slot and compiles the catch body.
-    fn compile_catch_clause(&mut self, handler: &CatchClause) -> Result<(), Error> {
+    fn compile_catch_clause(
+        &mut self,
+        handler: &CatchClause,
+        keep_value: bool,
+    ) -> Result<(), Error> {
         // An omitted parameter gets a slot no identifier can name.
         let name = handler
             .param
@@ -1427,10 +1468,7 @@ impl Compiler {
             OpCode::StoreLocal,
             Operand::Local(slot),
         ));
-        for stmt in &handler.body.body {
-            self.compile_statement(stmt, false)?;
-        }
-        Ok(())
+        self.compile_statement_list(&handler.body.body, keep_value)
     }
 
     // ========================================================================

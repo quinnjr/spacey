@@ -22,8 +22,8 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use rustc_hash::FxHashMap;
 
 use crate::machine::{
-    ArgumentsData, FunctionData, Gc, JsString, PropertyDescriptor, PropertyKey, Trace, Tracer,
-    Value, same_value,
+    ArgumentsData, ErrorData, FunctionData, Gc, JsString, PropertyDescriptor, PropertyKey, Trace,
+    Tracer, Value, same_value,
 };
 
 /// The most elements an array keeps in dense storage.
@@ -55,8 +55,8 @@ pub enum ObjectKind {
     Array,
     /// A function object.
     Function(FunctionData),
-    /// An error object.
-    Error,
+    /// An error object, with where it was created.
+    Error(ErrorData),
     /// A `Boolean` wrapper.
     Boolean(bool),
     /// A `Number` wrapper.
@@ -786,7 +786,7 @@ impl Trace for Object {
             ObjectKind::Arguments(a) => a.trace(tracer),
             ObjectKind::Ordinary
             | ObjectKind::Array
-            | ObjectKind::Error
+            | ObjectKind::Error(_)
             | ObjectKind::Boolean(_)
             | ObjectKind::Number(_)
             | ObjectKind::Date(_)

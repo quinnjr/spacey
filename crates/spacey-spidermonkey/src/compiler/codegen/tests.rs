@@ -731,7 +731,10 @@ fn compile_program(body: Vec<Statement>) -> Bytecode {
 }
 
 fn expression_statement(expression: Expression) -> Statement {
-    Statement::Expression(ExpressionStatement { expression })
+    Statement::Expression(ExpressionStatement {
+        line: 0,
+        expression,
+    })
 }
 
 #[test]
@@ -1022,6 +1025,7 @@ fn test_for_in_member_target_stores_property() {
     };
     let for_in = |left| {
         Statement::ForIn(ForInStatement {
+            line: 0,
             left,
             right: ident("x"),
             body: Box::new(Statement::Empty),

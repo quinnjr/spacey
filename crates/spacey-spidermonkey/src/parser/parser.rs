@@ -55,6 +55,10 @@ fn binary_operator(kind: &TokenKind) -> Option<(BinaryOperator, u8)> {
 /// A recursive descent parser for JavaScript.
 pub struct Parser<'a> {
     scanner: Scanner<'a>,
+    source: &'a str,
+    /// A byte offset into `source` and the 1-based line it is on, so that
+    /// [`Parser::line_at`] counts each line terminator about once.
+    line_cursor: (usize, u32),
     current: Token,
     previous: Token,
     /// Stack bytes the parser may use (see [`crate::stack_budget`]).
@@ -71,6 +75,8 @@ impl<'a> Parser<'a> {
         let current = scanner.next_token();
         Self {
             scanner,
+            source,
+            line_cursor: (0, 1),
             current,
             previous: Token::new(TokenKind::Eof, crate::lexer::Span::new(0, 0)),
             stack_budget: DEFAULT_STACK_BUDGET,
@@ -84,6 +90,8 @@ impl<'a> Parser<'a> {
         let current = scanner.next_token();
         Self {
             scanner,
+            source,
+            line_cursor: (0, 1),
             current,
             previous: Token::new(TokenKind::Eof, crate::lexer::Span::new(0, 0)),
             stack_budget: DEFAULT_STACK_BUDGET,
@@ -150,8 +158,32 @@ impl<'a> Parser<'a> {
         Ok(Program { body })
     }
 
-    /// Parses a single statement.
+    /// The 1-based line on which byte `offset` of the source lies. Line
+    /// terminators are LF, CR (alone or before LF), U+2028 and U+2029.
+    fn line_at(&mut self, offset: usize) -> u32 {
+        let (mut from, mut line) = self.line_cursor;
+        if offset < from {
+            (from, line) = (0, 1);
+        }
+        let mut chars = self.source[from..offset].chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' if chars.peek() == Some(&'\n') => {}
+                '\n' | '\r' | '\u{2028}' | '\u{2029}' => line += 1,
+                _ => {}
+            }
+        }
+        self.line_cursor = (offset, line);
+        line
+    }
+
+    /// Parses a single statement, recording the line it starts on.
     pub fn parse_statement(&mut self) -> Result<Statement, Error> {
+        let line = self.line_at(self.current.span.start);
+        Ok(self.parse_statement_at()?.with_line(line))
+    }
+
+    fn parse_statement_at(&mut self) -> Result<Statement, Error> {
         self.guard_stack()?;
         // Handle TypeScript-only declarations (skip them entirely)
         if self.is_typescript_mode() {
@@ -297,6 +329,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RightParen)?;
         let body = self.parse_statement()?;
         Ok(Statement::With(WithStatement {
+            line: 0,
             object,
             body: Box::new(body),
         }))
@@ -337,6 +370,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::Semicolon)?;
 
         Ok(Statement::VariableDeclaration(VariableDeclaration {
+            line: 0,
             kind,
             declarations,
         }))
@@ -438,6 +472,7 @@ impl<'a> Parser<'a> {
         };
 
         Ok(Statement::If(IfStatement {
+            line: 0,
             test,
             consequent,
             alternate,
@@ -482,6 +517,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RightBrace)?;
 
         Ok(Statement::Switch(SwitchStatement {
+            line: 0,
             discriminant,
             cases,
         }))
@@ -494,7 +530,11 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RightParen)?;
         let body = Box::new(self.parse_statement()?);
 
-        Ok(Statement::While(WhileStatement { test, body }))
+        Ok(Statement::While(WhileStatement {
+            line: 0,
+            test,
+            body,
+        }))
     }
 
     fn parse_do_while_statement(&mut self) -> Result<Statement, Error> {
@@ -506,7 +546,11 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RightParen)?;
         self.expect(&TokenKind::Semicolon)?;
 
-        Ok(Statement::DoWhile(DoWhileStatement { body, test }))
+        Ok(Statement::DoWhile(DoWhileStatement {
+            line: 0,
+            body,
+            test,
+        }))
     }
 
     fn parse_for_statement(&mut self) -> Result<Statement, Error> {
@@ -527,6 +571,7 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RightParen)?;
                 let body = Box::new(self.parse_statement()?);
                 return Ok(Statement::ForIn(ForInStatement {
+                    line: 0,
                     left: ForInLeft::Declaration(Box::new(decl)),
                     right,
                     body,
@@ -561,6 +606,7 @@ impl<'a> Parser<'a> {
             let body = Box::new(self.parse_statement()?);
 
             return Ok(Statement::For(ForStatement {
+                line: 0,
                 init: Some(ForInit::Declaration(Box::new(decl))),
                 test,
                 update,
@@ -581,6 +627,7 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RightParen)?;
                 let body = Box::new(self.parse_statement()?);
                 return Ok(Statement::ForIn(ForInStatement {
+                    line: 0,
                     left: ForInLeft::Expression(expr),
                     right,
                     body,
@@ -622,6 +669,7 @@ impl<'a> Parser<'a> {
         let body = Box::new(self.parse_statement()?);
 
         Ok(Statement::For(ForStatement {
+            line: 0,
             init,
             test,
             update,
@@ -633,7 +681,7 @@ impl<'a> Parser<'a> {
         self.advance(); // consume 'throw'
         let argument = self.parse_expression()?;
         self.expect(&TokenKind::Semicolon)?;
-        Ok(Statement::Throw(ThrowStatement { argument }))
+        Ok(Statement::Throw(ThrowStatement { line: 0, argument }))
     }
 
     fn parse_try_statement(&mut self) -> Result<Statement, Error> {
@@ -724,7 +772,11 @@ impl<'a> Parser<'a> {
             self.advance();
         }
 
-        Ok(VariableDeclaration { kind, declarations })
+        Ok(VariableDeclaration {
+            line: 0,
+            kind,
+            declarations,
+        })
     }
 
     fn parse_return_statement(&mut self) -> Result<Statement, Error> {
@@ -736,7 +788,7 @@ impl<'a> Parser<'a> {
         };
         self.expect(&TokenKind::Semicolon)?;
 
-        Ok(Statement::Return(ReturnStatement { argument }))
+        Ok(Statement::Return(ReturnStatement { line: 0, argument }))
     }
 
     fn parse_block_statement(&mut self) -> Result<Statement, Error> {
@@ -772,7 +824,10 @@ impl<'a> Parser<'a> {
 
         let expression = self.parse_expression()?;
         self.expect(&TokenKind::Semicolon)?;
-        Ok(Statement::Expression(ExpressionStatement { expression }))
+        Ok(Statement::Expression(ExpressionStatement {
+            line: 0,
+            expression,
+        }))
     }
 
     /// Parses an expression.
@@ -1918,6 +1973,7 @@ impl<'a> Parser<'a> {
         // Generate JavaScript AST
         // var EnumName = {};
         let var_decl = Statement::VariableDeclaration(VariableDeclaration {
+            line: 0,
             kind: VariableKind::Var,
             declarations: vec![VariableDeclarator {
                 id: enum_name.clone(),
@@ -1939,6 +1995,7 @@ impl<'a> Parser<'a> {
                 Some(Expression::Literal(Literal::String(s))) => {
                     // String enum - no reverse mapping
                     let assign_stmt = Statement::Expression(ExpressionStatement {
+                        line: 0,
                         expression: Expression::Assignment(AssignmentExpression {
                             operator: AssignmentOperator::Assign,
                             left: Box::new(Expression::Member(MemberExpression {
@@ -1968,6 +2025,7 @@ impl<'a> Parser<'a> {
 
             // EnumName["MemberName"] = value
             let forward_assign = Statement::Expression(ExpressionStatement {
+                line: 0,
                 expression: Expression::Assignment(AssignmentExpression {
                     operator: AssignmentOperator::Assign,
                     left: Box::new(Expression::Member(MemberExpression {
@@ -1985,6 +2043,7 @@ impl<'a> Parser<'a> {
             // EnumName[value] = "MemberName" (reverse mapping for numeric enums)
             if let Expression::Literal(Literal::Number(_)) = value_expr {
                 let reverse_assign = Statement::Expression(ExpressionStatement {
+                    line: 0,
                     expression: Expression::Assignment(AssignmentExpression {
                         operator: AssignmentOperator::Assign,
                         left: Box::new(Expression::Member(MemberExpression {

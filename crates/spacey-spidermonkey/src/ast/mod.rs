@@ -65,6 +65,68 @@ pub enum Statement {
     Empty,
 }
 
+impl Statement {
+    /// The 1-based line, relative to the start of the source, on which the
+    /// statement starts; 0 when the statement carries no line (it has no
+    /// expression of its own, or was built outside the parser).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::parser::Parser;
+    ///
+    /// let program = Parser::new("1;\n\nx = 2;").parse_program().unwrap();
+    /// assert_eq!(program.body[0].line(), 1);
+    /// assert_eq!(program.body[1].line(), 3);
+    /// ```
+    pub fn line(&self) -> u32 {
+        match self {
+            Statement::VariableDeclaration(s) => s.line,
+            Statement::Expression(s) => s.line,
+            Statement::If(s) => s.line,
+            Statement::Switch(s) => s.line,
+            Statement::While(s) => s.line,
+            Statement::DoWhile(s) => s.line,
+            Statement::For(s) => s.line,
+            Statement::ForIn(s) => s.line,
+            Statement::Return(s) => s.line,
+            Statement::Throw(s) => s.line,
+            Statement::With(s) => s.line,
+            Statement::FunctionDeclaration(_)
+            | Statement::Block(_)
+            | Statement::ForOf(_)
+            | Statement::Break
+            | Statement::BreakLabel(_)
+            | Statement::Continue
+            | Statement::ContinueLabel(_)
+            | Statement::Try(_)
+            | Statement::Labeled(_)
+            | Statement::Debugger
+            | Statement::Empty => 0,
+        }
+    }
+
+    /// The statement with its line set, if it carries one (see
+    /// [`Statement::line`]).
+    pub(crate) fn with_line(mut self, line: u32) -> Statement {
+        match &mut self {
+            Statement::VariableDeclaration(s) => s.line = line,
+            Statement::Expression(s) => s.line = line,
+            Statement::If(s) => s.line = line,
+            Statement::Switch(s) => s.line = line,
+            Statement::While(s) => s.line = line,
+            Statement::DoWhile(s) => s.line = line,
+            Statement::For(s) => s.line = line,
+            Statement::ForIn(s) => s.line = line,
+            Statement::Return(s) => s.line = line,
+            Statement::Throw(s) => s.line = line,
+            Statement::With(s) => s.line = line,
+            _ => {}
+        }
+        self
+    }
+}
+
 /// Variable declaration kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VariableKind {
@@ -83,6 +145,9 @@ pub struct VariableDeclaration {
     pub kind: VariableKind,
     /// The declarators
     pub declarations: Vec<VariableDeclarator>,
+    /// The 1-based line, relative to the start of the source, on which
+    /// the statement starts; 0 when unknown (built outside the parser).
+    pub line: u32,
 }
 
 /// A single variable declarator.
@@ -114,6 +179,9 @@ pub struct FunctionDeclaration {
 pub struct ExpressionStatement {
     /// The expression
     pub expression: Expression,
+    /// The 1-based line, relative to the start of the source, on which
+    /// the statement starts; 0 when unknown (built outside the parser).
+    pub line: u32,
 }
 
 /// A block statement.
@@ -132,6 +200,9 @@ pub struct IfStatement {
     pub consequent: Box<Statement>,
     /// The optional else branch
     pub alternate: Option<Box<Statement>>,
+    /// The 1-based line, relative to the start of the source, on which
+    /// the statement starts; 0 when unknown (built outside the parser).
+    pub line: u32,
 }
 
 /// A while statement.
@@ -141,6 +212,9 @@ pub struct WhileStatement {
     pub test: Expression,
     /// The loop body
     pub body: Box<Statement>,
+    /// The 1-based line, relative to the start of the source, on which
+    /// the statement starts; 0 when unknown (built outside the parser).
+    pub line: u32,
 }
 
 /// A for statement.
@@ -154,6 +228,9 @@ pub struct ForStatement {
     pub update: Option<Expression>,
     /// The loop body
     pub body: Box<Statement>,
+    /// The 1-based line, relative to the start of the source, on which
+    /// the statement starts; 0 when unknown (built outside the parser).
+    pub line: u32,
 }
 
 /// For loop initializer.
@@ -172,6 +249,9 @@ pub struct SwitchStatement {
     pub discriminant: Expression,
     /// The case clauses
     pub cases: Vec<SwitchCase>,
+    /// The 1-based line, relative to the start of the source, on which
+    /// the statement starts; 0 when unknown (built outside the parser).
+    pub line: u32,
 }
 
 /// A switch case clause.
@@ -190,6 +270,9 @@ pub struct DoWhileStatement {
     pub body: Box<Statement>,
     /// The condition
     pub test: Expression,
+    /// The 1-based line, relative to the start of the source, on which
+    /// the statement starts; 0 when unknown (built outside the parser).
+    pub line: u32,
 }
 
 /// A for-in statement.
@@ -201,6 +284,9 @@ pub struct ForInStatement {
     pub right: Expression,
     /// The loop body
     pub body: Box<Statement>,
+    /// The 1-based line, relative to the start of the source, on which
+    /// the statement starts; 0 when unknown (built outside the parser).
+    pub line: u32,
 }
 
 /// A for-of statement.
@@ -230,6 +316,9 @@ pub enum ForInLeft {
 pub struct ReturnStatement {
     /// The return value
     pub argument: Option<Expression>,
+    /// The 1-based line, relative to the start of the source, on which
+    /// the statement starts; 0 when unknown (built outside the parser).
+    pub line: u32,
 }
 
 /// A throw statement.
@@ -237,6 +326,9 @@ pub struct ReturnStatement {
 pub struct ThrowStatement {
     /// The thrown expression
     pub argument: Expression,
+    /// The 1-based line, relative to the start of the source, on which
+    /// the statement starts; 0 when unknown (built outside the parser).
+    pub line: u32,
 }
 
 /// A try statement.
@@ -267,6 +359,9 @@ pub struct WithStatement {
     pub object: Expression,
     /// The body statement
     pub body: Box<Statement>,
+    /// The 1-based line, relative to the start of the source, on which
+    /// the statement starts; 0 when unknown (built outside the parser).
+    pub line: u32,
 }
 
 /// A labeled statement (ES3 Section 12.12).

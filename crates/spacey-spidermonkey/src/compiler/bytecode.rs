@@ -143,10 +143,41 @@ pub struct FunctionTemplate {
     /// function; in non-strict code its indices alias the parameters (see
     /// the module documentation).
     pub uses_arguments: bool,
+    /// The line table: `(first instruction, line)` pairs, ascending by
+    /// instruction. Instruction `pc` belongs to the line of the last pair
+    /// whose first instruction is at most `pc` (see
+    /// [`FunctionTemplate::line_at`]). Lines are 1-based and relative to the
+    /// start of the compiled source; each statement that carries a line
+    /// (see [`crate::ast::Statement::line`]) starts a new one.
+    pub lines: Vec<(u32, u32)>,
     /// Names of `captures`, index for index, used only by the old VM.
     /// LEGACY(task-16): delete with the old VM.
     #[doc(hidden)]
     pub legacy_capture_names: Vec<String>,
+}
+
+impl FunctionTemplate {
+    /// The source line of instruction `pc` according to the line table, or
+    /// 0 if the table has no entry at or before `pc`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::compiler::Compiler;
+    /// use spacey_spidermonkey::parser::Parser;
+    ///
+    /// let program = Parser::new("1;\n\nfoo();").parse_program().unwrap();
+    /// let script = Compiler::new().compile_script(&program).unwrap();
+    /// assert_eq!(script.line_at(0), 1);
+    /// assert_eq!(script.line_at(script.code.instructions.len() - 1), 3);
+    /// assert_eq!(script.lines, vec![(0, 1), (2, 3)]);
+    /// ```
+    pub fn line_at(&self, pc: usize) -> u32 {
+        let after = self
+            .lines
+            .partition_point(|&(start, _)| start as usize <= pc);
+        after.checked_sub(1).map_or(0, |i| self.lines[i].1)
+    }
 }
 
 /// A compiled bytecode chunk.
@@ -752,6 +783,7 @@ mod tests {
             captured_locals: vec![],
             strict: false,
             uses_arguments: false,
+            lines: vec![],
             legacy_capture_names: vec![],
         }
     }

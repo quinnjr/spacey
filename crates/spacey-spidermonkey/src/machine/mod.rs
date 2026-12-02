@@ -10,6 +10,7 @@
 //! thread, so [`Value`] and [`Gc`] are deliberately `!Send`.
 
 pub mod bigint;
+pub(crate) mod builtins;
 pub mod context;
 pub mod convert;
 pub mod exception;
@@ -26,7 +27,7 @@ pub mod value;
 pub use bigint::BigInt;
 pub use context::{Context, EmbedderTracer};
 pub use convert::Hint;
-pub use exception::{ErrorKind, JsResult, Thrown};
+pub use exception::{ErrorData, ErrorKind, ErrorReport, JsResult, Thrown};
 pub use function::{ArgumentsData, CallArgs, FunctionData, NativeFn};
 pub use heap::{Gc, Heap, Marks, Trace, Tracer};
 pub use interp::ScriptOrigin;

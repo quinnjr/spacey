@@ -35,20 +35,40 @@
 //! the top, the call it is waiting on) whenever code that could look at the
 //! frames runs.
 //!
-//! An exception leaves the loop through [`Context::unwind`], the single place
-//! that will consult the code's handler table once `try` is executed.
+//! # Exceptions
+//!
+//! An instruction that throws (a `Throw`, a failing operation, a call that
+//! returns `Err(Thrown)`) hands the exception to [`Context::unwind`], the
+//! one place that consults handler tables. It searches the top frame's
+//! table at the frame's `pc` and resumes at the catch or `finally` block it
+//! finds; otherwise it pops the frame and searches the caller at its call
+//! instruction, down to the frame this `run` was entered for. Below that
+//! the frames belong to an enclosing `run`, entered from Rust (a native, an
+//! accessor, a conversion): the exception leaves this `run` as
+//! `Err(Thrown)`, the Rust code in between sees it, and when that code
+//! propagates it the enclosing `run` continues the search.
+//!
+//! While it is unwound the exception stays pending on the context (a GC
+//! root); a catch block finds it in its frame's exception register, a
+//! `finally` block in the completion record on the operand stack. A
+//! completion record is two operand slots, a tag and a payload, see
+//! [`Completion`].
 
 use std::cell::Cell;
+use std::fmt::Write as _;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::Error;
-use crate::compiler::{Compiler, Constant, FunctionTemplate, Instruction, OpCode, Operand};
+use crate::compiler::{
+    Compiler, Constant, FunctionTemplate, Handler, Instruction, OpCode, Operand,
+};
 use crate::machine::context::is_length_key;
 use crate::machine::convert::{f64_to_int32, f64_to_uint32, number_to_string};
 use crate::machine::function::{Called, DEFAULT_STACK_LIMIT};
 use crate::machine::{
-    Context, ErrorKind, Gc, Hint, JsResult, JsString, Object, PropertyDescriptor, PropertyKey,
-    Thrown, Trace, Tracer, Value,
+    Context, ErrorData, ErrorKind, Gc, Hint, JsResult, JsString, Object, ObjectKind,
+    PropertyDescriptor, PropertyKey, Thrown, Trace, Tracer, Value,
 };
 use crate::parser::Parser;
 use crate::stack_budget::{DEFAULT_STACK_BUDGET, StackScope};
@@ -72,6 +92,91 @@ pub struct ScriptOrigin<'a> {
     pub name: &'a str,
     /// The line number of the script's first line.
     pub line: u32,
+}
+
+/// The most frames an error's `stack` lists (as SpiderMonkey's
+/// `MAX_REPORTED_STACK_DEPTH`); deeper frames are left out.
+pub(crate) const MAX_STACK_FRAMES: usize = 128;
+
+/// The script a frame's code came from: its [`ScriptOrigin`], owned.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ScriptSource {
+    /// The origin name.
+    pub(crate) name: String,
+    /// The line number of the script's first line.
+    pub(crate) line: u32,
+}
+
+impl ScriptSource {
+    /// The absolute line of relative line `line` of the script's code (0,
+    /// unknown, counts as its first line).
+    fn absolute_line(&self, line: u32) -> u32 {
+        self.line.saturating_add(line.max(1) - 1)
+    }
+}
+
+/// A completion record (see [`crate::compiler::bytecode::Handler`]): how
+/// control reached a `finally` block and how its `EndFinally` continues.
+/// On the operand stack it is two slots, the tag as a number and the
+/// payload.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Completion {
+    /// Fall through after the `finally` block.
+    Normal,
+    /// Throw the value again.
+    Throw(Value),
+    /// Return the value from the function.
+    Return(Value),
+    /// Perform `Leave { target, depth }`.
+    Jump { target: u32, depth: u16 },
+}
+
+impl Completion {
+    /// The two operand slots of the record.
+    fn encode(self) -> [Value; 2] {
+        let (tag, payload) = match self {
+            Completion::Normal => (0.0, Value::UNDEFINED),
+            Completion::Throw(v) => (1.0, v),
+            Completion::Return(v) => (2.0, v),
+            Completion::Jump { target, depth } => (
+                3.0,
+                // At most 48 bits, so exact in an f64.
+                Value::number((u64::from(target) << 16 | u64::from(depth)) as f64),
+            ),
+        };
+        [Value::number(tag), payload]
+    }
+
+    /// The record in the two operand slots `[tag, payload]`.
+    fn decode(tag: Value, payload: Value) -> Completion {
+        match tag.as_number() {
+            Some(0.0) => Completion::Normal,
+            Some(1.0) => Completion::Throw(payload),
+            Some(2.0) => Completion::Return(payload),
+            Some(3.0) => {
+                let bits = payload.as_number().expect("a jump payload") as u64;
+                Completion::Jump {
+                    target: u32::try_from(bits >> 16).expect("a jump target"),
+                    depth: (bits & 0xffff) as u16,
+                }
+            }
+            _ => panic!("not a completion record: {tag:?}"),
+        }
+    }
+}
+
+/// Whether `pc` lies in the handler's try region.
+fn in_try_region(handler: &Handler, pc: usize) -> bool {
+    (handler.start as usize..handler.end as usize).contains(&pc)
+}
+
+/// Whether `pc` lies in the handler's try region or catch region.
+fn in_protected_regions(handler: &Handler, pc: usize) -> bool {
+    in_try_region(handler, pc)
+        || matches!(
+            (handler.catch_target, handler.finally_target),
+            (Some(c), Some(f)) if (c as usize..f as usize).contains(&pc)
+        )
 }
 
 /// A heap cell holding a captured local variable.
@@ -114,6 +219,8 @@ pub(crate) enum LocalSlot {
 pub(crate) struct Frame {
     /// The code being run.
     pub(crate) template: Arc<FunctionTemplate>,
+    /// The script the code came from.
+    pub(crate) script: Rc<ScriptSource>,
     /// The instruction being executed: for the top frame, the current one;
     /// for a frame below it, the call it waits on (it resumes at `pc + 1`).
     pub(crate) pc: usize,
@@ -133,6 +240,16 @@ pub(crate) struct Frame {
     /// Whether the frame runs a `new` call, whose result is `this` unless
     /// the function returns an object.
     pub(crate) construct: bool,
+    /// The exception register: the exception that transferred control to
+    /// a catch block, until its `LoadException` takes it.
+    pub(crate) exception: Value,
+}
+
+impl Frame {
+    /// The absolute source line of the instruction at `pc`.
+    pub(crate) fn line(&self) -> u32 {
+        self.script.absolute_line(self.template.line_at(self.pc))
+    }
 }
 
 /// The interpreter's state: every frame, operand and local of every active
@@ -169,6 +286,7 @@ impl VmState {
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
         for frame in &self.frames {
             tracer.mark_value(frame.this);
+            tracer.mark_value(frame.exception);
             if let Some(callee) = frame.callee {
                 tracer.mark(callee);
             }
@@ -325,8 +443,6 @@ impl Context {
     /// assert!(cx.take_exception().is_some());
     /// ```
     pub fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
-        // TODO(task 8): record the origin for error reports.
-        let _ = origin;
         let _scope = StackScope::enter();
         self.enter_rust_call()?;
         let budget = self.vm.stack_budget;
@@ -341,19 +457,30 @@ impl Context {
             Ok(template) => Arc::new(template),
             Err(e) => {
                 self.leave_rust_call();
-                return Err(self.throw_error(ErrorKind::Syntax, compile_error_message(&e)));
+                let error = self.new_error(ErrorKind::Syntax, compile_error_message(&e));
+                // Parse errors carry no position: report the script's start.
+                if let ObjectKind::Error(data) = &mut *error.kind_mut() {
+                    data.origin = origin.name.to_owned();
+                    data.line = origin.line;
+                }
+                return Err(self.throw(Value::object(error)));
             }
         };
+        let script = Rc::new(ScriptSource {
+            name: origin.name.to_owned(),
+            line: origin.line,
+        });
         let entry = self.vm.frames.len();
-        self.push_frame(template);
+        self.push_frame(template, script);
         let result = self.run(entry);
         self.leave_rust_call();
         result
     }
 
-    /// Pushes a script frame for `template`, with the global object as
-    /// `this` and every local `undefined`; captured locals get fresh cells.
-    pub(crate) fn push_frame(&mut self, template: Arc<FunctionTemplate>) {
+    /// Pushes a script frame for `template` from `script`, with the global
+    /// object as `this` and every local `undefined`; captured locals get
+    /// fresh cells.
+    pub(crate) fn push_frame(&mut self, template: Arc<FunctionTemplate>, script: Rc<ScriptSource>) {
         let stack_base = self.vm.stack.len();
         let locals_base = self.vm.locals.len();
         for slot in 0..template.local_count {
@@ -367,6 +494,7 @@ impl Context {
         }
         self.vm.frames.push(Frame {
             template,
+            script,
             pc: 0,
             stack_base,
             locals_base,
@@ -375,6 +503,7 @@ impl Context {
             callee: None,
             arguments: None,
             construct: false,
+            exception: Value::UNDEFINED,
         });
     }
 
@@ -448,22 +577,161 @@ impl Context {
                     debug_assert_eq!(self.vm.frames.len(), entry, "Halt ends the entry frame");
                     return Ok(value);
                 }
-                Err(thrown) => return Err(self.unwind(entry, thrown)),
+                Err(Thrown) => {
+                    let Some(target) = self.unwind(entry) else {
+                        return Err(Thrown);
+                    };
+                    template = Arc::clone(&self.current_frame().template);
+                    pc = target;
+                }
             }
         }
     }
 
-    /// Handles an exception raised at the `pc` saved in the top frame.
-    ///
-    /// No code runs `try` yet, so this discards every frame above `entry`
-    /// (with its operands, locals and call slots) and lets the exception
-    /// propagate to the caller of [`Context::run`].
-    // TODO(task 8): search each frame's `code.handlers` before discarding it.
-    fn unwind(&mut self, entry: usize, thrown: Thrown) -> Thrown {
+    /// Handles an exception raised at the `pc` saved in the top frame (see
+    /// [`crate::compiler::bytecode::Handler`]): finds the innermost handler
+    /// covering the `pc` of the top frame, or of a caller at its call
+    /// instruction, popping the frames without one, and returns the
+    /// instruction of the (new) top frame to resume at. Returns `None`, with
+    /// every frame above `entry` popped, when no frame above `entry` has a
+    /// handler or the exception is not catchable.
+    fn unwind(&mut self, entry: usize) -> Option<usize> {
+        if self.exception_is_catchable() {
+            while self.vm.frames.len() > entry {
+                let frame = self.current_frame();
+                let pc = frame.pc;
+                let handler = frame
+                    .template
+                    .code
+                    .handlers
+                    .iter()
+                    .find(|h| in_protected_regions(h, pc))
+                    .copied();
+                if let Some(handler) = handler {
+                    let depth = frame.stack_base + usize::from(handler.stack_depth);
+                    self.vm.stack.truncate(depth);
+                    // The value moves from the pending exception (a root)
+                    // to the register or the stack (roots) without a
+                    // collection in between.
+                    let exception = self.take_exception().expect("a catchable exception");
+                    if in_try_region(&handler, pc)
+                        && let Some(catch) = handler.catch_target
+                    {
+                        self.vm.frames.last_mut().expect("a frame").exception = exception;
+                        return Some(catch as usize);
+                    }
+                    self.push_completion(Completion::Throw(exception));
+                    let finally = handler
+                        .finally_target
+                        .expect("a handler without catch has finally");
+                    return Some(finally as usize);
+                }
+                self.pop_frame();
+            }
+            return None;
+        }
         while self.vm.frames.len() > entry {
             self.pop_frame();
         }
-        thrown
+        None
+    }
+
+    fn push_completion(&mut self, completion: Completion) {
+        self.vm.stack.extend_from_slice(&completion.encode());
+    }
+
+    /// The first handler with a `finally` block whose try or catch region
+    /// contains `pc` and, if `target` is given, does not contain `target`.
+    fn finally_handler(
+        template: &FunctionTemplate,
+        pc: usize,
+        target: Option<usize>,
+    ) -> Option<Handler> {
+        template
+            .code
+            .handlers
+            .iter()
+            .find(|h| {
+                h.finally_target.is_some()
+                    && in_protected_regions(h, pc)
+                    && target.is_none_or(|t| !in_protected_regions(h, t))
+            })
+            .copied()
+    }
+
+    /// `Return` of the value on top of the stack, at the running frame's
+    /// `pc`: through the innermost enclosing `finally` block, if any.
+    fn op_return(&mut self, template: &FunctionTemplate) -> Flow {
+        let frame = self.current_frame();
+        let Some(handler) = Self::finally_handler(template, frame.pc, None) else {
+            return Flow::Return;
+        };
+        let depth = frame.stack_base + usize::from(handler.stack_depth);
+        let value = self.pop();
+        self.vm.stack.truncate(depth);
+        self.push_completion(Completion::Return(value));
+        Flow::Jump(handler.finally_target.expect("a finally handler") as usize)
+    }
+
+    /// `Leave { target, depth }` at the running frame's `pc`.
+    fn op_leave(&mut self, template: &FunctionTemplate, target: u32, depth: u16) -> Flow {
+        let frame = self.current_frame();
+        let base = frame.stack_base;
+        match Self::finally_handler(template, frame.pc, Some(target as usize)) {
+            Some(handler) => {
+                self.vm
+                    .stack
+                    .truncate(base + usize::from(handler.stack_depth));
+                self.push_completion(Completion::Jump { target, depth });
+                Flow::Jump(handler.finally_target.expect("a finally handler") as usize)
+            }
+            None => {
+                self.vm.stack.truncate(base + usize::from(depth));
+                Flow::Jump(target as usize)
+            }
+        }
+    }
+
+    /// `EndFinally`: pops the completion record and resumes it.
+    fn op_end_finally(&mut self, template: &FunctionTemplate) -> JsResult<Flow> {
+        let payload = self.pop();
+        let tag = self.pop();
+        match Completion::decode(tag, payload) {
+            Completion::Normal => Ok(Flow::Next),
+            Completion::Throw(v) => Err(self.throw(v)),
+            Completion::Return(v) => {
+                self.push(v);
+                Ok(self.op_return(template))
+            }
+            Completion::Jump { target, depth } => Ok(self.op_leave(template, target, depth)),
+        }
+    }
+
+    /// Where an error created now is created: the origin and line of the
+    /// instruction the innermost script frame is executing, and the stack
+    /// of script frames (at most [`MAX_STACK_FRAMES`]). Empty when no script
+    /// is running.
+    pub(crate) fn error_location(&self) -> ErrorData {
+        let mut data = ErrorData::default();
+        for (i, frame) in self
+            .vm
+            .frames
+            .iter()
+            .rev()
+            .take(MAX_STACK_FRAMES)
+            .enumerate()
+        {
+            let line = frame.line();
+            if i == 0 {
+                data.origin.clone_from(&frame.script.name);
+                data.line = line;
+            } else {
+                data.stack.push('\n');
+            }
+            let name = frame.template.name.as_deref().unwrap_or("");
+            let _ = write!(data.stack, "{name}@{}:{line}", frame.script.name);
+        }
+        data
     }
 
     /// Collects if the heap has doubled since the last collection. Called
@@ -639,7 +907,7 @@ impl Context {
                 let base = self.vm.stack.len() - count_operand(instruction) - 2;
                 return self.invoke(base, false);
             }
-            OpCode::Return => return Ok(Flow::Return),
+            OpCode::Return => return Ok(self.op_return(template)),
             OpCode::Closure => {
                 let Constant::Function(function) =
                     &template.code.constants[index_operand(instruction)]
@@ -678,12 +946,33 @@ impl Context {
                 self.pop_n(2);
                 self.push(Value::boolean(result));
             }
-            OpCode::Throw
-            | OpCode::Leave
-            | OpCode::NormalCompletion
-            | OpCode::EndFinally
-            | OpCode::LoadException
-            | OpCode::ResetLocal => return Err(self.not_implemented(op, 8)),
+            OpCode::Throw => {
+                let v = self.pop();
+                return Err(self.throw(v));
+            }
+            OpCode::Leave => {
+                let Operand::Leave { target, depth } = *operand(instruction) else {
+                    panic!("Leave has operand {:?}", instruction.operand);
+                };
+                return Ok(self.op_leave(template, target, depth));
+            }
+            OpCode::NormalCompletion => self.push_completion(Completion::Normal),
+            OpCode::EndFinally => return self.op_end_finally(template),
+            OpCode::LoadException => {
+                let frame = self.vm.frames.last_mut().expect("a running frame");
+                let exception = std::mem::replace(&mut frame.exception, Value::UNDEFINED);
+                self.push(exception);
+            }
+            OpCode::ResetLocal => {
+                let index = self.current_frame().locals_base + index_operand(instruction);
+                if let LocalSlot::Cell(_) = self.vm.locals[index] {
+                    // Allocation never collects; the cell is rooted at once.
+                    let cell = self.heap.alloc(VarCell::new(Value::UNDEFINED));
+                    self.vm.locals[index] = LocalSlot::Cell(cell);
+                } else {
+                    self.vm.locals[index] = LocalSlot::Value(Value::UNDEFINED);
+                }
+            }
             OpCode::DeleteProperty
             | OpCode::In
             | OpCode::PushWith
@@ -1299,7 +1588,7 @@ pub(crate) mod tests {
     #[test]
     fn test_deferred_opcodes_throw_internal_error() {
         for (src, op) in [
-            ("throw 1;", "Throw"),
+            ("\"a\" in {};", "In"),
             ("var o = {}; delete o.x;", "DeleteProperty"),
             ("/a/;", "RegExp"),
         ] {
@@ -1317,6 +1606,57 @@ pub(crate) mod tests {
         assert!(cx.vm.frames.is_empty());
         assert!(cx.vm.stack.is_empty());
         assert!(cx.vm.locals.is_empty());
+    }
+
+    #[test]
+    fn test_completion_record_round_trips() {
+        for c in [
+            Completion::Normal,
+            Completion::Throw(Value::number(1.5)),
+            Completion::Return(Value::TRUE),
+            Completion::Jump {
+                target: u32::MAX,
+                depth: u16::MAX,
+            },
+            Completion::Jump {
+                target: 7,
+                depth: 0,
+            },
+        ] {
+            let [tag, payload] = c.encode();
+            assert_eq!(Completion::decode(tag, payload), c);
+        }
+    }
+
+    #[test]
+    fn test_line_table_marks_statement_starts() {
+        let program = Parser::new("\n1; 2;\nif (1) {\n\n3;\n}\nfunction f() {\n return 1;\n}")
+            .parse_program()
+            .unwrap();
+        let script = Compiler::new().compile_script(&program).unwrap();
+        // `1; 2;` share line 2; the `if` is line 3 and its body line 5.
+        // The hoisted declaration of `f` comes before any statement.
+        assert_eq!(script.line_at(0), 0);
+        let lines: Vec<u32> = script.lines.iter().map(|&(_, line)| line).collect();
+        assert_eq!(lines, vec![2, 3, 5]);
+        let Some(Constant::Function(f)) = script
+            .code
+            .constants
+            .iter()
+            .find(|c| matches!(c, Constant::Function(_)))
+        else {
+            panic!("a function constant");
+        };
+        assert_eq!(f.lines, vec![(0, 8)]);
+        let mut empty = (**f).clone();
+        empty.lines.clear();
+        assert_eq!(empty.line_at(0), 0);
+        let source = ScriptSource {
+            name: "s".to_owned(),
+            line: 10,
+        };
+        assert_eq!(source.absolute_line(0), 10);
+        assert_eq!(source.absolute_line(3), 12);
     }
 
     #[test]
@@ -1350,7 +1690,11 @@ pub(crate) mod tests {
         assert_eq!(template.captured_locals, vec![0]);
         cx.collect_garbage();
         let base = cx.heap_live_count();
-        cx.push_frame(std::sync::Arc::new(template));
+        let script = Rc::new(ScriptSource {
+            name: "t.js".to_owned(),
+            line: 1,
+        });
+        cx.push_frame(std::sync::Arc::new(template), script);
         let o = cx.new_object();
         cx.vm.stack.push(Value::object(o));
         cx.store_local(0, Value::object(o));

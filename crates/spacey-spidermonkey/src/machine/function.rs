@@ -56,10 +56,11 @@
 //! mapping. Strict functions get an unmapped copy of the arguments.
 
 use std::fmt;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::compiler::FunctionTemplate;
-use crate::machine::interp::{Frame, LocalSlot, VarCell};
+use crate::machine::interp::{Frame, LocalSlot, ScriptSource, VarCell};
 use crate::machine::{
     Context, ErrorKind, Gc, JsResult, Object, ObjectKind, PropertyDescriptor, PropertyKey, Tracer,
     Value,
@@ -197,6 +198,8 @@ pub(crate) enum FunctionImpl {
     Script {
         template: Arc<FunctionTemplate>,
         captures: Box<[Gc<VarCell>]>,
+        /// The script the function was defined in, for error locations.
+        script: Rc<ScriptSource>,
     },
     /// A Rust function and its slots.
     Native { f: NativeFn, slots: Box<[Value]> },
@@ -321,7 +324,7 @@ pub(crate) enum Called {
 /// What [`Context::begin_call`] needs of a callee, copied out of its kind so
 /// that no borrow is held across the call.
 enum Target {
-    Script(Arc<FunctionTemplate>),
+    Script(Arc<FunctionTemplate>, Rc<ScriptSource>),
     Native(NativeFn),
     Bound(Gc<Object>, Value, Box<[Value]>),
 }
@@ -407,6 +410,7 @@ impl Context {
         let imp = FunctionImpl::Script {
             template: Arc::clone(template),
             captures,
+            script: Rc::clone(&frame.script),
         };
         // Allocation never collects: the cells stay reachable from the
         // frame until the function object holds them.
@@ -617,9 +621,9 @@ impl Context {
             let target = match callee_value.as_object() {
                 Some(callee) => match &*callee.kind() {
                     ObjectKind::Function(data) => Some(match &data.imp {
-                        FunctionImpl::Script { template, .. } => {
-                            Target::Script(Arc::clone(template))
-                        }
+                        FunctionImpl::Script {
+                            template, script, ..
+                        } => Target::Script(Arc::clone(template), Rc::clone(script)),
                         FunctionImpl::Native { f, .. } => Target::Native(*f),
                         FunctionImpl::Bound { target, this, args } => {
                             Target::Bound(*target, *this, args.clone())
@@ -672,12 +676,12 @@ impl Context {
                     self.vm.stack.truncate(base);
                     return Ok(Called::Returned(result));
                 }
-                Target::Script(template) => {
+                Target::Script(template, script) => {
                     if construct {
                         let this = self.construct_this(callee)?;
                         self.vm.stack[base] = this;
                     }
-                    self.enter_function(base, callee, template, construct)?;
+                    self.enter_function(base, callee, template, script, construct)?;
                     return Ok(Called::Entered);
                 }
             }
@@ -726,6 +730,7 @@ impl Context {
         base: usize,
         callee: Gc<Object>,
         template: Arc<FunctionTemplate>,
+        script: Rc<ScriptSource>,
         construct: bool,
     ) -> JsResult<()> {
         if self.vm.frames.len() >= self.vm.max_frames {
@@ -764,6 +769,7 @@ impl Context {
         let uses_arguments = template.uses_arguments;
         self.vm.frames.push(Frame {
             template,
+            script,
             pc: 0,
             stack_base,
             locals_base,
@@ -772,6 +778,7 @@ impl Context {
             callee: Some(callee),
             arguments: None,
             construct,
+            exception: Value::UNDEFINED,
         });
         if uses_arguments {
             let arguments = self.new_arguments_object(base, argc, mapped);
