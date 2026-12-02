@@ -467,11 +467,18 @@ impl Context {
             compiler.set_stack_budget(budget);
             compiler.compile_script(&program)
         });
+        // Invalid regular-expression literals are early errors (ES5 7.8.5).
+        let compiled = compiled
+            .map_err(|e| compile_error_message(&e).to_owned())
+            .and_then(|template| {
+                crate::machine::builtins::regexp::check_literals(self, &template)?;
+                Ok(template)
+            });
         let template = match compiled {
             Ok(template) => Arc::new(template),
-            Err(e) => {
+            Err(message) => {
                 self.leave_rust_call();
-                let error = self.new_error(ErrorKind::Syntax, compile_error_message(&e));
+                let error = self.new_error(ErrorKind::Syntax, &message);
                 // Parse errors carry no position: report the script's start.
                 if let ObjectKind::Error(data) = &mut *error.kind_mut() {
                     data.origin = origin.name.to_owned();
@@ -1076,10 +1083,9 @@ impl Context {
                 )),
                 Err(_) => Err(self.throw_error(ErrorKind::Syntax, "Invalid BigInt literal")),
             },
-            Constant::RegExp { .. } => Err(self.throw_named_error(
-                "InternalError",
-                "RegExp literals are not implemented yet (Task 12)",
-            )),
+            Constant::RegExp { pattern, flags } => {
+                crate::machine::builtins::regexp::regexp_from_literal(self, pattern, flags)
+            }
             Constant::Function(_) => Err(self.throw_named_error(
                 "InternalError",
                 "LoadConst of a function constant; functions are made by Closure",
@@ -2150,10 +2156,13 @@ pub(crate) mod tests {
 
     #[test]
     fn test_deferred_opcodes_throw_internal_error() {
-        // RegExp literals arrive with Task 12.
-        let e = eval("/a/;").unwrap_err();
+        // Only opcodes the old VM alone emits are left.
+        let mut cx = Context::new();
+        let _ = cx.not_implemented(OpCode::MakeClosure, 16);
+        let e = cx.take_exception().expect("thrown");
+        let e = render_thrown(&mut cx, e);
         assert!(e.starts_with("InternalError"), "{e}");
-        assert!(e.contains("RegExp"), "{e}");
+        assert!(e.contains("MakeClosure"), "{e}");
     }
 
     #[test]

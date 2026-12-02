@@ -200,7 +200,7 @@ mod tests {
 
     // Script-level behaviour of `throw`, `try`, `catch` and `finally`.
 
-    use crate::machine::interp::tests::{eval, eval_in};
+    use crate::machine::interp::tests::eval_in;
     use crate::machine::{CallArgs, Context, JsResult, ScriptOrigin, Value};
 
     /// Evaluates `src` in `cx` and checks that the interpreter is back to
@@ -615,12 +615,14 @@ mod tests {
 
     #[test]
     fn test_internal_error_has_its_own_name() {
-        // RegExp literals are not implemented until Task 12.
-        let e = eval("/a/;").unwrap_err();
-        assert!(e.starts_with("InternalError: "), "{e}");
+        let mut cx = Context::new();
+        let _ = cx.throw_named_error("InternalError", "m");
+        let e = cx.take_exception().expect("thrown");
+        let key = cx.key("e");
+        cx.set(cx.global(), key, e).unwrap();
         assert_eq!(
-            eval("try { /a/; } catch (e) { e instanceof Error; }"),
-            Ok("true".to_owned())
+            eval_in(&mut cx, "String(e) + \",\" + (e instanceof Error);"),
+            Ok("InternalError: m,true".to_owned())
         );
     }
 }

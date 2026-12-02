@@ -31,12 +31,15 @@ use crate::machine::{
 
 pub(crate) mod array;
 pub(crate) mod boolean;
+pub(crate) mod console;
+pub(crate) mod date;
 pub(crate) mod error;
 pub(crate) mod function;
 pub(crate) mod global;
 pub(crate) mod math;
 pub(crate) mod number;
 pub(crate) mod object;
+pub(crate) mod regexp;
 pub(crate) mod string;
 
 /// Installs every built-in into the context's realm.
@@ -52,6 +55,9 @@ pub(crate) fn install(cx: &mut Context) {
     boolean::install(cx);
     number::install(cx);
     math::install(cx);
+    date::install(cx);
+    regexp::install(cx);
+    console::install(cx);
 }
 
 /// Defines `value` under `name` on a built-in object with `attributes`;

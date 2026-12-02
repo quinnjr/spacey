@@ -15,10 +15,15 @@
 //! marks.
 
 use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
 
+use rustc_hash::FxHashMap;
+
+use crate::machine::builtins::console::ConsoleSink;
 use crate::machine::exception::{ErrorKind, JsResult, Thrown};
 use crate::machine::interp::VmState;
 use crate::machine::realm::{Intrinsic, Realm};
+use crate::machine::regex::Regex;
 use crate::machine::roots::{Handle, Persistent, PersistentRoots, RootStack};
 use crate::machine::{
     Gc, Heap, Interner, JsString, Object, ObjectKind, PropertyDescriptor, PropertyKey, Tracer,
@@ -136,6 +141,21 @@ pub struct Context {
     embedder_tracer: Option<EmbedderTracer>,
     /// The state of `Math.random`'s generator (xorshift64*), never zero.
     pub(crate) random_state: u64,
+    /// Where `console` messages go; `None` writes them to stdout or stderr
+    /// (see [`Context::set_console_sink`]).
+    pub(crate) console_sink: Option<ConsoleSink>,
+    /// The clock `Date` reads; `None` reads the system clock (see
+    /// [`Context::set_clock`]).
+    pub(crate) clock: Option<Box<dyn FnMut() -> f64>>,
+    /// The local time zone; `None` is UTC (see
+    /// [`Context::set_local_offset`]).
+    pub(crate) local_offset: Option<Box<dyn Fn(f64) -> f64>>,
+    /// The most matcher steps one regular-expression built-in may take
+    /// (see `builtins::regexp::regexp_step_hook`).
+    pub(crate) regexp_step_limit: u64,
+    /// Compiled regular-expression literals, keyed by flags, `/` and
+    /// pattern; cleared when it grows past a few hundred entries.
+    pub(crate) regexp_cache: FxHashMap<String, Rc<Regex>>,
 }
 
 impl Context {
@@ -163,6 +183,11 @@ impl Context {
             pending_exception: None,
             embedder_tracer: None,
             random_state: random_seed(),
+            console_sink: None,
+            clock: None,
+            local_offset: None,
+            regexp_step_limit: crate::machine::builtins::regexp::DEFAULT_STEP_LIMIT,
+            regexp_cache: FxHashMap::default(),
         };
         cx.define_global_values();
         crate::machine::builtins::install(&mut cx);
@@ -864,6 +889,12 @@ impl Context {
             pending_exception,
             embedder_tracer,
             random_state: _,
+            // None of these hold GC values.
+            console_sink: _,
+            clock: _,
+            local_offset: _,
+            regexp_step_limit: _,
+            regexp_cache: _,
         } = self;
         heap.collect_with(
             &mut |t| {

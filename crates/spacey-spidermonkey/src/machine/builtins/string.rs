@@ -12,18 +12,17 @@
 //! `undefined` or `null` and convert it with ToString (a primitive string
 //! is used as it is, so calling a method on one makes no wrapper).
 //!
-//! The regular-expression methods belong to Task 12: `match` and `search`
-//! throw an `InternalError` for now, and `replace` and `split` handle only
-//! string patterns (a `RegExp` argument throws the same error). Look for
-//! [`regexp_seam`].
+//! `match` and `search`, and `replace` and `split` with a `RegExp`, hand
+//! over to `builtins::regexp`.
 
+use crate::machine::builtins::regexp::{self, expand_replacement};
 use crate::machine::builtins::{
     define_constructor, define_method, new_string_from_units, to_integer, type_error,
 };
 use crate::machine::convert::is_str_whitespace;
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
-    CallArgs, Context, Gc, JsResult, JsString, NativeFn, Object, ObjectKind, Thrown, Value,
+    CallArgs, Context, Gc, JsResult, JsString, NativeFn, Object, ObjectKind, Value,
 };
 
 /// Defines `String`, `String.fromCharCode` and the methods of
@@ -264,41 +263,39 @@ fn locale_compare(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     })
 }
 
-/// The seam for Task 12: what the regular-expression methods do until
-/// `RegExp` exists.
-fn regexp_seam(cx: &mut Context, method: &str) -> Thrown {
-    cx.throw_named_error(
-        "InternalError",
-        &format!("String.prototype.{method} with a RegExp is not implemented yet (Task 12)"),
-    )
-}
-
-/// Whether `v` is a `RegExp` object, which Task 12 handles.
-fn is_regexp(v: Value) -> bool {
+/// `v` as a `RegExp` object, if it is one.
+fn as_regexp(v: Value) -> Option<Gc<Object>> {
     v.as_object()
-        .is_some_and(|o| matches!(*o.kind(), ObjectKind::RegExp(_)))
+        .filter(|o| matches!(*o.kind(), ObjectKind::RegExp(_)))
 }
 
-/// `String.prototype.match(regexp)` (ES5 15.5.4.10): Task 12.
-fn match_(cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
-    Err(regexp_seam(cx, "match"))
+/// `String.prototype.match(regexp)` (ES5 15.5.4.10).
+fn match_(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    cx.root_scope(|cx| {
+        let s = this_str(cx, args, "match")?;
+        regexp::string_match(cx, s, args.get(0))
+    })
 }
 
-/// `String.prototype.search(regexp)` (ES5 15.5.4.12): Task 12.
-fn search(cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
-    Err(regexp_seam(cx, "search"))
+/// `String.prototype.search(regexp)` (ES5 15.5.4.12).
+fn search(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    cx.root_scope(|cx| {
+        let s = this_str(cx, args, "search")?;
+        regexp::string_search(cx, s, args.get(0))
+    })
 }
 
-/// `String.prototype.replace(searchValue, replaceValue)` (ES5 15.5.4.11)
-/// for a string `searchValue`: the first occurrence is replaced by the
+/// `String.prototype.replace(searchValue, replaceValue)` (ES5 15.5.4.11).
+/// A `RegExp` `searchValue` is `builtins::regexp`'s; for any other, its
+/// string's first occurrence is replaced by the
 /// result of calling `replaceValue(match, position, string)` if it is a
 /// function, otherwise by `replaceValue` with `$$`, `$&`, `` $` `` and `$'`
 /// substituted (a string pattern has no captures, so `$n` stays as it is).
 fn replace(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
         let s = this_str(cx, args, "replace")?;
-        if is_regexp(args.get(0)) {
-            return Err(regexp_seam(cx, "replace"));
+        if let Some(r) = as_regexp(args.get(0)) {
+            return regexp::string_replace(cx, s, r, args.get(1));
         }
         let search = rooted_string(cx, args.get(0))?;
         let replace_value = args.get(1);
@@ -321,44 +318,13 @@ fn replace(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
                 result.extend_from_slice(cx.to_string(replacement)?.code_units());
             }
             Some(template) => {
-                expand_replacement(&mut result, template.code_units(), units, position, end);
+                let caps = [Some((position, end))];
+                expand_replacement(&mut result, template.code_units(), units, &caps);
             }
         }
         result.extend_from_slice(&units[end..]);
         Ok(new_string_from_units(cx, &result))
     })
-}
-
-/// Appends `template` to `out`, substituting `$$`, `$&` (the match
-/// `subject[start..end]`), `` $` `` (before it) and `$'` (after it).
-fn expand_replacement(
-    out: &mut Vec<u16>,
-    template: &[u16],
-    subject: &[u16],
-    start: usize,
-    end: usize,
-) {
-    const DOLLAR: u16 = b'$' as u16;
-    let mut i = 0;
-    while i < template.len() {
-        let unit = template[i];
-        if unit == DOLLAR && i + 1 < template.len() {
-            let piece: Option<&[u16]> = match template[i + 1] {
-                u if u == DOLLAR => Some(&[DOLLAR]),
-                u if u == u16::from(b'&') => Some(&subject[start..end]),
-                u if u == u16::from(b'`') => Some(&subject[..start]),
-                u if u == u16::from(b'\'') => Some(&subject[end..]),
-                _ => None,
-            };
-            if let Some(piece) = piece {
-                out.extend_from_slice(piece);
-                i += 2;
-                continue;
-            }
-        }
-        out.push(unit);
-        i += 1;
-    }
 }
 
 /// `String.prototype.slice(start, end)` (ES5 15.5.4.13).
@@ -408,8 +374,8 @@ fn substr(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     })
 }
 
-/// `String.prototype.split(separator, limit)` (ES5 15.5.4.14) for a string
-/// separator (or none).
+/// `String.prototype.split(separator, limit)` (ES5 15.5.4.14); a `RegExp`
+/// separator is `builtins::regexp`'s.
 fn split(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
         let s = this_str(cx, args, "split")?;
@@ -420,8 +386,8 @@ fn split(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             cx.to_uint32(limit)?
         } as usize;
         let separator = args.get(0);
-        if is_regexp(separator) {
-            return Err(regexp_seam(cx, "split"));
+        if let Some(r) = as_regexp(separator) {
+            return regexp::string_split(cx, s, r, lim);
         }
         let r = rooted_string(cx, separator)?;
         if lim == 0 {
@@ -823,13 +789,6 @@ mod tests {
         assert_eq!(ok("\"a\".localeCompare(\"a\");"), "0");
         assert_eq!(ok("\"b\".localeCompare(\"a\");"), "1");
         assert_eq!(ok("\"a\".localeCompare(\"ab\");"), "-1");
-    }
-
-    #[test]
-    fn test_string_regexp_methods_are_a_seam_for_task_12() {
-        assert_eq!(error_name("\"abc\".match(\"b\");"), "InternalError");
-        assert_eq!(error_name("\"abc\".search(\"b\");"), "InternalError");
-        assert_eq!(ok("typeof String.prototype.match;"), "function");
     }
 
     #[test]

@@ -27,9 +27,11 @@
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
+use crate::machine::regex::Regex;
 use crate::machine::{
     ArgumentsData, ErrorData, FunctionData, Gc, JsString, PropertyDescriptor, PropertyKey, Trace,
     Tracer, Value, same_value,
@@ -38,9 +40,24 @@ use crate::machine::{
 /// The most elements an array keeps in dense storage.
 pub const MAX_DENSE_ELEMENTS: usize = 1_048_576;
 
-/// Placeholder for regular-expression internals, filled in by a later task.
-#[derive(Clone, Debug, Default)]
-pub struct RegExpData {}
+/// The internals of a regular-expression object: its compiled pattern and
+/// flags, shared (and never changed) so that a native can keep using them
+/// while script runs.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{Context, ObjectKind, ScriptOrigin};
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// let r = cx.evaluate("/a/g;", &origin).unwrap().as_object().unwrap();
+/// assert!(matches!(*r.kind(), ObjectKind::RegExp(_)));
+/// ```
+#[derive(Clone, Debug)]
+pub struct RegExpData {
+    pub(crate) regex: Rc<Regex>,
+}
 
 /// Placeholder for embedder data, filled in by a later task.
 #[derive(Clone, Debug, Default)]

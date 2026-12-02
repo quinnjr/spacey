@@ -20,11 +20,13 @@ pub mod interp;
 pub mod object;
 pub mod property;
 mod realm;
+mod regex;
 pub mod roots;
 pub mod string;
 pub mod value;
 
 pub use bigint::BigInt;
+pub use builtins::console::{ConsoleLevel, ConsoleSink};
 pub use context::{Context, EmbedderTracer};
 pub use convert::Hint;
 pub use exception::{ErrorData, ErrorKind, ErrorReport, JsResult, Thrown};
