@@ -12,6 +12,12 @@
 //! from an explicit worklist (never recursion), and the sweep drops and frees
 //! every unmarked cell. [`Heap::alloc`] never collects.
 //!
+//! A cell is marked when its epoch equals the epoch of the collection in
+//! progress, and each collection starts a new epoch. Marks therefore never
+//! need clearing, so a panic in a root closure, a `Trace` impl or a `Drop`
+//! impl cannot leave a stale mark that would stop the next collection from
+//! tracing a cell's children.
+//!
 //! # Handle validity
 //!
 //! A [`Gc`] stays valid while its cell is reachable from the roots passed to
@@ -85,12 +91,20 @@ pub trait Trace {
 struct GcHeader {
     /// The next cell in the heap's intrusive list.
     next: Option<NonNull<GcHeader>>,
-    /// Set during marking; cleared again by the sweep for surviving cells.
-    marked: Cell<bool>,
+    /// The epoch of the last collection that marked this cell; 0 for never.
+    mark_epoch: Cell<u64>,
+    /// Type-specific operations for the value that follows this header.
+    vtable: &'static GcVTable,
+}
+
+/// Type-erased operations on a `GcBox<T>`, one static table per `T`.
+struct GcVTable {
     /// Traces the cell's value; the header pointer must head a `GcBox<T>`.
     trace: unsafe fn(NonNull<GcHeader>, &mut Tracer),
-    /// Drops and frees the cell, returning the bytes released.
-    free: unsafe fn(NonNull<GcHeader>) -> usize,
+    /// Drops and frees the cell.
+    free: unsafe fn(NonNull<GcHeader>),
+    /// The size of the whole cell in bytes.
+    size: usize,
 }
 
 /// A heap cell: the header followed by the value. `repr(C)` keeps the header
@@ -102,6 +116,12 @@ struct GcBox<T> {
 }
 
 impl<T: Trace> GcBox<T> {
+    const VTABLE: GcVTable = GcVTable {
+        trace: Self::trace_erased,
+        free: Self::free_erased,
+        size: std::mem::size_of::<Self>(),
+    };
+
     /// # Safety
     ///
     /// `header` must point at the header of a live `GcBox<T>`.
@@ -117,11 +137,10 @@ impl<T: Trace> GcBox<T> {
     /// `header` must point at the header of a `GcBox<T>` allocated by
     /// [`Heap::alloc`] and already unlinked from the heap's list; it is
     /// dropped and freed here and must not be used again.
-    unsafe fn free_erased(header: NonNull<GcHeader>) -> usize {
+    unsafe fn free_erased(header: NonNull<GcHeader>) {
         // SAFETY: the caller guarantees this pointer came from `Box::leak` of
         // a `Box<GcBox<T>>` in `Heap::alloc` and is freed exactly once.
         drop(unsafe { Box::from_raw(header.cast::<GcBox<T>>().as_ptr()) });
-        std::mem::size_of::<GcBox<T>>()
     }
 }
 
@@ -226,6 +245,8 @@ impl<T> fmt::Debug for Gc<T> {
 /// overflow the stack.
 pub struct Tracer {
     worklist: Vec<NonNull<GcHeader>>,
+    /// The epoch of the collection in progress; never 0.
+    epoch: u64,
     /// Keeps the tracer `!Send` like the handles it marks.
     _not_send: PhantomData<*const ()>,
 }
@@ -248,9 +269,9 @@ impl Tracer {
         let header = gc.header();
         // SAFETY: `gc` points at a live cell (handle contract), whose header
         // is at offset zero.
-        let marked = unsafe { &header.as_ref().marked };
-        if !marked.get() {
-            marked.set(true);
+        let mark_epoch = unsafe { &header.as_ref().mark_epoch };
+        if mark_epoch.get() != self.epoch {
+            mark_epoch.set(self.epoch);
             self.worklist.push(header);
         }
     }
@@ -303,6 +324,8 @@ pub struct Heap {
     head: Option<NonNull<GcHeader>>,
     live: usize,
     bytes: usize,
+    /// The epoch of the latest collection; 0 before the first.
+    epoch: u64,
 }
 
 impl Heap {
@@ -321,6 +344,7 @@ impl Heap {
             head: None,
             live: 0,
             bytes: 0,
+            epoch: 0,
         }
     }
 
@@ -340,9 +364,8 @@ impl Heap {
         let cell = Box::new(GcBox {
             header: GcHeader {
                 next: self.head,
-                marked: Cell::new(false),
-                trace: GcBox::<T>::trace_erased,
-                free: GcBox::<T>::free_erased,
+                mark_epoch: Cell::new(0),
+                vtable: &GcBox::<T>::VTABLE,
             },
             value,
         });
@@ -371,21 +394,29 @@ impl Heap {
     /// assert_eq!(heap.live_count(), 0);
     /// ```
     pub fn collect(&mut self, roots: &mut dyn FnMut(&mut Tracer)) {
+        // A fresh epoch makes every existing mark stale, including marks left
+        // behind by an earlier collection that unwound.
+        self.epoch += 1;
         let mut tracer = Tracer {
             worklist: Vec::new(),
+            epoch: self.epoch,
             _not_send: PhantomData,
         };
         roots(&mut tracer);
         while let Some(header) = tracer.worklist.pop() {
             // SAFETY: only headers of live cells are pushed, and `trace` was
             // installed by `alloc` for this cell's own type.
-            unsafe { (header.as_ref().trace)(header, &mut tracer) };
+            unsafe { (header.as_ref().vtable.trace)(header, &mut tracer) };
         }
         self.sweep();
     }
 
-    /// Unlinks and frees unmarked cells; clears the mark on survivors.
+    /// Unlinks and frees the cells not marked in the current epoch.
+    ///
+    /// Each cell is unlinked and counted out before its `Drop` runs, so a
+    /// panicking `Drop` leaves the list and the counters consistent.
     fn sweep(&mut self) {
+        let epoch = self.epoch;
         let mut link: *mut Option<NonNull<GcHeader>> = &mut self.head;
         // SAFETY: `link` always points at either `self.head` or the `next`
         // field of a live, linked cell; freed cells are unlinked before they
@@ -393,14 +424,14 @@ impl Heap {
         unsafe {
             while let Some(mut header) = *link {
                 let cell = header.as_mut();
-                if cell.marked.get() {
-                    cell.marked.set(false);
+                if cell.mark_epoch.get() == epoch {
                     link = &mut cell.next;
                 } else {
                     *link = cell.next;
-                    let free = cell.free;
-                    self.bytes -= free(header);
+                    let vtable = cell.vtable;
                     self.live -= 1;
+                    self.bytes -= vtable.size;
+                    (vtable.free)(header);
                 }
             }
         }
@@ -453,7 +484,7 @@ impl Drop for Heap {
             // is freed exactly once.
             unsafe {
                 next = header.as_ref().next;
-                (header.as_ref().free)(header);
+                (header.as_ref().vtable.free)(header);
             }
         }
     }
@@ -462,6 +493,7 @@ impl Drop for Heap {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::panic::AssertUnwindSafe;
     use std::rc::Rc;
 
     use super::*;
@@ -490,6 +522,14 @@ mod tests {
             if let Some(next) = self.next.get() {
                 tracer.mark(next);
             }
+        }
+    }
+
+    struct Holder(Gc<Leaf>);
+
+    impl Trace for Holder {
+        fn trace(&self, tracer: &mut Tracer) {
+            tracer.mark(self.0);
         }
     }
 
@@ -629,6 +669,68 @@ mod tests {
         });
         assert_eq!(heap.live_count(), 1);
         assert!(v.as_object().unwrap() == o);
+    }
+
+    /// Unwinds without running the panic hook, so test output stays clean.
+    fn unwind() -> ! {
+        std::panic::resume_unwind(Box::new("test unwind"))
+    }
+
+    struct PanicOnDrop;
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            unwind();
+        }
+    }
+
+    impl Trace for PanicOnDrop {
+        fn trace(&self, _tracer: &mut Tracer) {}
+    }
+
+    #[test]
+    fn test_heap_collect_after_panic_in_roots_still_traces_children() {
+        let mut heap = Heap::new();
+        let _garbage = heap.alloc(Leaf(0));
+        let child = heap.alloc(Leaf(42));
+        let holder = heap.alloc(Holder(child));
+
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            heap.collect(&mut |t| {
+                t.mark(holder);
+                unwind();
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(heap.live_count(), 3);
+
+        heap.collect(&mut |t| t.mark(holder));
+        assert_eq!(heap.live_count(), 2);
+        assert_eq!(holder.0.0, 42);
+    }
+
+    #[test]
+    fn test_heap_collect_after_panic_in_drop_keeps_heap_consistent() {
+        let mut heap = Heap::new();
+        let _garbage = heap.alloc(Leaf(0));
+        let child = heap.alloc(Leaf(7));
+        let holder = heap.alloc(Holder(child));
+        // Allocated last, so the sweep reaches it first and unwinds before
+        // visiting the survivors.
+        heap.alloc(PanicOnDrop);
+        let one_leaf = std::mem::size_of::<GcBox<Leaf>>();
+        let one_holder = std::mem::size_of::<GcBox<Holder>>();
+
+        let result =
+            std::panic::catch_unwind(AssertUnwindSafe(|| heap.collect(&mut |t| t.mark(holder))));
+        assert!(result.is_err());
+        assert_eq!(heap.live_count(), 3);
+        assert_eq!(heap.bytes_allocated(), 2 * one_leaf + one_holder);
+
+        heap.collect(&mut |t| t.mark(holder));
+        assert_eq!(heap.live_count(), 2);
+        assert_eq!(heap.bytes_allocated(), one_leaf + one_holder);
+        assert_eq!(holder.0.0, 7);
     }
 
     #[test]
