@@ -145,11 +145,11 @@ Essential for modern web applications.
 ## Phase 5: Strict Mode - Runtime (Week 5-6) 🟡 MEDIUM PRIORITY
 
 ### 5.1 `this` Binding Changes
-- [ ] `this` is `undefined` (not global) in unbound function calls
+- [x] `this` is `undefined` (not global) in unbound function calls
 - [ ] Preserve `null`/`undefined` as `this` (no boxing)
 
 ### 5.2 Assignment Restrictions
-- [ ] Assignment to undeclared variable throws `ReferenceError`
+- [x] Assignment to undeclared variable throws `ReferenceError`
 - [ ] Assignment to non-writable property throws `TypeError`
 - [ ] Assignment to getter-only property throws `TypeError`
 - [ ] Adding property to non-extensible object throws `TypeError`
@@ -175,12 +175,12 @@ Essential for modern web applications.
 ## Phase 6: Function.prototype.bind (Week 6) 🟡 MEDIUM PRIORITY
 
 ### 6.1 Implementation
-- [ ] `Function.prototype.bind(thisArg [, arg1 [, arg2, ...]])`
-- [ ] Returns bound function with fixed `this`
-- [ ] Partial application (prepended arguments)
-- [ ] Bound function's `length` = original length - bound args
-- [ ] Bound function has no `prototype` property
-- [ ] `new` on bound function uses original `[[Construct]]`
+- [x] `Function.prototype.bind(thisArg [, arg1 [, arg2, ...]])`
+- [x] Returns bound function with fixed `this`
+- [x] Partial application (prepended arguments)
+- [x] Bound function's `length` = original length - bound args
+- [x] Bound function has no `prototype` property
+- [x] `new` on bound function uses original `[[Construct]]`
 
 ### 6.2 Internal Slots
 - [ ] `[[BoundThis]]` - the bound `this` value
@@ -194,13 +194,13 @@ Essential for modern web applications.
 ## Phase 7: Remaining Features (Week 6-7) 🟢 LOW PRIORITY
 
 ### 7.1 String Enhancements
-- [ ] `String.prototype.trim()`
-- [ ] Property access by index (`str[0]`)
+- [x] `String.prototype.trim()`
+- [x] Property access by index (`str[0]`)
 
 ### 7.2 Date Enhancements
-- [ ] `Date.now()`
-- [ ] `Date.prototype.toISOString()`
-- [ ] `Date.prototype.toJSON(key)`
+- [x] `Date.now()`
+- [x] `Date.prototype.toISOString()`
+- [x] `Date.prototype.toJSON(key)`
 - [ ] `Date.parse` for ISO 8601 format
 
 ### 7.3 Syntax Additions
@@ -324,6 +324,20 @@ cargo run -- --test262 tests/test262/test/built-ins/
 # Check ES5 compliance percentage
 cargo run -- --compliance es5
 ```
+
+---
+
+## Known Gaps
+
+Found while reviewing the embedding core; not yet scheduled in a phase.
+
+- [ ] `const` reassignment is allowed (`const c = 1; c = 2;` succeeds)
+- [ ] BigInt literals (`10n`) are a `SyntaxError`
+- [ ] Getters, setters and computed keys in object literals
+  (`{ get x() {} }`, `{ [k]: v }`) are a `SyntaxError`
+- [ ] Reserved words as property names after `.` (e.g. `Symbol.for`) are a
+  `SyntaxError`
+- [ ] Direct `eval` runs in the global scope instead of the caller's
 
 ---
 
