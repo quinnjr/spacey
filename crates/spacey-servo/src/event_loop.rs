@@ -125,6 +125,17 @@ impl Default for EventLoop {
     }
 }
 
+// Implement Clone for EventLoop to support nested operations
+impl Clone for EventLoop {
+    fn clone(&self) -> Self {
+        Self {
+            microtasks: Arc::clone(&self.microtasks),
+            macrotasks: Arc::clone(&self.macrotasks),
+            running: Arc::clone(&self.running),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,16 +224,5 @@ mod tests {
 
         event_loop.process_microtasks();
         assert_eq!(counter.load(Ordering::SeqCst), 2);
-    }
-}
-
-// Implement Clone for EventLoop to support nested operations
-impl Clone for EventLoop {
-    fn clone(&self) -> Self {
-        Self {
-            microtasks: Arc::clone(&self.microtasks),
-            macrotasks: Arc::clone(&self.macrotasks),
-            running: Arc::clone(&self.running),
-        }
     }
 }

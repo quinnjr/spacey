@@ -66,8 +66,8 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 | AST | 🚧 In Progress |
 | Bytecode Compiler | 🚧 In Progress |
 | VM Interpreter | 🚧 In Progress |
-| Built-in Objects | 📋 Planned |
-| Garbage Collector | 📋 Planned |
+| Built-in Objects | ✅ ES5 built-ins (no `JSON` yet), plus `Symbol`, `console` and `print` |
+| Garbage Collector | ✅ Precise, non-moving mark-and-sweep heap (single-threaded, stop-the-world) |
 | JIT Compiler | 📋 Planned |
 | Servo Integration | 📋 Planned |
 
@@ -104,7 +104,7 @@ fn main() {
     let mut engine = Engine::new();
 
     match engine.eval("1 + 2 * 3") {
-        Ok(result) => println!("Result: {}", result),
+        Ok(result) => println!("Result: {}", engine.display(result)),
         Err(e) => eprintln!("Error: {}", e),
     }
 }

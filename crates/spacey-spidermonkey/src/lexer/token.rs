@@ -53,6 +53,9 @@ pub enum TokenKind {
     BigInt(String),
     /// String literal
     String(String),
+    /// String literal holding a lone surrogate, as UTF-16 code units; a
+    /// well-formed string literal is a [`TokenKind::String`]
+    StringUnits(Vec<u16>),
     /// Template literal part
     Template(String),
     /// Regular expression literal
@@ -366,6 +369,7 @@ impl TokenKind {
             TokenKind::Number(_)
                 | TokenKind::BigInt(_)
                 | TokenKind::String(_)
+                | TokenKind::StringUnits(_)
                 | TokenKind::Template(_)
                 | TokenKind::RegExp { .. }
                 | TokenKind::True

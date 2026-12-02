@@ -1,6 +1,6 @@
 # Spacey SpiderMonkey - ES5 Compatibility Roadmap
 
-**Status**: ES3 ✅ Complete (191/191 tests passing) → ES5 🚧 In Progress  
+**Status**: ES3 ✅ Complete (`tests/es3_compliance.js`: testsPassed 191, testsFailed 0, gated by `test_es3_compliance_full`) → ES5 🚧 In Progress (Phases 1–2 done)  
 **Target**: Full ES5 compliance within 8 weeks  
 **Reference**: [ECMA-262 5.1 Edition](https://262.ecma-international.org/5.1/)
 
@@ -19,33 +19,33 @@
 The foundation for ES5 - all other features depend on property descriptors.
 
 ### 1.1 Property Descriptor Infrastructure
-- [ ] Implement data descriptor type: `{ value, writable, enumerable, configurable }`
-- [ ] Implement accessor descriptor type: `{ get, set, enumerable, configurable }`
-- [ ] Update `[[DefineOwnProperty]]` internal method
-- [ ] Implement property attribute validation rules
-- [ ] Add `[[Extensible]]` internal property to all objects
+- [x] Implement data descriptor type: `{ value, writable, enumerable, configurable }`
+- [x] Implement accessor descriptor type: `{ get, set, enumerable, configurable }`
+- [x] Update `[[DefineOwnProperty]]` internal method
+- [x] Implement property attribute validation rules
+- [x] Add `[[Extensible]]` internal property to all objects
 
 ### 1.2 Object Constructor Methods (Introspection)
-- [ ] `Object.getPrototypeOf(O)`
-- [ ] `Object.getOwnPropertyDescriptor(O, P)`
-- [ ] `Object.getOwnPropertyNames(O)` - includes non-enumerable
-- [ ] `Object.keys(O)` - enumerable own properties only
+- [x] `Object.getPrototypeOf(O)`
+- [x] `Object.getOwnPropertyDescriptor(O, P)`
+- [x] `Object.getOwnPropertyNames(O)` - includes non-enumerable
+- [x] `Object.keys(O)` - enumerable own properties only
 
 ### 1.3 Object Constructor Methods (Creation)
-- [ ] `Object.create(O)` - create with prototype
-- [ ] `Object.create(O, Properties)` - create with properties
+- [x] `Object.create(O)` - create with prototype
+- [x] `Object.create(O, Properties)` - create with properties
 
 ### 1.4 Object Constructor Methods (Property Definition)
-- [ ] `Object.defineProperty(O, P, Attributes)`
-- [ ] `Object.defineProperties(O, Properties)`
+- [x] `Object.defineProperty(O, P, Attributes)`
+- [x] `Object.defineProperties(O, Properties)`
 
 ### 1.5 Object Constructor Methods (Integrity)
-- [ ] `Object.preventExtensions(O)` - prevent adding new properties
-- [ ] `Object.seal(O)` - non-extensible + all properties non-configurable
-- [ ] `Object.freeze(O)` - sealed + all data properties non-writable
-- [ ] `Object.isExtensible(O)`
-- [ ] `Object.isSealed(O)`
-- [ ] `Object.isFrozen(O)`
+- [x] `Object.preventExtensions(O)` - prevent adding new properties
+- [x] `Object.seal(O)` - non-extensible + all properties non-configurable
+- [x] `Object.freeze(O)` - sealed + all data properties non-writable
+- [x] `Object.isExtensible(O)`
+- [x] `Object.isSealed(O)`
+- [x] `Object.isFrozen(O)`
 
 **Milestone 1 Deliverable**: Property descriptors work, `Object.defineProperty` and `Object.freeze` functional
 
@@ -56,28 +56,28 @@ The foundation for ES5 - all other features depend on property descriptors.
 Most-used ES5 features in real-world code.
 
 ### 2.1 Array Constructor Methods
-- [ ] `Array.isArray(arg)`
+- [x] `Array.isArray(arg)`
 
 ### 2.2 Index Search Methods
-- [ ] `Array.prototype.indexOf(searchElement [, fromIndex])`
-- [ ] `Array.prototype.lastIndexOf(searchElement [, fromIndex])`
+- [x] `Array.prototype.indexOf(searchElement [, fromIndex])`
+- [x] `Array.prototype.lastIndexOf(searchElement [, fromIndex])`
 
 ### 2.3 Iteration Methods
-- [ ] `Array.prototype.forEach(callbackfn [, thisArg])`
-- [ ] `Array.prototype.map(callbackfn [, thisArg])`
-- [ ] `Array.prototype.filter(callbackfn [, thisArg])`
-- [ ] `Array.prototype.every(callbackfn [, thisArg])`
-- [ ] `Array.prototype.some(callbackfn [, thisArg])`
+- [x] `Array.prototype.forEach(callbackfn [, thisArg])`
+- [x] `Array.prototype.map(callbackfn [, thisArg])`
+- [x] `Array.prototype.filter(callbackfn [, thisArg])`
+- [x] `Array.prototype.every(callbackfn [, thisArg])`
+- [x] `Array.prototype.some(callbackfn [, thisArg])`
 
 ### 2.4 Reduction Methods
-- [ ] `Array.prototype.reduce(callbackfn [, initialValue])`
-- [ ] `Array.prototype.reduceRight(callbackfn [, initialValue])`
+- [x] `Array.prototype.reduce(callbackfn [, initialValue])`
+- [x] `Array.prototype.reduceRight(callbackfn [, initialValue])`
 
 ### 2.5 Callback Behavior
-- [ ] Ensure callback receives `(element, index, array)`
-- [ ] Implement `thisArg` parameter for `this` binding
-- [ ] Skip holes in sparse arrays
-- [ ] Make methods generic (work on array-like objects)
+- [x] Ensure callback receives `(element, index, array)`
+- [x] Implement `thisArg` parameter for `this` binding
+- [x] Skip holes in sparse arrays
+- [x] Make methods generic (work on array-like objects)
 
 **Milestone 2 Deliverable**: All array iteration methods work, including `map`, `filter`, `reduce`
 
@@ -145,11 +145,11 @@ Essential for modern web applications.
 ## Phase 5: Strict Mode - Runtime (Week 5-6) 🟡 MEDIUM PRIORITY
 
 ### 5.1 `this` Binding Changes
-- [ ] `this` is `undefined` (not global) in unbound function calls
+- [x] `this` is `undefined` (not global) in unbound function calls
 - [ ] Preserve `null`/`undefined` as `this` (no boxing)
 
 ### 5.2 Assignment Restrictions
-- [ ] Assignment to undeclared variable throws `ReferenceError`
+- [x] Assignment to undeclared variable throws `ReferenceError`
 - [ ] Assignment to non-writable property throws `TypeError`
 - [ ] Assignment to getter-only property throws `TypeError`
 - [ ] Adding property to non-extensible object throws `TypeError`
@@ -175,12 +175,12 @@ Essential for modern web applications.
 ## Phase 6: Function.prototype.bind (Week 6) 🟡 MEDIUM PRIORITY
 
 ### 6.1 Implementation
-- [ ] `Function.prototype.bind(thisArg [, arg1 [, arg2, ...]])`
-- [ ] Returns bound function with fixed `this`
-- [ ] Partial application (prepended arguments)
-- [ ] Bound function's `length` = original length - bound args
-- [ ] Bound function has no `prototype` property
-- [ ] `new` on bound function uses original `[[Construct]]`
+- [x] `Function.prototype.bind(thisArg [, arg1 [, arg2, ...]])`
+- [x] Returns bound function with fixed `this`
+- [x] Partial application (prepended arguments)
+- [x] Bound function's `length` = original length - bound args
+- [x] Bound function has no `prototype` property
+- [x] `new` on bound function uses original `[[Construct]]`
 
 ### 6.2 Internal Slots
 - [ ] `[[BoundThis]]` - the bound `this` value
@@ -194,13 +194,13 @@ Essential for modern web applications.
 ## Phase 7: Remaining Features (Week 6-7) 🟢 LOW PRIORITY
 
 ### 7.1 String Enhancements
-- [ ] `String.prototype.trim()`
-- [ ] Property access by index (`str[0]`)
+- [x] `String.prototype.trim()`
+- [x] Property access by index (`str[0]`)
 
 ### 7.2 Date Enhancements
-- [ ] `Date.now()`
-- [ ] `Date.prototype.toISOString()`
-- [ ] `Date.prototype.toJSON(key)`
+- [x] `Date.now()`
+- [x] `Date.prototype.toISOString()`
+- [x] `Date.prototype.toJSON(key)`
 - [ ] `Date.parse` for ISO 8601 format
 
 ### 7.3 Syntax Additions
@@ -260,15 +260,15 @@ Week 8:  Testing, edge cases, Test262 compliance
 
 | Feature | Primary File(s) |
 |---------|-----------------|
-| Property Descriptors | `src/runtime/object.rs`, `src/runtime/value.rs` |
-| Object Methods | `src/builtins/object.rs` |
-| Array Methods | `src/builtins/array.rs` |
-| JSON | `src/builtins/json.rs` (new) |
+| Property Descriptors | `src/machine/object.rs`, `src/machine/property.rs` |
+| Object Methods | `src/machine/builtins/object.rs` |
+| Array Methods | `src/machine/builtins/array.rs` |
+| JSON | `src/machine/builtins/json.rs` (new) |
 | Strict Mode (syntax) | `src/parser/parser.rs`, `src/lexer/scanner.rs` |
-| Strict Mode (runtime) | `src/vm/interpreter.rs`, `src/runtime/context.rs` |
-| Function.bind | `src/builtins/function.rs` |
-| String.trim | `src/builtins/string.rs` |
-| Date enhancements | `src/builtins/date.rs` |
+| Strict Mode (runtime) | `src/machine/interp.rs`, `src/machine/function.rs` |
+| Function.bind | `src/machine/builtins/function.rs` |
+| String.trim | `src/machine/builtins/string.rs` |
+| Date enhancements | `src/machine/builtins/date.rs` |
 
 ---
 
@@ -324,6 +324,20 @@ cargo run -- --test262 tests/test262/test/built-ins/
 # Check ES5 compliance percentage
 cargo run -- --compliance es5
 ```
+
+---
+
+## Known Gaps
+
+Found while reviewing the embedding core; not yet scheduled in a phase.
+
+- [ ] `const` reassignment is allowed (`const c = 1; c = 2;` succeeds)
+- [ ] BigInt literals (`10n`) are a `SyntaxError`
+- [ ] Getters, setters and computed keys in object literals
+  (`{ get x() {} }`, `{ [k]: v }`) are a `SyntaxError`
+- [ ] Reserved words as property names after `.` (e.g. `Symbol.for`) are a
+  `SyntaxError`
+- [ ] Direct `eval` runs in the global scope instead of the caller's
 
 ---
 

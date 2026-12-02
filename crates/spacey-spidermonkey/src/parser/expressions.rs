@@ -1,7 +1,8 @@
 //! Expression parsing utilities and documentation.
 //!
 //! This module documents the expression parsing logic found in `parser.rs`.
-//! Expression parsing uses recursive descent with operator precedence.
+//! Expression parsing uses recursive descent; binary operators use
+//! precedence climbing in one function, `parse_binary`.
 //!
 //! ## Precedence Table (lowest to highest)
 //!
@@ -10,16 +11,16 @@
 //! | 1 | `,` | (comma expressions) |
 //! | 2 | `=` `+=` `-=` etc. | `parse_assignment` |
 //! | 3 | `?:` | `parse_conditional` |
-//! | 4 | `\|\|` | `parse_logical_or` |
-//! | 5 | `&&` | `parse_logical_and` |
-//! | 6 | `\|` | `parse_bitwise_or` |
-//! | 7 | `^` | `parse_bitwise_xor` |
-//! | 8 | `&` | `parse_bitwise_and` |
-//! | 9 | `==` `!=` `===` `!==` | `parse_equality` |
-//! | 10 | `<` `>` `<=` `>=` `in` `instanceof` | `parse_comparison` |
-//! | 11 | `<<` `>>` `>>>` | `parse_shift` |
-//! | 12 | `+` `-` | `parse_additive` |
-//! | 13 | `*` `/` `%` | `parse_multiplicative` |
+//! | 4 | `\|\|` | `parse_binary` |
+//! | 5 | `&&` | `parse_binary` |
+//! | 6 | `\|` | `parse_binary` |
+//! | 7 | `^` | `parse_binary` |
+//! | 8 | `&` | `parse_binary` |
+//! | 9 | `==` `!=` `===` `!==` | `parse_binary` |
+//! | 10 | `<` `>` `<=` `>=` `in` `instanceof` | `parse_binary` |
+//! | 11 | `<<` `>>` `>>>` | `parse_binary` |
+//! | 12 | `+` `-` | `parse_binary` |
+//! | 13 | `*` `/` `%` | `parse_binary` |
 //! | 14 | `!` `~` `+` `-` `typeof` `void` `delete` | `parse_unary` |
 //! | 15 | `++` `--` (postfix) | `parse_call` |
 //! | 16 | `.` `[]` `()` | `parse_call` |

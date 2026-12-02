@@ -3,16 +3,21 @@
 //! This module provides the runtime interface that Servo expects from a
 //! JavaScript engine.
 
-use parking_lot::RwLock;
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use spacey_spidermonkey::Engine;
-use std::sync::Arc;
 
 /// The Spacey runtime for Servo.
 ///
 /// This struct implements the runtime interface that Servo expects,
-/// bridging between Servo's requirements and Spacey's capabilities.
+/// bridging between Servo's requirements and Spacey's capabilities. Like
+/// the engine it owns, it belongs to one thread. The engine sits in a
+/// `RefCell`, so calling [`SpaceyRuntime::execute`] again from inside a
+/// native function that a script it runs calls panics (the engine is
+/// already borrowed).
 pub struct SpaceyRuntime {
-    engine: Arc<RwLock<Engine>>,
+    engine: Rc<RefCell<Engine>>,
     global_scope: Option<String>,
 }
 
@@ -20,7 +25,7 @@ impl SpaceyRuntime {
     /// Create a new Spacey runtime.
     pub fn new() -> Self {
         Self {
-            engine: Arc::new(RwLock::new(Engine::new())),
+            engine: Rc::new(RefCell::new(Engine::new())),
             global_scope: None,
         }
     }
@@ -31,7 +36,7 @@ impl SpaceyRuntime {
         self.global_scope = Some("window".to_string());
 
         // Initialize basic DOM objects
-        let _ = self.engine.write().eval(
+        let _ = self.engine.borrow_mut().eval(
             r#"
             // Basic DOM stubs for Servo integration
             if (typeof window === 'undefined') {
@@ -62,18 +67,17 @@ impl SpaceyRuntime {
         );
     }
 
-    /// Execute JavaScript in the runtime.
+    /// Execute JavaScript in the runtime, returning the completion value
+    /// as a string (see `Engine::display`).
     pub fn execute(&self, source: &str) -> Result<String, String> {
-        self.engine
-            .write()
-            .eval(source)
-            .map(|v| format!("{:?}", v))
-            .map_err(|e| format!("{:?}", e))
+        let mut engine = self.engine.borrow_mut();
+        let value = engine.eval(source).map_err(|e| format!("{:?}", e))?;
+        Ok(engine.display(value))
     }
 
     /// Get the engine instance.
-    pub fn engine(&self) -> Arc<RwLock<Engine>> {
-        Arc::clone(&self.engine)
+    pub fn engine(&self) -> Rc<RefCell<Engine>> {
+        Rc::clone(&self.engine)
     }
 
     /// Check if the runtime has a global scope initialized.
@@ -119,12 +123,12 @@ mod tests {
 
         // Test that basic DOM objects exist
         let result = runtime.execute("typeof window;");
-        assert!(result.is_ok());
+        assert_eq!(result.as_deref(), Ok("object"));
 
         let result = runtime.execute("typeof document;");
-        assert!(result.is_ok());
+        assert_eq!(result.as_deref(), Ok("object"));
 
         let result = runtime.execute("typeof console;");
-        assert!(result.is_ok());
+        assert_eq!(result.as_deref(), Ok("object"));
     }
 }

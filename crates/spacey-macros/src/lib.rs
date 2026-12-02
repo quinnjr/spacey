@@ -17,9 +17,9 @@
 //! - **[`control`]** - Control flow (defer, retry, guard, etc.)
 //! - **[`async_utils`]** - Async/parallel (spawn_blocking, join_all, par_map, etc.)
 //! - **[`types`]** - Type definitions (int_enum, newtype, bitflags, etc.)
-//! - **[`format`]** - Formatting (format_bytes, format_duration, progress_bar, etc.)
+//! - **[`format`](mod@format)** - Formatting (format_bytes, format_duration, progress_bar, etc.)
 //! - **[`js`]** - JavaScript engine specific (js_keywords, opcodes, ast_node, etc.)
-//! - **[`builder`]** - Builder patterns (config_struct, setter, appender, etc.)
+//! - **[`builder`](mod@builder)** - Builder patterns (config_struct, setter, appender, etc.)
 //! - **[`testing`]** - Testing helpers (assert_ok, assert_matches, assert_approx_eq, etc.)
 //!
 //! # Quick Start
@@ -140,7 +140,6 @@
 //! ```rust
 //! use spacey_macros::*;
 //!
-//! #[test]
 //! fn test_example() {
 //!     let result: Result<i32, &str> = Ok(42);
 //!     let value = assert_ok!(result);
@@ -150,6 +149,8 @@
 //!     assert_contains!("hello world", "world");
 //!     assert_len!(vec![1, 2, 3], 3);
 //! }
+//!
+//! test_example();
 //! ```
 
 #![warn(missing_docs)]

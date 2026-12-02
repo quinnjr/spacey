@@ -3,12 +3,123 @@
 use crate::Error;
 use crate::ast::*;
 use crate::lexer::{Scanner, Token, TokenKind};
+use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, InterruptPoll, StackScope};
+
+/// The tallest expression chain the parser builds without recursing, such
+/// as `a + b + c` or `a.b.c` (each operator adds one level).
+///
+/// Such chains are built in loops, so the stack budget does not see them,
+/// but compiling and dropping the tree recurse once per level.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::parser::{MAX_CHAIN_HEIGHT, Parser};
+///
+/// let long = vec!["1"; MAX_CHAIN_HEIGHT + 2].join("+") + ";";
+/// assert!(Parser::new(&long).parse_program().is_err());
+/// ```
+pub const MAX_CHAIN_HEIGHT: usize = 4_096;
+
+/// The binary operator a token denotes and its precedence, from `||` (1) to
+/// the multiplicative operators (10).
+fn binary_operator(kind: &TokenKind) -> Option<(BinaryOperator, u8)> {
+    Some(match kind {
+        TokenKind::PipePipe => (BinaryOperator::LogicalOr, 1),
+        TokenKind::AmpersandAmpersand => (BinaryOperator::LogicalAnd, 2),
+        TokenKind::Pipe => (BinaryOperator::BitwiseOr, 3),
+        TokenKind::Caret => (BinaryOperator::BitwiseXor, 4),
+        TokenKind::Ampersand => (BinaryOperator::BitwiseAnd, 5),
+        TokenKind::EqualEqual => (BinaryOperator::Equal, 6),
+        TokenKind::NotEqual => (BinaryOperator::NotEqual, 6),
+        TokenKind::StrictEqual => (BinaryOperator::StrictEqual, 6),
+        TokenKind::StrictNotEqual => (BinaryOperator::StrictNotEqual, 6),
+        TokenKind::LessThan => (BinaryOperator::LessThan, 7),
+        TokenKind::LessThanEqual => (BinaryOperator::LessThanEqual, 7),
+        TokenKind::GreaterThan => (BinaryOperator::GreaterThan, 7),
+        TokenKind::GreaterThanEqual => (BinaryOperator::GreaterThanEqual, 7),
+        TokenKind::In => (BinaryOperator::In, 7),
+        TokenKind::Instanceof => (BinaryOperator::InstanceOf, 7),
+        TokenKind::LeftShift => (BinaryOperator::LeftShift, 8),
+        TokenKind::RightShift => (BinaryOperator::RightShift, 8),
+        TokenKind::UnsignedRightShift => (BinaryOperator::UnsignedRightShift, 8),
+        TokenKind::Plus => (BinaryOperator::Add, 9),
+        TokenKind::Minus => (BinaryOperator::Subtract, 9),
+        TokenKind::Star => (BinaryOperator::Multiply, 10),
+        TokenKind::Slash => (BinaryOperator::Divide, 10),
+        TokenKind::Percent => (BinaryOperator::Modulo, 10),
+        _ => return None,
+    })
+}
+
+/// The ES3 assignment operator a token denotes (ES3 11.13).
+fn assignment_operator(kind: &TokenKind) -> Option<AssignmentOperator> {
+    Some(match kind {
+        TokenKind::Equal => AssignmentOperator::Assign,
+        TokenKind::PlusEqual => AssignmentOperator::AddAssign,
+        TokenKind::MinusEqual => AssignmentOperator::SubtractAssign,
+        TokenKind::StarEqual => AssignmentOperator::MultiplyAssign,
+        TokenKind::SlashEqual => AssignmentOperator::DivideAssign,
+        TokenKind::PercentEqual => AssignmentOperator::ModuloAssign,
+        TokenKind::LeftShiftEqual => AssignmentOperator::LeftShiftAssign,
+        TokenKind::RightShiftEqual => AssignmentOperator::RightShiftAssign,
+        TokenKind::UnsignedRightShiftEqual => AssignmentOperator::UnsignedRightShiftAssign,
+        TokenKind::AmpersandEqual => AssignmentOperator::BitwiseAndAssign,
+        TokenKind::PipeEqual => AssignmentOperator::BitwiseOrAssign,
+        TokenKind::CaretEqual => AssignmentOperator::BitwiseXorAssign,
+        _ => return None,
+    })
+}
+
+/// Whether the source text of a string literal holds an octal escape:
+/// `\1` to `\7`, or `\0` followed by a decimal digit (ES5 7.8.4 allows
+/// only a lone `\0`; the rest are Annex B.1.2 and not allowed in strict
+/// code).
+fn has_octal_escape(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            continue;
+        }
+        match chars.next() {
+            Some('1'..='7') => return true,
+            Some('0') if chars.clone().next().is_some_and(|d| d.is_ascii_digit()) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The error for an octal escape in strict code.
+fn octal_escape_error() -> Error {
+    Error::SyntaxError("Octal escape sequences are not allowed in strict mode".into())
+}
 
 /// A recursive descent parser for JavaScript.
 pub struct Parser<'a> {
     scanner: Scanner<'a>,
+    source: &'a str,
+    /// A byte offset into `source` and the 1-based line it is on, so that
+    /// [`Parser::line_at`] counts each line terminator about once.
+    line_cursor: (usize, u32),
     current: Token,
     previous: Token,
+    /// Stack bytes the parser may use (see [`crate::stack_budget`]).
+    stack_budget: usize,
+    /// The height of the chains built by the innermost chain loops so far
+    /// (see [`MAX_CHAIN_HEIGHT`]).
+    chain_height: usize,
+    /// Whether the `in` operator may be parsed here: false at the top level
+    /// of a `for` initialiser (ES3's *ExpressionNoIn*), true again inside
+    /// brackets, arguments and functions.
+    in_allowed: bool,
+    /// Whether the code being parsed is strict (ES5 10.1.1), as far as the
+    /// parser needs to know: strict code may not use octal escapes.
+    strict: bool,
+    /// Polled with the stack guard, to interrupt a long parse.
+    interrupt: InterruptPoll<'a>,
 }
 
 impl<'a> Parser<'a> {
@@ -18,8 +129,15 @@ impl<'a> Parser<'a> {
         let current = scanner.next_token();
         Self {
             scanner,
+            source,
+            line_cursor: (0, 1),
             current,
             previous: Token::new(TokenKind::Eof, crate::lexer::Span::new(0, 0)),
+            stack_budget: DEFAULT_STACK_BUDGET,
+            chain_height: 0,
+            in_allowed: true,
+            strict: false,
+            interrupt: InterruptPoll::default(),
         }
     }
 
@@ -29,24 +147,189 @@ impl<'a> Parser<'a> {
         let current = scanner.next_token();
         Self {
             scanner,
+            source,
+            line_cursor: (0, 1),
             current,
             previous: Token::new(TokenKind::Eof, crate::lexer::Span::new(0, 0)),
+            stack_budget: DEFAULT_STACK_BUDGET,
+            chain_height: 0,
+            in_allowed: true,
+            strict: false,
+            interrupt: InterruptPoll::default(),
         }
+    }
+
+    /// Makes the parser call `check` now and then while it works (see
+    /// `InterruptPoll`); when it returns `false`, parsing fails with
+    /// [`Error::Terminated`].
+    pub(crate) fn set_interrupt_check(&mut self, check: &'a mut dyn FnMut() -> bool) {
+        self.interrupt.set(check);
+    }
+
+    /// Sets how many bytes of Rust stack the parser may use, measured from
+    /// the outermost engine entry on this thread (see
+    /// [`crate::stack_budget`]). Nesting that needs more is a `SyntaxError`.
+    /// The default is [`DEFAULT_STACK_BUDGET`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::parser::Parser;
+    ///
+    /// let src = format!("{}1{};", "(".repeat(40), ")".repeat(40));
+    /// let mut parser = Parser::new(&src);
+    /// parser.set_stack_budget(1024);
+    /// assert!(parser.parse_program().is_err());
+    /// ```
+    pub fn set_stack_budget(&mut self, bytes: usize) {
+        self.stack_budget = bytes;
+    }
+
+    /// Fails with a `SyntaxError` once the stack budget is spent, and with
+    /// [`Error::Terminated`] when the interrupt check says so; called at
+    /// every recursive entry point.
+    fn guard_stack(&mut self) -> Result<(), Error> {
+        self.interrupt.poll()?;
+        if stack_budget::exceeds(self.stack_budget) {
+            return Err(Error::SyntaxError("nesting too deep".into()));
+        }
+        Ok(())
+    }
+
+    /// Starts a loop that builds a chain; returns the height to restore.
+    fn chain_start(&mut self) -> usize {
+        std::mem::take(&mut self.chain_height)
+    }
+
+    /// Counts one more link of the chain being built.
+    fn chain_link(&mut self) -> Result<(), Error> {
+        self.chain_height += 1;
+        if self.chain_height > MAX_CHAIN_HEIGHT {
+            return Err(Error::SyntaxError("expression chain too long".into()));
+        }
+        Ok(())
+    }
+
+    /// Ends a chain loop started with [`Parser::chain_start`].
+    fn chain_end(&mut self, saved: usize) {
+        self.chain_height = self.chain_height.max(saved);
+    }
+
+    /// Runs `f` with the `in` operator allowed (`allowed`) or not, then
+    /// restores the previous rule.
+    fn with_in_allowed<T>(
+        &mut self,
+        allowed: bool,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let saved = std::mem::replace(&mut self.in_allowed, allowed);
+        let result = f(self);
+        self.in_allowed = saved;
+        result
     }
 
     /// Parses the source code into a Program AST node.
     pub fn parse_program(&mut self) -> Result<Program, Error> {
-        let mut body = Vec::new();
-
-        while !self.is_at_end() {
-            body.push(self.parse_statement()?);
+        let _scope = StackScope::enter();
+        let body = self.parse_body()?;
+        if !self.is_at_end() {
+            // `parse_body` stops at a `}` that closes nothing.
+            return Err(Error::SyntaxError(format!(
+                "Unexpected token {:?}",
+                self.current.kind
+            )));
         }
-
         Ok(Program { body })
     }
 
-    /// Parses a single statement.
+    /// Parses the statements of a program or function body, up to a `}`
+    /// or the end: a directive prologue (ES5 14.1), whose Use Strict
+    /// Directive makes the rest of the body strict, then the rest.
+    fn parse_body(&mut self) -> Result<Vec<Statement>, Error> {
+        let outer_strict = self.strict;
+        let result = self.parse_body_statements();
+        self.strict = outer_strict;
+        result
+    }
+
+    fn parse_body_statements(&mut self) -> Result<Vec<Statement>, Error> {
+        let mut body = Vec::new();
+        let mut in_prologue = true;
+        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
+            let statement = self.parse_statement()?;
+            if in_prologue {
+                match &statement {
+                    Statement::Expression(ExpressionStatement {
+                        directive: Some(raw),
+                        ..
+                    }) => {
+                        if raw == "use strict" && !self.strict {
+                            self.strict = true;
+                            // The directives before it are strict code too.
+                            let octal = body.iter().any(|s| {
+                                matches!(s, Statement::Expression(ExpressionStatement {
+                                    directive: Some(raw),
+                                    ..
+                                }) if has_octal_escape(raw))
+                            });
+                            if octal {
+                                return Err(octal_escape_error());
+                            }
+                        }
+                    }
+                    _ => in_prologue = false,
+                }
+            }
+            body.push(statement);
+        }
+        Ok(body)
+    }
+
+    /// Consumes the current string token, which in strict code must not
+    /// hold an octal escape (ES5 7.8.4, Annex B.1.2, C).
+    fn advance_string(&mut self) -> Result<(), Error> {
+        if self.strict && has_octal_escape(self.token_text(&self.current)) {
+            return Err(octal_escape_error());
+        }
+        self.advance();
+        Ok(())
+    }
+
+    /// The source text of a string token between its quotes.
+    fn token_text(&self, token: &Token) -> &'a str {
+        let source: &'a str = self.source;
+        source
+            .get(token.span.start + 1..token.span.end.saturating_sub(1))
+            .unwrap_or("")
+    }
+
+    /// The 1-based line on which byte `offset` of the source lies. Line
+    /// terminators are LF, CR (alone or before LF), U+2028 and U+2029.
+    fn line_at(&mut self, offset: usize) -> u32 {
+        let (mut from, mut line) = self.line_cursor;
+        if offset < from {
+            (from, line) = (0, 1);
+        }
+        let mut chars = self.source[from..offset].chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' if chars.peek() == Some(&'\n') => {}
+                '\n' | '\r' | '\u{2028}' | '\u{2029}' => line += 1,
+                _ => {}
+            }
+        }
+        self.line_cursor = (offset, line);
+        line
+    }
+
+    /// Parses a single statement, recording the line it starts on.
     pub fn parse_statement(&mut self) -> Result<Statement, Error> {
+        let line = self.line_at(self.current.span.start);
+        Ok(self.parse_statement_at()?.with_line(line))
+    }
+
+    fn parse_statement_at(&mut self) -> Result<Statement, Error> {
+        self.guard_stack()?;
         // Handle TypeScript-only declarations (skip them entirely)
         if self.is_typescript_mode() {
             match &self.current.kind {
@@ -95,7 +378,7 @@ impl<'a> Parser<'a> {
             TokenKind::With => self.parse_with_statement(),
             TokenKind::Debugger => {
                 self.advance();
-                self.expect(&TokenKind::Semicolon)?;
+                self.consume_semicolon()?;
                 Ok(Statement::Debugger)
             }
             TokenKind::LeftBrace => self.parse_block_statement(),
@@ -149,18 +432,17 @@ impl<'a> Parser<'a> {
     fn parse_break_statement(&mut self) -> Result<Statement, Error> {
         self.advance(); // consume 'break'
 
-        // Check for label (no line terminator before label)
-        if !self.check(&TokenKind::Semicolon)
-            && !self.is_at_end()
+        // A label must be on the same line (ES3 7.9.1 restricted production).
+        if !self.newline_before()
             && let TokenKind::Identifier(label) = &self.current.kind
         {
             let label = label.clone();
             self.advance();
-            self.expect(&TokenKind::Semicolon)?;
+            self.consume_semicolon()?;
             return Ok(Statement::BreakLabel(label));
         }
 
-        self.expect(&TokenKind::Semicolon)?;
+        self.consume_semicolon()?;
         Ok(Statement::Break)
     }
 
@@ -168,18 +450,17 @@ impl<'a> Parser<'a> {
     fn parse_continue_statement(&mut self) -> Result<Statement, Error> {
         self.advance(); // consume 'continue'
 
-        // Check for label (no line terminator before label)
-        if !self.check(&TokenKind::Semicolon)
-            && !self.is_at_end()
+        // A label must be on the same line (ES3 7.9.1 restricted production).
+        if !self.newline_before()
             && let TokenKind::Identifier(label) = &self.current.kind
         {
             let label = label.clone();
             self.advance();
-            self.expect(&TokenKind::Semicolon)?;
+            self.consume_semicolon()?;
             return Ok(Statement::ContinueLabel(label));
         }
 
-        self.expect(&TokenKind::Semicolon)?;
+        self.consume_semicolon()?;
         Ok(Statement::Continue)
     }
 
@@ -191,6 +472,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RightParen)?;
         let body = self.parse_statement()?;
         Ok(Statement::With(WithStatement {
+            line: 0,
             object,
             body: Box::new(body),
         }))
@@ -215,7 +497,7 @@ impl<'a> Parser<'a> {
 
             let init = if self.check(&TokenKind::Equal) {
                 self.advance();
-                Some(self.parse_expression()?)
+                Some(self.parse_assignment()?)
             } else {
                 None
             };
@@ -228,15 +510,17 @@ impl<'a> Parser<'a> {
             self.advance();
         }
 
-        self.expect(&TokenKind::Semicolon)?;
+        self.consume_semicolon()?;
 
         Ok(Statement::VariableDeclaration(VariableDeclaration {
+            line: 0,
             kind,
             declarations,
         }))
     }
 
     fn parse_function_declaration(&mut self) -> Result<Statement, Error> {
+        let start = self.current.span.start;
         self.advance(); // consume 'function'
 
         // TypeScript: skip type parameters (<T, U>)
@@ -268,7 +552,13 @@ impl<'a> Parser<'a> {
             body,
             is_async: false,
             is_generator: false,
+            span: self.span_from(start),
         }))
+    }
+
+    /// The span from byte `start` to the end of the token just consumed.
+    fn span_from(&self, start: usize) -> Span {
+        Span::new(start, self.previous.span.end)
     }
 
     fn parse_parameters(&mut self) -> Result<Vec<Identifier>, Error> {
@@ -293,7 +583,7 @@ impl<'a> Parser<'a> {
                 if self.check(&TokenKind::Equal) {
                     self.advance();
                     // Parse the default value expression
-                    let _default = self.parse_expression()?;
+                    let _default = self.parse_assignment()?;
                     // Note: We're discarding the default value for now
                     // In a full implementation, we'd store it in the AST
                 }
@@ -309,13 +599,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function_body(&mut self) -> Result<Vec<Statement>, Error> {
-        let mut body = Vec::new();
-
-        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
-            body.push(self.parse_statement()?);
-        }
-
-        Ok(body)
+        self.parse_body()
     }
 
     fn parse_if_statement(&mut self) -> Result<Statement, Error> {
@@ -332,6 +616,7 @@ impl<'a> Parser<'a> {
         };
 
         Ok(Statement::If(IfStatement {
+            line: 0,
             test,
             consequent,
             alternate,
@@ -376,6 +661,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RightBrace)?;
 
         Ok(Statement::Switch(SwitchStatement {
+            line: 0,
             discriminant,
             cases,
         }))
@@ -388,7 +674,11 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RightParen)?;
         let body = Box::new(self.parse_statement()?);
 
-        Ok(Statement::While(WhileStatement { test, body }))
+        Ok(Statement::While(WhileStatement {
+            line: 0,
+            test,
+            body,
+        }))
     }
 
     fn parse_do_while_statement(&mut self) -> Result<Statement, Error> {
@@ -398,9 +688,17 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LeftParen)?;
         let test = self.parse_expression()?;
         self.expect(&TokenKind::RightParen)?;
-        self.expect(&TokenKind::Semicolon)?;
+        // As in ES2015 and every browser, a `;` is inserted after the `)`
+        // of a do-while even without a line terminator.
+        if self.check(&TokenKind::Semicolon) {
+            self.advance();
+        }
 
-        Ok(Statement::DoWhile(DoWhileStatement { body, test }))
+        Ok(Statement::DoWhile(DoWhileStatement {
+            line: 0,
+            body,
+            test,
+        }))
     }
 
     fn parse_for_statement(&mut self) -> Result<Statement, Error> {
@@ -412,7 +710,7 @@ impl<'a> Parser<'a> {
             self.current.kind,
             TokenKind::Var | TokenKind::Let | TokenKind::Const
         ) {
-            let decl = self.parse_variable_declaration_no_semi()?;
+            let decl = self.with_in_allowed(false, Self::parse_variable_declaration_no_semi)?;
 
             // Check if this is for-in or for-of
             if self.check(&TokenKind::In) {
@@ -421,6 +719,7 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RightParen)?;
                 let body = Box::new(self.parse_statement()?);
                 return Ok(Statement::ForIn(ForInStatement {
+                    line: 0,
                     left: ForInLeft::Declaration(Box::new(decl)),
                     right,
                     body,
@@ -455,6 +754,7 @@ impl<'a> Parser<'a> {
             let body = Box::new(self.parse_statement()?);
 
             return Ok(Statement::For(ForStatement {
+                line: 0,
                 init: Some(ForInit::Declaration(Box::new(decl))),
                 test,
                 update,
@@ -466,7 +766,7 @@ impl<'a> Parser<'a> {
         let init = if self.check(&TokenKind::Semicolon) {
             None
         } else {
-            let expr = self.parse_expression()?;
+            let expr = self.with_in_allowed(false, Self::parse_expression)?;
 
             // Check if this is for-in or for-of with expression
             if self.check(&TokenKind::In) {
@@ -475,6 +775,7 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RightParen)?;
                 let body = Box::new(self.parse_statement()?);
                 return Ok(Statement::ForIn(ForInStatement {
+                    line: 0,
                     left: ForInLeft::Expression(expr),
                     right,
                     body,
@@ -516,6 +817,7 @@ impl<'a> Parser<'a> {
         let body = Box::new(self.parse_statement()?);
 
         Ok(Statement::For(ForStatement {
+            line: 0,
             init,
             test,
             update,
@@ -525,9 +827,12 @@ impl<'a> Parser<'a> {
 
     fn parse_throw_statement(&mut self) -> Result<Statement, Error> {
         self.advance(); // consume 'throw'
+        if self.newline_before() {
+            return Err(Error::SyntaxError("Illegal newline after throw".into()));
+        }
         let argument = self.parse_expression()?;
-        self.expect(&TokenKind::Semicolon)?;
-        Ok(Statement::Throw(ThrowStatement { argument }))
+        self.consume_semicolon()?;
+        Ok(Statement::Throw(ThrowStatement { line: 0, argument }))
     }
 
     fn parse_try_statement(&mut self) -> Result<Statement, Error> {
@@ -605,7 +910,7 @@ impl<'a> Parser<'a> {
 
             let init = if self.check(&TokenKind::Equal) {
                 self.advance();
-                Some(self.parse_expression()?)
+                Some(self.parse_assignment()?)
             } else {
                 None
             };
@@ -618,19 +923,28 @@ impl<'a> Parser<'a> {
             self.advance();
         }
 
-        Ok(VariableDeclaration { kind, declarations })
+        Ok(VariableDeclaration {
+            line: 0,
+            kind,
+            declarations,
+        })
     }
 
     fn parse_return_statement(&mut self) -> Result<Statement, Error> {
         self.advance(); // consume 'return'
-        let argument = if self.check(&TokenKind::Semicolon) {
+        // The expression must start on the same line (ES3 7.9.1).
+        let argument = if self.check(&TokenKind::Semicolon)
+            || self.check(&TokenKind::RightBrace)
+            || self.is_at_end()
+            || self.newline_before()
+        {
             None
         } else {
             Some(self.parse_expression()?)
         };
-        self.expect(&TokenKind::Semicolon)?;
+        self.consume_semicolon()?;
 
-        Ok(Statement::Return(ReturnStatement { argument }))
+        Ok(Statement::Return(ReturnStatement { line: 0, argument }))
     }
 
     fn parse_block_statement(&mut self) -> Result<Statement, Error> {
@@ -664,24 +978,53 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let first = matches!(
+            self.current.kind,
+            TokenKind::String(_) | TokenKind::StringUnits(_)
+        )
+        .then(|| self.token_text(&self.current).to_owned());
         let expression = self.parse_expression()?;
-        self.expect(&TokenKind::Semicolon)?;
-        Ok(Statement::Expression(ExpressionStatement { expression }))
+        self.consume_semicolon()?;
+        // A string literal that is the whole expression: an expression
+        // beginning with a string token parses to a string literal only
+        // when nothing follows the token.
+        let directive = first.filter(|_| {
+            matches!(
+                expression,
+                Expression::Literal(Literal::String(_) | Literal::StringUnits(_))
+            )
+        });
+        Ok(Statement::Expression(ExpressionStatement {
+            line: 0,
+            expression,
+            directive,
+        }))
     }
 
-    /// Parses an expression.
+    /// Parses an expression: assignment expressions separated by the comma
+    /// operator (ES3 11.14).
     pub fn parse_expression(&mut self) -> Result<Expression, Error> {
-        self.parse_assignment()
+        let first = self.parse_assignment()?;
+        if !self.check(&TokenKind::Comma) {
+            return Ok(first);
+        }
+        let mut expressions = vec![first];
+        while self.check(&TokenKind::Comma) {
+            self.advance();
+            expressions.push(self.parse_assignment()?);
+        }
+        Ok(Expression::Sequence(SequenceExpression { expressions }))
     }
 
     fn parse_assignment(&mut self) -> Result<Expression, Error> {
+        self.guard_stack()?;
         let expr = self.parse_conditional()?;
 
-        if self.check(&TokenKind::Equal) {
+        if let Some(operator) = assignment_operator(&self.current.kind) {
             self.advance();
             let value = self.parse_assignment()?;
             return Ok(Expression::Assignment(AssignmentExpression {
-                operator: AssignmentOperator::Assign,
+                operator,
                 left: Box::new(expr),
                 right: Box::new(value),
             }));
@@ -692,11 +1035,11 @@ impl<'a> Parser<'a> {
 
     /// Parse conditional (ternary) expression: test ? consequent : alternate
     fn parse_conditional(&mut self) -> Result<Expression, Error> {
-        let test = self.parse_logical_or()?;
+        let test = self.parse_binary(1)?;
 
         if self.check(&TokenKind::Question) {
             self.advance(); // consume '?'
-            let consequent = self.parse_assignment()?;
+            let consequent = self.with_in_allowed(true, Self::parse_assignment)?;
             self.expect(&TokenKind::Colon)?;
             let alternate = self.parse_assignment()?;
 
@@ -710,200 +1053,32 @@ impl<'a> Parser<'a> {
         Ok(test)
     }
 
-    fn parse_logical_or(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_logical_and()?;
-
-        while self.check(&TokenKind::PipePipe) {
-            self.advance();
-            let right = self.parse_logical_and()?;
-            left = Expression::Binary(BinaryExpression {
-                operator: BinaryOperator::LogicalOr,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_logical_and(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_bitwise_or()?;
-
-        while self.check(&TokenKind::AmpersandAmpersand) {
-            self.advance();
-            let right = self.parse_bitwise_or()?;
-            left = Expression::Binary(BinaryExpression {
-                operator: BinaryOperator::LogicalAnd,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_bitwise_or(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_bitwise_xor()?;
-
-        while self.check(&TokenKind::Pipe) {
-            self.advance();
-            let right = self.parse_bitwise_xor()?;
-            left = Expression::Binary(BinaryExpression {
-                operator: BinaryOperator::BitwiseOr,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_bitwise_xor(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_bitwise_and()?;
-
-        while self.check(&TokenKind::Caret) {
-            self.advance();
-            let right = self.parse_bitwise_and()?;
-            left = Expression::Binary(BinaryExpression {
-                operator: BinaryOperator::BitwiseXor,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_bitwise_and(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_equality()?;
-
-        while self.check(&TokenKind::Ampersand) {
-            self.advance();
-            let right = self.parse_equality()?;
-            left = Expression::Binary(BinaryExpression {
-                operator: BinaryOperator::BitwiseAnd,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_equality(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_comparison()?;
-
-        loop {
-            let operator = match &self.current.kind {
-                TokenKind::EqualEqual => BinaryOperator::Equal,
-                TokenKind::NotEqual => BinaryOperator::NotEqual,
-                TokenKind::StrictEqual => BinaryOperator::StrictEqual,
-                TokenKind::StrictNotEqual => BinaryOperator::StrictNotEqual,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_comparison()?;
-            left = Expression::Binary(BinaryExpression {
-                operator,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_comparison(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_shift()?;
-
-        loop {
-            let operator = match &self.current.kind {
-                TokenKind::LessThan => BinaryOperator::LessThan,
-                TokenKind::LessThanEqual => BinaryOperator::LessThanEqual,
-                TokenKind::GreaterThan => BinaryOperator::GreaterThan,
-                TokenKind::GreaterThanEqual => BinaryOperator::GreaterThanEqual,
-                TokenKind::In => BinaryOperator::In,
-                TokenKind::Instanceof => BinaryOperator::InstanceOf,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_shift()?;
-            left = Expression::Binary(BinaryExpression {
-                operator,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_shift(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_additive()?;
-
-        loop {
-            let operator = match &self.current.kind {
-                TokenKind::LeftShift => BinaryOperator::LeftShift,
-                TokenKind::RightShift => BinaryOperator::RightShift,
-                TokenKind::UnsignedRightShift => BinaryOperator::UnsignedRightShift,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_additive()?;
-            left = Expression::Binary(BinaryExpression {
-                operator,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_additive(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_multiplicative()?;
-
-        loop {
-            let operator = match &self.current.kind {
-                TokenKind::Plus => BinaryOperator::Add,
-                TokenKind::Minus => BinaryOperator::Subtract,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_multiplicative()?;
-            left = Expression::Binary(BinaryExpression {
-                operator,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_multiplicative(&mut self) -> Result<Expression, Error> {
+    /// Parses a binary expression whose operators bind at least as tightly
+    /// as `min_precedence` (precedence climbing). One frame handles a whole
+    /// run of operators, and a run of equal precedence is a left-leaning
+    /// chain built in a loop, so nesting costs little stack.
+    fn parse_binary(&mut self, min_precedence: u8) -> Result<Expression, Error> {
+        let saved = self.chain_start();
         let mut left = self.parse_unary()?;
-
-        loop {
-            let operator = match &self.current.kind {
-                TokenKind::Star => BinaryOperator::Multiply,
-                TokenKind::Slash => BinaryOperator::Divide,
-                TokenKind::Percent => BinaryOperator::Modulo,
-                _ => break,
-            };
+        while let Some((operator, precedence)) = binary_operator(&self.current.kind) {
+            if precedence < min_precedence || (operator == BinaryOperator::In && !self.in_allowed) {
+                break;
+            }
             self.advance();
-            let right = self.parse_unary()?;
+            let right = self.parse_binary(precedence + 1)?;
+            self.chain_link()?;
             left = Expression::Binary(BinaryExpression {
                 operator,
                 left: Box::new(left),
                 right: Box::new(right),
             });
         }
-
+        self.chain_end(saved);
         Ok(left)
     }
 
     fn parse_unary(&mut self) -> Result<Expression, Error> {
+        self.guard_stack()?;
         // Check for prefix increment/decrement
         if self.check(&TokenKind::PlusPlus) {
             self.advance();
@@ -949,6 +1124,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_call(&mut self) -> Result<Expression, Error> {
+        let saved = self.chain_start();
         let mut expr = self.parse_primary()?;
 
         loop {
@@ -956,6 +1132,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let arguments = self.parse_arguments()?;
                 self.expect(&TokenKind::RightParen)?;
+                self.chain_link()?;
                 expr = Expression::Call(CallExpression {
                     callee: Box::new(expr),
                     arguments,
@@ -963,6 +1140,7 @@ impl<'a> Parser<'a> {
             } else if self.check(&TokenKind::Dot) {
                 self.advance();
                 let property = self.expect_identifier()?;
+                self.chain_link()?;
                 expr = Expression::Member(MemberExpression {
                     object: Box::new(expr),
                     property: MemberProperty::Identifier(property),
@@ -970,24 +1148,27 @@ impl<'a> Parser<'a> {
                 });
             } else if self.check(&TokenKind::LeftBracket) {
                 self.advance();
-                let property = self.parse_expression()?;
+                let property = self.with_in_allowed(true, Self::parse_expression)?;
                 self.expect(&TokenKind::RightBracket)?;
+                self.chain_link()?;
                 expr = Expression::Member(MemberExpression {
                     object: Box::new(expr),
                     property: MemberProperty::Expression(Box::new(property)),
                     computed: true,
                 });
-            } else if self.check(&TokenKind::PlusPlus) {
-                // Postfix increment: x++
+            } else if self.check(&TokenKind::PlusPlus) && !self.newline_before() {
+                // Postfix increment: x++ (not across a line terminator)
                 self.advance();
+                self.chain_link()?;
                 expr = Expression::Update(UpdateExpression {
                     operator: UpdateOperator::Increment,
                     argument: Box::new(expr),
                     prefix: false,
                 });
-            } else if self.check(&TokenKind::MinusMinus) {
-                // Postfix decrement: x--
+            } else if self.check(&TokenKind::MinusMinus) && !self.newline_before() {
+                // Postfix decrement: x-- (not across a line terminator)
                 self.advance();
+                self.chain_link()?;
                 expr = Expression::Update(UpdateExpression {
                     operator: UpdateOperator::Decrement,
                     argument: Box::new(expr),
@@ -1007,15 +1188,20 @@ impl<'a> Parser<'a> {
             }
         }
 
+        self.chain_end(saved);
         Ok(expr)
     }
 
     fn parse_arguments(&mut self) -> Result<Vec<Expression>, Error> {
+        self.with_in_allowed(true, Self::parse_argument_list)
+    }
+
+    fn parse_argument_list(&mut self) -> Result<Vec<Expression>, Error> {
         let mut args = Vec::new();
 
         if !self.check(&TokenKind::RightParen) {
             loop {
-                args.push(self.parse_expression()?);
+                args.push(self.parse_assignment()?);
                 if !self.check(&TokenKind::Comma) {
                     break;
                 }
@@ -1027,6 +1213,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<Expression, Error> {
+        self.guard_stack()?;
         match &self.current.kind {
             TokenKind::Number(n) => {
                 let value = *n;
@@ -1035,8 +1222,13 @@ impl<'a> Parser<'a> {
             }
             TokenKind::String(s) => {
                 let value = s.clone();
-                self.advance();
+                self.advance_string()?;
                 Ok(Expression::Literal(Literal::String(value)))
+            }
+            TokenKind::StringUnits(units) => {
+                let value = units.clone();
+                self.advance_string()?;
+                Ok(Expression::Literal(Literal::StringUnits(value)))
             }
             TokenKind::True => {
                 self.advance();
@@ -1052,10 +1244,11 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Identifier(name) => {
                 let id = Identifier { name: name.clone() };
+                let start = self.current.span.start;
                 self.advance();
                 // Check for arrow function: identifier => ...
                 if self.check(&TokenKind::Arrow) {
-                    return self.parse_arrow_function_body(vec![id], false);
+                    return self.parse_arrow_function_body(start, vec![id], false);
                 }
                 Ok(Expression::Identifier(id))
             }
@@ -1063,10 +1256,11 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Expression::This)
             }
-            TokenKind::Function => self.parse_function_expression(),
-            TokenKind::LeftParen => self.parse_parenthesized_or_arrow(),
-            TokenKind::LeftBracket => self.parse_array_literal(),
-            TokenKind::LeftBrace => self.parse_object_literal(),
+            // `in` is allowed again inside brackets and functions.
+            TokenKind::Function => self.with_in_allowed(true, Self::parse_function_expression),
+            TokenKind::LeftParen => self.with_in_allowed(true, Self::parse_parenthesized_or_arrow),
+            TokenKind::LeftBracket => self.with_in_allowed(true, Self::parse_array_literal),
+            TokenKind::LeftBrace => self.with_in_allowed(true, Self::parse_object_literal),
             TokenKind::New => self.parse_new_expression(),
             TokenKind::RegExp { pattern, flags } => {
                 let p = pattern.clone();
@@ -1081,9 +1275,11 @@ impl<'a> Parser<'a> {
                 // This could be a regex literal - rescan as regex
                 let start = self.current.span.start;
                 let regex_token = self.scanner.rescan_as_regex(start);
+                let span = regex_token.span;
                 match regex_token.kind {
                     TokenKind::RegExp { pattern, flags } => {
                         // Update current token to be after the regex
+                        self.previous = Token::new(TokenKind::Slash, span);
                         self.current = self.scanner.next_token();
                         Ok(Expression::Literal(Literal::RegExp { pattern, flags }))
                     }
@@ -1098,6 +1294,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function_expression(&mut self) -> Result<Expression, Error> {
+        let start = self.current.span.start;
         self.advance(); // consume 'function'
 
         // TypeScript: skip type parameters
@@ -1132,10 +1329,16 @@ impl<'a> Parser<'a> {
             body,
             is_async: false,
             is_generator: false,
+            span: self.span_from(start),
         }))
     }
 
+    /// Parses `( Expression )`, or the parameter list of an arrow function:
+    /// the parenthesised expression is parsed first and, when `=>` follows,
+    /// reinterpreted as parameters (an identifier or a comma-separated list
+    /// of identifiers).
     fn parse_parenthesized_or_arrow(&mut self) -> Result<Expression, Error> {
+        let start = self.current.span.start;
         self.advance(); // consume '('
 
         // Empty parentheses - must be arrow function
@@ -1144,184 +1347,40 @@ impl<'a> Parser<'a> {
             if !self.check(&TokenKind::Arrow) {
                 return Err(Error::SyntaxError("Expected '=>'".into()));
             }
-            return self.parse_arrow_function_body(vec![], false);
+            return self.parse_arrow_function_body(start, vec![], false);
         }
 
-        // Try to parse as parameter list for arrow function
-        // If we see identifier followed by comma or ), it's likely an arrow function
-        let mut params = Vec::new();
-        let mut is_arrow = false;
-        let mut consumed_identifier: Option<Identifier> = None;
-
-        // First element - check if it's a simple identifier that could be an arrow param
-        if let TokenKind::Identifier(name) = &self.current.kind {
-            let id = Identifier { name: name.clone() };
-            self.advance();
-
-            // Only treat as potential arrow params if followed by , or )
-            if self.check(&TokenKind::Comma) || self.check(&TokenKind::RightParen) {
-                params.push(id);
-
-                // Collect more parameters
-                while self.check(&TokenKind::Comma) {
-                    self.advance();
-                    if let TokenKind::Identifier(name) = &self.current.kind {
-                        params.push(Identifier { name: name.clone() });
-                        self.advance();
-                    } else {
-                        // Not a simple parameter list, fall back to expression
-                        break;
-                    }
-                }
-
-                if self.check(&TokenKind::RightParen) {
-                    self.advance();
-                    if self.check(&TokenKind::Arrow) {
-                        is_arrow = true;
-                    }
-                }
-            } else {
-                // Not followed by , or ), so it's an expression starting with identifier
-                consumed_identifier = Some(id);
-            }
-        }
-
-        if is_arrow {
-            return self.parse_arrow_function_body(params, false);
-        }
-
-        // Not an arrow function
-        if !params.is_empty() {
-            // We consumed identifiers as params but no arrow - treat as grouping/sequence
-            let first = Expression::Identifier(params[0].clone());
-
-            if params.len() > 1 {
-                let mut exprs = vec![first];
-                for p in params.into_iter().skip(1) {
-                    exprs.push(Expression::Identifier(p));
-                }
-                // Already consumed RightParen above when checking for arrow
-                return Ok(Expression::Sequence(SequenceExpression {
-                    expressions: exprs,
-                }));
-            }
-
-            // Already consumed RightParen above when checking for arrow
-            return Ok(first);
-        }
-
-        // Parse as regular parenthesized expression
-        // If we consumed an identifier, we need to continue parsing from there
-        let expr = if let Some(id) = consumed_identifier {
-            // Start with the identifier we already consumed and parse the rest of the expression
-            let first = Expression::Identifier(id);
-            self.parse_expression_continue(first)?
-        } else {
-            self.parse_assignment()?
-        };
-
-        // Check for comma operator (sequence expression)
-        if self.check(&TokenKind::Comma) {
-            let mut exprs = vec![expr];
-            while self.check(&TokenKind::Comma) {
-                self.advance(); // consume ','
-                exprs.push(self.parse_assignment()?);
-            }
-            self.expect(&TokenKind::RightParen)?;
-            return Ok(Expression::Sequence(SequenceExpression {
-                expressions: exprs,
-            }));
-        }
-
+        let expr = self.parse_expression()?;
         self.expect(&TokenKind::RightParen)?;
-
-        Ok(expr)
-    }
-
-    /// Continue parsing an expression that started with a given left-hand side
-    fn parse_expression_continue(&mut self, left: Expression) -> Result<Expression, Error> {
-        // This handles continuing after we've already parsed an identifier
-        // and need to handle binary operators, member access, calls, etc.
-        let mut result = left;
-
-        // Handle member access and calls first (highest precedence)
-        loop {
-            if self.check(&TokenKind::Dot) {
-                self.advance();
-                let name = self.expect_identifier()?;
-                result = Expression::Member(MemberExpression {
-                    object: Box::new(result),
-                    property: MemberProperty::Identifier(name),
-                    computed: false,
-                });
-            } else if self.check(&TokenKind::LeftBracket) {
-                self.advance();
-                let prop = self.parse_expression()?;
-                self.expect(&TokenKind::RightBracket)?;
-                result = Expression::Member(MemberExpression {
-                    object: Box::new(result),
-                    property: MemberProperty::Expression(Box::new(prop)),
-                    computed: true,
-                });
-            } else if self.check(&TokenKind::LeftParen) {
-                self.advance();
-                let args = self.parse_arguments()?;
-                result = Expression::Call(CallExpression {
-                    callee: Box::new(result),
-                    arguments: args,
-                });
-            } else {
-                break;
-            }
+        if !self.check(&TokenKind::Arrow) {
+            return Ok(expr);
         }
-
-        // Now handle binary operators
-        self.parse_binary_with_left(result)
-    }
-
-    /// Parse binary expression starting with given left operand
-    fn parse_binary_with_left(&mut self, left: Expression) -> Result<Expression, Error> {
-        // Simple binary operator handling at the additive level
-        let mut result = left;
-
-        loop {
-            let op = match &self.current.kind {
-                TokenKind::Plus => Some(BinaryOperator::Add),
-                TokenKind::Minus => Some(BinaryOperator::Subtract),
-                TokenKind::Star => Some(BinaryOperator::Multiply),
-                TokenKind::Slash => Some(BinaryOperator::Divide),
-                TokenKind::Percent => Some(BinaryOperator::Modulo),
-                TokenKind::LessThan => Some(BinaryOperator::LessThan),
-                TokenKind::LessThanEqual => Some(BinaryOperator::LessThanEqual),
-                TokenKind::GreaterThan => Some(BinaryOperator::GreaterThan),
-                TokenKind::GreaterThanEqual => Some(BinaryOperator::GreaterThanEqual),
-                TokenKind::EqualEqual => Some(BinaryOperator::Equal),
-                TokenKind::NotEqual => Some(BinaryOperator::NotEqual),
-                TokenKind::StrictEqual => Some(BinaryOperator::StrictEqual),
-                TokenKind::StrictNotEqual => Some(BinaryOperator::StrictNotEqual),
-                TokenKind::AmpersandAmpersand => Some(BinaryOperator::LogicalAnd),
-                TokenKind::PipePipe => Some(BinaryOperator::LogicalOr),
-                _ => None,
-            };
-
-            if let Some(operator) = op {
-                self.advance();
-                let right = self.parse_unary()?;
-                result = Expression::Binary(BinaryExpression {
-                    operator,
-                    left: Box::new(result),
-                    right: Box::new(right),
-                });
-            } else {
-                break;
+        let params = match expr {
+            Expression::Identifier(id) => vec![id],
+            Expression::Sequence(seq) => seq
+                .expressions
+                .into_iter()
+                .map(|e| match e {
+                    Expression::Identifier(id) => Ok(id),
+                    _ => Err(Error::SyntaxError(
+                        "Invalid arrow function parameter".into(),
+                    )),
+                })
+                .collect::<Result<_, _>>()?,
+            _ => {
+                return Err(Error::SyntaxError(
+                    "Invalid arrow function parameters".into(),
+                ));
             }
-        }
-
-        Ok(result)
+        };
+        self.parse_arrow_function_body(start, params, false)
     }
 
+    /// Parses `=> body` of an arrow function whose source starts at byte
+    /// `start`.
     fn parse_arrow_function_body(
         &mut self,
+        start: usize,
         params: Vec<Identifier>,
         is_async: bool,
     ) -> Result<Expression, Error> {
@@ -1346,10 +1405,12 @@ impl<'a> Parser<'a> {
             params,
             body,
             is_async,
+            span: self.span_from(start),
         }))
     }
 
     fn parse_new_expression(&mut self) -> Result<Expression, Error> {
+        self.guard_stack()?;
         self.advance(); // consume 'new'
 
         // Parse the callee - this should be a member expression without call
@@ -1376,6 +1437,7 @@ impl<'a> Parser<'a> {
             return self.parse_new_expression();
         }
 
+        let saved = self.chain_start();
         let mut expr = self.parse_primary()?;
 
         // Allow member access but not function calls
@@ -1383,6 +1445,7 @@ impl<'a> Parser<'a> {
             if self.check(&TokenKind::Dot) {
                 self.advance();
                 let property = self.expect_identifier()?;
+                self.chain_link()?;
                 expr = Expression::Member(MemberExpression {
                     object: Box::new(expr),
                     property: MemberProperty::Identifier(property),
@@ -1390,8 +1453,9 @@ impl<'a> Parser<'a> {
                 });
             } else if self.check(&TokenKind::LeftBracket) {
                 self.advance();
-                let property = self.parse_expression()?;
+                let property = self.with_in_allowed(true, Self::parse_expression)?;
                 self.expect(&TokenKind::RightBracket)?;
+                self.chain_link()?;
                 expr = Expression::Member(MemberExpression {
                     object: Box::new(expr),
                     property: MemberProperty::Expression(Box::new(property)),
@@ -1402,6 +1466,7 @@ impl<'a> Parser<'a> {
             }
         }
 
+        self.chain_end(saved);
         Ok(expr)
     }
 
@@ -1413,7 +1478,7 @@ impl<'a> Parser<'a> {
             if self.check(&TokenKind::Comma) {
                 elements.push(None); // Hole in array
             } else {
-                elements.push(Some(self.parse_expression()?));
+                elements.push(Some(self.parse_assignment()?));
             }
 
             if !self.check(&TokenKind::RightBracket) {
@@ -1431,12 +1496,30 @@ impl<'a> Parser<'a> {
         let mut properties = Vec::new();
 
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
-            let key = self.expect_identifier()?;
+            // PropertyName (ES3 11.1.5): an identifier, string or number.
+            let key = match &self.current.kind {
+                TokenKind::String(s) => {
+                    let key = PropertyKey::Literal(Literal::String(s.clone()));
+                    self.advance_string()?;
+                    key
+                }
+                TokenKind::StringUnits(units) => {
+                    let key = PropertyKey::Literal(Literal::StringUnits(units.clone()));
+                    self.advance_string()?;
+                    key
+                }
+                TokenKind::Number(n) => {
+                    let key = PropertyKey::Literal(Literal::Number(*n));
+                    self.advance();
+                    key
+                }
+                _ => PropertyKey::Identifier(self.expect_identifier()?),
+            };
             self.expect(&TokenKind::Colon)?;
-            let value = self.parse_expression()?;
+            let value = self.parse_assignment()?;
 
             properties.push(Property {
-                key: PropertyKey::Identifier(key),
+                key,
                 value,
                 shorthand: false,
             });
@@ -1488,6 +1571,34 @@ impl<'a> Parser<'a> {
 
     fn is_at_end(&self) -> bool {
         matches!(self.current.kind, TokenKind::Eof)
+    }
+
+    /// Whether a line terminator (possibly inside a comment) separates the
+    /// previous token from the current one.
+    fn newline_before(&self) -> bool {
+        let (start, end) = (self.previous.span.end, self.current.span.start);
+        start <= end
+            && self
+                .source
+                .get(start..end)
+                .is_some_and(|gap| gap.contains(['\n', '\r', '\u{2028}', '\u{2029}']))
+    }
+
+    /// Consumes the `;` ending a statement, or inserts it automatically
+    /// (ES3 7.9.1) before `}`, at the end of the input or after a line
+    /// terminator.
+    fn consume_semicolon(&mut self) -> Result<(), Error> {
+        if self.check(&TokenKind::Semicolon) {
+            self.advance();
+            return Ok(());
+        }
+        if self.check(&TokenKind::RightBrace) || self.is_at_end() || self.newline_before() {
+            return Ok(());
+        }
+        Err(Error::SyntaxError(format!(
+            "Expected Semicolon, found {:?}",
+            self.current.kind
+        )))
     }
 
     // ==================== TypeScript Support ====================
@@ -1945,7 +2056,7 @@ impl<'a> Parser<'a> {
             // Check for explicit value
             let value = if self.check(&TokenKind::Equal) {
                 self.advance();
-                Some(self.parse_expression()?)
+                Some(self.parse_assignment()?)
             } else {
                 None
             };
@@ -1962,6 +2073,7 @@ impl<'a> Parser<'a> {
         // Generate JavaScript AST
         // var EnumName = {};
         let var_decl = Statement::VariableDeclaration(VariableDeclaration {
+            line: 0,
             kind: VariableKind::Var,
             declarations: vec![VariableDeclarator {
                 id: enum_name.clone(),
@@ -1983,6 +2095,8 @@ impl<'a> Parser<'a> {
                 Some(Expression::Literal(Literal::String(s))) => {
                     // String enum - no reverse mapping
                     let assign_stmt = Statement::Expression(ExpressionStatement {
+                        line: 0,
+                        directive: None,
                         expression: Expression::Assignment(AssignmentExpression {
                             operator: AssignmentOperator::Assign,
                             left: Box::new(Expression::Member(MemberExpression {
@@ -2012,6 +2126,8 @@ impl<'a> Parser<'a> {
 
             // EnumName["MemberName"] = value
             let forward_assign = Statement::Expression(ExpressionStatement {
+                line: 0,
+                directive: None,
                 expression: Expression::Assignment(AssignmentExpression {
                     operator: AssignmentOperator::Assign,
                     left: Box::new(Expression::Member(MemberExpression {
@@ -2029,6 +2145,8 @@ impl<'a> Parser<'a> {
             // EnumName[value] = "MemberName" (reverse mapping for numeric enums)
             if let Expression::Literal(Literal::Number(_)) = value_expr {
                 let reverse_assign = Statement::Expression(ExpressionStatement {
+                    line: 0,
+                    directive: None,
                     expression: Expression::Assignment(AssignmentExpression {
                         operator: AssignmentOperator::Assign,
                         left: Box::new(Expression::Member(MemberExpression {
@@ -2051,6 +2169,61 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn directives(src: &str) -> Vec<Option<String>> {
+        let program = Parser::new(src).parse_program().unwrap();
+        program
+            .body
+            .iter()
+            .map(|s| match s {
+                Statement::Expression(e) => e.directive.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_directive_is_raw_text_of_lone_string_statement() {
+        assert_eq!(
+            directives("'use\\x20strict'; \"a\" + 1; (\"b\"); \"c\"\n\"\\ud800\"; 1;"),
+            vec![
+                Some("use\\x20strict".into()),
+                None,
+                None,
+                Some("c".into()),
+                Some("\\ud800".into()),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_has_octal_escape_finds_legacy_octal_only() {
+        for raw in ["\\1", "a\\7b", "\\00", "\\08", "\\101"] {
+            assert!(has_octal_escape(raw), "{raw}");
+        }
+        for raw in ["", "\\0", "\\0a", "\\\\1", "\\x41", "\\8", "1"] {
+            assert!(!has_octal_escape(raw), "{raw}");
+        }
+    }
+
+    #[test]
+    fn test_octal_escape_is_syntax_error_only_in_strict_code() {
+        assert!(Parser::new("'\\1';").parse_program().is_ok());
+        assert!(Parser::new("'use strict'; '\\1';").parse_program().is_err());
+        assert!(Parser::new("'\\1'; 'use strict';").parse_program().is_err());
+        assert!(
+            Parser::new("function f() { 'use strict'; } '\\1';")
+                .parse_program()
+                .is_ok()
+        );
+        assert!(
+            Parser::new("'use\\x20strict'; '\\1';")
+                .parse_program()
+                .is_ok()
+        );
+        assert!(Parser::new("}").parse_program().is_err());
+    }
 
     // Helper to parse and get first statement
     fn parse_stmt(src: &str) -> Statement {
@@ -2129,6 +2302,31 @@ mod tests {
         parse_ok("for (let i = 0; i < 10; i = i + 1) { }");
         parse_ok("for (;;) break;");
         parse_ok("for (i = 0; i < n;) { i = i + 1; }");
+    }
+
+    #[test]
+    fn test_parse_for_in_left_sides() {
+        for src in ["for (k in q) ;", "for (o.p in q) ;", "for (a[i] in q) ;"] {
+            let Statement::ForIn(for_in) = parse_stmt(src) else {
+                panic!("{src}: expected for-in");
+            };
+            assert!(matches!(for_in.left, ForInLeft::Expression(_)), "{src}");
+            let q = Expression::Identifier(Identifier { name: "q".into() });
+            assert_eq!(for_in.right, q, "{src}");
+        }
+        let Statement::ForIn(for_in) = parse_stmt("for (var k = 1 in o) ;") else {
+            panic!("expected for-in");
+        };
+        assert!(matches!(for_in.left, ForInLeft::Declaration(_)));
+        // `in` inside parentheses stays an operator.
+        assert!(matches!(
+            parse_stmt("for (var t = (a in b); ;) ;"),
+            Statement::For(_)
+        ));
+        assert!(matches!(
+            parse_err("for (var t = a in b; ;) ;"),
+            Error::SyntaxError(_)
+        ));
     }
 
     #[test]
@@ -2213,6 +2411,42 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_compound_assignment_operators() {
+        for (src, operator) in [
+            ("a = b;", AssignmentOperator::Assign),
+            ("a += b;", AssignmentOperator::AddAssign),
+            ("a -= b;", AssignmentOperator::SubtractAssign),
+            ("a *= b;", AssignmentOperator::MultiplyAssign),
+            ("a /= b;", AssignmentOperator::DivideAssign),
+            ("a %= b;", AssignmentOperator::ModuloAssign),
+            ("a <<= b;", AssignmentOperator::LeftShiftAssign),
+            ("a >>= b;", AssignmentOperator::RightShiftAssign),
+            ("a >>>= b;", AssignmentOperator::UnsignedRightShiftAssign),
+            ("a &= b;", AssignmentOperator::BitwiseAndAssign),
+            ("a |= b;", AssignmentOperator::BitwiseOrAssign),
+            ("a ^= b;", AssignmentOperator::BitwiseXorAssign),
+        ] {
+            let Statement::Expression(stmt) = parse_stmt(src) else {
+                panic!("{src}: expected an expression statement");
+            };
+            let Expression::Assignment(assign) = stmt.expression else {
+                panic!("{src}: expected an assignment");
+            };
+            assert_eq!(assign.operator, operator, "{src}");
+        }
+        // Right-associative: `a += b -= c` is `a += (b -= c)`.
+        let Statement::Expression(stmt) = parse_stmt("a += b -= c;") else {
+            panic!("expected an expression statement");
+        };
+        let Expression::Assignment(assign) = stmt.expression else {
+            panic!("expected an assignment");
+        };
+        assert!(matches!(*assign.right, Expression::Assignment(_)));
+        // Operators outside ES3 are not accepted.
+        assert!(matches!(parse_err("a **= b;"), Error::SyntaxError(_)));
+    }
+
+    #[test]
     fn test_parse_unary_operators() {
         parse_ok("-x;");
         parse_ok("!x;");
@@ -2257,6 +2491,26 @@ mod tests {
         parse_ok("let x = {};");
         parse_ok("let x = { a: 1 };");
         parse_ok("let x = { a: 1, b: 2 };");
+    }
+
+    #[test]
+    fn test_parse_object_literal_string_and_number_keys() {
+        let Statement::Expression(stmt) = parse_stmt("({'a': 1, 2: 3, b: 4});") else {
+            panic!("expected an expression statement");
+        };
+        let Expression::Object(obj) = stmt.expression else {
+            panic!("expected an object literal");
+        };
+        let keys: Vec<_> = obj.properties.into_iter().map(|p| p.key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                PropertyKey::Literal(Literal::String("a".into())),
+                PropertyKey::Literal(Literal::Number(2.0)),
+                PropertyKey::Identifier(Identifier { name: "b".into() }),
+            ]
+        );
+        assert!(matches!(parse_err("({true: 1});"), Error::SyntaxError(_)));
     }
 
     #[test]

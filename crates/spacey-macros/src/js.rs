@@ -162,6 +162,7 @@ macro_rules! js_keywords {
             $($variant),+
         }
 
+        #[allow(dead_code, reason = "generated API; not every item is used by every expansion")]
         impl $name {
             pub fn lookup(s: &str) -> Option<Self> {
                 match s {
@@ -233,6 +234,7 @@ macro_rules! opcodes {
             }
         }
 
+        #[allow(dead_code, reason = "generated API; not every item is used by every expansion")]
         impl $name {
             pub fn name(&self) -> &'static str {
                 match self {
@@ -438,7 +440,9 @@ mod tests {
         #[derive(Debug, Clone, PartialEq)]
         enum Tok {
             A,
+            #[allow(dead_code, reason = "only named in patterns")]
             B,
+            #[allow(dead_code, reason = "only named in patterns")]
             C,
         }
 

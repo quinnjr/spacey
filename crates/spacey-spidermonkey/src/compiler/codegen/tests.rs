@@ -242,12 +242,10 @@ fn test_compile_function_with_var() {
         println!("{}: {:?}", i, inst);
     }
     // Get the function from constant 0
-    if let Some(crate::runtime::value::Value::Function(callable)) = bytecode.constants.get(0) {
-        if let crate::runtime::function::Callable::Function(func) = callable.as_ref() {
-            println!("\nFunction foo() bytecode:");
-            for (i, inst) in func.bytecode.instructions.iter().enumerate() {
-                println!("{}: {:?}", i, inst);
-            }
+    if let Some(Constant::Function(func)) = bytecode.constants.first() {
+        println!("\nFunction foo() bytecode:");
+        for (i, inst) in func.code.instructions.iter().enumerate() {
+            println!("{}: {:?}", i, inst);
         }
     }
 }
@@ -271,25 +269,1172 @@ fn test_compile_closure_inner_function() {
         "function makeCounter() { var count = 0; return function() { count = count + 1; return count; }; }",
     );
     // Get the makeCounter function
-    if let Some(crate::runtime::value::Value::Function(callable)) = bytecode.constants.get(0) {
-        if let crate::runtime::function::Callable::Function(make_counter) = callable.as_ref() {
-            println!("makeCounter bytecode:");
-            for (i, inst) in make_counter.bytecode.instructions.iter().enumerate() {
-                println!("{}: {:?}", i, inst);
-            }
-            // Find the inner function in makeCounter's constants
-            for (i, c) in make_counter.bytecode.constants.iter().enumerate() {
-                if let crate::runtime::value::Value::Function(inner_callable) = c {
-                    if let crate::runtime::function::Callable::Function(inner) =
-                        inner_callable.as_ref()
-                    {
-                        println!("\nInner function bytecode:");
-                        for (j, inst) in inner.bytecode.instructions.iter().enumerate() {
-                            println!("{}: {:?}", j, inst);
-                        }
-                    }
+    if let Some(Constant::Function(make_counter)) = bytecode.constants.first() {
+        println!("makeCounter bytecode:");
+        for (i, inst) in make_counter.code.instructions.iter().enumerate() {
+            println!("{}: {:?}", i, inst);
+        }
+        // Find the inner function in makeCounter's constants
+        for c in make_counter.code.constants.iter() {
+            if let Constant::Function(inner) = c {
+                println!("\nInner function bytecode:");
+                for (j, inst) in inner.code.instructions.iter().enumerate() {
+                    println!("{}: {:?}", j, inst);
                 }
             }
         }
     }
+}
+
+// ============================================================================
+// Engine-independent constants, function templates and handler tables
+// ============================================================================
+
+use crate::compiler::bytecode::{Capture, Constant, FunctionTemplate, Handler};
+use std::sync::Arc;
+
+fn opcodes(bytecode: &Bytecode) -> Vec<OpCode> {
+    bytecode.instructions.iter().map(|i| i.opcode).collect()
+}
+
+fn templates(bytecode: &Bytecode) -> Vec<Arc<FunctionTemplate>> {
+    bytecode
+        .constants
+        .iter()
+        .filter_map(|c| match c {
+            Constant::Function(t) => Some(Arc::clone(t)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn only_template(bytecode: &Bytecode) -> Arc<FunctionTemplate> {
+    let all = templates(bytecode);
+    assert_eq!(all.len(), 1, "expected exactly one function template");
+    Arc::clone(&all[0])
+}
+
+fn compile_script_ok(src: &str) -> FunctionTemplate {
+    let mut parser = Parser::new(src);
+    let program = parser.parse_program().expect("should parse");
+    Compiler::new()
+        .compile_script(&program)
+        .expect("should compile")
+}
+
+fn string_index(bytecode: &Bytecode, s: &str) -> u32 {
+    bytecode
+        .constants
+        .iter()
+        .position(|c| *c == Constant::String(s.to_string()))
+        .expect("string constant present") as u32
+}
+
+#[test]
+fn test_constants_are_engine_independent() {
+    let bytecode = compile_ok("\"a\" + 1;");
+    assert!(bytecode.constants.contains(&Constant::String("a".into())));
+    assert!(bytecode.constants.contains(&Constant::Number(1.0)));
+}
+
+#[test]
+fn test_closure_capture_resolved_at_compile_time() {
+    let bytecode = compile_ok("function o(){ var x; return function(){ return x; }; }");
+    let outer = only_template(&bytecode);
+    let inner = only_template(&outer.code);
+    assert_eq!(
+        inner.captures,
+        vec![Capture {
+            from_parent_local: true,
+            index: 0
+        }]
+    );
+    assert_eq!(outer.captured_locals, vec![0]);
+    assert!(outer.captures.is_empty());
+    assert!(opcodes(&inner.code).contains(&OpCode::LoadUpvalue));
+    assert!(!opcodes(&inner.code).contains(&OpCode::LoadGlobal));
+}
+
+#[test]
+fn test_try_emits_handler() {
+    let bytecode = compile_ok("try { a(); } catch (e) { b(); } finally { c(); }");
+    assert_eq!(bytecode.handlers.len(), 1);
+    let h = bytecode.handlers[0];
+    assert!(h.catch_target.is_some());
+    assert!(h.finally_target.is_some());
+    assert_eq!(h.stack_depth, 0);
+    let catch = h.catch_target.unwrap() as usize;
+    let finally = h.finally_target.unwrap() as usize;
+    assert!(h.start < h.end);
+    assert_eq!(catch, h.end as usize);
+    assert!(catch < finally);
+    assert_eq!(bytecode.instructions[catch].opcode, OpCode::ResetLocal);
+    assert_eq!(
+        bytecode.instructions[catch + 1].opcode,
+        OpCode::LoadException
+    );
+    assert_eq!(
+        bytecode.instructions[finally - 1].opcode,
+        OpCode::NormalCompletion
+    );
+    assert!(opcodes(&bytecode).contains(&OpCode::EndFinally));
+}
+
+#[test]
+fn test_new_emits_new_opcode() {
+    let bytecode = compile_ok("new Foo(1, 2);");
+    let new = bytecode
+        .instructions
+        .iter()
+        .find(|i| i.opcode == OpCode::New)
+        .expect("New emitted");
+    assert_eq!(new.operand, Some(Operand::ArgCount(2)));
+    assert!(!opcodes(&bytecode).contains(&OpCode::Call));
+}
+
+#[test]
+fn test_method_call_emits_call_method() {
+    let bytecode = compile_ok("o.m(1);");
+    let ops = opcodes(&bytecode);
+    let call = ops
+        .iter()
+        .position(|op| *op == OpCode::CallMethod)
+        .expect("CallMethod emitted");
+    assert_eq!(
+        bytecode.instructions[call].operand,
+        Some(Operand::ArgCount(1))
+    );
+    assert_eq!(
+        &ops[..call],
+        &[
+            OpCode::LoadGlobal,
+            OpCode::Dup,
+            OpCode::GetProperty,
+            OpCode::LoadConst
+        ]
+    );
+    assert!(!ops.contains(&OpCode::Call));
+}
+
+#[test]
+fn test_computed_method_call_emits_call_method() {
+    let bytecode = compile_ok("o['m']();");
+    assert!(opcodes(&bytecode).contains(&OpCode::CallMethod));
+}
+
+#[test]
+fn test_plain_call_emits_call() {
+    let bytecode = compile_ok("f(1);");
+    assert!(opcodes(&bytecode).contains(&OpCode::Call));
+    assert!(!opcodes(&bytecode).contains(&OpCode::CallMethod));
+}
+
+#[test]
+fn test_typeof_identifier_emits_typeof_global() {
+    let bytecode = compile_ok("typeof x;");
+    let name = string_index(&bytecode, "x");
+    assert_eq!(
+        bytecode.instructions[0],
+        Instruction::with_operand(OpCode::TypeOfGlobal, Operand::Property(name))
+    );
+    assert!(!opcodes(&bytecode).contains(&OpCode::LoadGlobal));
+}
+
+#[test]
+fn test_typeof_local_loads_then_typeof() {
+    let bytecode = compile_ok("function f(a) { return typeof a; }");
+    let f = only_template(&bytecode);
+    let ops = opcodes(&f.code);
+    assert_eq!(
+        &ops[..3],
+        &[OpCode::LoadLocal, OpCode::TypeOf, OpCode::Return]
+    );
+}
+
+#[test]
+fn test_typeof_expression_emits_typeof() {
+    let bytecode = compile_ok("typeof (1 + 2);");
+    assert!(opcodes(&bytecode).contains(&OpCode::TypeOf));
+}
+
+#[test]
+fn test_top_level_var_emits_declare_global_var() {
+    let bytecode = compile_ok("var a = 1; var b;");
+    let a = string_index(&bytecode, "a");
+    let b = string_index(&bytecode, "b");
+    assert_eq!(
+        &bytecode.instructions[..2],
+        &[
+            Instruction::with_operand(OpCode::DeclareGlobalVar, Operand::Property(a)),
+            Instruction::with_operand(OpCode::DeclareGlobalVar, Operand::Property(b)),
+        ]
+    );
+    // `var b;` has no initialiser and so stores nothing.
+    let stores = bytecode
+        .instructions
+        .iter()
+        .filter(|i| i.opcode == OpCode::StoreGlobal)
+        .count();
+    assert_eq!(stores, 1);
+}
+
+#[test]
+fn test_top_level_function_declaration_is_hoisted_to_global() {
+    let bytecode = compile_ok("f(); function f() { return 1; }");
+    let f = string_index(&bytecode, "f");
+    assert_eq!(
+        bytecode.instructions[0],
+        Instruction::with_operand(OpCode::DeclareGlobalVar, Operand::Property(f))
+    );
+    assert_eq!(bytecode.instructions[1].opcode, OpCode::Closure);
+    assert_eq!(
+        bytecode.instructions[2],
+        Instruction::with_operand(OpCode::StoreGlobal, Operand::Property(f))
+    );
+    assert_eq!(only_template(&bytecode).name.as_deref(), Some("f"));
+}
+
+#[test]
+fn test_nested_function_declaration_is_hoisted_to_local() {
+    let bytecode = compile_ok("function o() { return g(); function g() {} }");
+    let o = only_template(&bytecode);
+    let ops = opcodes(&o.code);
+    assert_eq!(&ops[..2], &[OpCode::Closure, OpCode::StoreLocal]);
+    assert_eq!(o.local_count, 1);
+}
+
+#[test]
+fn test_function_var_is_hoisted_before_use() {
+    let bytecode = compile_ok("function f() { x = 1; var x; return x; }");
+    let f = only_template(&bytecode);
+    assert!(!opcodes(&f.code).contains(&OpCode::StoreGlobal));
+    assert_eq!(f.local_count, 1);
+}
+
+#[test]
+fn test_function_template_records_params_and_locals() {
+    let bytecode = compile_ok("function add(a, b) { var c = a + b; return c; }");
+    let t = only_template(&bytecode);
+    assert_eq!(t.params, vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(t.local_count, 3);
+    assert!(!t.uses_arguments);
+    assert!(!t.strict);
+    assert!(t.captured_locals.is_empty());
+}
+
+#[test]
+fn test_nested_capture_goes_through_parent_capture() {
+    let bytecode = compile_ok(
+        "function a(){ var x = 1; return function(){ return function(){ return x; }; }; }",
+    );
+    let a = only_template(&bytecode);
+    let b = only_template(&a.code);
+    let c = only_template(&b.code);
+    assert_eq!(a.captured_locals, vec![0]);
+    assert_eq!(
+        b.captures,
+        vec![Capture {
+            from_parent_local: true,
+            index: 0
+        }]
+    );
+    assert!(b.captured_locals.is_empty());
+    assert_eq!(
+        c.captures,
+        vec![Capture {
+            from_parent_local: false,
+            index: 0
+        }]
+    );
+}
+
+#[test]
+fn test_captures_are_deduplicated() {
+    let bytecode = compile_ok("function o(a, b){ return function(){ return a + b + a; }; }");
+    let inner = only_template(&only_template(&bytecode).code);
+    assert_eq!(inner.captures.len(), 2);
+    assert_eq!(inner.captures[0].index, 0);
+    assert_eq!(inner.captures[1].index, 1);
+}
+
+#[test]
+fn test_store_to_captured_variable_emits_store_upvalue() {
+    let bytecode = compile_ok("function o(){ var n = 0; return function(){ n = n + 1; }; }");
+    let inner = only_template(&only_template(&bytecode).code);
+    assert!(opcodes(&inner.code).contains(&OpCode::StoreUpvalue));
+}
+
+#[test]
+fn test_update_of_captured_variable_emits_store_upvalue() {
+    let bytecode = compile_ok("function o(){ var n = 0; return function(){ return ++n + n--; }; }");
+    let inner = only_template(&only_template(&bytecode).code);
+    let stores = inner
+        .code
+        .instructions
+        .iter()
+        .filter(|i| i.opcode == OpCode::StoreUpvalue)
+        .count();
+    assert_eq!(stores, 2);
+}
+
+#[test]
+fn test_top_level_function_does_not_capture_globals() {
+    let bytecode = compile_ok("var g = 1; function f(){ return g; }");
+    let f = only_template(&bytecode);
+    assert!(f.captures.is_empty());
+    assert!(opcodes(&f.code).contains(&OpCode::LoadGlobal));
+}
+
+#[test]
+fn test_script_local_captured_by_function() {
+    let script = compile_script_ok("let x = 1; var f = function(){ return x; };");
+    assert_eq!(script.captured_locals, vec![0]);
+    assert_eq!(script.local_count, 1);
+    let f = only_template(&script.code);
+    assert_eq!(
+        f.captures,
+        vec![Capture {
+            from_parent_local: true,
+            index: 0
+        }]
+    );
+}
+
+#[test]
+fn test_compile_script_matches_compile() {
+    let script = compile_script_ok("var a = 1; a + 2;");
+    assert_eq!(script.code, compile_ok("var a = 1; a + 2;"));
+    assert_eq!(script.name, None);
+    assert!(script.params.is_empty());
+    assert!(script.captures.is_empty());
+}
+
+#[test]
+fn test_arguments_sets_uses_arguments() {
+    let bytecode = compile_ok("function f(){ return arguments.length; }");
+    let f = only_template(&bytecode);
+    assert!(f.uses_arguments);
+    assert!(opcodes(&f.code).contains(&OpCode::LoadArguments));
+}
+
+#[test]
+fn test_arguments_is_not_captured_from_parent() {
+    let bytecode = compile_ok("function f(){ return function(){ return arguments; }; }");
+    let f = only_template(&bytecode);
+    let inner = only_template(&f.code);
+    assert!(!f.uses_arguments);
+    assert!(inner.uses_arguments);
+    assert!(inner.captures.is_empty());
+}
+
+#[test]
+fn test_arguments_at_top_level_is_global() {
+    let bytecode = compile_ok("arguments;");
+    assert_eq!(bytecode.instructions[0].opcode, OpCode::LoadGlobal);
+}
+
+#[test]
+fn test_assignment_to_undeclared_arguments_is_rejected() {
+    assert!(compile_source("function f(){ arguments = 1; }").is_err());
+}
+
+#[test]
+fn test_named_function_expression_binds_itself_after_params() {
+    let bytecode = compile_ok("(function fact(n){ return fact(n); });");
+    let t = only_template(&bytecode);
+    assert_eq!(t.name.as_deref(), Some("fact"));
+    assert_eq!(
+        &t.code.instructions[..2],
+        &[
+            Instruction::simple(OpCode::LoadCallee),
+            Instruction::with_operand(OpCode::StoreLocal, Operand::Local(1)),
+        ]
+    );
+    assert_eq!(t.local_count, 2);
+}
+
+#[test]
+fn test_named_function_expression_shadowed_by_param() {
+    let bytecode = compile_ok("(function f(f){ return f; });");
+    let t = only_template(&bytecode);
+    assert!(!opcodes(&t.code).contains(&OpCode::LoadCallee));
+    assert_eq!(t.local_count, 1);
+}
+
+#[test]
+fn test_arrow_function_is_a_template_with_captures() {
+    let bytecode = compile_ok("function o(k){ return (x) => x + k; }");
+    let arrow = only_template(&only_template(&bytecode).code);
+    assert_eq!(arrow.name, None);
+    assert_eq!(arrow.params, vec!["x".to_string()]);
+    assert_eq!(arrow.captures.len(), 1);
+}
+
+#[test]
+fn test_arrow_with_block_body() {
+    let bytecode = compile_ok("var f = (x) => { return x; };");
+    let arrow = only_template(&bytecode);
+    assert_eq!(
+        opcodes(&arrow.code),
+        vec![
+            OpCode::LoadLocal,
+            OpCode::Return,
+            OpCode::LoadUndefined,
+            OpCode::Return
+        ]
+    );
+}
+
+#[test]
+fn test_use_strict_directive_marks_template_strict() {
+    let bytecode = compile_ok("function f(){ 'use strict'; return function(){}; }");
+    let f = only_template(&bytecode);
+    assert!(f.strict);
+    assert!(only_template(&f.code).strict);
+    assert!(compile_script_ok("'use strict'; 1;").strict);
+    assert!(!compile_script_ok("1; 'use strict';").strict);
+}
+
+#[test]
+fn test_closure_opcode_references_function_constant() {
+    let bytecode = compile_ok("var f = function(){};");
+    let closure = bytecode
+        .instructions
+        .iter()
+        .find(|i| i.opcode == OpCode::Closure)
+        .expect("Closure emitted");
+    let Some(Operand::Constant(idx)) = closure.operand else {
+        panic!("Closure needs a constant operand");
+    };
+    assert!(matches!(
+        bytecode.constants[idx as usize],
+        Constant::Function(_)
+    ));
+}
+
+#[test]
+fn test_string_constants_are_deduplicated() {
+    let bytecode = compile_ok("x = x + x;");
+    let count = bytecode
+        .constants
+        .iter()
+        .filter(|c| **c == Constant::String("x".into()))
+        .count();
+    assert_eq!(count, 1);
+}
+
+fn compile_program(body: Vec<Statement>) -> Bytecode {
+    Compiler::new()
+        .compile(&Program { body })
+        .expect("should compile")
+}
+
+fn expression_statement(expression: Expression) -> Statement {
+    Statement::Expression(ExpressionStatement {
+        line: 0,
+        expression,
+        directive: None,
+    })
+}
+
+#[test]
+fn test_regexp_and_bigint_constants() {
+    let bytecode = compile_ok("/ab+c/gi;");
+    assert!(bytecode.constants.contains(&Constant::RegExp {
+        pattern: "ab+c".into(),
+        flags: "gi".into()
+    }));
+    // The parser does not produce BigInt literals yet; build the AST directly.
+    let bytecode = compile_program(vec![expression_statement(Expression::Literal(
+        Literal::BigInt("12".into()),
+    ))]);
+    assert!(bytecode.constants.contains(&Constant::BigInt("12".into())));
+}
+
+#[test]
+fn test_try_catch_without_finally() {
+    let bytecode = compile_ok("try { a(); } catch (e) { e; }");
+    assert_eq!(bytecode.handlers.len(), 1);
+    let h = bytecode.handlers[0];
+    assert_eq!(h.catch_target, Some(h.end));
+    assert_eq!(h.finally_target, None);
+    assert!(!opcodes(&bytecode).contains(&OpCode::EndFinally));
+    assert!(!opcodes(&bytecode).contains(&OpCode::NormalCompletion));
+}
+
+#[test]
+fn test_try_finally_without_catch() {
+    let bytecode = compile_ok("try { a(); } finally { c(); }");
+    let h = bytecode.handlers[0];
+    assert_eq!(h.catch_target, None);
+    assert_eq!(h.finally_target, Some(h.end));
+    assert_eq!(
+        bytecode.instructions[h.end as usize - 1].opcode,
+        OpCode::NormalCompletion
+    );
+}
+
+#[test]
+fn test_catch_parameter_does_not_leak() {
+    let bytecode = compile_ok("function f(){ var e = 1; try {} catch (e) { e; } return e; }");
+    let f = only_template(&bytecode);
+    // `e` (slot 0) and the catch parameter (slot 1) are distinct.
+    assert_eq!(f.local_count, 2);
+    let ret = f
+        .code
+        .instructions
+        .iter()
+        .position(|i| i.opcode == OpCode::Return)
+        .unwrap();
+    assert_eq!(
+        f.code.instructions[ret - 1],
+        Instruction::with_operand(OpCode::LoadLocal, Operand::Local(0))
+    );
+}
+
+#[test]
+fn test_catch_parameter_slots_are_not_reused() {
+    let bytecode =
+        compile_ok("function f(){ try {} catch (a) { g = function(){ return a; }; } let b = 2; }");
+    let f = only_template(&bytecode);
+    assert_eq!(f.captured_locals, vec![0]);
+    assert_eq!(f.local_count, 2);
+}
+
+#[test]
+fn test_nested_handlers_are_innermost_first() {
+    let bytecode = compile_ok("try { try { a(); } catch (e) {} } finally {}");
+    assert_eq!(bytecode.handlers.len(), 2);
+    let inner = bytecode.handlers[0];
+    let outer = bytecode.handlers[1];
+    assert!(outer.start <= inner.start && inner.end <= outer.end);
+}
+
+#[test]
+fn test_handler_stack_depth_counts_enclosing_for_in_and_finally() {
+    let bytecode =
+        compile_ok("for (var k in o) { try { a(); } finally { try { b(); } catch (e) {} } }");
+    assert_eq!(bytecode.handlers.len(), 2);
+    // Inner try lives in the finally block: for-in state (2) + completion (2).
+    assert_eq!(bytecode.handlers[0].stack_depth, 4);
+    assert_eq!(bytecode.handlers[1].stack_depth, 2);
+}
+
+#[test]
+fn test_break_out_of_try_finally_emits_leave() {
+    let bytecode = compile_ok("while (true) { try { break; } finally { f(); } }");
+    let leave = bytecode
+        .instructions
+        .iter()
+        .find(|i| i.opcode == OpCode::Leave)
+        .expect("Leave emitted");
+    let end = bytecode.instructions.len() as u32 - 1; // the Halt
+    assert_eq!(
+        leave.operand,
+        Some(Operand::Leave {
+            target: end - 1,
+            depth: 0
+        })
+    );
+}
+
+#[test]
+fn test_continue_out_of_try_finally_emits_leave_to_loop_start() {
+    let bytecode = compile_ok("for (var k in o) { try { continue; } finally {} }");
+    let start = bytecode
+        .instructions
+        .iter()
+        .position(|i| i.opcode == OpCode::ForInNext)
+        .unwrap() as u32;
+    let leave = bytecode
+        .instructions
+        .iter()
+        .find(|i| i.opcode == OpCode::Leave)
+        .expect("Leave emitted");
+    assert_eq!(
+        leave.operand,
+        Some(Operand::Leave {
+            target: start,
+            depth: 2
+        })
+    );
+}
+
+#[test]
+fn test_labelled_break_out_of_try_crosses_inner_for_in() {
+    let bytecode =
+        compile_ok("L: while (true) { for (var k in o) { try { break L; } finally {} } }");
+    let leave = bytecode
+        .instructions
+        .iter()
+        .find(|i| i.opcode == OpCode::Leave)
+        .expect("Leave emitted");
+    let Some(Operand::Leave { depth, .. }) = leave.operand else {
+        panic!("Leave operand expected");
+    };
+    assert_eq!(depth, 0);
+}
+
+#[test]
+fn test_break_inside_try_without_finally_is_a_plain_jump() {
+    let bytecode = compile_ok("while (true) { try { break; } catch (e) {} }");
+    assert!(!opcodes(&bytecode).contains(&OpCode::Leave));
+}
+
+#[test]
+fn test_break_inside_loop_inside_try_is_a_plain_jump() {
+    let bytecode = compile_ok("try { while (true) { break; } } finally {}");
+    assert!(!opcodes(&bytecode).contains(&OpCode::Leave));
+}
+
+#[test]
+fn test_break_out_of_finally_pops_completion() {
+    let bytecode = compile_ok("while (true) { try {} finally { break; } }");
+    let end_finally = bytecode
+        .instructions
+        .iter()
+        .position(|i| i.opcode == OpCode::EndFinally)
+        .unwrap();
+    let ops = opcodes(&bytecode);
+    // The break inside the finally block drops the two completion slots.
+    assert_eq!(
+        &ops[end_finally - 3..end_finally],
+        &[OpCode::Pop, OpCode::Pop, OpCode::Jump]
+    );
+}
+
+#[test]
+fn test_break_out_of_for_in_targets_for_in_done() {
+    let bytecode = compile_ok("for (var k in o) { break; }");
+    let done = bytecode
+        .instructions
+        .iter()
+        .position(|i| i.opcode == OpCode::ForInDone)
+        .unwrap() as i32;
+    let jumps: Vec<_> = bytecode
+        .instructions
+        .iter()
+        .filter(|i| i.opcode == OpCode::Jump)
+        .map(|i| i.operand.clone())
+        .collect();
+    assert!(jumps.contains(&Some(Operand::Jump(done))));
+}
+
+#[test]
+fn test_break_out_of_switch_targets_discriminant_pop() {
+    let bytecode = compile_ok("switch (x) { case 1: break; }");
+    let ops = opcodes(&bytecode);
+    let pop = ops.iter().rposition(|op| *op == OpCode::Pop).unwrap() as i32;
+    let jumps: Vec<_> = bytecode
+        .instructions
+        .iter()
+        .filter(|i| i.opcode == OpCode::Jump)
+        .map(|i| i.operand.clone())
+        .collect();
+    assert!(jumps.contains(&Some(Operand::Jump(pop))));
+}
+
+#[test]
+fn test_labelled_break_from_switch_inside_loop_pops_discriminant() {
+    let bytecode = compile_ok("L: while (true) { switch (x) { case 1: break L; } }");
+    let ops = opcodes(&bytecode);
+    let first_jump_after_pop = ops
+        .windows(2)
+        .position(|w| w == [OpCode::Pop, OpCode::Jump])
+        .expect("pop then jump");
+    assert!(first_jump_after_pop > 0);
+}
+
+#[test]
+fn test_labelled_block_break() {
+    let bytecode = compile_ok("L: { a(); break L; b(); }");
+    assert!(opcodes(&bytecode).contains(&OpCode::Jump));
+}
+
+#[test]
+fn test_unlabelled_break_does_not_target_labelled_block() {
+    assert!(compile_source("L: { break; }").is_err());
+    assert!(compile_source("L: { continue L; }").is_err());
+}
+
+#[test]
+fn test_with_emits_push_pop_and_cleanup_handler() {
+    let bytecode = compile_ok("with (o) { x; }");
+    let ops = opcodes(&bytecode);
+    assert!(ops.contains(&OpCode::PushWith));
+    assert_eq!(bytecode.handlers.len(), 1);
+    let h = bytecode.handlers[0];
+    assert_eq!(h.catch_target, None);
+    let fin = h.finally_target.unwrap() as usize;
+    assert_eq!(fin, h.end as usize);
+    assert_eq!(ops[fin - 1], OpCode::NormalCompletion);
+    assert_eq!(&ops[fin..fin + 2], &[OpCode::PopWith, OpCode::EndFinally]);
+}
+
+#[test]
+fn test_with_identifier_emits_with_base() {
+    let bytecode = compile_ok("with (o) { x = y; f(); typeof z; }");
+    let count = bytecode
+        .instructions
+        .iter()
+        .filter(|i| i.opcode == OpCode::WithBase)
+        .count();
+    assert_eq!(count, 4);
+    assert!(opcodes(&bytecode).contains(&OpCode::CallMethod));
+}
+
+#[test]
+fn test_function_inside_with_uses_with_base() {
+    let bytecode = compile_ok("with (o) { var f = function(){ return x; }; }");
+    let f = only_template(&bytecode);
+    assert!(opcodes(&f.code).contains(&OpCode::WithBase));
+}
+
+#[test]
+fn test_identifier_outside_with_has_no_with_base() {
+    let bytecode = compile_ok("with (o) {} x;");
+    assert_eq!(
+        opcodes(&bytecode)
+            .iter()
+            .filter(|op| **op == OpCode::WithBase)
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn test_break_out_of_with_emits_leave() {
+    let bytecode = compile_ok("while (true) { with (o) { break; } }");
+    assert!(opcodes(&bytecode).contains(&OpCode::Leave));
+}
+
+#[test]
+fn test_for_in_member_target_stores_property() {
+    // The parser does not accept member targets in for-in yet.
+    let ident = |name: &str| {
+        Expression::Identifier(Identifier {
+            name: name.to_string(),
+        })
+    };
+    let target = |property| {
+        ForInLeft::Expression(Expression::Member(MemberExpression {
+            object: Box::new(ident("o")),
+            property,
+            computed: false,
+        }))
+    };
+    let for_in = |left| {
+        Statement::ForIn(ForInStatement {
+            line: 0,
+            left,
+            right: ident("x"),
+            body: Box::new(Statement::Empty),
+        })
+    };
+    let named = compile_program(vec![for_in(target(MemberProperty::Identifier(
+        Identifier {
+            name: "p".to_string(),
+        },
+    )))]);
+    let ops = opcodes(&named);
+    let set = ops
+        .iter()
+        .position(|op| *op == OpCode::SetProperty)
+        .unwrap();
+    assert_eq!(&ops[set - 2..set], &[OpCode::LoadGlobal, OpCode::Swap]);
+    assert_eq!(ops[set + 1], OpCode::Pop);
+
+    let computed = compile_program(vec![for_in(target(MemberProperty::Expression(Box::new(
+        ident("k"),
+    ))))]);
+    let set = computed
+        .instructions
+        .iter()
+        .position(|i| i.opcode == OpCode::SetProperty)
+        .unwrap();
+    assert_eq!(computed.instructions[set].operand, None);
+}
+
+#[test]
+fn test_for_in_let_declares_local() {
+    // Not the last statement: a last for-in would also take a hidden
+    // completion-value local.
+    let script = compile_script_ok("for (let k in o) {} ;");
+    assert_eq!(script.local_count, 1);
+}
+
+#[test]
+fn test_for_of_is_a_syntax_error_until_implemented() {
+    // It used to be compiled as for-in, silently iterating keys.
+    for src in ["for (var v of a) { break; }", "for (x of [5, 6]) {}"] {
+        let err = compile_source(src).unwrap_err();
+        assert!(
+            matches!(&err, Error::SyntaxError(m) if m == "for-of is not supported"),
+            "{src}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn test_for_in_declaration_rules() {
+    for src in [
+        "for (var j, k in o) {}",
+        "for (let k = 5 in o) {}",
+        "for (const k = 5 in o) {}",
+    ] {
+        assert!(
+            matches!(compile_source(src), Err(Error::SyntaxError(_))),
+            "{src}"
+        );
+    }
+    compile_ok("for (var k = 5 in o) {}");
+    compile_ok("for (let k in o) {}");
+}
+
+#[test]
+fn test_handler_and_template_derives() {
+    let h = Handler {
+        start: 0,
+        end: 1,
+        catch_target: None,
+        finally_target: Some(1),
+        stack_depth: 0,
+    };
+    let copy = h;
+    assert_eq!(h, copy);
+    assert!(format!("{h:?}").contains("finally_target"));
+    let c = Capture {
+        from_parent_local: false,
+        index: 3,
+    };
+    assert_eq!(c, c.clone());
+}
+
+#[test]
+fn test_catch_without_parameter_binds_hidden_slot() {
+    let script = Compiler::new()
+        .compile_script(&Program {
+            body: vec![Statement::Try(TryStatement {
+                block: BlockStatement { body: vec![] },
+                handler: Some(CatchClause {
+                    param: None,
+                    body: BlockStatement { body: vec![] },
+                }),
+                finalizer: None,
+            })],
+        })
+        .expect("should compile");
+    assert_eq!(script.local_count, 1);
+    let catch = script.code.handlers[0].catch_target.unwrap() as usize;
+    assert_eq!(
+        script.code.instructions[catch + 1].opcode,
+        OpCode::LoadException
+    );
+}
+
+#[test]
+fn test_compile_error_inside_function_restores_parent() {
+    let mut compiler = Compiler::new();
+    let program = Parser::new("function f(a){ break; }")
+        .parse_program()
+        .unwrap();
+    assert!(compiler.compile_script(&program).is_err());
+    // The function's scope (depth 1, holding `a`) was discarded.
+    assert_eq!(compiler.scope.depth, 0);
+    assert_eq!(compiler.scope.resolve("a"), None);
+}
+
+// ----------------------------------------------------------------------------
+// `with` guards are scoped to the bindings they can shadow
+// ----------------------------------------------------------------------------
+
+/// `(name, count)` of every `WithBase` in `bytecode`.
+fn with_guards(bytecode: &Bytecode) -> Vec<(String, u16)> {
+    bytecode
+        .instructions
+        .iter()
+        .filter(|i| i.opcode == OpCode::WithBase)
+        .map(|i| match i.operand {
+            Some(Operand::With { name, count }) => match &bytecode.constants[name as usize] {
+                Constant::String(s) => (s.clone(), count),
+                other => panic!("WithBase name must be a string, got {other:?}"),
+            },
+            ref other => panic!("WithBase needs a With operand, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn test_with_does_not_guard_inner_function_var() {
+    let bytecode = compile_ok("with ({x: 5}) { (function(){ var x = 2; return x; })(); }");
+    assert!(with_guards(&bytecode).is_empty());
+    assert!(with_guards(&only_template(&bytecode).code).is_empty());
+}
+
+#[test]
+fn test_with_does_not_guard_inner_function_parameter() {
+    let bytecode = compile_ok("with ({x: 5}) { (function(x){ return x; })(3); }");
+    assert!(with_guards(&only_template(&bytecode).code).is_empty());
+}
+
+#[test]
+fn test_with_does_not_guard_catch_parameter_declared_inside() {
+    let bytecode = compile_ok("with ({x: 5}) { try { throw 1; } catch (x) { x; } }");
+    assert!(with_guards(&bytecode).is_empty());
+}
+
+#[test]
+fn test_with_does_not_guard_let_declared_inside() {
+    let bytecode = compile_ok("with (a) { let q = 1; with (b) { q; } }");
+    // `b` is evaluated inside `with (a)`; `q` is shadowable only by `b`.
+    assert_eq!(
+        with_guards(&bytecode),
+        vec![("b".to_string(), 1), ("q".to_string(), 1)]
+    );
+}
+
+#[test]
+fn test_with_guard_counts_nested_withs_for_global() {
+    let bytecode = compile_ok("with (a) { with (b) { y; } }");
+    assert_eq!(
+        with_guards(&bytecode),
+        vec![("b".to_string(), 1), ("y".to_string(), 2)]
+    );
+}
+
+#[test]
+fn test_with_guards_function_var_declared_before_with() {
+    let bytecode = compile_ok("function f(){ var v; with (o) { v; arguments; } }");
+    let f = only_template(&bytecode);
+    assert_eq!(
+        with_guards(&f.code),
+        vec![("v".to_string(), 1), ("arguments".to_string(), 1)]
+    );
+}
+
+#[test]
+fn test_with_guard_count_for_captures_and_globals_across_functions() {
+    let bytecode = compile_ok(
+        "function f(){ var v; with (o) { return function(){ var w; with (p) { return v + w + g; } }; } }",
+    );
+    let inner = only_template(&only_template(&bytecode).code);
+    assert_eq!(
+        with_guards(&inner.code),
+        vec![
+            ("p".to_string(), 1),
+            ("v".to_string(), 2),
+            ("w".to_string(), 1),
+            ("g".to_string(), 2)
+        ]
+    );
+}
+
+#[test]
+fn test_with_does_not_guard_capture_declared_inside_with() {
+    let bytecode =
+        compile_ok("function f(){ with (o) { let z = 1; return function(){ return z; }; } }");
+    let inner = only_template(&only_template(&bytecode).code);
+    assert!(with_guards(&inner.code).is_empty());
+}
+
+#[test]
+fn test_call_inside_with_of_unshadowable_local_is_plain_call() {
+    let bytecode = compile_ok("with (o) { let h = 1; h(); g(); }");
+    let ops = opcodes(&bytecode);
+    assert_eq!(
+        ops.iter().filter(|op| **op == OpCode::Call).count(),
+        1,
+        "h() is a plain call"
+    );
+    assert_eq!(
+        ops.iter().filter(|op| **op == OpCode::CallMethod).count(),
+        1,
+        "g() may be shadowed"
+    );
+}
+
+/// The line of the first instruction with `opcode`.
+fn line_of(template: &FunctionTemplate, opcode: OpCode) -> u32 {
+    let pc = template
+        .code
+        .instructions
+        .iter()
+        .position(|i| i.opcode == opcode)
+        .expect("the opcode is emitted");
+    template.line_at(pc)
+}
+
+#[test]
+fn test_lines_after_nested_bodies_belong_to_the_loop() {
+    // `for` update (its `GetProperty` is the only one in this script).
+    let t = compile_script_ok("for (var i = 0; i < 1;\n i.q) {\n i = 1;\n}\n");
+    assert_eq!(line_of(&t, OpCode::GetProperty), 1);
+    // `do`-`while` test.
+    let t = compile_script_ok("var a;\ndo {\n a = 1;\n} while (a < 0);");
+    assert_eq!(line_of(&t, OpCode::Lt), 2);
+    // `for`-`in` back edge and `ForInDone`.
+    let t = compile_script_ok("var o = {};\nfor (var k in o) {\n o.x = 1;\n}");
+    assert_eq!(line_of(&t, OpCode::ForInDone), 2);
+    // `while` back edge.
+    let t = compile_script_ok("var n = 0;\nwhile (n < 1) {\n n = 1;\n}");
+    let back_edge = t
+        .code
+        .instructions
+        .iter()
+        .rposition(|i| i.opcode == OpCode::Jump)
+        .unwrap();
+    assert_eq!(t.line_at(back_edge), 2);
+}
+
+#[test]
+fn test_hoisted_function_nesting_respects_stack_budget() {
+    // Nested declarations are compiled by hoisting, before any statement
+    // of their body; that path must check the budget itself. The program
+    // is parsed and dropped on a large stack and compiled on a 1 MiB one.
+    let outcome = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(|| {
+            let depth = 20_000;
+            let src = format!("{}{}", "function f(){".repeat(depth), "}".repeat(depth));
+            let mut parser = Parser::new(&src);
+            parser.set_stack_budget(usize::MAX);
+            let program = parser.parse_program().expect("parses on a large stack");
+            let result = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(1 << 20)
+                    .spawn_scoped(scope, || {
+                        let mut compiler = Compiler::new();
+                        compiler.set_stack_budget(256 << 10);
+                        compiler.compile_script(&program).map(|_| ())
+                    })
+                    .expect("a thread")
+                    .join()
+                    .expect("no panic")
+            });
+            drop(program);
+            result
+        })
+        .expect("a thread")
+        .join()
+        .expect("no panic");
+    assert!(
+        matches!(&outcome, Err(Error::SyntaxError(m)) if m == "nesting too deep"),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn test_too_many_local_slots_is_syntax_error() {
+    // Every catch parameter takes a new slot; slots are never reused.
+    let body = "try {} catch (e) {}".repeat(70_000);
+    let Err(err) = compile_source(&format!("function f() {{ {body} }}")) else {
+        panic!("70,000 slots compiled");
+    };
+    assert!(
+        matches!(&err, Error::SyntaxError(m) if m == "too many local variables"),
+        "{err:?}"
+    );
+    // The limit itself still compiles.
+    let body = "try {} catch (e) {}".repeat(usize::from(u16::MAX));
+    let script = compile_source(&format!("function f() {{ {body} }}")).unwrap();
+    let Some(f) = script.constants.iter().find_map(|c| match c {
+        Constant::Function(f) => Some(f),
+        _ => None,
+    }) else {
+        panic!("a function constant");
+    };
+    assert_eq!(f.local_count, u16::MAX);
+}
+
+/// `n` `var` statements, at the top level or in a function body.
+fn many_vars(n: usize, in_function: bool) -> String {
+    let vars: String = (0..n).map(|i| format!("var v{i} = {i};\n")).collect();
+    if in_function {
+        format!("function f() {{\n{vars}return v0; }}")
+    } else {
+        vars
+    }
+}
+
+#[test]
+fn test_many_declarations_compile_in_linear_time() {
+    // Per-scope name lookups were linear scans, which made 40,000
+    // declarations take seconds (quadratic); they are hash lookups now.
+    for in_function in [false, true] {
+        let src = many_vars(40_000, in_function);
+        let start = std::time::Instant::now();
+        let code = compile_source(&src).unwrap();
+        let took = start.elapsed();
+        assert!(!code.instructions.is_empty());
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "40,000 declarations (in a function: {in_function}) took {took:?}"
+        );
+    }
+}
+
+#[test]
+fn test_hoisting_keeps_declaration_order_and_slots() {
+    let src = "function f(a) { var b; var a; function c() {} var b, d; return d; }";
+    let script = compile_source(src).unwrap();
+    let Some(f) = script.constants.iter().find_map(|c| match c {
+        Constant::Function(f) => Some(f),
+        _ => None,
+    }) else {
+        panic!("a function constant");
+    };
+    // `a` is the parameter's slot; `b`, `d` and `c` follow in order.
+    assert_eq!(f.local_count, 4);
+    let program = Parser::new("var x, y, x; function y() {} var z;")
+        .parse_program()
+        .unwrap();
+    let code = Compiler::new().compile(&program).unwrap();
+    let declared: Vec<&str> = code
+        .instructions
+        .iter()
+        .filter(|i| i.opcode == OpCode::DeclareGlobalVar)
+        .map(|i| match i.operand {
+            Some(Operand::Property(idx)) => match &code.constants[idx as usize] {
+                Constant::String(s) => s.as_str(),
+                other => panic!("{other:?}"),
+            },
+            ref other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(declared, ["x", "y", "z"]);
+}
+
+#[test]
+fn test_interrupt_check_aborts_parse_and_compile() {
+    let src = many_vars(5_000, true);
+    // Parsing: the check runs, and `false` aborts.
+    let mut calls = 0;
+    let mut stop = || {
+        calls += 1;
+        false
+    };
+    let mut parser = Parser::new(&src);
+    parser.set_interrupt_check(&mut stop);
+    assert!(matches!(parser.parse_program(), Err(Error::Terminated)));
+    drop(parser);
+    assert_eq!(calls, 1);
+    // Compiling: a check that says go on lets it finish.
+    let program = Parser::new(&src).parse_program().unwrap();
+    let mut calls = 0;
+    let mut go_on = || {
+        calls += 1;
+        true
+    };
+    let mut compiler = Compiler::new();
+    compiler.set_interrupt_check(&mut go_on);
+    assert!(compiler.compile_script(&program).is_ok());
+    drop(compiler);
+    assert!(calls > 1, "{calls}");
+    let mut stop = || false;
+    let mut compiler = Compiler::new();
+    compiler.set_interrupt_check(&mut stop);
+    assert!(matches!(
+        compiler.compile_script(&program),
+        Err(Error::Terminated)
+    ));
 }

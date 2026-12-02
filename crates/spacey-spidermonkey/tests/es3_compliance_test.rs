@@ -2,25 +2,43 @@
 //!
 //! This module runs the ES3 compliance test suite from tests/es3_compliance.js
 
-use spacey_spidermonkey::Engine;
+use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 
-/// Run a JavaScript file and capture the output
-fn run_js_file(path: &str) -> Result<String, String> {
+use spacey_spidermonkey::Engine;
+
+/// Runs a JavaScript file with a console sink and returns the engine and
+/// every line the script logged.
+fn run_js_file(path: &str) -> Result<(Engine, Vec<String>), String> {
     let source =
         fs::read_to_string(path).map_err(|e| format!("Failed to read file {}: {}", path, e))?;
 
     let mut engine = Engine::new();
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&lines);
+    engine
+        .context()
+        .set_console_sink(Some(Box::new(move |_level, text: &str| {
+            sink.borrow_mut().push(text.to_owned());
+        })));
     engine.eval(&source).map_err(|e| format!("{:?}", e))?;
-
-    // For now, just return success - in a full implementation,
-    // we'd capture console output
-    Ok("Execution completed".to_string())
+    let lines = lines.borrow().clone();
+    Ok((engine, lines))
 }
 
+/// Evaluates `source` and returns its completion value as a string.
+fn eval(engine: &mut Engine, source: &str) -> String {
+    let v = engine.eval(source).unwrap();
+    engine.display(v)
+}
+
+/// The number of assertions in `tests/es3_compliance.js`. Update it when the
+/// JS file gains (or loses) tests.
+const ES3_COMPLIANCE_TESTS: f64 = 191.0;
+
 #[test]
-#[ignore = "requires full engine implementation"]
 fn test_es3_compliance_full() {
     let test_file = "../../tests/es3_compliance.js";
 
@@ -28,10 +46,17 @@ fn test_es3_compliance_full() {
         panic!("ES3 compliance test file not found: {}", test_file);
     }
 
-    match run_js_file(test_file) {
-        Ok(_) => println!("ES3 compliance tests executed successfully"),
+    let (mut engine, lines) = match run_js_file(test_file) {
+        Ok(run) => run,
         Err(e) => panic!("ES3 compliance tests failed: {}", e),
-    }
+    };
+    let failures: Vec<&String> = lines.iter().filter(|l| l.starts_with("FAIL:")).collect();
+    let failed = engine.eval("testsFailed;").unwrap().as_number();
+    let passed = engine.eval("testsPassed;").unwrap().as_number();
+    println!("ES3 compliance: testsPassed {passed:?}, testsFailed {failed:?}");
+    assert_eq!(failed, Some(0.0), "failures:\n{failures:#?}");
+    assert!(failures.is_empty(), "failures:\n{failures:#?}");
+    assert_eq!(passed, Some(ES3_COMPLIANCE_TESTS), "testsPassed");
 }
 
 // Individual feature tests that can run with current engine state
@@ -41,59 +66,53 @@ fn test_es3_arithmetic() {
     let mut engine = Engine::new();
 
     // Basic arithmetic
-    assert_eq!(engine.eval("5 + 3;").unwrap().to_string(), "8");
-    assert_eq!(engine.eval("10 - 4;").unwrap().to_string(), "6");
-    assert_eq!(engine.eval("6 * 7;").unwrap().to_string(), "42");
-    assert_eq!(engine.eval("15 / 3;").unwrap().to_string(), "5");
-    assert_eq!(engine.eval("17 % 5;").unwrap().to_string(), "2");
+    assert_eq!(eval(&mut engine, "5 + 3;"), "8");
+    assert_eq!(eval(&mut engine, "10 - 4;"), "6");
+    assert_eq!(eval(&mut engine, "6 * 7;"), "42");
+    assert_eq!(eval(&mut engine, "15 / 3;"), "5");
+    assert_eq!(eval(&mut engine, "17 % 5;"), "2");
 }
 
 #[test]
 fn test_es3_comparison() {
     let mut engine = Engine::new();
 
-    assert_eq!(engine.eval("5 == 5;").unwrap().to_string(), "true");
-    assert_eq!(engine.eval("5 != 3;").unwrap().to_string(), "true");
-    assert_eq!(engine.eval("5 === 5;").unwrap().to_string(), "true");
-    assert_eq!(engine.eval("5 < 10;").unwrap().to_string(), "true");
-    assert_eq!(engine.eval("10 > 5;").unwrap().to_string(), "true");
-    assert_eq!(engine.eval("5 <= 5;").unwrap().to_string(), "true");
-    assert_eq!(engine.eval("5 >= 5;").unwrap().to_string(), "true");
+    assert_eq!(eval(&mut engine, "5 == 5;"), "true");
+    assert_eq!(eval(&mut engine, "5 != 3;"), "true");
+    assert_eq!(eval(&mut engine, "5 === 5;"), "true");
+    assert_eq!(eval(&mut engine, "5 < 10;"), "true");
+    assert_eq!(eval(&mut engine, "10 > 5;"), "true");
+    assert_eq!(eval(&mut engine, "5 <= 5;"), "true");
+    assert_eq!(eval(&mut engine, "5 >= 5;"), "true");
 }
 
 #[test]
 fn test_es3_logical() {
     let mut engine = Engine::new();
 
-    assert_eq!(engine.eval("true && true;").unwrap().to_string(), "true");
-    assert_eq!(engine.eval("true && false;").unwrap().to_string(), "false");
-    assert_eq!(engine.eval("false || true;").unwrap().to_string(), "true");
-    assert_eq!(engine.eval("false || false;").unwrap().to_string(), "false");
-    assert_eq!(engine.eval("!true;").unwrap().to_string(), "false");
-    assert_eq!(engine.eval("!false;").unwrap().to_string(), "true");
+    assert_eq!(eval(&mut engine, "true && true;"), "true");
+    assert_eq!(eval(&mut engine, "true && false;"), "false");
+    assert_eq!(eval(&mut engine, "false || true;"), "true");
+    assert_eq!(eval(&mut engine, "false || false;"), "false");
+    assert_eq!(eval(&mut engine, "!true;"), "false");
+    assert_eq!(eval(&mut engine, "!false;"), "true");
 }
 
 #[test]
 fn test_es3_variables() {
     let mut engine = Engine::new();
 
-    assert_eq!(engine.eval("var x = 42; x;").unwrap().to_string(), "42");
-    assert_eq!(
-        engine.eval("var a = 1, b = 2; a + b;").unwrap().to_string(),
-        "3"
-    );
+    assert_eq!(eval(&mut engine, "var x = 42; x;"), "42");
+    assert_eq!(eval(&mut engine, "var a = 1, b = 2; a + b;"), "3");
 }
 
 #[test]
 fn test_es3_strings() {
     let mut engine = Engine::new();
 
-    assert_eq!(engine.eval("\"hello\".length;").unwrap().to_string(), "5");
+    assert_eq!(eval(&mut engine, "\"hello\".length;"), "5");
     assert_eq!(
-        engine
-            .eval("\"hello\" + \" \" + \"world\";")
-            .unwrap()
-            .to_string(),
+        eval(&mut engine, "\"hello\" + \" \" + \"world\";"),
         "hello world"
     );
 }
@@ -102,16 +121,10 @@ fn test_es3_strings() {
 fn test_es3_typeof() {
     let mut engine = Engine::new();
 
-    assert_eq!(engine.eval("typeof 42;").unwrap().to_string(), "number");
-    assert_eq!(
-        engine.eval("typeof \"hello\";").unwrap().to_string(),
-        "string"
-    );
-    assert_eq!(engine.eval("typeof true;").unwrap().to_string(), "boolean");
-    assert_eq!(
-        engine.eval("typeof undefined;").unwrap().to_string(),
-        "undefined"
-    );
+    assert_eq!(eval(&mut engine, "typeof 42;"), "number");
+    assert_eq!(eval(&mut engine, "typeof \"hello\";"), "string");
+    assert_eq!(eval(&mut engine, "typeof true;"), "boolean");
+    assert_eq!(eval(&mut engine, "typeof undefined;"), "undefined");
 }
 
 #[test]
@@ -119,17 +132,17 @@ fn test_es3_if_statement() {
     let mut engine = Engine::new();
 
     assert_eq!(
-        engine
-            .eval("var x; if (true) { x = 1; } else { x = 2; } x;")
-            .unwrap()
-            .to_string(),
+        eval(
+            &mut engine,
+            "var x; if (true) { x = 1; } else { x = 2; } x;"
+        ),
         "1"
     );
     assert_eq!(
-        engine
-            .eval("var y; if (false) { y = 1; } else { y = 2; } y;")
-            .unwrap()
-            .to_string(),
+        eval(
+            &mut engine,
+            "var y; if (false) { y = 1; } else { y = 2; } y;"
+        ),
         "2"
     );
 }
@@ -139,10 +152,10 @@ fn test_es3_for_loop() {
     let mut engine = Engine::new();
 
     assert_eq!(
-        engine
-            .eval("var sum = 0; for (var i = 1; i <= 5; i++) { sum = sum + i; } sum;")
-            .unwrap()
-            .to_string(),
+        eval(
+            &mut engine,
+            "var sum = 0; for (var i = 1; i <= 5; i++) { sum = sum + i; } sum;"
+        ),
         "15"
     );
 }
@@ -152,10 +165,10 @@ fn test_es3_while_loop() {
     let mut engine = Engine::new();
 
     assert_eq!(
-        engine
-            .eval("var sum = 0; var i = 1; while (i <= 5) { sum = sum + i; i = i + 1; } sum;")
-            .unwrap()
-            .to_string(),
+        eval(
+            &mut engine,
+            "var sum = 0; var i = 1; while (i <= 5) { sum = sum + i; i = i + 1; } sum;"
+        ),
         "15"
     );
 }
@@ -164,27 +177,18 @@ fn test_es3_while_loop() {
 fn test_es3_array() {
     let mut engine = Engine::new();
 
-    assert_eq!(engine.eval("[1, 2, 3].length;").unwrap().to_string(), "3");
-    assert_eq!(engine.eval("[1, 2, 3][0];").unwrap().to_string(), "1");
-    assert_eq!(engine.eval("[1, 2, 3][2];").unwrap().to_string(), "3");
+    assert_eq!(eval(&mut engine, "[1, 2, 3].length;"), "3");
+    assert_eq!(eval(&mut engine, "[1, 2, 3][0];"), "1");
+    assert_eq!(eval(&mut engine, "[1, 2, 3][2];"), "3");
 }
 
 #[test]
 fn test_es3_object() {
     let mut engine = Engine::new();
 
+    assert_eq!(eval(&mut engine, "var obj = { x: 42 }; obj.x;"), "42");
     assert_eq!(
-        engine
-            .eval("var obj = { x: 42 }; obj.x;")
-            .unwrap()
-            .to_string(),
-        "42"
-    );
-    assert_eq!(
-        engine
-            .eval("var obj = { a: 1, b: 2 }; obj.a + obj.b;")
-            .unwrap()
-            .to_string(),
+        eval(&mut engine, "var obj = { a: 1, b: 2 }; obj.a + obj.b;"),
         "3"
     );
 }
@@ -194,10 +198,10 @@ fn test_es3_function() {
     let mut engine = Engine::new();
 
     assert_eq!(
-        engine
-            .eval("function add(a, b) { return a + b; } add(2, 3);")
-            .unwrap()
-            .to_string(),
+        eval(
+            &mut engine,
+            "function add(a, b) { return a + b; } add(2, 3);"
+        ),
         "5"
     );
 }
@@ -206,86 +210,68 @@ fn test_es3_function() {
 fn test_es3_math() {
     let mut engine = Engine::new();
 
-    assert_eq!(engine.eval("Math.abs(-5);").unwrap().to_string(), "5");
-    assert_eq!(engine.eval("Math.floor(3.7);").unwrap().to_string(), "3");
-    assert_eq!(engine.eval("Math.ceil(3.2);").unwrap().to_string(), "4");
-    assert_eq!(engine.eval("Math.pow(2, 3);").unwrap().to_string(), "8");
+    assert_eq!(eval(&mut engine, "Math.abs(-5);"), "5");
+    assert_eq!(eval(&mut engine, "Math.floor(3.7);"), "3");
+    assert_eq!(eval(&mut engine, "Math.ceil(3.2);"), "4");
+    assert_eq!(eval(&mut engine, "Math.pow(2, 3);"), "8");
 }
 
 #[test]
 fn test_es3_parseint() {
     let mut engine = Engine::new();
 
-    assert_eq!(engine.eval("parseInt(\"42\");").unwrap().to_string(), "42");
-    assert_eq!(
-        engine.eval("parseInt(\"ff\", 16);").unwrap().to_string(),
-        "255"
-    );
+    assert_eq!(eval(&mut engine, "parseInt(\"42\");"), "42");
+    assert_eq!(eval(&mut engine, "parseInt(\"ff\", 16);"), "255");
 }
 
 #[test]
 fn test_es3_parsefloat() {
     let mut engine = Engine::new();
 
-    assert_eq!(
-        engine.eval("parseFloat(\"3.14\");").unwrap().to_string(),
-        "3.14"
-    );
+    assert_eq!(eval(&mut engine, "parseFloat(\"3.14\");"), "3.14");
 }
 
 #[test]
 fn test_es3_isnan() {
     let mut engine = Engine::new();
 
-    assert_eq!(engine.eval("isNaN(NaN);").unwrap().to_string(), "true");
-    assert_eq!(engine.eval("isNaN(42);").unwrap().to_string(), "false");
+    assert_eq!(eval(&mut engine, "isNaN(NaN);"), "true");
+    assert_eq!(eval(&mut engine, "isNaN(42);"), "false");
 }
 
 #[test]
 fn test_es3_isfinite() {
     let mut engine = Engine::new();
 
-    assert_eq!(engine.eval("isFinite(42);").unwrap().to_string(), "true");
-    assert_eq!(
-        engine.eval("isFinite(Infinity);").unwrap().to_string(),
-        "false"
-    );
+    assert_eq!(eval(&mut engine, "isFinite(42);"), "true");
+    assert_eq!(eval(&mut engine, "isFinite(Infinity);"), "false");
 }
 
 #[test]
 fn test_es3_ternary() {
     let mut engine = Engine::new();
 
-    assert_eq!(
-        engine.eval("true ? \"yes\" : \"no\";").unwrap().to_string(),
-        "yes"
-    );
-    assert_eq!(
-        engine
-            .eval("false ? \"yes\" : \"no\";")
-            .unwrap()
-            .to_string(),
-        "no"
-    );
+    assert_eq!(eval(&mut engine, "true ? \"yes\" : \"no\";"), "yes");
+    assert_eq!(eval(&mut engine, "false ? \"yes\" : \"no\";"), "no");
 }
 
 #[test]
 fn test_es3_increment_decrement() {
     let mut engine = Engine::new();
 
-    assert_eq!(engine.eval("var x = 5; x++; x;").unwrap().to_string(), "6");
-    assert_eq!(engine.eval("var y = 5; y--; y;").unwrap().to_string(), "4");
+    assert_eq!(eval(&mut engine, "var x = 5; x++; x;"), "6");
+    assert_eq!(eval(&mut engine, "var y = 5; y--; y;"), "4");
 }
 
 #[test]
 fn test_es3_bitwise() {
     let mut engine = Engine::new();
 
-    assert_eq!(engine.eval("5 & 3;").unwrap().to_string(), "1");
-    assert_eq!(engine.eval("5 | 3;").unwrap().to_string(), "7");
-    assert_eq!(engine.eval("5 ^ 3;").unwrap().to_string(), "6");
-    assert_eq!(engine.eval("4 << 1;").unwrap().to_string(), "8");
-    assert_eq!(engine.eval("8 >> 1;").unwrap().to_string(), "4");
+    assert_eq!(eval(&mut engine, "5 & 3;"), "1");
+    assert_eq!(eval(&mut engine, "5 | 3;"), "7");
+    assert_eq!(eval(&mut engine, "5 ^ 3;"), "6");
+    assert_eq!(eval(&mut engine, "4 << 1;"), "8");
+    assert_eq!(eval(&mut engine, "8 >> 1;"), "4");
 }
 
 #[test]
@@ -308,7 +294,7 @@ testsPassed;
 
     let result = engine.eval(code);
     println!("Result: {:?}", result);
-    assert_eq!(result.unwrap().to_string(), "1");
+    assert_eq!(engine.display(result.unwrap()), "1");
 }
 
 #[test]
@@ -325,7 +311,7 @@ checkArg(true);
 
     let result = engine.eval(code).unwrap();
     println!("checkArg(true) = {:?}", result);
-    assert_eq!(result.to_string(), "true");
+    assert_eq!(engine.display(result), "true");
 }
 
 #[test]
@@ -346,7 +332,7 @@ counter;
 
     let result = engine.eval(code).unwrap();
     println!("counter after increment() = {:?}", result);
-    assert_eq!(result.to_string(), "1");
+    assert_eq!(engine.display(result), "1");
 }
 
 #[test]
@@ -366,7 +352,7 @@ read_x();
 
     let result = engine.eval(code).unwrap();
     println!("read_x() = {:?}", result);
-    assert_eq!(result.to_string(), "10");
+    assert_eq!(engine.display(result), "10");
 }
 
 #[test]
@@ -392,7 +378,7 @@ fn test_parse_string_method() {
 }
 
 #[test]
-fn test_parse_assertEqual() {
+fn test_parse_assert_equal() {
     use spacey_spidermonkey::parser::Parser;
 
     let code = r#"

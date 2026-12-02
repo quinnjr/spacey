@@ -1,0 +1,918 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Copyright (c) 2025 Joseph R. Quinn
+
+//! Realms: a global object and the intrinsics it was built with.
+//!
+//! A realm holds its global object and a table of intrinsic objects, one
+//! per built-in prototype and constructor (see [`Intrinsic`]). The
+//! prototypes are allocated here, empty, so that every object made while
+//! the built-ins install already has the right prototype; the built-ins
+//! (see `machine::builtins`) give them their properties and record their
+//! constructors with [`Realm::set_intrinsic`].
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+#[cfg(doc)]
+use crate::machine::Context;
+use crate::machine::function::{FunctionImpl, NativeFn};
+use crate::machine::regex::Regex;
+use crate::machine::{
+    ErrorData, ErrorKind, FunctionData, Gc, Heap, JsString, Object, ObjectKind, RegExpData, Trace,
+    Tracer, Value,
+};
+
+/// Every error kind, in [`Intrinsic::error_prototype`] order.
+pub(crate) const ERROR_KINDS: [ErrorKind; 7] = [
+    ErrorKind::Error,
+    ErrorKind::Eval,
+    ErrorKind::Range,
+    ErrorKind::Reference,
+    ErrorKind::Syntax,
+    ErrorKind::Type,
+    ErrorKind::Uri,
+];
+
+/// The position of `kind` in [`ERROR_KINDS`].
+pub(crate) fn error_kind_index(kind: ErrorKind) -> usize {
+    ERROR_KINDS
+        .iter()
+        .position(|&k| k == kind)
+        .expect("every kind is listed")
+}
+
+/// A realm's intrinsic objects: the built-in prototypes, which
+/// [`Realm::new`] allocates, and the built-in constructors, which the
+/// built-ins record when they install.
+///
+/// To add one, add a variant (prototypes before constructors, keeping
+/// [`Intrinsic::LAST`] last), allocate it in [`Realm::new`] if it is a
+/// prototype, and record it with [`Realm::set_intrinsic`] if it is a
+/// constructor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Intrinsic {
+    /// `Object.prototype`, the end of every ordinary prototype chain.
+    ObjectPrototype,
+    /// `Function.prototype`, itself a function that returns `undefined`.
+    FunctionPrototype,
+    /// `Error.prototype`.
+    ErrorPrototype,
+    /// `EvalError.prototype`.
+    EvalErrorPrototype,
+    /// `RangeError.prototype`.
+    RangeErrorPrototype,
+    /// `ReferenceError.prototype`.
+    ReferenceErrorPrototype,
+    /// `SyntaxError.prototype`.
+    SyntaxErrorPrototype,
+    /// `TypeError.prototype`.
+    TypeErrorPrototype,
+    /// `URIError.prototype`.
+    UriErrorPrototype,
+    /// `Array.prototype`, itself an array of length 0.
+    ArrayPrototype,
+    /// `String.prototype`, itself a `String` object holding `""`.
+    StringPrototype,
+    /// `Boolean.prototype`, itself a `Boolean` object holding `false`.
+    BooleanPrototype,
+    /// `Number.prototype`, itself a `Number` object holding `+0`.
+    NumberPrototype,
+    /// `Date.prototype`, itself a `Date` object whose time value is NaN.
+    DatePrototype,
+    /// `RegExp.prototype`, itself a `RegExp` object with the empty pattern.
+    RegExpPrototype,
+    /// `Symbol.prototype`, an ordinary object.
+    SymbolPrototype,
+    /// `Object`.
+    Object,
+    /// `Function`.
+    Function,
+    /// `Error`.
+    Error,
+    /// `EvalError`.
+    EvalError,
+    /// `RangeError`.
+    RangeError,
+    /// `ReferenceError`.
+    ReferenceError,
+    /// `SyntaxError`.
+    SyntaxError,
+    /// `TypeError`.
+    TypeError,
+    /// `URIError`.
+    UriError,
+    /// `Array`.
+    Array,
+    /// `String`.
+    String,
+    /// `Boolean`.
+    Boolean,
+    /// `Number`.
+    Number,
+    /// `Date`.
+    Date,
+    /// `RegExp`.
+    RegExp,
+    /// `Symbol`.
+    Symbol,
+    /// The function `Function.prototype[Symbol.hasInstance]`, which
+    /// `instanceof` runs inline instead of calling.
+    FunctionHasInstance,
+}
+
+impl Intrinsic {
+    /// The last variant; the table has one entry per variant up to it.
+    const LAST: Intrinsic = Intrinsic::FunctionHasInstance;
+    /// The number of intrinsics.
+    const COUNT: usize = Intrinsic::LAST as usize + 1;
+
+    /// The prototype of errors of `kind`.
+    pub(crate) fn error_prototype(kind: ErrorKind) -> Intrinsic {
+        [
+            Intrinsic::ErrorPrototype,
+            Intrinsic::EvalErrorPrototype,
+            Intrinsic::RangeErrorPrototype,
+            Intrinsic::ReferenceErrorPrototype,
+            Intrinsic::SyntaxErrorPrototype,
+            Intrinsic::TypeErrorPrototype,
+            Intrinsic::UriErrorPrototype,
+        ][error_kind_index(kind)]
+    }
+
+    /// The constructor of errors of `kind`.
+    pub(crate) fn error_constructor(kind: ErrorKind) -> Intrinsic {
+        [
+            Intrinsic::Error,
+            Intrinsic::EvalError,
+            Intrinsic::RangeError,
+            Intrinsic::ReferenceError,
+            Intrinsic::SyntaxError,
+            Intrinsic::TypeError,
+            Intrinsic::UriError,
+        ][error_kind_index(kind)]
+    }
+}
+
+/// `Function.prototype` itself: accepts any arguments and returns
+/// `undefined` (ES5 15.3.4).
+fn function_prototype_call(
+    _cx: &mut crate::machine::Context,
+    _args: &crate::machine::CallArgs,
+) -> crate::machine::JsResult<Value> {
+    Ok(Value::UNDEFINED)
+}
+
+/// A realm: one global object and its own complete set of built-ins.
+///
+/// Every realm of a [`Context`] shares the context's heap, so objects pass
+/// freely between realms; each has its own `Object`, `Array`, `TypeError`
+/// and so on, so `[] instanceof Array` is false for an array of another
+/// realm. A realm is a heap cell: it lives while something reaches it,
+/// namely the context (its first realm, the current realm and the realms
+/// entered with [`Context::enter_realm`]), a function created in it (see
+/// [`Context::realm_of`]), a callable host object created in it, or its
+/// global object, which refers back to it. A `Gc<Realm>` held in a Rust
+/// variable is not a root: if nothing else reaches the realm, it dangles
+/// after the next collection. To keep a realm across collections, keep its
+/// global object alive, for example with
+/// [`Context::persist`](Context::persist)`(Value::object(realm.global()))`,
+/// and get the realm back with [`Context::realm_of`] on the global.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+///
+/// let mut cx = Context::new();
+/// let realm = cx.create_realm();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// let v = cx.enter_realm(realm, |cx| cx.evaluate("var x = 1; x;", &origin));
+/// assert_eq!(v.unwrap(), Value::number(1.0));
+/// assert_ne!(realm.global(), cx.global());
+///
+/// // Keep it across collections through its global object.
+/// let kept = cx.persist(Value::object(realm.global()));
+/// cx.collect_garbage();
+/// let global = cx.persisted(kept).as_object().unwrap();
+/// let realm = cx.realm_of(global);
+/// let v = cx.enter_realm(realm, |cx| cx.evaluate("x + 1;", &origin));
+/// assert_eq!(v.unwrap(), Value::number(2.0));
+/// cx.unpersist(kept);
+/// ```
+pub struct Realm {
+    /// The global object, whose prototype is `Object.prototype`.
+    global: Gc<Object>,
+    /// The intrinsics, indexed by [`Intrinsic`]; `None` until installed.
+    intrinsics: [Cell<Option<Gc<Object>>>; Intrinsic::COUNT],
+}
+
+impl Realm {
+    /// Allocates a fresh realm on `heap`, with the global object and every
+    /// built-in prototype. `Error.prototype` inherits from
+    /// `Object.prototype`, the other error prototypes from it; like ES3
+    /// 15.11.4 says, they are error objects themselves. The global object
+    /// refers back to the realm (it is of kind [`ObjectKind::Global`]).
+    pub(crate) fn new(heap: &mut Heap) -> Gc<Realm> {
+        let object_prototype = heap.alloc(Object::new(None, ObjectKind::Ordinary));
+        let global = heap.alloc(Object::new(Some(object_prototype), ObjectKind::Ordinary));
+        let realm = heap.alloc(Realm {
+            global,
+            intrinsics: std::array::from_fn(|_| Cell::new(None)),
+        });
+        *global.kind_mut() = ObjectKind::Global(realm);
+        let call: NativeFn = function_prototype_call;
+        let function_prototype = heap.alloc(Object::new(
+            Some(object_prototype),
+            ObjectKind::Function(FunctionData {
+                imp: FunctionImpl::Native {
+                    f: call,
+                    slots: Box::new([]),
+                },
+                realm,
+            }),
+        ));
+        realm.set_intrinsic(Intrinsic::ObjectPrototype, object_prototype);
+        realm.set_intrinsic(Intrinsic::FunctionPrototype, function_prototype);
+        let error = |heap: &mut Heap, proto| {
+            heap.alloc(Object::new(
+                Some(proto),
+                ObjectKind::Error(ErrorData::default()),
+            ))
+        };
+        let error_prototype = error(heap, object_prototype);
+        for kind in ERROR_KINDS {
+            let proto = if kind == ErrorKind::Error {
+                error_prototype
+            } else {
+                error(heap, error_prototype)
+            };
+            realm.set_intrinsic(Intrinsic::error_prototype(kind), proto);
+        }
+        // ES5 15.4.4, 15.5.4, 15.6.4, 15.7.4, 15.9.5, 15.10.6: each
+        // prototype is an instance of its kind.
+        let empty = heap.alloc(JsString::default());
+        let empty_regex = Regex::new(&[], &[]).expect("the empty pattern compiles");
+        for (which, kind) in [
+            (Intrinsic::ArrayPrototype, ObjectKind::Array),
+            (Intrinsic::StringPrototype, ObjectKind::String(empty)),
+            (Intrinsic::BooleanPrototype, ObjectKind::Boolean(false)),
+            (Intrinsic::NumberPrototype, ObjectKind::Number(0.0)),
+            (Intrinsic::DatePrototype, ObjectKind::Date(f64::NAN)),
+            (
+                Intrinsic::RegExpPrototype,
+                ObjectKind::RegExp(RegExpData {
+                    regex: Rc::new(empty_regex),
+                }),
+            ),
+        ] {
+            let proto = heap.alloc(Object::new(Some(object_prototype), kind));
+            realm.set_intrinsic(which, proto);
+        }
+        let symbol_prototype =
+            heap.alloc(Object::new(Some(object_prototype), ObjectKind::Ordinary));
+        realm.set_intrinsic(Intrinsic::SymbolPrototype, symbol_prototype);
+        realm
+    }
+
+    /// The realm's global object.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// let realm = cx.current_realm();
+    /// assert_eq!(realm.global(), cx.global());
+    /// ```
+    pub fn global(&self) -> Gc<Object> {
+        self.global
+    }
+
+    /// The intrinsic `which`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `which` is a constructor that has not been installed yet.
+    pub(crate) fn intrinsic(&self, which: Intrinsic) -> Gc<Object> {
+        self.intrinsics[which as usize]
+            .get()
+            .unwrap_or_else(|| panic!("intrinsic {which:?} is not installed"))
+    }
+
+    /// Records `object` as the intrinsic `which`.
+    pub(crate) fn set_intrinsic(&self, which: Intrinsic, object: Gc<Object>) {
+        self.intrinsics[which as usize].set(Some(object));
+    }
+
+    /// `Object.prototype`.
+    pub(crate) fn object_prototype(&self) -> Gc<Object> {
+        self.intrinsic(Intrinsic::ObjectPrototype)
+    }
+
+    /// The prototype of errors of `kind`.
+    pub(crate) fn error_prototype(&self, kind: ErrorKind) -> Gc<Object> {
+        self.intrinsic(Intrinsic::error_prototype(kind))
+    }
+}
+
+impl Trace for Realm {
+    /// Marks the global object and every intrinsic.
+    fn trace(&self, tracer: &mut Tracer) {
+        tracer.mark(self.global);
+        for intrinsic in &self.intrinsics {
+            if let Some(o) = intrinsic.get() {
+                tracer.mark(o);
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Realm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Realm").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_realm_new_links_global_to_object_prototype_and_traces_all() {
+        let mut heap = Heap::new();
+        let realm = Realm::new(&mut heap);
+        let object_prototype = realm.object_prototype();
+        assert_eq!(realm.global().prototype(), Some(object_prototype));
+        assert!(object_prototype.prototype().is_none());
+        let function_prototype = realm.intrinsic(Intrinsic::FunctionPrototype);
+        assert_eq!(function_prototype.prototype(), Some(object_prototype));
+        assert!(matches!(
+            *function_prototype.kind(),
+            ObjectKind::Function(_)
+        ));
+        heap.alloc(Object::default());
+        heap.collect(&mut |t| t.mark(realm));
+        // The realm, global, Object.prototype, Function.prototype, seven
+        // error prototypes, six prototypes of other kinds, Symbol.prototype
+        // and String.prototype's "".
+        assert_eq!(heap.live_count(), 1 + 3 + 7 + 6 + 1 + 1);
+        assert!(matches!(*realm.global().kind(), ObjectKind::Global(r) if r == realm));
+        let string_prototype = realm.intrinsic(Intrinsic::StringPrototype);
+        assert!(matches!(*string_prototype.kind(), ObjectKind::String(s) if s.is_empty()));
+        let array_prototype = realm.intrinsic(Intrinsic::ArrayPrototype);
+        assert!(matches!(*array_prototype.kind(), ObjectKind::Array));
+        assert_eq!(array_prototype.prototype(), Some(object_prototype));
+    }
+
+    #[test]
+    fn test_realm_error_prototypes_chain_to_error_prototype() {
+        let mut heap = Heap::new();
+        let realm = Realm::new(&mut heap);
+        let error = realm.error_prototype(ErrorKind::Error);
+        assert_eq!(error.prototype(), Some(realm.object_prototype()));
+        for kind in ERROR_KINDS.into_iter().skip(1) {
+            assert_eq!(realm.error_prototype(kind).prototype(), Some(error));
+            assert!(matches!(
+                *realm.error_prototype(kind).kind(),
+                ObjectKind::Error(_)
+            ));
+        }
+        assert_eq!(error_kind_index(ErrorKind::Uri), 6);
+        assert_eq!(
+            Intrinsic::error_constructor(ErrorKind::Range),
+            Intrinsic::RangeError
+        );
+    }
+
+    #[test]
+    fn test_realm_intrinsic_records_constructors() {
+        let mut heap = Heap::new();
+        let realm = Realm::new(&mut heap);
+        let o = heap.alloc(Object::default());
+        realm.set_intrinsic(Intrinsic::Object, o);
+        assert_eq!(realm.intrinsic(Intrinsic::Object), o);
+        heap.collect(&mut |t| t.mark(realm));
+        assert_eq!(heap.live_count(), 1 + 3 + 7 + 6 + 1 + 1 + 1);
+    }
+
+    // Several realms in one context.
+
+    use crate::machine::interp::tests::eval_in;
+    use crate::machine::{CallArgs, Context, JsResult};
+
+    /// Evaluates `src` with `realm` entered.
+    fn eval_at(cx: &mut Context, realm: Gc<Realm>, src: &str) -> Result<String, String> {
+        cx.enter_realm(realm, |cx| eval_in(cx, src))
+    }
+
+    fn ok_at(cx: &mut Context, realm: Gc<Realm>, src: &str) -> String {
+        eval_at(cx, realm, src).unwrap_or_else(|e| panic!("{src:?} threw {e}"))
+    }
+
+    /// Two new realms, kept alive (through their global objects) for the
+    /// context's life, as a test that holds them across script must.
+    fn two_realms(cx: &mut Context) -> (Gc<Realm>, Gc<Realm>) {
+        let (a, b) = (cx.create_realm(), cx.create_realm());
+        cx.persist(Value::object(a.global()));
+        cx.persist(Value::object(b.global()));
+        (a, b)
+    }
+
+    /// Defines global `name` of `realm` as `value`.
+    fn set_global(cx: &mut Context, realm: Gc<Realm>, name: &str, value: Value) {
+        let key = cx.key(name);
+        assert!(cx.set(realm.global(), key, value).unwrap());
+    }
+
+    fn get_global(cx: &mut Context, realm: Gc<Realm>, name: &str) -> Value {
+        let key = cx.key(name);
+        cx.get(realm.global(), key).unwrap()
+    }
+
+    #[test]
+    fn test_realms_have_separate_globals() {
+        let mut cx = Context::new();
+        let (a, b) = two_realms(&mut cx);
+        assert_eq!(ok_at(&mut cx, a, "var x = 1; x;"), "1");
+        assert_eq!(ok_at(&mut cx, b, "typeof x;"), "undefined");
+        assert_eq!(ok_at(&mut cx, a, "typeof x;"), "number");
+        // The first realm is a realm like the others.
+        assert_eq!(eval_in(&mut cx, "typeof x;"), Ok("undefined".to_owned()));
+        assert_ne!(a.global(), b.global());
+    }
+
+    #[test]
+    fn test_realms_have_separate_builtins() {
+        let mut cx = Context::new();
+        let (a, b) = two_realms(&mut cx);
+        let array = cx
+            .enter_realm(a, |cx| cx.evaluate("[1, 2];", &ORIGIN))
+            .unwrap();
+        set_global(&mut cx, b, "foreign", array);
+        assert_eq!(ok_at(&mut cx, b, "foreign instanceof Array;"), "false");
+        assert_eq!(ok_at(&mut cx, b, "Array.isArray(foreign);"), "true");
+        assert_eq!(
+            ok_at(
+                &mut cx,
+                b,
+                "Object.getPrototypeOf(foreign) === Array.prototype;"
+            ),
+            "false"
+        );
+        // Its methods are A's, and work from B.
+        assert_eq!(ok_at(&mut cx, b, "foreign.join('-');"), "1-2");
+        assert_eq!(ok_at(&mut cx, b, "[] instanceof Array;"), "true");
+        assert_ne!(
+            a.intrinsic(Intrinsic::ArrayPrototype),
+            b.intrinsic(Intrinsic::ArrayPrototype)
+        );
+        // Changing a built-in of one realm leaves the other's alone.
+        ok_at(&mut cx, a, "Array.prototype.extra = 5;");
+        assert_eq!(ok_at(&mut cx, b, "[].extra;"), "undefined");
+        assert_eq!(ok_at(&mut cx, b, "foreign.extra;"), "5");
+        // Literals, wrappers and errors come from the running realm.
+        set_global(&mut cx, a, "B", Value::object(b.global()));
+        assert_eq!(
+            ok_at(
+                &mut cx,
+                a,
+                "var r = /x/, o = {}, f = function () {}; \
+                 [B.eval('/x/') instanceof RegExp, B.eval('({})') instanceof Object, \
+                  B.eval('(function () {})') instanceof Function, r instanceof RegExp, \
+                  o instanceof Object, f instanceof Function].join();"
+            ),
+            "false,false,false,true,true,true"
+        );
+    }
+
+    #[test]
+    fn test_object_shared_across_realms() {
+        let mut cx = Context::new();
+        let (a, b) = two_realms(&mut cx);
+        let o = cx
+            .enter_realm(a, |cx| cx.evaluate("var shared = {n: 1}; shared;", &ORIGIN))
+            .unwrap();
+        set_global(&mut cx, b, "shared", o);
+        assert_eq!(
+            ok_at(&mut cx, b, "shared.n = 2; shared.m = 3; shared.n;"),
+            "2"
+        );
+        assert_eq!(ok_at(&mut cx, a, "shared.n + shared.m;"), "5");
+        assert_eq!(get_global(&mut cx, a, "shared"), o);
+    }
+
+    #[test]
+    fn test_function_runs_in_its_own_realm() {
+        let mut cx = Context::new();
+        let first = cx.current_realm();
+        let (a, b) = two_realms(&mut cx);
+        let f = cx
+            .enter_realm(a, |cx| {
+                cx.evaluate(
+                    "var where = 'A'; (function () { return where + typeof undeclaredInA; });",
+                    &ORIGIN,
+                )
+            })
+            .unwrap();
+        set_global(&mut cx, b, "f", f);
+        assert_eq!(ok_at(&mut cx, b, "var where = 'B'; f();"), "Aundefined");
+        assert_eq!(cx.realm_of(f.as_object().unwrap()), a);
+        // After the call B is current again.
+        assert_eq!(ok_at(&mut cx, b, "f() + where;"), "AundefinedB");
+        // A sloppy function's `this` for a plain call is its realm's global.
+        let g = cx
+            .enter_realm(a, |cx| {
+                cx.evaluate("(function () { return this; });", &ORIGIN)
+            })
+            .unwrap();
+        set_global(&mut cx, b, "g", g);
+        assert_eq!(ok_at(&mut cx, b, "g() === this;"), "false");
+        let this = cx
+            .enter_realm(b, |cx| cx.evaluate("g();", &ORIGIN))
+            .unwrap();
+        assert_eq!(this, Value::object(a.global()));
+        // Calls from Rust switch too.
+        let r = cx.call(f, Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(cx.to_rust_string(r).unwrap(), "Aundefined");
+        assert_eq!(cx.current_realm(), first);
+    }
+
+    #[test]
+    fn test_function_constructor_and_eval_use_their_realm() {
+        let mut cx = Context::new();
+        let (a, b) = two_realms(&mut cx);
+        for realm in [a, b] {
+            let this = cx
+                .enter_realm(realm, |cx| {
+                    cx.evaluate("Function('return this')();", &ORIGIN)
+                })
+                .unwrap();
+            assert_eq!(this, Value::object(realm.global()));
+        }
+        // B's `Function` and `eval`, called from A, make code of B.
+        set_global(&mut cx, a, "B", Value::object(b.global()));
+        assert_eq!(
+            ok_at(
+                &mut cx,
+                a,
+                "var g = B.Function('return this'); \
+                 [g() === B, g() === this, B.eval('this') === B, \
+                  B.eval('var made = 1; typeof made'), typeof made, typeof B.made].join();"
+            ),
+            "true,false,true,number,undefined,number"
+        );
+    }
+
+    #[test]
+    fn test_engine_error_comes_from_the_throwing_functions_realm() {
+        let mut cx = Context::new();
+        let (a, b) = two_realms(&mut cx);
+        let f = cx
+            .enter_realm(a, |cx| {
+                cx.evaluate("var AT = TypeError; (function () { null.x; });", &ORIGIN)
+            })
+            .unwrap();
+        set_global(&mut cx, b, "f", f);
+        let at = get_global(&mut cx, a, "AT");
+        set_global(&mut cx, b, "AT", at);
+        assert_eq!(
+            ok_at(
+                &mut cx,
+                b,
+                "var e; try { f(); } catch (x) { e = x; } \
+                 [e instanceof TypeError, e instanceof AT, e.name].join();"
+            ),
+            "false,true,TypeError"
+        );
+        // A native of A throws A's errors too.
+        let n = cx
+            .enter_realm(a, |cx| cx.evaluate("[].map;", &ORIGIN))
+            .unwrap();
+        set_global(&mut cx, b, "map", n);
+        assert_eq!(
+            ok_at(
+                &mut cx,
+                b,
+                "var e; try { map.call([], 1); } catch (x) { e = x; } \
+                 [e instanceof TypeError, e instanceof AT].join();"
+            ),
+            "false,true"
+        );
+        // Calling a non-function is the caller's error.
+        assert_eq!(
+            ok_at(
+                &mut cx,
+                b,
+                "var e; try { f.call.call(1); } catch (x) { e = x; } e instanceof AT;"
+            ),
+            "true"
+        );
+        assert_eq!(
+            ok_at(
+                &mut cx,
+                b,
+                "var e; try { (1)(); } catch (x) { e = x; } e instanceof TypeError;"
+            ),
+            "true"
+        );
+    }
+
+    fn global_of_current_realm(cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+        Ok(Value::object(cx.global()))
+    }
+
+    #[test]
+    fn test_native_runs_in_the_realm_it_was_made_in() {
+        let mut cx = Context::new();
+        let (a, b) = two_realms(&mut cx);
+        let n = cx.enter_realm(a, |cx| {
+            cx.new_native_function("where", 0, global_of_current_realm, &[])
+        });
+        assert_eq!(cx.realm_of(n), a);
+        set_global(&mut cx, b, "where", Value::object(n));
+        let g = cx
+            .enter_realm(b, |cx| cx.evaluate("where();", &ORIGIN))
+            .unwrap();
+        assert_eq!(g, Value::object(a.global()));
+        // A bound function runs its target in the target's realm.
+        let bound = cx
+            .enter_realm(b, |cx| cx.evaluate("where.bind(null);", &ORIGIN))
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert_eq!(cx.realm_of(bound), a);
+        let g = cx
+            .call(Value::object(bound), Value::UNDEFINED, &[])
+            .unwrap();
+        assert_eq!(g, Value::object(a.global()));
+        // `new` on a native of A defaults the prototype to A's.
+        assert_eq!(
+            ok_at(
+                &mut cx,
+                b,
+                "Object.getPrototypeOf(new where()) === Object.prototype;"
+            ),
+            "false"
+        );
+        // Any other object answers the current realm.
+        let o = cx.new_object();
+        assert_eq!(cx.realm_of(o), cx.current_realm());
+        cx.enter_realm(b, |cx| assert_eq!(cx.realm_of(o), b));
+    }
+
+    #[test]
+    fn test_realm_restored_after_throw_and_termination() {
+        let mut cx = Context::new();
+        let first = cx.current_realm();
+        let (a, b) = two_realms(&mut cx);
+        let f = cx
+            .enter_realm(a, |cx| cx.evaluate("(function () { throw 1; });", &ORIGIN))
+            .unwrap();
+        set_global(&mut cx, b, "f", f);
+        assert_eq!(
+            ok_at(
+                &mut cx,
+                b,
+                "var where = 'B'; try { f(); } catch (e) {} \
+                 [where, this === Function('return this')()].join();"
+            ),
+            "B,true"
+        );
+        cx.enter_realm(b, |cx| {
+            assert!(cx.call(f, Value::UNDEFINED, &[]).is_err());
+            assert_eq!(cx.take_exception(), Some(Value::number(1.0)));
+            assert_eq!(cx.current_realm(), b);
+        });
+        // Terminated inside a function of A called from B.
+        let spin = cx
+            .enter_realm(a, |cx| {
+                cx.evaluate("(function () { while (true) {} });", &ORIGIN)
+            })
+            .unwrap();
+        set_global(&mut cx, b, "spin", spin);
+        cx.interrupt_handle().request();
+        cx.enter_realm(b, |cx| {
+            assert!(cx.evaluate("spin();", &ORIGIN).is_err());
+            assert!(cx.was_terminated());
+            assert_eq!(cx.current_realm(), b);
+            assert!(cx.realm_stack.len() == 1);
+        });
+        assert_eq!(cx.current_realm(), first);
+        assert!(cx.realm_stack.is_empty());
+    }
+
+    #[test]
+    fn test_enter_realm_nests_and_restores_on_unwind() {
+        let mut cx = Context::new();
+        let first = cx.current_realm();
+        let (a, b) = two_realms(&mut cx);
+        let r = cx.enter_realm(a, |cx| {
+            let inner = cx.enter_realm(b, |cx| cx.current_realm());
+            (inner, cx.current_realm())
+        });
+        assert_eq!(r, (b, a));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cx.enter_realm(a, |cx| {
+                cx.enter_realm(b, |_| {
+                    // A quiet payload: no panic hook runs, so nothing prints.
+                    std::panic::resume_unwind(Box::new("test unwind"))
+                })
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(cx.current_realm(), first);
+        assert!(cx.realm_stack.is_empty());
+        // A panic in a native called from script also restores the realm.
+        fn boom(_cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+            std::panic::resume_unwind(Box::new("test unwind"))
+        }
+        let n = cx.enter_realm(a, |cx| cx.new_native_function("boom", 0, boom, &[]));
+        set_global(&mut cx, b, "boom", Value::object(n));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cx.enter_realm(b, |cx| {
+                let _ = cx.evaluate("boom();", &ORIGIN);
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(cx.current_realm(), first);
+        assert!(cx.realm_stack.is_empty());
+    }
+
+    #[test]
+    fn test_realm_collected_when_unreferenced() {
+        let mut cx = Context::new();
+        cx.collect_garbage();
+        let base = cx.heap_live_count();
+        let realm = cx.create_realm();
+        assert!(
+            cx.heap_live_count() > base + 100,
+            "a realm has its built-ins"
+        );
+        // Held through its global object, it survives.
+        let p = cx.persist(Value::object(realm.global()));
+        cx.collect_garbage();
+        assert!(cx.heap_live_count() > base + 100);
+        assert_eq!(ok_at(&mut cx, realm, "[1, 2].join('+');"), "1+2");
+        cx.unpersist(p);
+        // Unreferenced, the realm, its global and its built-ins are freed.
+        cx.collect_garbage();
+        assert_eq!(cx.heap_live_count(), base);
+        // The context's first realm stays.
+        assert_eq!(
+            eval_in(&mut cx, "[1].concat(2).length;"),
+            Ok("2".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_realm_kept_alive_by_its_function_in_another_realm() {
+        let mut cx = Context::new();
+        cx.collect_garbage();
+        let base = cx.heap_live_count();
+        let b = cx.create_realm();
+        let f = cx
+            .enter_realm(b, |cx| {
+                cx.evaluate(
+                    "var secret = 'kept'; (function () { return secret + [].length; });",
+                    &ORIGIN,
+                )
+            })
+            .unwrap();
+        let first = cx.current_realm();
+        set_global(&mut cx, first, "fromB", f);
+        cx.collect_garbage();
+        assert!(cx.heap_live_count() > base + 100);
+        assert_eq!(eval_in(&mut cx, "fromB();"), Ok("kept0".to_owned()));
+        eval_in(&mut cx, "delete fromB; fromB = undefined;").unwrap();
+        cx.collect_garbage();
+        // Only the property's name, interned while it lives, may remain.
+        assert!(
+            cx.heap_live_count() <= base + 1,
+            "{} vs {base}",
+            cx.heap_live_count()
+        );
+    }
+
+    #[test]
+    fn test_realm_kept_alive_while_entered_or_by_embedder_tracer() {
+        let mut cx = Context::new();
+        cx.collect_garbage();
+        let base = cx.heap_live_count();
+        let a = cx.create_realm();
+        cx.enter_realm(a, |cx| {
+            cx.collect_garbage();
+            assert!(cx.heap_live_count() > base + 100);
+            let b = cx.create_realm();
+            cx.enter_realm(b, |cx| {
+                cx.collect_garbage();
+                // A is saved on the realm stack, B current: both alive.
+                assert_eq!(eval_in(cx, "typeof Array;"), Ok("function".to_owned()));
+            });
+            assert_eq!(eval_in(cx, "typeof Array;"), Ok("function".to_owned()));
+        });
+        // The embedder can trace a realm itself.
+        cx.set_embedder_tracer(Some(Box::new(move |t| t.mark(a))));
+        cx.collect_garbage();
+        assert!(cx.heap_live_count() > base + 100);
+        assert_eq!(ok_at(&mut cx, a, "typeof Object;"), "function");
+        cx.set_embedder_tracer(None);
+        cx.collect_garbage();
+        assert_eq!(cx.heap_live_count(), base);
+    }
+
+    #[test]
+    fn test_host_object_records_its_realm() {
+        use crate::machine::HostClass;
+        static CALLABLE: HostClass = HostClass {
+            name: "Callable",
+            slot_count: 0,
+            finalize: None,
+            trace: None,
+            get: None,
+            set: None,
+            delete: None,
+            has: None,
+            own_keys: None,
+            call: Some(global_of_current_realm),
+            construct: None,
+        };
+        let mut cx = Context::new();
+        let (a, b) = two_realms(&mut cx);
+        let h = cx.enter_realm(a, |cx| {
+            // SAFETY: a static class whose hooks never read the (null) private.
+            unsafe { cx.new_host_object(&CALLABLE, None, std::ptr::null_mut()) }
+        });
+        assert_eq!(cx.realm_of(h), a);
+        set_global(&mut cx, b, "h", Value::object(h));
+        let g = cx
+            .enter_realm(b, |cx| cx.evaluate("h();", &ORIGIN))
+            .unwrap();
+        assert_eq!(g, Value::object(a.global()));
+    }
+
+    #[test]
+    fn test_realm_debug_and_global_kind() {
+        let mut cx = Context::new();
+        let realm = cx.create_realm();
+        assert_eq!(format!("{:?}", *realm), "Realm { .. }");
+        assert_eq!(
+            ok_at(&mut cx, realm, "Object.prototype.toString.call(this);"),
+            "[object Object]"
+        );
+        cx.set_console_sink(Some(Box::new(|_, _| {})));
+        assert_eq!(ok_at(&mut cx, realm, "console.log(this); 2;"), "2");
+    }
+
+    const ORIGIN: crate::machine::ScriptOrigin<'static> = crate::machine::ScriptOrigin {
+        name: "realm.js",
+        line: 1,
+    };
+
+    #[test]
+    fn test_non_callable_host_object_does_not_keep_its_realm() {
+        use crate::machine::HostClass;
+        static PLAIN: HostClass = HostClass {
+            name: "Plain",
+            slot_count: 0,
+            finalize: None,
+            trace: None,
+            get: None,
+            set: None,
+            delete: None,
+            has: None,
+            own_keys: None,
+            call: None,
+            construct: None,
+        };
+        let mut cx = Context::new();
+        cx.collect_garbage();
+        let base = cx.heap_live_count();
+        let transient = cx.create_realm();
+        let h = cx.enter_realm(transient, |cx| {
+            // SAFETY: a static class whose hooks never read the (null) private.
+            unsafe { cx.new_host_object(&PLAIN, None, std::ptr::null_mut()) }
+        });
+        let p = cx.persist(Value::object(h));
+        cx.collect_garbage();
+        assert_eq!(
+            cx.heap_live_count(),
+            base + 1,
+            "only the host object is left"
+        );
+        assert_eq!(cx.realm_of(h), cx.current_realm());
+        cx.unpersist(p);
+    }
+
+    #[test]
+    fn test_realm_of_global_object_is_its_realm() {
+        let mut cx = Context::new();
+        let realm = cx.create_realm();
+        assert_eq!(cx.realm_of(realm.global()), realm);
+        let first = cx.current_realm();
+        assert_eq!(cx.realm_of(cx.global()), first);
+    }
+}

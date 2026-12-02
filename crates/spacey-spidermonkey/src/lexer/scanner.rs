@@ -7,6 +7,9 @@ pub struct Scanner<'a> {
     source: &'a str,
     chars: std::iter::Peekable<std::str::CharIndices<'a>>,
     current_pos: usize,
+    /// The byte offset in `source` where `chars` starts; its indices are
+    /// relative to it.
+    base: usize,
     /// Enable TypeScript syntax support
     typescript_mode: bool,
 }
@@ -18,6 +21,7 @@ impl<'a> Scanner<'a> {
             source,
             chars: source.char_indices().peekable(),
             current_pos: 0,
+            base: 0,
             typescript_mode: false,
         }
     }
@@ -28,6 +32,7 @@ impl<'a> Scanner<'a> {
             source,
             chars: source.char_indices().peekable(),
             current_pos: 0,
+            base: 0,
             typescript_mode: true,
         }
     }
@@ -52,8 +57,8 @@ impl<'a> Scanner<'a> {
             Scanner::new(self.source)
         };
         scanner_copy.current_pos = self.current_pos;
+        scanner_copy.base = self.current_pos;
         scanner_copy.chars = self.source[self.current_pos..].char_indices().peekable();
-        // Adjust positions in the cloned iterator
         scanner_copy.next_token()
     }
 
@@ -123,7 +128,7 @@ impl<'a> Scanner<'a> {
     fn advance(&mut self) -> Option<(usize, char)> {
         let result = self.chars.next();
         if let Some((pos, ch)) = result {
-            self.current_pos = pos + ch.len_utf8();
+            self.current_pos = self.base + pos + ch.len_utf8();
         }
         result
     }
@@ -141,7 +146,10 @@ impl<'a> Scanner<'a> {
     fn skip_whitespace_and_comments(&mut self) {
         loop {
             match self.peek() {
-                Some(' ' | '\t' | '\n' | '\r') => {
+                // WhiteSpace and LineTerminator (ES5 7.2, 7.3): Unicode
+                // White_Space is exactly those, Zs included, plus U+0085,
+                // which JavaScript does not count; the BOM is added.
+                Some(c) if c == '\u{FEFF}' || (c.is_whitespace() && c != '\u{85}') => {
                     self.advance();
                 }
                 Some('/') => {
@@ -151,7 +159,7 @@ impl<'a> Scanner<'a> {
                             self.advance(); // consume first '/'
                             self.advance(); // consume second '/'
                             while let Some(ch) = self.peek() {
-                                if ch == '\n' || ch == '\r' {
+                                if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
                                     break;
                                 }
                                 self.advance();
@@ -179,6 +187,10 @@ impl<'a> Scanner<'a> {
     }
 
     fn scan_dot(&mut self) -> TokenKind {
+        // A decimal literal without an integer part, such as `.5`.
+        if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            return self.scan_decimal_tail(String::from("0."));
+        }
         if self.peek() == Some('.') {
             self.advance();
             if self.peek() == Some('.') {
@@ -323,6 +335,7 @@ impl<'a> Scanner<'a> {
 
         // Create a new iterator from the slash position + 1
         self.chars = self.source[slash_start + 1..].char_indices().peekable();
+        self.base = slash_start + 1;
         self.current_pos = slash_start + 1;
 
         self.scan_regex_literal()
@@ -477,7 +490,8 @@ impl<'a> Scanner<'a> {
                     TokenKind::QuestionQuestion
                 }
             }
-            Some('.') => {
+            // `?.` is not optional chaining before a digit (`a?.5:1`).
+            Some('.') if !self.peek_next().is_some_and(|c| c.is_ascii_digit()) => {
                 self.advance();
                 TokenKind::QuestionDot
             }
@@ -485,34 +499,97 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// A string literal (ES5 7.8.4), decoded to UTF-16 code units. A
+    /// well-formed value becomes [`TokenKind::String`]; one holding a lone
+    /// surrogate (written as `\uD800`, say) cannot be a Rust `String` and
+    /// becomes [`TokenKind::StringUnits`]. A malformed `\x` or `\u` escape,
+    /// or a missing closing quote, gives [`TokenKind::Invalid`].
     fn scan_string(&mut self, quote: char) -> TokenKind {
-        let mut value = String::new();
+        let mut units: Vec<u16> = Vec::new();
 
         loop {
             match self.advance() {
                 None => return TokenKind::Invalid, // Unterminated string
                 Some((_, ch)) if ch == quote => break,
+                // A raw CR or LF ends the line, not the string (ES5 7.8.4);
+                // U+2028 and U+2029 may appear raw, as ES2019 and JSON allow.
+                Some((_, '\n' | '\r')) => return TokenKind::Invalid,
                 Some((_, '\\')) => {
-                    // Handle escape sequences
-                    if let Some((_, escaped)) = self.advance() {
-                        match escaped {
-                            'n' => value.push('\n'),
-                            'r' => value.push('\r'),
-                            't' => value.push('\t'),
-                            '\\' => value.push('\\'),
-                            '\'' => value.push('\''),
-                            '"' => value.push('"'),
-                            '0' => value.push('\0'),
-                            // TODO: Unicode escapes, hex escapes
-                            _ => value.push(escaped),
+                    let Some((_, escaped)) = self.advance() else {
+                        return TokenKind::Invalid;
+                    };
+                    match escaped {
+                        'n' => units.push(0x0A),
+                        'r' => units.push(0x0D),
+                        't' => units.push(0x09),
+                        'b' => units.push(0x08),
+                        'f' => units.push(0x0C),
+                        'v' => units.push(0x0B),
+                        'x' => match self.scan_hex_digits(2) {
+                            Some(unit) => units.push(unit),
+                            None => return TokenKind::Invalid,
+                        },
+                        'u' => match self.scan_hex_digits(4) {
+                            Some(unit) => units.push(unit),
+                            None => return TokenKind::Invalid,
+                        },
+                        '0'..='7' => units.push(self.scan_legacy_octal_escape(escaped)),
+                        // LineContinuation: the escaped line terminator
+                        // contributes nothing; CR LF counts as one.
+                        '\r' => {
+                            if self.peek() == Some('\n') {
+                                self.advance();
+                            }
+                        }
+                        '\n' | '\u{2028}' | '\u{2029}' => {}
+                        // Any other character stands for itself.
+                        _ => {
+                            let mut buf = [0u16; 2];
+                            units.extend_from_slice(escaped.encode_utf16(&mut buf));
                         }
                     }
                 }
-                Some((_, ch)) => value.push(ch),
+                Some((_, ch)) => {
+                    let mut buf = [0u16; 2];
+                    units.extend_from_slice(ch.encode_utf16(&mut buf));
+                }
             }
         }
 
-        TokenKind::String(value)
+        match String::from_utf16(&units) {
+            Ok(value) => TokenKind::String(value),
+            Err(_) => TokenKind::StringUnits(units),
+        }
+    }
+
+    /// Exactly `count` hex digits, as one code unit (`\xHH`, `\uHHHH`).
+    fn scan_hex_digits(&mut self, count: usize) -> Option<u16> {
+        let mut unit: u16 = 0;
+        for _ in 0..count {
+            let digit = self.peek()?.to_digit(16)?;
+            self.advance();
+            unit = unit * 16 + digit as u16;
+        }
+        Some(unit)
+    }
+
+    /// `\0` and the legacy octal escapes of ES5 Annex B.1.2, whose first
+    /// digit `first` has been consumed: `\0` alone is NUL, and up to three
+    /// octal digits (two when the first is 4-7) give a code unit up to
+    /// `\377`.
+    fn scan_legacy_octal_escape(&mut self, first: char) -> u16 {
+        let mut value = first.to_digit(8).expect("an octal digit") as u16;
+        let max_digits = if first <= '3' { 3 } else { 2 };
+        for _ in 1..max_digits {
+            match self.peek().and_then(|c| c.to_digit(8)) {
+                Some(d) => {
+                    self.advance();
+                    value = value * 8 + d as u16;
+                }
+                None => break,
+            }
+        }
+        value
     }
 
     fn scan_template(&mut self) -> TokenKind {
@@ -576,6 +653,15 @@ impl<'a> Scanner<'a> {
         if self.peek() == Some('.') {
             value.push('.');
             self.advance();
+        }
+        self.scan_decimal_tail(value)
+    }
+
+    /// Finishes a decimal literal whose integer part (and `.`, if any) is
+    /// already in `value`: the fraction digits, the exponent and a BigInt
+    /// suffix.
+    fn scan_decimal_tail(&mut self, mut value: String) -> TokenKind {
+        if value.ends_with('.') {
             while let Some(ch) = self.peek() {
                 if ch.is_ascii_digit() || ch == '_' {
                     if ch != '_' {
@@ -825,12 +911,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_rescan_as_regex_keeps_absolute_positions() {
+        let source = "x(/a/g, y)";
+        let mut scanner = Scanner::new(source);
+        scanner.next_token();
+        scanner.next_token();
+        let slash = scanner.next_token();
+        assert!(matches!(slash.kind, TokenKind::Slash));
+        let regex = scanner.rescan_as_regex(slash.span.start);
+        assert_eq!((regex.span.start, regex.span.end), (2, 6));
+        let comma = scanner.next_token();
+        assert_eq!((comma.span.start, comma.span.end), (6, 7));
+        assert_eq!(scanner.peek_token().span.start, 8);
+        let y = scanner.next_token();
+        assert_eq!(&source[y.span.start..y.span.end], "y");
+    }
+
+    #[test]
     fn test_simple_tokens() {
         let mut scanner = Scanner::new("{ } ( )");
         assert!(matches!(scanner.next_token().kind, TokenKind::LeftBrace));
         assert!(matches!(scanner.next_token().kind, TokenKind::RightBrace));
         assert!(matches!(scanner.next_token().kind, TokenKind::LeftParen));
         assert!(matches!(scanner.next_token().kind, TokenKind::RightParen));
+    }
+
+    #[test]
+    fn test_unicode_whitespace_and_line_terminators_are_skipped() {
+        let src = "\u{A0}\u{FEFF}\u{B}\u{C}\u{3000}a\u{2029}// c\u{2028}b";
+        let mut scanner = Scanner::new(src);
+        assert_eq!(scanner.next_token().kind, TokenKind::Identifier("a".into()));
+        assert_eq!(scanner.next_token().kind, TokenKind::Identifier("b".into()));
+        assert_eq!(scanner.next_token().kind, TokenKind::Eof);
+        // U+0085 is not JavaScript whitespace.
+        assert!(!matches!(
+            Scanner::new("\u{85}").next_token().kind,
+            TokenKind::Eof
+        ));
     }
 
     #[test]
@@ -850,9 +967,9 @@ mod tests {
 
     #[test]
     fn test_numbers() {
-        let mut scanner = Scanner::new("42 3.14 0xff 0b1010");
+        let mut scanner = Scanner::new("42 2.75 0xff 0b1010");
         assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 42.0));
-        assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 3.14));
+        assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 2.75));
         assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 255.0));
         assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 10.0));
     }
@@ -909,6 +1026,87 @@ mod tests {
             assert_eq!(s, "\n\r\t\\'\"\0");
         } else {
             panic!("Expected string");
+        }
+    }
+
+    fn scan_string_token(src: &str) -> TokenKind {
+        Scanner::new(src).next_token().kind
+    }
+
+    #[test]
+    fn test_scan_string_hex_and_unicode_escapes_decode() {
+        assert_eq!(
+            scan_string_token(r#""\x41\x7aé€""#),
+            TokenKind::String("Az\u{e9}\u{20ac}".into())
+        );
+        // A surrogate pair written as two escapes is one character.
+        assert_eq!(
+            scan_string_token(r#"'😀'"#),
+            TokenKind::String("\u{1F600}".into())
+        );
+    }
+
+    #[test]
+    fn test_scan_string_lone_surrogate_keeps_code_units() {
+        assert_eq!(
+            scan_string_token(r#""a\ud800b""#),
+            TokenKind::StringUnits(vec![0x61, 0xD800, 0x62])
+        );
+        assert_eq!(
+            scan_string_token(r#""\udc00\ud800""#),
+            TokenKind::StringUnits(vec![0xDC00, 0xD800])
+        );
+    }
+
+    #[test]
+    fn test_scan_string_single_character_escapes() {
+        assert_eq!(
+            scan_string_token(r#""\b\f\v\0\q\$""#),
+            TokenKind::String("\u{8}\u{c}\u{b}\0q$".into())
+        );
+    }
+
+    #[test]
+    fn test_scan_string_legacy_octal_escapes() {
+        assert_eq!(
+            scan_string_token(r#""\1\12\101\400\8""#),
+            TokenKind::String("\u{1}\u{a}A\u{20}0\u{38}".into())
+        );
+    }
+
+    #[test]
+    fn test_scan_string_line_continuations_are_removed() {
+        for src in [
+            "\"a\\\nb\"",
+            "\"a\\\rb\"",
+            "\"a\\\r\nb\"",
+            "\"a\\\u{2028}b\"",
+            "\"a\\\u{2029}b\"",
+        ] {
+            assert_eq!(
+                scan_string_token(src),
+                TokenKind::String("ab".into()),
+                "{src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_scan_string_raw_line_terminator_is_invalid() {
+        for src in ["\"a\nb\"", "'a\rb'", "\"a\r\nb\""] {
+            assert_eq!(scan_string_token(src), TokenKind::Invalid, "{src:?}");
+        }
+        // ES2019 lets U+2028 and U+2029 appear raw, as JSON does.
+        assert_eq!(
+            scan_string_token("\"a\u{2028}b\""),
+            TokenKind::String("a\u{2028}b".into())
+        );
+    }
+
+    #[test]
+    fn test_scan_string_malformed_escapes_are_invalid() {
+        for src in [r#""\x4""#, r#""\xg0""#, r#""\u12""#, r#""\u12x4""#, "\"\\"] {
+            assert_eq!(scan_string_token(src), TokenKind::Invalid, "{src:?}");
         }
     }
 
@@ -1043,6 +1241,59 @@ mod tests {
         assert!(matches!(scanner.next_token().kind, TokenKind::Dot));
         assert!(matches!(scanner.next_token().kind, TokenKind::Ellipsis));
         assert!(matches!(scanner.next_token().kind, TokenKind::Invalid)); // ".." is invalid
+    }
+
+    #[test]
+    fn test_scan_leading_dot_number_returns_number() {
+        for (src, expected) in [(".5", 0.5), (".5e1", 5.0), (".25E-1", 0.025), (".0", 0.0)] {
+            let mut scanner = Scanner::new(src);
+            let token = scanner.next_token();
+            assert!(
+                matches!(token.kind, TokenKind::Number(n) if n == expected),
+                "{src}: {:?}",
+                token.kind
+            );
+            assert_eq!((token.span.start, token.span.end), (0, src.len()), "{src}");
+            assert!(matches!(scanner.next_token().kind, TokenKind::Eof));
+        }
+    }
+
+    #[test]
+    fn test_scan_question_before_leading_dot_number_is_conditional() {
+        let mut scanner = Scanner::new("a?.5:1 a?.b");
+        let kinds: Vec<TokenKind> = std::iter::from_fn(|| {
+            let t = scanner.next_token();
+            (!matches!(t.kind, TokenKind::Eof)).then_some(t.kind)
+        })
+        .collect();
+        assert!(matches!(kinds[1], TokenKind::Question), "{:?}", kinds[1]);
+        assert!(matches!(kinds[2], TokenKind::Number(n) if n == 0.5));
+        assert!(matches!(kinds[3], TokenKind::Colon));
+        assert!(matches!(kinds[6], TokenKind::QuestionDot), "{:?}", kinds[6]);
+        assert_eq!(kinds.len(), 8);
+    }
+
+    #[test]
+    fn test_scan_member_access_and_spread_are_not_numbers() {
+        // `a.b`, `1..toString`, `x.e5` and `...` keep their dots.
+        let mut scanner = Scanner::new("a.b 1..toString ...xs x.e5");
+        let kinds: Vec<TokenKind> = std::iter::from_fn(|| {
+            let t = scanner.next_token();
+            (!matches!(t.kind, TokenKind::Eof)).then_some(t.kind)
+        })
+        .collect();
+        assert!(matches!(kinds[0], TokenKind::Identifier(_)));
+        assert!(matches!(kinds[1], TokenKind::Dot));
+        assert!(matches!(kinds[2], TokenKind::Identifier(_)));
+        assert!(matches!(kinds[3], TokenKind::Number(n) if n == 1.0));
+        assert!(matches!(kinds[4], TokenKind::Dot));
+        assert!(matches!(kinds[5], TokenKind::Identifier(_)));
+        assert!(matches!(kinds[6], TokenKind::Ellipsis));
+        assert!(matches!(kinds[7], TokenKind::Identifier(_)));
+        assert!(matches!(kinds[8], TokenKind::Identifier(_)));
+        assert!(matches!(kinds[9], TokenKind::Dot));
+        assert!(matches!(kinds[10], TokenKind::Identifier(_)));
+        assert_eq!(kinds.len(), 11);
     }
 
     #[test]

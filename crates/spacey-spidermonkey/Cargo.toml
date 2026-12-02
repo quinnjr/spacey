@@ -25,21 +25,12 @@ num-traits = "0.2"
 # Fast hash maps
 rustc-hash = "2.0"
 
-# Arena allocation for AST nodes
-bumpalo = "3.16"
-
 # Async runtime
 tokio = { version = "1.42", features = ["rt-multi-thread", "fs", "sync", "macros"], optional = true }
 futures = { version = "0.3", optional = true }
 
 # Parallelization
 rayon = { version = "1.10", optional = true }
-
-# Crossbeam for lock-free data structures
-crossbeam = "0.8"
-
-# Parking lot for faster mutexes
-parking_lot = "0.12"
 
 [dev-dependencies]
 criterion = "0.5"

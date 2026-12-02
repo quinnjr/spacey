@@ -692,14 +692,17 @@ Each requires constructor (function and new), prototype with name and message:
 
 ## Test Results
 
-**Last test run: December 2025**
+**Last test run: December 2026, on the embedding core (`machine/`)**
 
 ```
-ES3 Compliance Test Suite: 191/191 PASSING
+ES3 Compliance Test Suite: 191/191 PASSING (testsPassed 191, testsFailed 0)
 All individual tests: PASSING
 
 SUCCESS: All ES3 compliance tests passed!
 ```
+
+`cargo test` runs `tests/es3_compliance.js` through `Engine` in
+`test_es3_compliance_full`, which fails if `testsFailed` is not 0.
 
 ### Fixed Issues (Previously Blocking)
 
@@ -738,7 +741,7 @@ All major ES3 features are now implemented. The following are edge cases that ma
 2. [x] ~~Complete `Function` constructor from string~~ - `new Function('x', 'return x;')` now works
 3. [x] ~~Improve String regex methods~~ - `match`, `replace`, `search` work with RegExp
 4. [x] ~~Complete `Date.parse()` and `Date.UTC()`~~ - Parses ISO 8601, RFC 2822, simple formats
-5. [x] ~~Complete `Array.prototype.splice()`~~ - Full implementation in VM
+5. [x] ~~Complete `Array.prototype.splice()`~~ - Full implementation
 6. [x] ~~Object.prototype methods~~ - `isPrototypeOf`, `propertyIsEnumerable`, `toLocaleString` implemented
 
 ---

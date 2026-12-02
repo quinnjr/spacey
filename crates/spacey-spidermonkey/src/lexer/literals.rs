@@ -54,9 +54,16 @@
 //! | `\\` | Backslash |
 //! | `\'` | Single quote |
 //! | `\"` | Double quote |
+//! | `\b` `\f` `\v` | Backspace, form feed, vertical tab |
 //! | `\0` | Null |
+//! | `\1`..`\377` | Legacy octal escape (ES5 Annex B) |
 //! | `\xNN` | Hex escape |
-//! | `\uNNNN` | Unicode escape |
+//! | `\uNNNN` | Unicode escape (one UTF-16 code unit) |
+//! | `\` + line terminator | Line continuation (nothing) |
+//!
+//! A literal is decoded to UTF-16 code units. A well-formed one is a
+//! `TokenKind::String`; one holding a lone surrogate is a
+//! `TokenKind::StringUnits`, which keeps the code units.
 //!
 //! ## Template Literals
 //!
@@ -137,24 +144,12 @@ mod tests {
 
     #[test]
     fn test_float() {
-        assert!(matches!(scan_single("3.14"), TokenKind::Number(n) if (n - 3.14).abs() < 0.001));
+        assert!(matches!(scan_single("2.75"), TokenKind::Number(n) if (n - 2.75).abs() < 0.001));
     }
 
     #[test]
     fn test_float_no_leading_zero() {
-        // Scanner returns Dot + Number for ".5", not a single token
-        // This is handled by the parser, not the lexer
-        let mut scanner = Scanner::new(".5");
-        let first = scanner.next_token();
-        // First token could be either Dot or directly the number depending on implementation
-        if matches!(first.kind, TokenKind::Dot) {
-            // Dot followed by number
-            let second = scanner.next_token();
-            assert!(matches!(second.kind, TokenKind::Number(_)));
-        } else {
-            // Number directly (scan_dot handles .123 as number)
-            assert!(matches!(first.kind, TokenKind::Number(n) if n == 0.5));
-        }
+        assert!(matches!(scan_single(".5"), TokenKind::Number(n) if n == 0.5));
     }
 
     #[test]
@@ -307,7 +302,7 @@ mod tests {
     fn test_regex_literal_pattern() {
         // Test that a regex pattern can be scanned when we know it's a regex
         let src = "/test/g";
-        let mut scanner = Scanner::new(src);
+        let _scanner = Scanner::new(src);
         // First try to call scan_regex_literal directly
         // This may panic if the scanner isn't set up for regex context
         // So we just verify the source is valid JavaScript regex syntax

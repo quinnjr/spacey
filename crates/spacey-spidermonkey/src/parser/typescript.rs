@@ -120,11 +120,6 @@ mod tests {
         parser.parse_program().expect("Should parse")
     }
 
-    fn parse_ts_stmt(src: &str) -> Statement {
-        let mut parser = Parser::new_typescript(src);
-        parser.parse_statement().expect("Should parse")
-    }
-
     #[test]
     fn test_parse_ts_variable_annotation() {
         let program = parse_ts("let x: number = 42;");
