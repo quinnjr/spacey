@@ -98,13 +98,17 @@ pub struct ScriptOrigin<'a> {
 /// `MAX_REPORTED_STACK_DEPTH`); deeper frames are left out.
 pub(crate) const MAX_STACK_FRAMES: usize = 128;
 
-/// The script a frame's code came from: its [`ScriptOrigin`], owned.
+/// The script a frame's code came from: its [`ScriptOrigin`] and its
+/// text, owned.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ScriptSource {
     /// The origin name.
     pub(crate) name: String,
     /// The line number of the script's first line.
     pub(crate) line: u32,
+    /// The source text, which the functions defined in it slice for
+    /// `Function.prototype.toString` (see `FunctionTemplate::source`).
+    pub(crate) text: Box<str>,
 }
 
 impl ScriptSource {
@@ -478,6 +482,7 @@ impl Context {
         let script = Rc::new(ScriptSource {
             name: origin.name.to_owned(),
             line: origin.line,
+            text: source.into(),
         });
         let entry = self.vm.frames.len();
         self.push_frame(template, script);
@@ -1887,6 +1892,7 @@ pub(crate) mod tests {
         let source = ScriptSource {
             name: "s".to_owned(),
             line: 10,
+            text: "".into(),
         };
         assert_eq!(source.absolute_line(0), 10);
         assert_eq!(source.absolute_line(3), 12);
@@ -1926,6 +1932,7 @@ pub(crate) mod tests {
         let script = Rc::new(ScriptSource {
             name: "t.js".to_owned(),
             line: 1,
+            text: "".into(),
         });
         cx.push_frame(std::sync::Arc::new(template), script);
         let o = cx.new_object();

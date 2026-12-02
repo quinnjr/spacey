@@ -2,6 +2,8 @@
 //!
 //! These structures are designed to be ESTree-compatible where possible.
 
+pub use crate::lexer::Span;
+
 /// A complete JavaScript program.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
@@ -172,6 +174,9 @@ pub struct FunctionDeclaration {
     pub is_async: bool,
     /// Whether this is a generator function
     pub is_generator: bool,
+    /// The byte range of the function's source text, from `function` (or
+    /// an arrow function's first parameter token) to its last token.
+    pub span: Span,
 }
 
 /// An expression statement.
@@ -627,6 +632,9 @@ pub struct FunctionExpression {
     pub is_async: bool,
     /// Whether generator
     pub is_generator: bool,
+    /// The byte range of the function's source text, from `function` (or
+    /// an arrow function's first parameter token) to its last token.
+    pub span: Span,
 }
 
 /// An arrow function expression.
@@ -638,6 +646,9 @@ pub struct ArrowFunctionExpression {
     pub body: ArrowBody,
     /// Whether async
     pub is_async: bool,
+    /// The byte range of the function's source text, from `function` (or
+    /// an arrow function's first parameter token) to its last token.
+    pub span: Span,
 }
 
 /// Arrow function body.

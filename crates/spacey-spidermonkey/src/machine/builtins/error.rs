@@ -7,8 +7,8 @@
 //! `Error` and the native error constructors (ES5 15.11), and the error
 //! objects the engine itself throws.
 //!
-//! The seven prototypes are the realm's intrinsics (`Realm::error_prototypes`,
-//! allocated by `Realm::new`). [`install`] gives each its `constructor`,
+//! The seven prototypes are the realm's intrinsics (allocated by
+//! `Realm::new`). [`install`] gives each its `constructor`,
 //! `name` and `message` (`""`), gives `Error.prototype` its `toString`, and
 //! defines the constructors as globals. Each constructor is a native
 //! function whose slot 0 is its index in `ERROR_KINDS`; called with or
@@ -18,39 +18,36 @@
 //! it was created ([`ErrorData`]) and has an own, non-enumerable `stack`
 //! string with one `function@origin:line` line per script frame.
 
-use crate::machine::builtins::define_hidden;
-use crate::machine::realm::{ERROR_KINDS, error_kind_index};
+use crate::machine::builtins::{define_constructor, define_hidden, define_method};
+use crate::machine::realm::{ERROR_KINDS, Intrinsic, error_kind_index};
 use crate::machine::{
     CallArgs, Context, ErrorData, ErrorKind, ErrorReport, Gc, JsResult, JsString, Object,
-    ObjectKind, PropertyDescriptor, Value,
+    ObjectKind, Value,
 };
 
 /// Defines the error constructors and the properties of their prototypes.
 pub(crate) fn install(cx: &mut Context) {
-    let global = cx.global();
     for kind in ERROR_KINDS {
         let index = error_kind_index(kind) as f64;
         let proto = cx.realm.error_prototype(kind);
-        let constructor =
-            cx.new_native_function(kind.name(), 1, error_constructor, &[Value::number(index)]);
-        // ES5 15.11.3.1: { [[Writable]]: false, [[Enumerable]]: false,
-        // [[Configurable]]: false }.
-        let key = cx.key("prototype");
-        let defined = constructor.define_own_property(
-            key,
-            PropertyDescriptor::data(Value::object(proto), false, false, false),
+        // ES5 15.11.3.1: `prototype` is { [[Writable]]: false,
+        // [[Enumerable]]: false, [[Configurable]]: false }.
+        define_constructor(
+            cx,
+            kind.name(),
+            1,
+            error_constructor,
+            &[Value::number(index)],
+            Intrinsic::error_prototype(kind),
+            Intrinsic::error_constructor(kind),
         );
-        debug_assert!(defined, "a fresh function accepts new properties");
-        define_hidden(cx, proto, "constructor", Value::object(constructor));
         let name = Value::string(cx.intern(kind.name()));
         define_hidden(cx, proto, "name", name);
         let empty = Value::string(cx.intern(""));
         define_hidden(cx, proto, "message", empty);
         if kind == ErrorKind::Error {
-            let to_string = cx.new_native_function("toString", 0, error_to_string, &[]);
-            define_hidden(cx, proto, "toString", Value::object(to_string));
+            define_method(cx, proto, "toString", 0, error_to_string);
         }
-        define_hidden(cx, global, kind.name(), Value::object(constructor));
     }
 }
 
@@ -334,9 +331,12 @@ mod tests {
     #[test]
     fn test_error_report_of_unconvertible_values() {
         let mut cx = Context::new();
-        // No Object.prototype.toString yet: a plain object cannot convert.
-        let o = Value::object(cx.new_object());
-        assert_eq!(cx.error_report(o).message, "[object Object]");
+        // An object without a prototype has no `toString` and cannot
+        // convert.
+        let o = cx.new_object();
+        o.set_prototype(None);
+        assert_eq!(cx.error_report(Value::object(o)).message, "[object Object]");
+        assert!(!cx.has_pending_exception());
         // A name getter that throws is reported as empty.
         let origin = ScriptOrigin {
             name: "r.js",

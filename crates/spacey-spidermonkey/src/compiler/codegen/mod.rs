@@ -526,6 +526,7 @@ impl Compiler {
                 &func_decl.params,
                 FunctionBody::Statements(&func_decl.body),
                 FunctionKind::Declaration,
+                func_decl.span,
             )?;
             self.emit_closure(template);
             self.emit(store);
@@ -611,11 +612,16 @@ impl Compiler {
 
         self.emit(Instruction::simple(OpCode::Halt));
 
-        Ok(self.finish_template(None, Vec::new()))
+        Ok(self.finish_template(None, Vec::new(), None))
     }
 
     /// Takes the current function's output as a template, leaving fresh state.
-    fn finish_template(&mut self, name: Option<String>, params: Vec<String>) -> FunctionTemplate {
+    fn finish_template(
+        &mut self,
+        name: Option<String>,
+        params: Vec<String>,
+        source: Option<Span>,
+    ) -> FunctionTemplate {
         let scope = std::mem::take(&mut self.scope);
         let state = std::mem::take(&mut self.state);
         FunctionTemplate {
@@ -629,6 +635,7 @@ impl Compiler {
             strict: state.strict,
             uses_arguments: state.uses_arguments,
             lines: state.lines,
+            source,
             // LEGACY(task-16): names for the old VM.
             legacy_capture_names: state.capture_names,
         }
@@ -649,6 +656,7 @@ impl Compiler {
         params: &[Identifier],
         body: FunctionBody<'_>,
         kind: FunctionKind,
+        span: Span,
     ) -> Result<Arc<FunctionTemplate>, Error> {
         self.guard_stack()?;
         let strict = self.state.strict;
@@ -664,6 +672,7 @@ impl Compiler {
         let template = self.finish_template(
             name.map(str::to_string),
             params.iter().map(|p| p.name.clone()).collect(),
+            Some(span),
         );
 
         let parent = self
@@ -2233,6 +2242,7 @@ impl Compiler {
             &func.params,
             FunctionBody::Statements(&func.body),
             FunctionKind::Expression,
+            func.span,
         )?;
         self.emit_closure(template);
         Ok(())
@@ -2244,7 +2254,8 @@ impl Compiler {
             ArrowBody::Expression(expr) => FunctionBody::Expression(expr),
             ArrowBody::Block(stmts) => FunctionBody::Statements(stmts),
         };
-        let template = self.compile_function(None, &arrow.params, body, FunctionKind::Arrow)?;
+        let template =
+            self.compile_function(None, &arrow.params, body, FunctionKind::Arrow, arrow.span)?;
         self.emit_closure(template);
         Ok(())
     }

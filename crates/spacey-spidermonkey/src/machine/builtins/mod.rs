@@ -7,25 +7,237 @@
 //! The built-in objects of a realm.
 //!
 //! Each built-in lives in its own file with an `install` function that gives
-//! the realm's intrinsic objects (allocated empty by `Realm::new`) their
-//! properties and defines the built-in's globals. [`install`] runs them all
-//! once, when the [`Context`] is created.
+//! the realm's intrinsic objects (the prototypes `Realm::new` allocates,
+//! empty) their properties, creates its constructor and defines its globals.
+//! [`install`] runs them all once, when the [`Context`] is created.
+//!
+//! The helpers here give every built-in the attributes ES5 clause 15 asks
+//! for:
+//!
+//! - [`define_method`]: a native method (writable, non-enumerable,
+//!   configurable), with `length` and `name`;
+//! - [`define_constructor`]: a native constructor linked to its prototype
+//!   (`prototype` fixed, `prototype.constructor` hidden), recorded as an
+//!   intrinsic and defined as a global;
+//! - [`define_accessor`]: an accessor property with native getter and setter;
+//! - [`define_constant`]: a read-only, non-enumerable, non-configurable value;
+//! - [`define_hidden`]: any other writable, non-enumerable, configurable value.
 
-use crate::machine::{Context, Gc, Object, PropertyDescriptor, Value};
+use crate::machine::realm::Intrinsic;
+use crate::machine::{
+    Context, ErrorKind, Gc, JsResult, NativeFn, Object, PropertyDescriptor, PropertyKey, Thrown,
+    Value,
+};
 
 pub(crate) mod error;
+pub(crate) mod function;
+pub(crate) mod global;
+pub(crate) mod object;
 
 /// Installs every built-in into the context's realm.
 pub(crate) fn install(cx: &mut Context) {
+    // `Function.prototype` gets its `length` and `name` first; every other
+    // built-in function inherits from it.
+    function::install(cx);
+    object::install(cx);
     error::install(cx);
+    global::install(cx);
+}
+
+/// Defines `value` under `name` on a built-in object with `attributes`;
+/// built-in objects accept all of their properties.
+fn define(cx: &mut Context, object: Gc<Object>, name: &str, attributes: PropertyDescriptor) {
+    let key = cx.key(name);
+    let defined = object.define_own_property(key, attributes);
+    debug_assert!(defined, "a built-in object accepts its properties");
 }
 
 /// Defines a data property that is writable, not enumerable and
 /// configurable: the attributes of built-in methods and of most built-in
 /// value properties (ES5 15 introduction).
 pub(crate) fn define_hidden(cx: &mut Context, object: Gc<Object>, name: &str, value: Value) {
-    let key = cx.key(name);
-    let defined =
-        object.define_own_property(key, PropertyDescriptor::data(value, true, false, true));
-    debug_assert!(defined, "a built-in object accepts its properties");
+    define(
+        cx,
+        object,
+        name,
+        PropertyDescriptor::data(value, true, false, true),
+    );
+}
+
+/// Defines a data property that is neither writable, enumerable nor
+/// configurable, such as `NaN` or `Math.PI`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn define_constant(cx: &mut Context, object: Gc<Object>, name: &str, value: Value) {
+    define(
+        cx,
+        object,
+        name,
+        PropertyDescriptor::data(value, false, false, false),
+    );
+}
+
+/// Defines the built-in method `name` on `object`: a native function `f`
+/// with `length` `arity`, as a hidden property (see [`define_hidden`]).
+/// Returns the function.
+pub(crate) fn define_method(
+    cx: &mut Context,
+    object: Gc<Object>,
+    name: &str,
+    arity: u32,
+    f: NativeFn,
+) -> Gc<Object> {
+    let function = cx.new_native_function(name, arity, f, &[]);
+    define_hidden(cx, object, name, Value::object(function));
+    function
+}
+
+/// Defines the accessor property `name` on `object` with native `get` and
+/// `set` functions (`undefined` where `None`), not enumerable and
+/// configurable. The functions are named `get name` and `set name`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn define_accessor(
+    cx: &mut Context,
+    object: Gc<Object>,
+    name: &str,
+    get: Option<NativeFn>,
+    set: Option<NativeFn>,
+) {
+    // Allocation never collects, so the getter needs no rooting while the
+    // setter is made.
+    let get = get.map_or(Value::UNDEFINED, |f| {
+        Value::object(cx.new_native_function(&format!("get {name}"), 0, f, &[]))
+    });
+    let set = set.map_or(Value::UNDEFINED, |f| {
+        Value::object(cx.new_native_function(&format!("set {name}"), 1, f, &[]))
+    });
+    define(
+        cx,
+        object,
+        name,
+        PropertyDescriptor::accessor(get, set, false, true),
+    );
+}
+
+/// Creates the built-in constructor `name`: a native function `f` with
+/// `length` `arity` and `slots` (see [`Context::new_native_function`]),
+/// whose `prototype` is the intrinsic `prototype` (neither writable,
+/// enumerable nor configurable) and which that prototype's `constructor`
+/// names (hidden). Records it as the intrinsic `constructor` and defines it
+/// as a hidden global. Returns the constructor.
+pub(crate) fn define_constructor(
+    cx: &mut Context,
+    name: &str,
+    arity: u32,
+    f: NativeFn,
+    slots: &[Value],
+    prototype: Intrinsic,
+    constructor: Intrinsic,
+) -> Gc<Object> {
+    let proto = cx.realm.intrinsic(prototype);
+    let function = cx.new_native_function(name, arity, f, slots);
+    define(
+        cx,
+        function,
+        "prototype",
+        PropertyDescriptor::data(Value::object(proto), false, false, false),
+    );
+    define_hidden(cx, proto, "constructor", Value::object(function));
+    cx.realm.set_intrinsic(constructor, function);
+    let global = cx.global();
+    define_hidden(cx, global, name, Value::object(function));
+    function
+}
+
+/// Throws a `TypeError` with `message`.
+pub(crate) fn type_error(cx: &mut Context, message: &str) -> Thrown {
+    cx.throw_error(ErrorKind::Type, message)
+}
+
+/// `v` as an object, or a `TypeError` saying that `what` needs one (the
+/// check ES5 15.2.3 makes of its `O` arguments).
+pub(crate) fn require_object(cx: &mut Context, v: Value, what: &str) -> JsResult<Gc<Object>> {
+    v.as_object()
+        .ok_or_else(|| type_error(cx, &format!("{what} called on non-object")))
+}
+
+/// The property key `v` denotes: a symbol as it is, anything else through
+/// ToString. The key is not rooted (see [`root_key`]).
+pub(crate) fn to_property_key(cx: &mut Context, v: Value) -> JsResult<PropertyKey> {
+    if let Some(symbol) = v.as_symbol() {
+        return Ok(PropertyKey::Symbol(symbol));
+    }
+    let s = cx.to_string(v)?;
+    Ok(cx.key_from_string(s))
+}
+
+/// Roots `key` until the enclosing [`Context::root_scope`] exits; a key made
+/// by [`to_property_key`] is otherwise only weakly held by the intern table.
+pub(crate) fn root_key(cx: &mut Context, key: PropertyKey) {
+    match key {
+        PropertyKey::String(s) => {
+            cx.root(Value::string(s));
+        }
+        PropertyKey::Symbol(s) => {
+            cx.root(Value::symbol(s));
+        }
+        PropertyKey::Index(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::CallArgs;
+    use crate::machine::interp::tests::eval_in;
+
+    fn forty_two(_cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+        Ok(Value::number(42.0))
+    }
+
+    #[test]
+    fn test_define_accessor_and_constant_attributes() {
+        let mut cx = Context::new();
+        let o = cx.new_object();
+        define_accessor(&mut cx, o, "answer", Some(forty_two), None);
+        define_accessor(&mut cx, o, "sink", None, Some(forty_two));
+        define_constant(&mut cx, o, "K", Value::number(1.0));
+        let key = cx.key("o");
+        cx.set(cx.global(), key, Value::object(o)).unwrap();
+        let src = "var d = Object.getOwnPropertyDescriptor(o, \"answer\");
+                   o.answer + \",\" + d.get.name + \",\" + d.set + \",\" + d.enumerable +
+                   d.configurable + \",\" + o.sink + \",\" + typeof Object.getOwnPropertyDescriptor(o, \"sink\").set;";
+        assert_eq!(
+            eval_in(&mut cx, src),
+            Ok("42,get answer,undefined,falsetrue,undefined,function".to_owned())
+        );
+        let src = "var d = Object.getOwnPropertyDescriptor(o, \"K\");
+                   o.K = 2; o.K + \",\" + d.writable + d.enumerable + d.configurable;";
+        assert_eq!(eval_in(&mut cx, src), Ok("1,falsefalsefalse".to_owned()));
+    }
+
+    #[test]
+    fn test_to_property_key_converts_and_keeps_symbols() {
+        let mut cx = Context::new();
+        assert_eq!(
+            to_property_key(&mut cx, Value::number(3.0)),
+            Ok(PropertyKey::Index(3))
+        );
+        let x = cx.key("x");
+        let s = cx.new_string("x");
+        assert_eq!(to_property_key(&mut cx, s), Ok(x));
+        let symbol = cx.heap.alloc(crate::machine::Symbol::default());
+        assert_eq!(
+            to_property_key(&mut cx, Value::symbol(symbol)),
+            Ok(PropertyKey::Symbol(symbol))
+        );
+        cx.root_scope(|cx| {
+            root_key(cx, PropertyKey::Symbol(symbol));
+            root_key(cx, PropertyKey::Index(1));
+            cx.collect_garbage();
+            assert_eq!(
+                to_property_key(cx, Value::symbol(symbol)),
+                Ok(PropertyKey::Symbol(symbol))
+            );
+        });
+    }
 }

@@ -128,7 +128,7 @@ pub(crate) fn number_to_string(m: f64) -> String {
 }
 
 /// StrWhiteSpaceChar (ES5 9.3.1): WhiteSpace and LineTerminator.
-fn is_str_whitespace(c: char) -> bool {
+pub(crate) fn is_str_whitespace(c: char) -> bool {
     matches!(
         c,
         '\u{9}' | '\u{A}' | '\u{B}' | '\u{C}' | '\u{D}' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
@@ -383,7 +383,7 @@ impl Context {
         };
         // Until the wrapper prototypes exist, wrappers inherit from
         // Object.prototype.
-        let proto = Some(self.realm.object_prototype);
+        let proto = Some(self.realm.object_prototype());
         Ok(self.heap.alloc(Object::new(proto, kind)))
     }
 
@@ -403,9 +403,10 @@ impl Context {
     ///
     /// let mut cx = Context::new();
     /// assert_eq!(cx.to_primitive(Value::NULL, Hint::Default).unwrap(), Value::NULL);
-    /// // A plain object has no methods yet, so it cannot be converted.
-    /// let o = Value::object(cx.new_object());
-    /// assert!(cx.to_primitive(o, Hint::Default).is_err());
+    /// // An object without `valueOf` and `toString` cannot be converted.
+    /// let o = cx.new_object();
+    /// o.set_prototype(None);
+    /// assert!(cx.to_primitive(Value::object(o), Hint::Default).is_err());
     /// # cx.take_exception();
     /// ```
     pub fn to_primitive(&mut self, v: Value, hint: Hint) -> JsResult<Value> {
@@ -669,7 +670,9 @@ mod tests {
     #[test]
     fn test_to_primitive_of_object_without_methods_throws_type_error() {
         let mut cx = Context::new();
-        let o = Value::object(cx.new_object());
+        let bare = cx.new_object();
+        bare.set_prototype(None);
+        let o = Value::object(bare);
         for hint in [Hint::Default, Hint::Number, Hint::String] {
             assert!(cx.to_primitive(o, hint).is_err());
             assert_eq!(take_error_name(&mut cx), "TypeError");
@@ -795,11 +798,13 @@ mod tests {
         assert!(!cx.loose_equals(num(f64::NAN), num(f64::NAN)).unwrap());
         assert!(!cx.loose_equals(Value::NULL, num(0.0)).unwrap());
         assert!(!cx.loose_equals(Value::UNDEFINED, Value::FALSE).unwrap());
-        let o = Value::object(cx.new_object());
+        let bare = cx.new_object();
+        bare.set_prototype(None);
+        let o = Value::object(bare);
         assert!(cx.loose_equals(o, o).unwrap());
         assert!(!cx.loose_equals(o, Value::NULL).unwrap());
         // Comparing an object with a primitive needs ToPrimitive, which
-        // throws while the object has no valueOf/toString.
+        // throws when the object has no valueOf/toString.
         assert!(cx.loose_equals(o, num(1.0)).is_err());
         assert_eq!(take_error_name(&mut cx), "TypeError");
         assert!(cx.loose_equals(one, o).is_err());

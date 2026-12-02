@@ -413,6 +413,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function_declaration(&mut self) -> Result<Statement, Error> {
+        let start = self.current.span.start;
         self.advance(); // consume 'function'
 
         // TypeScript: skip type parameters (<T, U>)
@@ -444,7 +445,13 @@ impl<'a> Parser<'a> {
             body,
             is_async: false,
             is_generator: false,
+            span: self.span_from(start),
         }))
+    }
+
+    /// The span from byte `start` to the end of the token just consumed.
+    fn span_from(&self, start: usize) -> Span {
+        Span::new(start, self.previous.span.end)
     }
 
     fn parse_parameters(&mut self) -> Result<Vec<Identifier>, Error> {
@@ -1116,10 +1123,11 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Identifier(name) => {
                 let id = Identifier { name: name.clone() };
+                let start = self.current.span.start;
                 self.advance();
                 // Check for arrow function: identifier => ...
                 if self.check(&TokenKind::Arrow) {
-                    return self.parse_arrow_function_body(vec![id], false);
+                    return self.parse_arrow_function_body(start, vec![id], false);
                 }
                 Ok(Expression::Identifier(id))
             }
@@ -1165,6 +1173,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function_expression(&mut self) -> Result<Expression, Error> {
+        let start = self.current.span.start;
         self.advance(); // consume 'function'
 
         // TypeScript: skip type parameters
@@ -1199,6 +1208,7 @@ impl<'a> Parser<'a> {
             body,
             is_async: false,
             is_generator: false,
+            span: self.span_from(start),
         }))
     }
 
@@ -1207,6 +1217,7 @@ impl<'a> Parser<'a> {
     /// reinterpreted as parameters (an identifier or a comma-separated list
     /// of identifiers).
     fn parse_parenthesized_or_arrow(&mut self) -> Result<Expression, Error> {
+        let start = self.current.span.start;
         self.advance(); // consume '('
 
         // Empty parentheses - must be arrow function
@@ -1215,7 +1226,7 @@ impl<'a> Parser<'a> {
             if !self.check(&TokenKind::Arrow) {
                 return Err(Error::SyntaxError("Expected '=>'".into()));
             }
-            return self.parse_arrow_function_body(vec![], false);
+            return self.parse_arrow_function_body(start, vec![], false);
         }
 
         let expr = self.parse_expression()?;
@@ -1241,11 +1252,14 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-        self.parse_arrow_function_body(params, false)
+        self.parse_arrow_function_body(start, params, false)
     }
 
+    /// Parses `=> body` of an arrow function whose source starts at byte
+    /// `start`.
     fn parse_arrow_function_body(
         &mut self,
+        start: usize,
         params: Vec<Identifier>,
         is_async: bool,
     ) -> Result<Expression, Error> {
@@ -1270,6 +1284,7 @@ impl<'a> Parser<'a> {
             params,
             body,
             is_async,
+            span: self.span_from(start),
         }))
     }
 

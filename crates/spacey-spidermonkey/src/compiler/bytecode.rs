@@ -150,6 +150,9 @@ pub struct FunctionTemplate {
     /// start of the compiled source; each statement that carries a line
     /// (see [`crate::ast::Statement::line`]) starts a new one.
     pub lines: Vec<(u32, u32)>,
+    /// The byte range of the function's source text in the compiled source
+    /// (see [`crate::ast::FunctionExpression::span`]); `None` for a script.
+    pub source: Option<crate::lexer::Span>,
     /// Names of `captures`, index for index, used only by the old VM.
     /// LEGACY(task-16): delete with the old VM.
     #[doc(hidden)]
@@ -820,6 +823,7 @@ mod tests {
             strict: false,
             uses_arguments: false,
             lines: vec![],
+            source: None,
             legacy_capture_names: vec![],
         }
     }

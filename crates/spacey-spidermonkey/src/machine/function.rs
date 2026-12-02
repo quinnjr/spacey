@@ -14,7 +14,7 @@
 //! - a *native function*: a Rust [`NativeFn`] and the slot values it was
 //!   created with (see [`Context::new_native_function`]);
 //! - a *bound function*: a target function, a `this` value and leading
-//!   arguments (made by `Function.prototype.bind` once it exists).
+//!   arguments (made by `Function.prototype.bind`).
 //!
 //! # Calling convention
 //!
@@ -61,6 +61,7 @@ use std::sync::Arc;
 
 use crate::compiler::FunctionTemplate;
 use crate::machine::interp::{Frame, LocalSlot, ScriptSource, VarCell};
+use crate::machine::realm::Intrinsic;
 use crate::machine::{
     Context, ErrorKind, Gc, JsResult, Object, ObjectKind, PropertyDescriptor, PropertyKey, Tracer,
     Value,
@@ -381,7 +382,6 @@ impl Context {
 
     /// Creates a bound function (ES5 15.3.4.5 steps 4-14, without the
     /// `length` property, which `Function.prototype.bind` defines).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new_bound_function(
         &mut self,
         target: Gc<Object>,
@@ -452,17 +452,21 @@ impl Context {
         function
     }
 
-    /// A function object inheriting from `Object.prototype` (until
-    /// `Function.prototype` exists).
+    /// A function object inheriting from `Function.prototype`.
     fn new_function_object(&mut self, imp: FunctionImpl) -> Gc<Object> {
-        let proto = Some(self.realm.object_prototype);
+        let proto = Some(self.realm.intrinsic(Intrinsic::FunctionPrototype));
         let kind = ObjectKind::Function(FunctionData { imp });
         self.heap.alloc(Object::new(proto, kind))
     }
 
     /// Defines `length` (read-only, non-enumerable, non-configurable as in
     /// ES5 15.3.5.1) and `name` (read-only, non-enumerable, configurable).
-    fn define_function_properties(&mut self, function: Gc<Object>, name: &str, arity: u32) {
+    pub(crate) fn define_function_properties(
+        &mut self,
+        function: Gc<Object>,
+        name: &str,
+        arity: u32,
+    ) {
         let length = self.key("length");
         let name_key = self.key("name");
         let name = Value::string(self.intern(name));
@@ -723,7 +727,7 @@ impl Context {
         // The getter, if any, may run script; the callee is on the stack.
         let key = self.key("prototype");
         let proto = self.get(callee, key)?;
-        let proto = proto.as_object().unwrap_or(self.realm.object_prototype);
+        let proto = proto.as_object().unwrap_or(self.realm.object_prototype());
         let this = self
             .heap
             .alloc(Object::new(Some(proto), ObjectKind::Ordinary));
@@ -823,7 +827,7 @@ impl Context {
                 LocalSlot::Value(_) => panic!("mapped parameter {i} is not a cell"),
             })
             .collect();
-        let proto = Some(self.realm.object_prototype);
+        let proto = Some(self.realm.object_prototype());
         let kind = ObjectKind::Arguments(ArgumentsData { mapped: cells });
         let arguments = self.heap.alloc(Object::new(proto, kind));
         for i in 0..argc {
@@ -1031,7 +1035,7 @@ mod tests {
                 &ORIGIN,
             )
             .unwrap();
-        let proto = cx.realm.object_prototype;
+        let proto = cx.realm.object_prototype();
         for (name, f) in [("loose", loose), ("strict", strict)] {
             let key = cx.key(name);
             cx.set(proto, key, f).unwrap();

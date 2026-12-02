@@ -213,7 +213,7 @@ impl Context {
     /// assert_eq!(o.prototype(), ctx.global().prototype());
     /// ```
     pub fn new_object(&mut self) -> Gc<Object> {
-        let proto = Some(self.realm.object_prototype);
+        let proto = Some(self.realm.object_prototype());
         self.heap.alloc(Object::new(proto, ObjectKind::Ordinary))
     }
 
@@ -232,7 +232,7 @@ impl Context {
     /// ```
     pub fn new_array(&mut self, elements: &[Value]) -> Gc<Object> {
         // Until Array.prototype exists, arrays inherit from Object.prototype.
-        let proto = Some(self.realm.object_prototype);
+        let proto = Some(self.realm.object_prototype());
         let arr = self.heap.alloc(Object::new(proto, ObjectKind::Array));
         for (i, &v) in elements.iter().enumerate() {
             let index = u32::try_from(i).expect("too many array elements");
@@ -875,8 +875,8 @@ mod tests {
     fn test_new_context_has_global_inheriting_object_prototype() {
         let mut ctx = Context::new();
         let o = ctx.new_object();
-        assert_eq!(o.prototype(), Some(ctx.realm.object_prototype));
-        assert_eq!(ctx.global().prototype(), Some(ctx.realm.object_prototype));
+        assert_eq!(o.prototype(), Some(ctx.realm.object_prototype()));
+        assert_eq!(ctx.global().prototype(), Some(ctx.realm.object_prototype()));
         assert!(!ctx.has_pending_exception());
         assert!(Context::default().global().prototype().is_some());
     }
@@ -892,7 +892,7 @@ mod tests {
         assert_eq!(ctx.get(child, x).unwrap(), num(1.0));
         assert_eq!(ctx.get(child, missing).unwrap(), Value::UNDEFINED);
         // Object.prototype is on every chain.
-        let op = ctx.realm.object_prototype;
+        let op = ctx.realm.object_prototype();
         let y = ctx.key("y");
         assert!(ctx.set(op, y, num(2.0)).unwrap());
         assert_eq!(ctx.get(child, y).unwrap(), num(2.0));
@@ -1043,7 +1043,7 @@ mod tests {
         let mut ctx = Context::new();
         let arr = ctx.new_array(&[num(1.0), num(2.0)]);
         assert!(matches!(*arr.kind(), ObjectKind::Array));
-        assert_eq!(arr.prototype(), Some(ctx.realm.object_prototype));
+        assert_eq!(arr.prototype(), Some(ctx.realm.object_prototype()));
         let length = ctx.key("length");
         assert_eq!(ctx.get(arr, length).unwrap(), num(2.0));
         assert_eq!(ctx.get(arr, PropertyKey::Index(1)).unwrap(), num(2.0));
