@@ -1667,6 +1667,44 @@ pub(crate) mod tests {
         eval(src).unwrap_or_else(|e| panic!("{src:?} threw {e}"))
     }
 
+    /// `gc()`: collects garbage at once.
+    fn force_gc(cx: &mut Context, _args: &crate::machine::CallArgs) -> JsResult<Value> {
+        cx.collect_garbage();
+        Ok(Value::UNDEFINED)
+    }
+
+    /// Like [`ok`], with a global `gc()` that collects garbage when called,
+    /// for tests that check what natives keep alive across script. Each
+    /// call is a full collection, whatever the heap's threshold.
+    pub(crate) fn ok_gc(src: &str) -> String {
+        let mut cx = Context::new();
+        let global = cx.global();
+        crate::machine::builtins::define_method(&mut cx, global, "gc", 0, force_gc);
+        eval_in(&mut cx, src).unwrap_or_else(|e| panic!("{src:?} threw {e}"))
+    }
+
+    #[test]
+    fn test_gc_helper_collects_when_called() {
+        // Objects made and dropped by script are gone after `gc()`, so
+        // the helper really collects.
+        let mut cx = Context::new();
+        let global = cx.global();
+        crate::machine::builtins::define_method(&mut cx, global, "gc", 0, force_gc);
+        eval_in(&mut cx, "gc();").unwrap();
+        let before = cx.heap_live_count();
+        eval_in(
+            &mut cx,
+            "(function () { for (var i = 0; i < 100; i++) ({}); })(); gc();",
+        )
+        .unwrap();
+        assert!(
+            cx.heap_live_count() < before + 100,
+            "{} vs {before}",
+            cx.heap_live_count()
+        );
+        assert_eq!(ok_gc("var o = {v: 7}; gc(); o.v;"), "7");
+    }
+
     #[test]
     fn test_arithmetic_and_operators() {
         assert_eq!(ok("1 + 2 * 3;"), "7");

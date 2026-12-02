@@ -523,7 +523,7 @@ fn trim(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 
 #[cfg(test)]
 mod tests {
-    use crate::machine::interp::tests::{eval, ok};
+    use crate::machine::interp::tests::{eval, ok, ok_gc};
 
     fn error_name(src: &str) -> String {
         let e = eval(src).expect_err(src);
@@ -833,14 +833,25 @@ mod tests {
     }
 
     #[test]
-    fn test_string_replace_keeps_converted_this_alive() {
+    fn test_string_methods_keep_converted_this_alive() {
         // `this` converts to a fresh string that only the native holds while
-        // the replacer allocates enough to collect.
-        let src = "var o = {toString: function () { return \"a\" + \"bc\"; }};
+        // the replacer collects.
+        let src = "var o = {toString: function () { return [\"a\", \"bc\"].join(\"\"); }};
                    String.prototype.replace.call(o, \"b\", function () {
-                       var t; for (var i = 0; i < 200000; i++) { t = {}; }
+                       gc();
+                       for (var i = 0, j = []; i < 1000; i++) j.push(\"zzz\" + i);
                        return \"X\";
                    });";
-        assert_eq!(ok(src), "aXc");
+        assert_eq!(ok_gc(src), "aXc");
+        // Here only the native holds the converted `this` while the
+        // argument converts.
+        let src = "var o = {toString: function () { return [\"a\", \"bc\"].join(\"\"); }};
+                   var arg = {toString: function () {
+                       gc();
+                       for (var i = 0, j = []; i < 1000; i++) j.push([\"zz\", i].join(\"\"));
+                       return \"c\";
+                   }};
+                   String.prototype.indexOf.call(o, arg) + String.prototype.concat.call(o, arg);";
+        assert_eq!(ok_gc(src), "2abcc");
     }
 }

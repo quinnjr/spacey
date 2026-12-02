@@ -1025,15 +1025,15 @@ fn reduce_right(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 
 #[cfg(test)]
 mod tests {
-    use crate::machine::interp::tests::{eval, ok};
+    use crate::machine::interp::tests::{eval, ok, ok_gc};
 
     fn error_name(src: &str) -> String {
         let e = eval(src).expect_err(src);
         e.split(':').next().unwrap_or_default().to_owned()
     }
 
-    /// Allocates enough, in script, to make the interpreter collect.
-    const CHURN: &str = "var t; for (var i = 0; i < 200000; i++) { t = {}; }";
+    /// Collects garbage at once (see `ok_gc`).
+    const CHURN: &str = "gc();";
 
     #[test]
     fn test_array_constructor() {
@@ -1515,13 +1515,13 @@ mod tests {
             "[1, 2].map(function (x) {{ {CHURN} return {{v: x * 2}}; }})
                    .map(function (o) {{ return o.v; }}).join();"
         );
-        assert_eq!(ok(&src), "2,4");
+        assert_eq!(ok_gc(&src), "2,4");
         let src = format!(
             "var a = [{{v: 3}}, {{v: 1}}, {{v: 2}}];
              a.sort(function (x, y) {{ a.length = 0; {CHURN} return x.v - y.v; }});
              a[0].v + \",\" + a[1].v + \",\" + a[2].v;"
         );
-        assert_eq!(ok(&src), "1,2,3");
+        assert_eq!(ok_gc(&src), "1,2,3");
         let src = format!(
             "var o = {{length: 3}};
              for (var k = 0; k < 3; k++) {{
@@ -1530,19 +1530,19 @@ mod tests {
              Array.prototype.reduce.call(o, function (acc, x) {{ return {{s: acc.s + x}}; }},
                                          {{s: 0}}).s;"
         );
-        assert_eq!(ok(&src), "3");
+        assert_eq!(ok_gc(&src), "3");
         let src = format!(
             "var o = {{length: 2, 0: 1}};
              Object.defineProperty(o, 1, {{get: function () {{ {CHURN} return 2; }}}});
              [0].concat(Array.prototype.slice.call(o), o).length + \":\" +
              Array.prototype.filter.call(o, function () {{ return true; }}).join();"
         );
-        assert_eq!(ok(&src), "4:1,2");
+        assert_eq!(ok_gc(&src), "4:1,2");
         let src = format!(
             "var s = [{{toString: function () {{ {CHURN} return \"b\"; }}}}, \"a\"];
              s.sort().join() + [{{toString: function () {{ {CHURN} return \"x\"; }}}}, 1].join();"
         );
-        assert_eq!(ok(&src), "a,bx,1");
+        assert_eq!(ok_gc(&src), "a,bx,1");
     }
 
     #[test]
