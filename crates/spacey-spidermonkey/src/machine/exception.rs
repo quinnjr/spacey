@@ -528,7 +528,7 @@ mod tests {
     fn test_error_instanceof_and_to_string() {
         assert_eq!(ok("new TypeError(\"m\") instanceof Error;"), "true");
         assert_eq!(ok("new TypeError(\"m\") instanceof RangeError;"), "false");
-        // `String` arrives with Task 11; `+` converts the same way here.
+        assert_eq!(ok("String(new RangeError(\"r\"));"), "RangeError: r");
         assert_eq!(ok("\"\" + new RangeError(\"r\");"), "RangeError: r");
         assert_eq!(ok("new RangeError(\"r\").toString();"), "RangeError: r");
     }

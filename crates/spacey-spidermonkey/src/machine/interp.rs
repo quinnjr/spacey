@@ -66,6 +66,7 @@ use crate::compiler::{
 use crate::machine::context::is_length_key;
 use crate::machine::convert::{f64_to_int32, f64_to_uint32, number_to_string};
 use crate::machine::function::{Called, DEFAULT_STACK_LIMIT};
+use crate::machine::realm::Intrinsic;
 use crate::machine::{
     Context, ErrorData, ErrorKind, Gc, Hint, JsResult, JsString, Object, ObjectKind,
     PropertyDescriptor, PropertyKey, Thrown, Trace, Tracer, Value,
@@ -423,7 +424,7 @@ fn describe_key_value(v: Value) -> String {
 }
 
 /// `Math.pow` (ES5 15.8.2.13), where it differs from `powf`.
-fn js_pow(base: f64, exponent: f64) -> f64 {
+pub(crate) fn js_pow(base: f64, exponent: f64) -> f64 {
     if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
         return f64::NAN;
     }
@@ -1339,25 +1340,34 @@ impl Context {
 
     /// GetValue of a property reference (ES5 8.7.1) whose base is not
     /// `undefined` or `null`. A string's `length` and characters are read
-    /// directly; other primitives go through a wrapper object.
+    /// directly; any other property of a boolean, number or string is
+    /// looked up on its wrapper prototype without making a wrapper, and a
+    /// getter found there gets the primitive as `this`. Other primitives go
+    /// through a wrapper object.
     fn get_value(&mut self, base: Value, key: PropertyKey) -> JsResult<Value> {
         if let Some(o) = base.as_object() {
             return self.get(o, key);
         }
-        if let Some(s) = base.as_string() {
+        let proto = if let Some(s) = base.as_string() {
             if is_length_key(key) {
                 return Ok(Value::number(s.len() as f64));
             }
             if let PropertyKey::Index(i) = key
                 && let Some(&unit) = s.code_units().get(i as usize)
             {
-                return Ok(Value::string(
-                    self.heap.alloc(JsString::from_units(&[unit])),
-                ));
+                return Ok(Value::string(self.intern_units(&[unit])));
             }
-        }
-        let wrapper = self.to_object(base)?;
-        self.get(wrapper, key)
+            Intrinsic::StringPrototype
+        } else if base.is_number() {
+            Intrinsic::NumberPrototype
+        } else if base.is_boolean() {
+            Intrinsic::BooleanPrototype
+        } else {
+            let wrapper = self.to_object(base)?;
+            return self.get(wrapper, key);
+        };
+        let proto = self.realm.intrinsic(proto);
+        self.get_with_receiver(proto, key, base)
     }
 
     /// `"undefined"` or `"null"`, for error messages.
@@ -1491,8 +1501,8 @@ impl Context {
                 if matches!(key, PropertyKey::Symbol(_)) || !seen.insert(key) {
                     continue;
                 }
-                let enumerable = o
-                    .get_own_property(key)
+                let enumerable = self
+                    .get_own_property(o, key)
                     .is_some_and(|desc| desc.enumerable == Some(true));
                 if enumerable {
                     names.push(match key {
@@ -1741,6 +1751,33 @@ pub(crate) mod tests {
             "15"
         );
         assert_eq!(ok("\"\\x41\\u0042\\103\";"), "ABC");
+    }
+
+    #[test]
+    fn test_array_literal_holes_are_absent() {
+        assert_eq!(
+            ok("var a = [1, , 3]; a.length + \":\" + (1 in a) + (2 in a) + a[2];"),
+            "3:falsetrue3"
+        );
+        assert_eq!(ok("[, ].length + \",\" + (0 in [, ]);"), "1,false");
+        assert_eq!(ok("[1, , ].length;"), "2");
+        assert_eq!(ok("[1, 2, ].length;"), "2");
+        assert_eq!(
+            ok("var a = [, , 3, , ]; a.length + \":\" + a[2] + (3 in a);"),
+            "4:3false"
+        );
+        assert_eq!(ok("Object.keys([\"a\", , \"c\"]).join();"), "0,2");
+    }
+
+    #[test]
+    fn test_primitive_methods_come_from_wrapper_prototypes() {
+        assert_eq!(
+            ok("(255).toString(16) + true.toString() + \"ab\".charAt(1);"),
+            "fftrueb"
+        );
+        assert_eq!(ok("Number.prototype.k = 5; (1).k;"), "5");
+        assert_eq!(ok("Boolean.prototype.k = 6; false.k;"), "6");
+        assert_eq!(ok("String.prototype.k = 7; \"\".k;"), "7");
     }
 
     #[test]

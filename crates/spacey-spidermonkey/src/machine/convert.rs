@@ -12,6 +12,7 @@
 //! those itself (the interpreter keeps its operands on its stack).
 
 use crate::machine::context::is_callable;
+use crate::machine::realm::Intrinsic;
 use crate::machine::{
     Context, ErrorKind, Gc, JsResult, JsString, Object, ObjectKind, Value, same_value,
 };
@@ -422,11 +423,20 @@ impl Context {
     /// # cx.take_exception();
     /// ```
     pub fn to_object(&mut self, v: Value) -> JsResult<Gc<Object>> {
-        let kind = match type_of_value(v) {
+        let (kind, proto) = match type_of_value(v) {
             Type::Object => return Ok(v.as_object().expect("an object")),
-            Type::Boolean => ObjectKind::Boolean(v.as_boolean() == Some(true)),
-            Type::Number => ObjectKind::Number(v.as_number().expect("a number")),
-            Type::String => ObjectKind::String(v.as_string().expect("a string")),
+            Type::Boolean => (
+                ObjectKind::Boolean(v.as_boolean() == Some(true)),
+                Intrinsic::BooleanPrototype,
+            ),
+            Type::Number => (
+                ObjectKind::Number(v.as_number().expect("a number")),
+                Intrinsic::NumberPrototype,
+            ),
+            Type::String => (
+                ObjectKind::String(v.as_string().expect("a string")),
+                Intrinsic::StringPrototype,
+            ),
             Type::Undefined | Type::Null => {
                 let which = if v.is_null() { "null" } else { "undefined" };
                 let message = format!("Cannot convert {which} to object");
@@ -439,9 +449,7 @@ impl Context {
                 ));
             }
         };
-        // Until the wrapper prototypes exist, wrappers inherit from
-        // Object.prototype.
-        let proto = Some(self.realm.object_prototype());
+        let proto = Some(self.realm.intrinsic(proto));
         Ok(self.heap.alloc(Object::new(proto, kind)))
     }
 

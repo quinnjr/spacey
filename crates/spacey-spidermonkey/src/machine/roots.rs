@@ -75,6 +75,18 @@ impl RootStack {
             .expect("handle used after its root scope exited")
     }
 
+    /// Replaces the value behind `handle`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `handle`'s scope has already been exited.
+    pub(crate) fn set(&mut self, handle: Handle, value: Value) {
+        *self
+            .values
+            .get_mut(handle.0 as usize)
+            .expect("handle used after its root scope exited") = value;
+    }
+
     /// The current depth, to restore with [`RootStack::truncate`].
     pub(crate) fn len(&self) -> usize {
         self.values.len()

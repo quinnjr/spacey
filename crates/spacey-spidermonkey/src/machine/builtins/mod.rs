@@ -29,10 +29,15 @@ use crate::machine::{
     Value,
 };
 
+pub(crate) mod array;
+pub(crate) mod boolean;
 pub(crate) mod error;
 pub(crate) mod function;
 pub(crate) mod global;
+pub(crate) mod math;
+pub(crate) mod number;
 pub(crate) mod object;
+pub(crate) mod string;
 
 /// Installs every built-in into the context's realm.
 pub(crate) fn install(cx: &mut Context) {
@@ -42,6 +47,11 @@ pub(crate) fn install(cx: &mut Context) {
     object::install(cx);
     error::install(cx);
     global::install(cx);
+    array::install(cx);
+    string::install(cx);
+    boolean::install(cx);
+    number::install(cx);
+    math::install(cx);
 }
 
 /// Defines `value` under `name` on a built-in object with `attributes`;
@@ -151,6 +161,23 @@ pub(crate) fn define_constructor(
 /// Throws a `TypeError` with `message`.
 pub(crate) fn type_error(cx: &mut Context, message: &str) -> Thrown {
     cx.throw_error(ErrorKind::Type, message)
+}
+
+/// Throws a `RangeError` with `message`.
+pub(crate) fn range_error(cx: &mut Context, message: &str) -> Thrown {
+    cx.throw_error(ErrorKind::Range, message)
+}
+
+/// ToInteger (ES5 9.4): ToNumber, then NaN becomes `+0` and anything finite
+/// is truncated toward zero.
+pub(crate) fn to_integer(cx: &mut Context, v: Value) -> JsResult<f64> {
+    let n = cx.to_number(v)?;
+    Ok(if n.is_nan() { 0.0 } else { n.trunc() })
+}
+
+/// A new string value holding `units`.
+pub(crate) fn new_string_from_units(cx: &mut Context, units: &[u16]) -> Value {
+    Value::string(cx.heap.alloc(crate::machine::JsString::from_units(units)))
 }
 
 /// `v` as an object, or a `TypeError` saying that `what` needs one (the

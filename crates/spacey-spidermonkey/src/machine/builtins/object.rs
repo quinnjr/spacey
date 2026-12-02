@@ -65,9 +65,9 @@ pub(crate) fn install(cx: &mut Context) {
 }
 
 /// The `[[Class]]` of `o` (ES5 8.6.2), as `Object.prototype.toString`
-/// reports it. `Math` and `JSON` report `Object` until their tasks give
-/// them a kind of their own.
-fn class_of(o: Gc<Object>) -> &'static str {
+/// reports it. `JSON` reports `Object` until its task gives it a kind of
+/// its own.
+pub(crate) fn class_of(o: Gc<Object>) -> &'static str {
     match &*o.kind() {
         ObjectKind::Ordinary | ObjectKind::Host(_) => "Object",
         ObjectKind::Array => "Array",
@@ -79,6 +79,7 @@ fn class_of(o: Gc<Object>) -> &'static str {
         ObjectKind::Date(_) => "Date",
         ObjectKind::RegExp(_) => "RegExp",
         ObjectKind::Arguments(_) => "Arguments",
+        ObjectKind::Math => "Math",
     }
 }
 
@@ -197,8 +198,8 @@ fn define_properties_from(cx: &mut Context, o: Gc<Object>, properties: Value) ->
         }
         let mut descriptors = Vec::new();
         for key in keys {
-            let enumerable = props
-                .get_own_property(key)
+            let enumerable = cx
+                .get_own_property(props, key)
                 .is_some_and(|desc| desc.enumerable == Some(true));
             if !enumerable {
                 continue;
@@ -222,7 +223,8 @@ fn own_names(cx: &mut Context, o: Gc<Object>, only_enumerable: bool) -> JsResult
     // Allocation never collects, so the names need no rooting.
     for key in keys {
         if only_enumerable
-            && o.get_own_property(key)
+            && cx
+                .get_own_property(o, key)
                 .is_none_or(|desc| desc.enumerable != Some(true))
         {
             continue;
@@ -241,7 +243,7 @@ fn own_names(cx: &mut Context, o: Gc<Object>, only_enumerable: bool) -> JsResult
 /// 15.2.3.8, 15.2.3.9).
 fn set_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> JsResult<Value> {
     for key in cx.own_keys(o)? {
-        let Some(current) = o.get_own_property(key) else {
+        let Some(current) = cx.get_own_property(o, key) else {
             continue;
         };
         let desc = PropertyDescriptor {
@@ -263,7 +265,7 @@ fn test_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> JsResult<Val
         return Ok(Value::FALSE);
     }
     for key in cx.own_keys(o)? {
-        let Some(desc) = o.get_own_property(key) else {
+        let Some(desc) = cx.get_own_property(o, key) else {
             continue;
         };
         if desc.configurable == Some(true) || (frozen && desc.writable == Some(true)) {
@@ -283,9 +285,11 @@ fn get_prototype_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 fn get_own_property_descriptor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let o = require_object(cx, args.get(0), "Object.getOwnPropertyDescriptor")?;
     let key = to_property_key(cx, args.get(1))?;
-    Ok(o.get_own_property(key).map_or(Value::UNDEFINED, |desc| {
-        Value::object(from_property_descriptor(cx, desc))
-    }))
+    Ok(cx
+        .get_own_property(o, key)
+        .map_or(Value::UNDEFINED, |desc| {
+            Value::object(from_property_descriptor(cx, desc))
+        }))
 }
 
 /// `Object.getOwnPropertyNames(O)` (ES5 15.2.3.4).
@@ -415,7 +419,7 @@ fn own_property_of_this(cx: &mut Context, args: &CallArgs) -> JsResult<Option<Pr
     let key = to_property_key(cx, args.get(0))?;
     // Nothing below collects, so the key needs no rooting.
     let o = cx.to_object(args.this)?;
-    Ok(o.get_own_property(key))
+    Ok(cx.get_own_property(o, key))
 }
 
 /// `Object.prototype.hasOwnProperty(V)` (ES5 15.2.4.5).
@@ -609,10 +613,8 @@ mod tests {
 
     #[test]
     fn test_object_keys_and_get_own_property_names() {
-        let src = "var k = Object.keys({b: 1, a: 2}); k.length + \":\" + k[0] + k[1];";
-        assert_eq!(ok(src), "2:ba");
-        let src = "var k = Object.keys([7, 8]); k.length + \":\" + k[0] + k[1];";
-        assert_eq!(ok(src), "2:01");
+        assert_eq!(ok("Object.keys({b: 1, a: 2}).join();"), "b,a");
+        assert_eq!(ok("Object.keys([7, 8]).join();"), "0,1");
         assert_eq!(ok("Object.keys({}).length;"), "0");
         assert_eq!(ok("typeof Object.keys({a: 1})[0];"), "string");
         assert_eq!(ok("Object.keys(Object.prototype).length;"), "0");
@@ -620,11 +622,14 @@ mod tests {
                    Object.defineProperty(o, \"hidden\", {value: 3}); \
                    var k = Object.keys(o); k.length + k[0];";
         assert_eq!(ok(src), "1own");
-        let src = "var n = Object.getOwnPropertyNames([7]); n.length + \":\" + n[0] + n[1];";
-        assert_eq!(ok(src), "2:0length");
+        assert_eq!(ok("Object.getOwnPropertyNames([7]).join();"), "0,length");
         let src = "var o = {a: 1}; Object.defineProperty(o, \"h\", {value: 3}); \
-                   var n = Object.getOwnPropertyNames(o); n.length + n[0] + n[1];";
-        assert_eq!(ok(src), "2ah");
+                   Object.getOwnPropertyNames(o).join();";
+        assert_eq!(ok(src), "a,h");
+        assert_eq!(
+            ok("Object.getOwnPropertyNames(new String(\"ab\")).join();"),
+            "0,1,length"
+        );
         assert_eq!(error_name("Object.keys(1);"), "TypeError");
         assert_eq!(
             error_name("Object.getOwnPropertyNames(\"s\");"),

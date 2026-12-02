@@ -290,7 +290,7 @@ mod tests {
         );
         let e = eval("var f = Error.prototype.toString; f();").unwrap_err();
         assert!(e.starts_with("TypeError"), "{e}");
-        assert_eq!(ok("\"\" + new RangeError(\"r\");"), "RangeError: r");
+        assert_eq!(ok("String(new RangeError(\"r\"));"), "RangeError: r");
     }
 
     #[test]

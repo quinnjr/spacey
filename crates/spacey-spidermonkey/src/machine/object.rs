@@ -16,8 +16,17 @@
 //! `Vec<Value>` while indices are contiguous from 0 and below
 //! [`MAX_DENSE_ELEMENTS`]; every other index lives in the property map, so an
 //! array's `length` is never bounded by its storage.
+//!
+//! A `String` wrapper is exotic too (ES5 15.5.5): its `length` and the index
+//! of each of its code units are read-only, non-configurable own properties,
+//! the indices enumerable. They are virtual: `length` is reported like an
+//! array's, and the indices by [`Object::own_keys`] and
+//! [`Object::string_unit`], but an index's value is a one-unit string that
+//! an object cannot allocate, so `Context::get_own_property` makes its
+//! descriptor.
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::collections::BTreeSet;
 
 use rustc_hash::FxHashMap;
 
@@ -72,6 +81,8 @@ pub enum ObjectKind {
     Arguments(ArgumentsData),
     /// An object owned by the embedder.
     Host(HostData),
+    /// The `Math` object, an ordinary object whose `[[Class]]` is `Math`.
+    Math,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -227,6 +238,9 @@ fn validate_and_apply(
 struct PropertyMap {
     positions: FxHashMap<PropertyKey, usize>,
     entries: Vec<Option<(PropertyKey, Property)>>,
+    /// The index keys among `positions`, ordered, so that the indices
+    /// present in a range can be found without scanning every key.
+    indices: BTreeSet<u32>,
 }
 
 impl PropertyMap {
@@ -245,11 +259,17 @@ impl PropertyMap {
         } else {
             self.positions.insert(key, self.entries.len());
             self.entries.push(Some((key, prop)));
+            if let PropertyKey::Index(i) = key {
+                self.indices.insert(i);
+            }
         }
     }
 
     fn remove(&mut self, key: PropertyKey) -> Option<Property> {
         let pos = self.positions.remove(&key)?;
+        if let PropertyKey::Index(i) = key {
+            self.indices.remove(&i);
+        }
         let removed = self.entries[pos].take().map(|(_, p)| p);
         let tombstones = self.entries.len() - self.positions.len();
         if tombstones > 16 && tombstones > self.positions.len() {
@@ -328,6 +348,31 @@ impl Default for Object {
 
 fn is_length_key(key: PropertyKey) -> bool {
     matches!(key, PropertyKey::String(s) if s.code_units() == [108, 101, 110, 103, 116, 104])
+}
+
+/// The virtual `length` of a `String` wrapper.
+fn string_length_property(len: usize) -> Property {
+    Property {
+        slot: Slot::Data {
+            value: Value::number(len as f64),
+            writable: false,
+        },
+        enumerable: false,
+        configurable: false,
+    }
+}
+
+/// Whether `desc` leaves a `String` wrapper's index property holding `unit`
+/// as it is (ES5 8.12.9 against a read-only, enumerable, non-configurable
+/// data property): any other definition is rejected.
+fn keeps_string_index(desc: &PropertyDescriptor, unit: u16) -> bool {
+    !desc.is_accessor_descriptor()
+        && desc.configurable != Some(true)
+        && desc.enumerable != Some(false)
+        && desc.writable != Some(true)
+        && desc
+            .value
+            .is_none_or(|v| v.as_string().is_some_and(|s| s.code_units() == [unit]))
 }
 
 impl Object {
@@ -480,6 +525,9 @@ impl Object {
                     return Some(Property::element(*v));
                 }
             }
+            ObjectKind::String(s) if is_length_key(key) => {
+                return Some(string_length_property(s.len()));
+            }
             ObjectKind::Arguments(arguments) => {
                 if let Some(cell) = arguments.cell(key) {
                     // A mapped index reads its parameter (ES5 10.6
@@ -562,6 +610,10 @@ impl Object {
 
     /// `[[GetOwnProperty]]`: the complete descriptor of an own property.
     ///
+    /// The index properties of a `String` wrapper are not reported here (an
+    /// object cannot allocate their values); see [`Object::string_unit`]
+    /// and `Context::get_own_property`, which does report them.
+    ///
     /// # Examples
     ///
     /// ```
@@ -609,6 +661,16 @@ impl Object {
                 }
             }
             return true;
+        }
+        if let Some(unit) = self.string_unit(key) {
+            return keeps_string_index(&desc, unit);
+        }
+        if is_length_key(key)
+            && let ObjectKind::String(s) = &*self.kind.borrow()
+        {
+            // Read-only and non-configurable: validation is all there is.
+            let current = string_length_property(s.len());
+            return validate_and_apply(Some(current), false, &desc).is_some();
         }
         if self.is_array() {
             if is_length_key(key) {
@@ -712,6 +774,9 @@ impl Object {
     /// assert!(o.get_own_property(key).is_none());
     /// ```
     pub fn delete_own(&self, key: PropertyKey) -> bool {
+        if self.string_unit(key).is_some() {
+            return false;
+        }
         match self.lookup(key) {
             None => true,
             Some(p) if !p.configurable => false,
@@ -753,9 +818,13 @@ impl Object {
     /// }
     /// assert_eq!(o.own_keys(), vec![PropertyKey::Index(1), PropertyKey::Index(2)]);
     /// ```
+    ///
+    /// A `String` wrapper lists the indices of its code units first; its
+    /// virtual `length`, like an array's, is left to the caller.
     pub fn own_keys(&self) -> Vec<PropertyKey> {
         let props = self.props.borrow();
-        let mut indices: Vec<u32> = (0..props.elements.len() as u32).collect();
+        let string_len = self.string_len();
+        let mut indices: Vec<u32> = (0..(props.elements.len() + string_len) as u32).collect();
         let mut strings = Vec::new();
         let mut symbols = Vec::new();
         let mut sparse = Vec::new();
@@ -772,6 +841,85 @@ impl Object {
         keys.extend(strings);
         keys.extend(symbols);
         keys
+    }
+
+    /// The code-unit count of a `String` wrapper; 0 for other objects.
+    fn string_len(&self) -> usize {
+        match &*self.kind.borrow() {
+            ObjectKind::String(s) => s.len(),
+            _ => 0,
+        }
+    }
+
+    /// The code unit a `String` wrapper's virtual index property `key`
+    /// holds, or `None` if `key` is not one (ES5 15.5.5.2).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Heap, JsString, Object, ObjectKind, PropertyKey};
+    ///
+    /// let mut heap = Heap::new();
+    /// let s = heap.alloc(JsString::from_str("ab"));
+    /// let o = Object::new(None, ObjectKind::String(s));
+    /// assert_eq!(o.string_unit(PropertyKey::Index(1)), Some(u16::from(b'b')));
+    /// assert_eq!(o.string_unit(PropertyKey::Index(2)), None);
+    /// assert!(!o.delete_own(PropertyKey::Index(0)));
+    /// ```
+    pub fn string_unit(&self, key: PropertyKey) -> Option<u16> {
+        let PropertyKey::Index(i) = key else {
+            return None;
+        };
+        match &*self.kind.borrow() {
+            ObjectKind::String(s) => s.code_units().get(i as usize).copied(),
+            _ => None,
+        }
+    }
+
+    /// The smallest index at least `from` that is an own property, if any;
+    /// with [`Object::prev_own_index`] it lets the array methods skip the
+    /// holes of a sparse array without visiting them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Object, PropertyDescriptor, PropertyKey, Value};
+    ///
+    /// let o = Object::default();
+    /// let desc = PropertyDescriptor::data(Value::TRUE, true, true, true);
+    /// o.define_own_property(PropertyKey::Index(4_000_000_000), desc);
+    /// assert_eq!(o.next_own_index(5), Some(4_000_000_000));
+    /// assert_eq!(o.next_own_index(4_000_000_001), None);
+    /// ```
+    pub fn next_own_index(&self, from: u32) -> Option<u32> {
+        let props = self.props.borrow();
+        let dense = (props.elements.len() + self.string_len()) as u64;
+        if u64::from(from) < dense {
+            return Some(from);
+        }
+        props.map.indices.range(from..).next().copied()
+    }
+
+    /// The largest index at most `to` that is an own property, if any.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Object, PropertyDescriptor, PropertyKey, Value};
+    ///
+    /// let o = Object::default();
+    /// let desc = PropertyDescriptor::data(Value::TRUE, true, true, true);
+    /// o.define_own_property(PropertyKey::Index(7), desc);
+    /// assert_eq!(o.prev_own_index(1_000), Some(7));
+    /// assert_eq!(o.prev_own_index(6), None);
+    /// ```
+    pub fn prev_own_index(&self, to: u32) -> Option<u32> {
+        let props = self.props.borrow();
+        if let Some(&i) = props.map.indices.range(..=to).next_back() {
+            return Some(i);
+        }
+        let dense = (props.elements.len() + self.string_len()) as u64;
+        (dense > 0).then(|| (u64::from(to).min(dense - 1)) as u32)
     }
 }
 
@@ -791,7 +939,8 @@ impl Trace for Object {
             | ObjectKind::Number(_)
             | ObjectKind::Date(_)
             | ObjectKind::RegExp(_)
-            | ObjectKind::Host(_) => {}
+            | ObjectKind::Host(_)
+            | ObjectKind::Math => {}
         }
         let props = self.props.borrow();
         for v in &props.elements {

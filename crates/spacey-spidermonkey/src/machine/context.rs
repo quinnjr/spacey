@@ -18,7 +18,7 @@ use std::panic::AssertUnwindSafe;
 
 use crate::machine::exception::{ErrorKind, JsResult, Thrown};
 use crate::machine::interp::VmState;
-use crate::machine::realm::Realm;
+use crate::machine::realm::{Intrinsic, Realm};
 use crate::machine::roots::{Handle, Persistent, PersistentRoots, RootStack};
 use crate::machine::{
     Gc, Heap, Interner, JsString, Object, ObjectKind, PropertyDescriptor, PropertyKey, Tracer,
@@ -52,6 +52,12 @@ fn is_array(obj: Gc<Object>) -> bool {
     matches!(*obj.kind(), ObjectKind::Array)
 }
 
+/// Whether `obj` has a virtual `length` that [`Object::own_keys`] leaves
+/// out: an array or a `String` wrapper.
+fn has_virtual_length(obj: Gc<Object>) -> bool {
+    matches!(*obj.kind(), ObjectKind::Array | ObjectKind::String(_))
+}
+
 pub(crate) fn is_length_key(key: PropertyKey) -> bool {
     matches!(key, PropertyKey::String(s) if s.code_units().iter().copied().eq("length".encode_utf16()))
 }
@@ -62,6 +68,25 @@ pub(crate) fn is_length_key(key: PropertyKey) -> bool {
 pub(crate) fn is_callable(v: Value) -> bool {
     v.as_object()
         .is_some_and(|o| matches!(*o.kind(), ObjectKind::Function(_)))
+}
+
+/// A seed for a context's `Math.random`: the time, a per-process counter
+/// and an address, mixed by SplitMix64 (never zero).
+fn random_seed() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CONTEXTS: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let local = 0u8;
+    let mut z = nanos
+        ^ CONTEXTS.fetch_add(1, Ordering::Relaxed).rotate_left(32)
+        ^ (std::ptr::addr_of!(local) as u64);
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    if z == 0 { 0x2545_F491_4F6C_DD1D } else { z }
 }
 
 /// A callback that marks the embedder's own roots during a collection; see
@@ -109,6 +134,8 @@ pub struct Context {
     persistent: PersistentRoots,
     pending_exception: Option<Value>,
     embedder_tracer: Option<EmbedderTracer>,
+    /// The state of `Math.random`'s generator (xorshift64*), never zero.
+    pub(crate) random_state: u64,
 }
 
 impl Context {
@@ -135,6 +162,7 @@ impl Context {
             persistent: PersistentRoots::default(),
             pending_exception: None,
             embedder_tracer: None,
+            random_state: random_seed(),
         };
         cx.define_global_values();
         crate::machine::builtins::install(&mut cx);
@@ -236,8 +264,7 @@ impl Context {
     /// assert_eq!(ctx.get(arr, PropertyKey::Index(0)).unwrap(), Value::TRUE);
     /// ```
     pub fn new_array(&mut self, elements: &[Value]) -> Gc<Object> {
-        // Until Array.prototype exists, arrays inherit from Object.prototype.
-        let proto = Some(self.realm.object_prototype());
+        let proto = Some(self.realm.intrinsic(Intrinsic::ArrayPrototype));
         let arr = self.heap.alloc(Object::new(proto, ObjectKind::Array));
         for (i, &v) in elements.iter().enumerate() {
             let index = u32::try_from(i).expect("too many array elements");
@@ -271,9 +298,22 @@ impl Context {
     /// assert_eq!(ctx.get(child, x).unwrap(), Value::number(1.0));
     /// ```
     pub fn get(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<Value> {
-        let mut cursor = Some(obj);
+        self.get_with_receiver(obj, key, Value::object(obj))
+    }
+
+    /// `[[Get]]` starting at `start` but calling a getter with `receiver`
+    /// as `this`: the special `[[Get]]` of ES5 8.7.1 that reads a
+    /// primitive's property from its wrapper prototype without making a
+    /// wrapper.
+    pub(crate) fn get_with_receiver(
+        &mut self,
+        start: Gc<Object>,
+        key: PropertyKey,
+        receiver: Value,
+    ) -> JsResult<Value> {
+        let mut cursor = Some(start);
         while let Some(o) = cursor {
-            if let Some(desc) = o.get_own_property(key) {
+            if let Some(desc) = self.get_own_property(o, key) {
                 if let Some(v) = desc.value {
                     return Ok(v);
                 }
@@ -281,11 +321,41 @@ impl Context {
                 if !is_callable(getter) {
                     return Ok(Value::UNDEFINED);
                 }
-                return self.call(getter, Value::object(obj), &[]);
+                return self.call(getter, receiver, &[]);
             }
             cursor = o.prototype();
         }
         Ok(Value::UNDEFINED)
+    }
+
+    /// `[[GetOwnProperty]]` (ES5 8.12.1, and 15.5.5.2 for `String`
+    /// wrappers): [`Object::get_own_property`], plus the index properties of
+    /// a `String` wrapper, whose one-unit string values are made here.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, PropertyKey};
+    ///
+    /// let mut ctx = Context::new();
+    /// let s = ctx.new_string("ab");
+    /// let wrapper = ctx.to_object(s).unwrap();
+    /// let desc = ctx.get_own_property(wrapper, PropertyKey::Index(1)).unwrap();
+    /// let b = desc.value.unwrap().as_string().unwrap();
+    /// assert_eq!(b.to_rust_string_lossy(), "b");
+    /// assert_eq!((desc.writable, desc.enumerable, desc.configurable),
+    ///            (Some(false), Some(true), Some(false)));
+    /// ```
+    pub fn get_own_property(
+        &mut self,
+        obj: Gc<Object>,
+        key: PropertyKey,
+    ) -> Option<PropertyDescriptor> {
+        if let Some(unit) = obj.string_unit(key) {
+            let value = Value::string(self.intern_units(&[unit]));
+            return Some(PropertyDescriptor::data(value, false, true, false));
+        }
+        obj.get_own_property(key)
     }
 
     /// `[[Put]]` (ES5 8.12.5): assigns `value` to `key` on `obj`, calling an
@@ -316,6 +386,10 @@ impl Context {
         let mut found = None;
         let mut cursor = Some(obj);
         while let Some(o) = cursor {
+            if o.string_unit(key).is_some() {
+                // A `String` wrapper's index is read-only.
+                return Ok(false);
+            }
             if let Some(desc) = o.get_own_property(key) {
                 found = Some((o, desc));
                 break;
@@ -364,7 +438,7 @@ impl Context {
     pub fn has(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
         let mut cursor = Some(obj);
         while let Some(o) = cursor {
-            if o.get_own_property(key).is_some() {
+            if o.string_unit(key).is_some() || o.get_own_property(key).is_some() {
                 return Ok(true);
             }
             cursor = o.prototype();
@@ -465,7 +539,8 @@ impl Context {
     }
 
     /// `[[OwnPropertyKeys]]`: indices ascending, then strings in insertion
-    /// order (an array's `length` first), then symbols.
+    /// order (the `length` of an array or `String` wrapper first), then
+    /// symbols.
     ///
     /// The interpreter's `ForInInit` relies on this and `get_own_property`
     /// not running script (nor collecting): it walks the prototype chain
@@ -489,7 +564,7 @@ impl Context {
     /// ```
     pub fn own_keys(&mut self, obj: Gc<Object>) -> JsResult<Vec<PropertyKey>> {
         let mut keys = obj.own_keys();
-        if is_array(obj) {
+        if has_virtual_length(obj) {
             let length = PropertyKey::String(self.intern("length"));
             let at = keys
                 .iter()
@@ -664,6 +739,12 @@ impl Context {
         self.root_stack.push(value)
     }
 
+    /// Replaces the value behind a scoped root, for a value a native keeps
+    /// updating across script (an accumulator, say).
+    pub(crate) fn set_rooted(&mut self, handle: Handle, value: Value) {
+        self.root_stack.set(handle, value);
+    }
+
     /// The value behind a scoped root.
     ///
     /// # Panics
@@ -782,6 +863,7 @@ impl Context {
             persistent,
             pending_exception,
             embedder_tracer,
+            random_state: _,
         } = self;
         heap.collect_with(
             &mut |t| {
@@ -1048,7 +1130,10 @@ mod tests {
         let mut ctx = Context::new();
         let arr = ctx.new_array(&[num(1.0), num(2.0)]);
         assert!(matches!(*arr.kind(), ObjectKind::Array));
-        assert_eq!(arr.prototype(), Some(ctx.realm.object_prototype()));
+        assert_eq!(
+            arr.prototype(),
+            Some(ctx.realm.intrinsic(Intrinsic::ArrayPrototype))
+        );
         let length = ctx.key("length");
         assert_eq!(ctx.get(arr, length).unwrap(), num(2.0));
         assert_eq!(ctx.get(arr, PropertyKey::Index(1)).unwrap(), num(2.0));

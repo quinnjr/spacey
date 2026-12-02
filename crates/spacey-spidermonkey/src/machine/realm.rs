@@ -15,7 +15,7 @@
 
 use crate::machine::function::{FunctionImpl, NativeFn};
 use crate::machine::{
-    ErrorData, ErrorKind, FunctionData, Gc, Heap, Object, ObjectKind, Tracer, Value,
+    ErrorData, ErrorKind, FunctionData, Gc, Heap, JsString, Object, ObjectKind, Tracer, Value,
 };
 
 /// Every error kind, in [`Intrinsic::error_prototype`] order.
@@ -65,6 +65,14 @@ pub(crate) enum Intrinsic {
     TypeErrorPrototype,
     /// `URIError.prototype`.
     UriErrorPrototype,
+    /// `Array.prototype`, itself an array of length 0.
+    ArrayPrototype,
+    /// `String.prototype`, itself a `String` object holding `""`.
+    StringPrototype,
+    /// `Boolean.prototype`, itself a `Boolean` object holding `false`.
+    BooleanPrototype,
+    /// `Number.prototype`, itself a `Number` object holding `+0`.
+    NumberPrototype,
     /// `Object`.
     Object,
     /// `Function`.
@@ -83,11 +91,19 @@ pub(crate) enum Intrinsic {
     TypeError,
     /// `URIError`.
     UriError,
+    /// `Array`.
+    Array,
+    /// `String`.
+    String,
+    /// `Boolean`.
+    Boolean,
+    /// `Number`.
+    Number,
 }
 
 impl Intrinsic {
     /// The last variant; the table has one entry per variant up to it.
-    const LAST: Intrinsic = Intrinsic::UriError;
+    const LAST: Intrinsic = Intrinsic::Number;
     /// The number of intrinsics.
     const COUNT: usize = Intrinsic::LAST as usize + 1;
 
@@ -174,6 +190,18 @@ impl Realm {
             };
             realm.set_intrinsic(Intrinsic::error_prototype(kind), proto);
         }
+        // ES5 15.4.4, 15.5.4, 15.6.4, 15.7.4: each prototype is an instance
+        // of its kind.
+        let empty = heap.alloc(JsString::default());
+        for (which, kind) in [
+            (Intrinsic::ArrayPrototype, ObjectKind::Array),
+            (Intrinsic::StringPrototype, ObjectKind::String(empty)),
+            (Intrinsic::BooleanPrototype, ObjectKind::Boolean(false)),
+            (Intrinsic::NumberPrototype, ObjectKind::Number(0.0)),
+        ] {
+            let proto = heap.alloc(Object::new(Some(object_prototype), kind));
+            realm.set_intrinsic(which, proto);
+        }
         realm
     }
 
@@ -230,7 +258,14 @@ mod tests {
         ));
         heap.alloc(Object::default());
         heap.collect(&mut |t| realm.trace(t));
-        assert_eq!(heap.live_count(), 3 + 7);
+        // Global, Object.prototype, Function.prototype, seven error
+        // prototypes, four wrapper prototypes and String.prototype's "".
+        assert_eq!(heap.live_count(), 3 + 7 + 4 + 1);
+        let string_prototype = realm.intrinsic(Intrinsic::StringPrototype);
+        assert!(matches!(*string_prototype.kind(), ObjectKind::String(s) if s.is_empty()));
+        let array_prototype = realm.intrinsic(Intrinsic::ArrayPrototype);
+        assert!(matches!(*array_prototype.kind(), ObjectKind::Array));
+        assert_eq!(array_prototype.prototype(), Some(object_prototype));
     }
 
     #[test]
@@ -261,6 +296,6 @@ mod tests {
         realm.set_intrinsic(Intrinsic::Object, o);
         assert_eq!(realm.intrinsic(Intrinsic::Object), o);
         heap.collect(&mut |t| realm.trace(t));
-        assert_eq!(heap.live_count(), 3 + 7 + 1);
+        assert_eq!(heap.live_count(), 3 + 7 + 4 + 1 + 1);
     }
 }
