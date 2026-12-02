@@ -11,7 +11,7 @@ This crate provides a bridge between the [Servo browser engine](https://servo.or
 - **JavaScript Runtime**: Full ES3/ES5 JavaScript execution via Spacey
 - **DOM Bindings**: JavaScript bindings for DOM objects (Window, Document, Element, etc.)
 - **Event Loop**: Microtask and macrotask queue management
-- **Servo Integration**: Drop-in replacement for Servo's JavaScript engine
+- **Servo Integration**: Per-realm script evaluation that Servo calls into
 
 ## Architecture
 
@@ -111,17 +111,49 @@ Manages async operations with proper microtask/macrotask semantics:
 
 ## Servo Integration
 
-To use Spacey with Servo, enable the `servo-integration` feature:
+Servo's script crates name their JavaScript engine dependency `js`. In a Servo
+checkout that sits next to this repository, that name resolves to
+[`spacey-servo-js`](../spacey-servo-js), so this repository decides which
+engine the browser runs:
 
 ```toml
-[dependencies]
-spacey-servo = { version = "0.1", features = ["servo-integration"] }
+# servo/Cargo.toml
+js = { package = "spacey-servo-js", path = "../spacey/crates/spacey-servo-js", default-features = false, features = ["intl", "libz-sys"] }
 ```
 
-This enables full Servo integration, including:
-- Servo script traits implementation
-- DOM bindings compatible with Servo's expectations
-- Event loop integration with Servo's compositor
+`spacey-servo-js` exposes two engines:
+
+- **SpiderMonkey**, re-exported unchanged from `mozjs`. Servo's DOM bindings
+  are written against the JSAPI, so the DOM still lives in SpiderMonkey's heap.
+- **Spacey**, as `js::spacey`, which re-exports this crate.
+
+Servo evaluates classic scripts with Spacey when the `js_spacey_enabled`
+preference is set:
+
+```bash
+./mach run --dev --pref js_spacey_enabled=true page.html
+```
+
+Each global gets its own engine through the realm API:
+
+```rust
+use spacey_servo::{Completion, RealmId, discard_realm, evaluate_in_realm};
+
+let realm = RealmId(1);
+evaluate_in_realm(realm, "var answer = 6 * 7;")?;
+assert_eq!(evaluate_in_realm(realm, "answer;")?, Completion::Number(42.0));
+discard_realm(realm);
+```
+
+Known limits of the Spacey path:
+
+- Scripts cannot reach the DOM (`window`, `document`, ...); only the
+  ECMAScript built-ins Spacey implements are available.
+- Module scripts, event handler attributes and devtools/WebDriver evaluation
+  still run in SpiderMonkey.
+- `console` output goes to the process's stdout/stderr rather than to Servo's
+  console.
+- A script cannot be interrupted, so an infinite loop hangs its script thread.
 
 ## Current Status
 
@@ -133,7 +165,9 @@ This crate is under active development. Current capabilities:
 - ✅ DOM object stubs (Window, Document, Element)
 - ✅ Event loop with microtask/macrotask queues
 - ✅ Basic event handling
-- 🚧 Full Servo integration (in progress)
+- ✅ Servo links its engine through `spacey-servo-js`
+- ✅ Classic scripts run in Spacey behind `js_spacey_enabled`
+- 🚧 DOM access from Spacey realms
 - 🚧 Complete DOM API coverage
 - 🚧 Timer support (setTimeout/setInterval)
 - 🚧 Fetch API
@@ -161,10 +195,13 @@ cargo build -p spacey-servo
 cargo test -p spacey-servo
 ```
 
-### With Servo Integration
+### Inside Servo
+
+`spacey-servo-js` is excluded from this workspace because it builds
+SpiderMonkey. Build it from the Servo checkout instead:
 
 ```bash
-cargo build -p spacey-servo --features servo-integration
+cd ../servo && ./mach build --dev
 ```
 
 ## License

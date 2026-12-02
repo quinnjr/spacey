@@ -32,10 +32,15 @@ use std::sync::Arc;
 
 mod bindings;
 mod event_loop;
+mod realm;
 mod runtime;
 
 pub use bindings::DomBindings;
 pub use event_loop::EventLoop;
+pub use realm::{
+    Completion, RealmId, ScriptError, ScriptErrorKind, discard_realm, evaluate_in_realm,
+    realm_count,
+};
 pub use runtime::SpaceyRuntime;
 
 /// The main Spacey-Servo integration struct.

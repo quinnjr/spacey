@@ -54,6 +54,7 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 | `spacey` | CLI and REPL interface |
 | `spacey-spidermonkey` | Core JavaScript engine library |
 | `spacey-servo` | Servo browser integration |
+| `spacey-servo-js` | The engine crate Servo links as `js` (built from a Servo checkout) |
 | `spacey-macros` | Procedural macros shared by the workspace |
 
 ## Current Status
@@ -111,7 +112,7 @@ fn main() {
 
 ## Servo Integration
 
-Spacey is being developed with Servo integration as a primary goal. The planned integration points include:
+Spacey is being developed with Servo integration as a primary goal. A Servo checkout placed next to this repository links its JavaScript engine through the `spacey-servo-js` crate, and runs classic scripts in Spacey when the `js_spacey_enabled` preference is set; see the [spacey-servo README](./crates/spacey-servo/README.md). The DOM still lives in SpiderMonkey. The planned integration points include:
 
 - **Script Thread**: Direct integration with Servo's script execution pipeline
 - **DOM Bindings**: Rust-native bindings to Servo's DOM implementation
