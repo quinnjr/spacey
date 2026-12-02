@@ -594,6 +594,9 @@ impl Compiler {
 
     /// Compiles a function literal into a template, with the current
     /// function as its parent for capture resolution.
+    ///
+    /// Checks the stack budget itself: hoisting compiles nested function
+    /// declarations here without passing through `compile_statement`.
     fn compile_function(
         &mut self,
         name: Option<&str>,
@@ -601,6 +604,7 @@ impl Compiler {
         body: FunctionBody<'_>,
         kind: FunctionKind,
     ) -> Result<Arc<FunctionTemplate>, Error> {
+        self.guard_stack()?;
         let strict = self.state.strict;
         self.enclosing.push(EnclosingFrame {
             bytecode: std::mem::take(&mut self.bytecode),

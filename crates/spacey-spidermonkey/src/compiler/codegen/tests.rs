@@ -1260,3 +1260,40 @@ fn test_lines_after_nested_bodies_belong_to_the_loop() {
         .unwrap();
     assert_eq!(t.line_at(back_edge), 2);
 }
+
+#[test]
+fn test_hoisted_function_nesting_respects_stack_budget() {
+    // Nested declarations are compiled by hoisting, before any statement
+    // of their body; that path must check the budget itself. The program
+    // is parsed and dropped on a large stack and compiled on a 1 MiB one.
+    let outcome = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(|| {
+            let depth = 20_000;
+            let src = format!("{}{}", "function f(){".repeat(depth), "}".repeat(depth));
+            let mut parser = Parser::new(&src);
+            parser.set_stack_budget(usize::MAX);
+            let program = parser.parse_program().expect("parses on a large stack");
+            let result = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(1 << 20)
+                    .spawn_scoped(scope, || {
+                        let mut compiler = Compiler::new();
+                        compiler.set_stack_budget(256 << 10);
+                        compiler.compile_script(&program).map(|_| ())
+                    })
+                    .expect("a thread")
+                    .join()
+                    .expect("no panic")
+            });
+            drop(program);
+            result
+        })
+        .expect("a thread")
+        .join()
+        .expect("no panic");
+    assert!(
+        matches!(&outcome, Err(Error::SyntaxError(m)) if m == "nesting too deep"),
+        "{outcome:?}"
+    );
+}
