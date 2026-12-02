@@ -49,7 +49,9 @@ pub use runtime::SpaceyRuntime;
 ///
 /// This provides the glue between Servo's expectations and Spacey's
 /// JavaScript engine implementation. Like the engine it owns, it belongs to
-/// one thread.
+/// one thread. The engine sits in a `RefCell`, so calling
+/// [`SpaceyServo::eval`] again from inside a native function that a script
+/// it runs calls panics (the engine is already borrowed).
 #[derive(Clone)]
 pub struct SpaceyServo {
     engine: Rc<RefCell<Engine>>,

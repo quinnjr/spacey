@@ -42,9 +42,37 @@
 //! [`Engine::context`] gives the [`Context`] for everything else: native
 //! functions ([`NativeFn`], [`CallArgs`]), host objects ([`HostClass`]),
 //! realms ([`Realm`]), roots ([`Handle`], [`Persistent`]), interrupts
-//! ([`InterruptHandle`]) and the console sink ([`ConsoleLevel`]). A
-//! [`Value`] that refers to the heap stays valid only while something roots
-//! it; see [`Engine::eval`].
+//! ([`InterruptHandle`]) and the console sink ([`ConsoleLevel`]).
+//!
+//! ## Value validity
+//!
+//! A [`Value`] is a plain `Copy` handle, not a reference the borrow checker
+//! tracks. A string, object or symbol value stays valid only while
+//! something roots it. The value [`Engine::eval`] (or any of its file and
+//! TypeScript variants) returns is rooted by the engine **until the next
+//! `eval*` call on that engine**; after that call it may have been freed,
+//! and using it (with [`Engine::display`], [`Context::get`] or anything
+//! else) is **undefined behaviour**, not an error. Numbers, booleans,
+//! `undefined` and `null` refer to nothing and are always valid. To keep a
+//! value, root it with [`Context::persist`] or convert it to Rust data
+//! before the next `eval`:
+//!
+//! ```
+//! use spacey_spidermonkey::Engine;
+//!
+//! let mut engine = Engine::new();
+//! let v = engine.eval("({ name: 'kept' });").unwrap();
+//! let kept = engine.context().persist(v); // root it...
+//! let text = engine.display(v); // ...or convert it now
+//! engine.eval("var junk = []; for (var i = 0; i < 1000; i++) junk.push({});").unwrap();
+//! engine.context().collect_garbage();
+//! let v = engine.context().persisted(kept); // still valid: rooted
+//! let key = engine.context().key("name");
+//! let name = engine.context().get(v.as_object().unwrap(), key).unwrap();
+//! assert_eq!(engine.display(name), "kept");
+//! assert_eq!(text, "[object Object]");
+//! engine.context().unpersist(kept);
+//! ```
 //!
 //! ```
 //! use spacey_spidermonkey::{CallArgs, Context, Engine, JsResult, Value};
@@ -151,12 +179,28 @@ impl Engine {
     /// Evaluates JavaScript source code as global code and returns its
     /// completion value.
     ///
-    /// The value stays valid (rooted by the engine) until the next call to
-    /// one of the `eval` methods, which may collect garbage. To keep it
-    /// longer, root it through [`Engine::context`] (for example with
-    /// [`Context::persist`]) or convert it first, with [`Engine::display`]
-    /// say. Numbers, booleans, `undefined` and `null` hold no heap reference
-    /// and stay valid regardless.
+    /// # Validity
+    ///
+    /// The returned value is rooted by the engine **until the next call to
+    /// any `eval*` method of this engine** (`eval`, `eval_file`,
+    /// `eval_typescript`, `eval_file_typescript`, `eval_file_auto`). Using a
+    /// string, object or symbol value after that call is **undefined
+    /// behaviour** (it may have been collected), not an error. Numbers,
+    /// booleans, `undefined` and `null` hold no heap reference and stay
+    /// valid regardless. To keep a value, root it with [`Context::persist`]
+    /// through [`Engine::context`], or convert it (with [`Engine::display`],
+    /// say) before the next `eval`; see the crate-level
+    /// [value validity](crate#value-validity) example:
+    ///
+    /// ```
+    /// use spacey_spidermonkey::Engine;
+    ///
+    /// let mut engine = Engine::new();
+    /// let v = engine.eval("[1, 2].join('-');").unwrap();
+    /// let text = engine.display(v); // convert before the next eval
+    /// engine.eval("0;").unwrap(); // `v` must not be used from here on
+    /// assert_eq!(text, "1-2");
+    /// ```
     ///
     /// # Errors
     ///
@@ -167,6 +211,11 @@ impl Engine {
     /// its message, and as [`Error::Thrown`] otherwise. Source that does not
     /// parse is a `SyntaxError`. A script terminated through an
     /// [`InterruptHandle`] is [`Error::Terminated`].
+    ///
+    /// Reporting the error may run script (the `name` and `message` getters
+    /// or `toString` of the thrown object), so a hostile thrown value can
+    /// loop there too; the context's [`InterruptHandle`] stops that as it
+    /// stops the script itself.
     ///
     /// # Examples
     ///
@@ -189,6 +238,12 @@ impl Engine {
 
     /// Evaluates the JavaScript file at `path`, named by its path in error
     /// reports. See [`Engine::eval`].
+    ///
+    /// # Validity
+    ///
+    /// As for [`Engine::eval`] (its "Validity" section): the value is valid
+    /// until the next `eval*` call on this engine; using it afterwards is
+    /// undefined behaviour.
     ///
     /// # Errors
     ///
@@ -213,6 +268,12 @@ impl Engine {
     /// aliases and the like are stripped at parse time and the rest runs as
     /// JavaScript. See [`Engine::eval`].
     ///
+    /// # Validity
+    ///
+    /// As for [`Engine::eval`] (its "Validity" section): the value is valid
+    /// until the next `eval*` call on this engine; using it afterwards is
+    /// undefined behaviour.
+    ///
     /// # Errors
     ///
     /// As [`Engine::eval`].
@@ -232,6 +293,12 @@ impl Engine {
 
     /// Evaluates the file at `path` as TypeScript, whatever its extension.
     /// For detection by extension, use [`Engine::eval_file_auto`].
+    ///
+    /// # Validity
+    ///
+    /// As for [`Engine::eval`] (its "Validity" section): the value is valid
+    /// until the next `eval*` call on this engine; using it afterwards is
+    /// undefined behaviour.
     ///
     /// # Errors
     ///
@@ -254,6 +321,12 @@ impl Engine {
 
     /// Evaluates the file at `path` as TypeScript if its extension is `.ts`,
     /// `.tsx`, `.mts` or `.cts`, and as JavaScript otherwise.
+    ///
+    /// # Validity
+    ///
+    /// As for [`Engine::eval`] (its "Validity" section): the value is valid
+    /// until the next `eval*` call on this engine; using it afterwards is
+    /// undefined behaviour.
     ///
     /// # Errors
     ///
@@ -301,8 +374,14 @@ impl Engine {
     /// thrown error's name and message (as `Error: message`), or the
     /// thrown value's own string form.
     ///
-    /// `value` must be valid: rooted, or the completion value of the last
-    /// `eval` (see [`Engine::eval`]).
+    /// # Validity
+    ///
+    /// `value` must be valid: a number, boolean, `undefined` or `null`, a
+    /// value rooted by the embedder (with [`Context::persist`], say), or the
+    /// completion value of this engine's last `eval*` call **before the next
+    /// one**. Passing a string, object or symbol value that is no longer
+    /// rooted is **undefined behaviour**; see
+    /// the "Validity" section of [`Engine::eval`].
     ///
     /// # Examples
     ///

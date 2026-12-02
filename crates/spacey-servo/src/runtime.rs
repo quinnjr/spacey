@@ -12,7 +12,10 @@ use spacey_spidermonkey::Engine;
 ///
 /// This struct implements the runtime interface that Servo expects,
 /// bridging between Servo's requirements and Spacey's capabilities. Like
-/// the engine it owns, it belongs to one thread.
+/// the engine it owns, it belongs to one thread. The engine sits in a
+/// `RefCell`, so calling [`SpaceyRuntime::execute`] again from inside a
+/// native function that a script it runs calls panics (the engine is
+/// already borrowed).
 pub struct SpaceyRuntime {
     engine: Rc<RefCell<Engine>>,
     global_scope: Option<String>,
