@@ -26,14 +26,39 @@
 //! undefined behaviour; keeping handles rooted is the runtime's job. For the
 //! same reason a `Drop` impl of a heap value must not dereference the [`Gc`]
 //! handles it holds: the cells they point at may be freed in the same sweep.
+//!
+//! # Debug poisoning
+//!
+//! In debug builds (`cfg(debug_assertions)`) the sweep drops an unreachable
+//! cell's value but does not free its memory at once: it marks the header
+//! dead and keeps the shell in a quarantine of at most 4 MiB per heap,
+//! freeing the oldest shells beyond that. Using a
+//! [`Gc`] to a quarantined cell (dereferencing it, or handing it to
+//! [`Tracer::mark`] or [`Marks::is_marked`]) then panics with a message
+//! naming the hazard instead of reading freed memory. Detection is
+//! best-effort: a handle to a shell that has already left the quarantine
+//! is not caught. Release builds free cells at once and check nothing.
 
 use std::cell::Cell;
+#[cfg(debug_assertions)]
+use std::collections::VecDeque;
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::NonNull;
 
 use crate::machine::Value;
+
+/// The most bytes of dead cells a heap keeps quarantined in debug builds
+/// (see the [module documentation](self)).
+#[cfg(debug_assertions)]
+pub(crate) const QUARANTINE_BYTES: usize = 4 << 20;
+
+/// The panic message for a handle used after its cell was collected.
+#[cfg(debug_assertions)]
+const USE_AFTER_COLLECT: &str = "use of a garbage-collected value after it was collected; \
+     root it with Context::root, Context::persist or an embedder tracer \
+     while it is in use";
 
 /// A value that can live on the [`Heap`] and report the cells it references.
 ///
@@ -95,6 +120,17 @@ struct GcHeader {
     mark_epoch: Cell<u64>,
     /// Type-specific operations for the value that follows this header.
     vtable: &'static GcVTable,
+    /// Whether the cell's value was dropped and the shell quarantined.
+    #[cfg(debug_assertions)]
+    dead: Cell<bool>,
+}
+
+impl GcHeader {
+    /// Panics if the cell was collected (debug builds only).
+    #[cfg(debug_assertions)]
+    fn assert_live(&self) {
+        assert!(!self.dead.get(), "{USE_AFTER_COLLECT}");
+    }
 }
 
 /// Type-erased operations on a `GcBox<T>`, one static table per `T`.
@@ -103,6 +139,12 @@ struct GcVTable {
     trace: unsafe fn(NonNull<GcHeader>, &mut Tracer),
     /// Drops and frees the cell.
     free: unsafe fn(NonNull<GcHeader>),
+    /// Drops the cell's value in place, leaving its memory allocated.
+    #[cfg(debug_assertions)]
+    drop_value: unsafe fn(NonNull<GcHeader>),
+    /// Frees the memory of a cell whose value was already dropped.
+    #[cfg(debug_assertions)]
+    dealloc: unsafe fn(NonNull<GcHeader>),
     /// The size of the whole cell in bytes.
     size: usize,
 }
@@ -119,6 +161,10 @@ impl<T: Trace> GcBox<T> {
     const VTABLE: GcVTable = GcVTable {
         trace: Self::trace_erased,
         free: Self::free_erased,
+        #[cfg(debug_assertions)]
+        drop_value: Self::drop_value_erased,
+        #[cfg(debug_assertions)]
+        dealloc: Self::dealloc_erased,
         size: std::mem::size_of::<Self>(),
     };
 
@@ -141,6 +187,40 @@ impl<T: Trace> GcBox<T> {
         // SAFETY: the caller guarantees this pointer came from `Box::leak` of
         // a `Box<GcBox<T>>` in `Heap::alloc` and is freed exactly once.
         drop(unsafe { Box::from_raw(header.cast::<GcBox<T>>().as_ptr()) });
+    }
+
+    /// # Safety
+    ///
+    /// `header` must point at the header of a `GcBox<T>` allocated by
+    /// [`Heap::alloc`], already unlinked from the heap's list, whose value
+    /// has not been dropped; the value is dropped here and must not be used
+    /// again, while the memory stays allocated.
+    #[cfg(debug_assertions)]
+    unsafe fn drop_value_erased(header: NonNull<GcHeader>) {
+        let cell = header.cast::<GcBox<T>>().as_ptr();
+        // SAFETY: the caller guarantees the cell is allocated and its value
+        // initialised and dropped exactly once, here; `addr_of_mut!` makes
+        // no intermediate reference to the box.
+        unsafe { std::ptr::drop_in_place(std::ptr::addr_of_mut!((*cell).value)) };
+    }
+
+    /// # Safety
+    ///
+    /// `header` must point at the header of a `GcBox<T>` allocated by
+    /// [`Heap::alloc`] whose value was dropped by `drop_value_erased`; its
+    /// memory is freed here and must not be used again.
+    #[cfg(debug_assertions)]
+    unsafe fn dealloc_erased(header: NonNull<GcHeader>) {
+        // SAFETY: the cell was allocated by `Box::new` of a `GcBox<T>`, so
+        // with the global allocator and this layout; `GcHeader` has no drop
+        // glue and the value was already dropped, so freeing the memory is
+        // all that is left.
+        unsafe {
+            std::alloc::dealloc(
+                header.cast::<u8>().as_ptr(),
+                std::alloc::Layout::new::<GcBox<T>>(),
+            );
+        }
     }
 }
 
@@ -203,6 +283,17 @@ impl<T> Gc<T> {
     fn header(self) -> NonNull<GcHeader> {
         self.ptr.cast()
     }
+
+    /// Panics if the cell was collected (debug builds only; see the
+    /// [module documentation](self)).
+    #[cfg(debug_assertions)]
+    fn assert_live(self) {
+        // SAFETY: a handle that is used correctly points at a live cell. A
+        // stale one points at a quarantined shell, still allocated, whose
+        // header was left intact; one whose shell left the quarantine was
+        // already undefined behaviour to use, check or not.
+        unsafe { self.header().as_ref().assert_live() };
+    }
 }
 
 impl<T> Clone for Gc<T> {
@@ -231,6 +322,8 @@ impl<T> Deref for Gc<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
+        #[cfg(debug_assertions)]
+        self.assert_live();
         // SAFETY: a `Gc` is only made by `Heap::alloc` (or rebuilt from its
         // address); the cell stays allocated while it is rooted and its heap
         // is alive, which is the documented contract for using a handle.
@@ -285,6 +378,8 @@ impl Tracer {
     /// assert_eq!(heap.live_count(), 1);
     /// ```
     pub fn mark<T: Trace>(&mut self, gc: Gc<T>) {
+        #[cfg(debug_assertions)]
+        gc.assert_live();
         let header = gc.header();
         // SAFETY: `gc` points at a live cell (handle contract), whose header
         // is at offset zero.
@@ -344,6 +439,8 @@ impl Marks {
     /// heap.collect_with(&mut |_| {}, &mut |marks| assert!(!marks.is_marked(o)));
     /// ```
     pub fn is_marked<T>(&self, gc: Gc<T>) -> bool {
+        #[cfg(debug_assertions)]
+        gc.assert_live();
         // SAFETY: `gc` points at a cell that is still allocated, because the
         // sweep has not run yet; its header is at offset zero.
         unsafe { gc.header().as_ref().mark_epoch.get() == self.epoch }
@@ -372,6 +469,13 @@ pub struct Heap {
     bytes: usize,
     /// The epoch of the latest collection; 0 before the first.
     epoch: u64,
+    /// Swept cells whose values were dropped but whose memory is kept,
+    /// oldest first (see the [module documentation](self)).
+    #[cfg(debug_assertions)]
+    quarantine: VecDeque<NonNull<GcHeader>>,
+    /// The bytes of the cells in `quarantine`.
+    #[cfg(debug_assertions)]
+    quarantine_bytes: usize,
 }
 
 impl Heap {
@@ -391,6 +495,10 @@ impl Heap {
             live: 0,
             bytes: 0,
             epoch: 0,
+            #[cfg(debug_assertions)]
+            quarantine: VecDeque::new(),
+            #[cfg(debug_assertions)]
+            quarantine_bytes: 0,
         }
     }
 
@@ -412,6 +520,8 @@ impl Heap {
                 next: self.head,
                 mark_epoch: Cell::new(0),
                 vtable: &GcBox::<T>::VTABLE,
+                #[cfg(debug_assertions)]
+                dead: Cell::new(false),
             },
             value,
         });
@@ -511,8 +621,53 @@ impl Heap {
                     let vtable = cell.vtable;
                     self.live -= 1;
                     self.bytes -= vtable.size;
-                    (vtable.free)(header);
+                    // The header was unlinked just above and is released
+                    // once; `cell` is not used again.
+                    self.release(header);
                 }
+            }
+        }
+    }
+
+    /// Frees a cell the sweep has unlinked and counted out.
+    ///
+    /// # Safety
+    ///
+    /// `header` must head a cell allocated by [`Heap::alloc`], unlinked
+    /// from the list, that is released exactly once.
+    #[cfg(not(debug_assertions))]
+    unsafe fn release(&mut self, header: NonNull<GcHeader>) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { (header.as_ref().vtable.free)(header) };
+    }
+
+    /// Drops a cell's value and quarantines its shell, freeing the oldest
+    /// shells beyond `QUARANTINE_BYTES` (see the
+    /// [module documentation](self)).
+    ///
+    /// # Safety
+    ///
+    /// As the release-build `release`.
+    #[cfg(debug_assertions)]
+    unsafe fn release(&mut self, header: NonNull<GcHeader>) {
+        // SAFETY: the cell is allocated and unlinked (caller's guarantee).
+        // The shell is quarantined before its value is dropped, so a
+        // panicking `Drop` still leaves it owned by the quarantine, which
+        // only frees memory; every shell in the quarantine has had its
+        // value dropped (or its drop started and unwound), and the newest
+        // shell is never evicted while its value is being dropped.
+        unsafe {
+            let cell = header.as_ref();
+            cell.dead.set(true);
+            let vtable = cell.vtable;
+            self.quarantine.push_back(header);
+            self.quarantine_bytes += vtable.size;
+            (vtable.drop_value)(header);
+            while self.quarantine_bytes > QUARANTINE_BYTES && self.quarantine.len() > 1 {
+                let oldest = self.quarantine.pop_front().expect("more than one shell");
+                let old_vtable = oldest.as_ref().vtable;
+                self.quarantine_bytes -= old_vtable.size;
+                (old_vtable.dealloc)(oldest);
             }
         }
     }
@@ -557,6 +712,13 @@ impl Default for Heap {
 
 impl Drop for Heap {
     fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        for shell in std::mem::take(&mut self.quarantine) {
+            // SAFETY: every quarantined shell was allocated by `alloc` and
+            // its value dropped by the sweep; each is freed once, here or
+            // when it left the quarantine.
+            unsafe { (shell.as_ref().vtable.dealloc)(shell) };
+        }
         let mut next = self.head.take();
         while let Some(header) = next {
             // SAFETY: every linked header is a live cell allocated by `alloc`;
@@ -837,5 +999,53 @@ mod tests {
         assert!(a == a2);
         assert!(a != b);
         assert!(format!("{a:?}").starts_with("Gc("));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "use of a garbage-collected value after it was collected")]
+    fn test_gc_deref_after_collect_panics_in_debug() {
+        let mut heap = Heap::new();
+        let dead = heap.alloc(Leaf(5));
+        heap.collect(&mut |_| {});
+        let _ = dead.0;
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "use of a garbage-collected value after it was collected")]
+    fn test_tracer_mark_of_collected_cell_panics_in_debug() {
+        let mut heap = Heap::new();
+        let dead = heap.alloc(Leaf(5));
+        heap.collect(&mut |_| {});
+        heap.collect(&mut |t| t.mark(dead));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "use of a garbage-collected value after it was collected")]
+    fn test_marks_is_marked_of_collected_cell_panics_in_debug() {
+        let mut heap = Heap::new();
+        let dead = heap.alloc(Leaf(5));
+        heap.collect(&mut |_| {});
+        heap.collect_with(&mut |_| {}, &mut |m| {
+            m.is_marked(dead);
+        });
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn test_quarantine_stays_bounded_and_drops_values_at_once() {
+        let drops = Rc::new(Cell::new(0));
+        let mut heap = Heap::new();
+        let n = QUARANTINE_BYTES / std::mem::size_of::<GcBox<Counted>>() + 100;
+        for _ in 0..n {
+            heap.alloc(Counted(drops.clone()));
+        }
+        heap.collect(&mut |_| {});
+        assert_eq!(drops.get(), n as u32, "every value is dropped by the sweep");
+        assert!(heap.quarantine_bytes <= QUARANTINE_BYTES);
+        assert!(heap.quarantine.len() < n);
+        assert_eq!(heap.live_count(), 0);
     }
 }

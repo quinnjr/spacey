@@ -1715,6 +1715,16 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "use of a garbage-collected value after it was collected")]
+    fn test_unrooted_object_used_after_collection_panics_in_debug() {
+        let mut ctx = Context::new();
+        let o = ctx.new_object();
+        ctx.collect_garbage();
+        let _ = o.is_extensible();
+    }
+
+    #[test]
     fn test_unpersist_stale_persistent_panics_and_keeps_reused_slot_rooted() {
         let mut ctx = Context::new();
         ctx.collect_garbage();
