@@ -1229,6 +1229,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        spacey_gc_zeal,
+        ignore = "a collection per loop iteration over 100,000 live objects outlasts the 10 s watchdog under zeal"
+    )]
     fn test_oom_hook_can_raise_limit() {
         let mut cx = Context::new();
         let limit = cx.heap_bytes() + (1 << 20);
@@ -1263,6 +1267,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        spacey_gc_zeal,
+        ignore = "a collection per loop iteration over 100,000 live objects outlasts the 10 s watchdog under zeal"
+    )]
     fn test_context_usable_after_out_of_memory() {
         let mut cx = Context::new();
         let limit = cx.heap_bytes() + (2 << 20);

@@ -375,6 +375,9 @@ impl<'s> Scope<'s> {
 pub(crate) fn call_host(cx: &mut Context, f: HostFn, call: &CallArgs<'_>) -> JsResult<Value> {
     let mut scope = Scope::enter(cx);
     let args = Args::root(&mut scope, call);
+    // A boundary collection point (under zeal): everything the call holds
+    // is rooted in `scope` now, and the caller's values on the VM stack.
+    scope.cx().zeal_point();
     let result = f(&mut scope, &args);
     result.map(|local| scope.raw(local))
 }
@@ -602,5 +605,30 @@ mod tests {
             let v = self.get(global, name).unwrap();
             self.to_object_local(v).unwrap()
         }
+    }
+
+    /// Returns its first argument as a string, built after the entry
+    /// collection.
+    fn echo<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+        let text = s.to_rust_string(args.get(0))?;
+        Ok(s.string(&text).value())
+    }
+
+    #[test]
+    fn test_host_function_entry_is_a_boundary_point_under_zeal() {
+        let mut cx = Context::new();
+        cx.set_gc_zeal(1);
+        cx.scope(|s| {
+            let f = s.new_function("echo", 1, echo, &[]);
+            let this = s.undefined();
+            let arg = s.string("kept");
+            let before = s.cx().heap.collections();
+            let r = s.call(f, this, &[arg.value()]).unwrap();
+            // The call from Rust, the host function's entry, its
+            // `to_rust_string` and the return of `Scope::call`.
+            assert_eq!(s.cx().heap.collections() - before, 4);
+            assert_eq!(s.to_rust_string(r).unwrap(), "kept");
+        });
+        cx.set_gc_zeal(0);
     }
 }

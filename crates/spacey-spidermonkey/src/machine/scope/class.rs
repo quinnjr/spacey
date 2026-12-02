@@ -436,7 +436,8 @@ pub(crate) fn typed_parts<T: HostObject>(
 // The trampolines. The engine roots the holder, key, value and receiver
 // while a hook runs (see `Context::run_hook`); each trampoline roots them
 // again as locals of a fresh scope, whose `Drop` releases every local the
-// hook made, on return, error and unwind alike. A result is read out of
+// hook made, on return, error and unwind alike. Once they are rooted, each
+// passes a boundary collection point (under zeal) before the hook runs. A result is read out of
 // its local before the scope closes and is not collected before the
 // engine stores it: nothing between here and there collects.
 
@@ -451,6 +452,7 @@ fn get_trampoline(
     let holder = s.root_local(Value::object(holder));
     let key = s.root_key(key);
     let receiver = s.root_local(receiver);
+    s.cx().zeal_point();
     let result = get(&mut s, holder, key, receiver)?;
     Ok(result.map(|v| s.raw(v)))
 }
@@ -468,6 +470,7 @@ fn set_trampoline(
     let key = s.root_key(key);
     let value = s.root_local(value);
     let receiver = s.root_local(receiver);
+    s.cx().zeal_point();
     set(&mut s, holder, key, value, receiver)
 }
 
@@ -482,6 +485,7 @@ fn query_trampoline(
     let mut s = Scope::enter(cx);
     let holder = s.root_local(Value::object(holder));
     let key = s.root_key(key);
+    s.cx().zeal_point();
     hook(&mut s, holder, key)
 }
 
@@ -511,6 +515,7 @@ fn own_keys_trampoline(
         .expect("installed with the hook");
     let mut s = Scope::enter(cx);
     let holder = s.root_local(Value::object(holder));
+    s.cx().zeal_point();
     let mut listed = Vec::new();
     own_keys(&mut s, holder, &mut listed)?;
     // Resolving a key interns at most, which allocates but never collects,
@@ -1718,6 +1723,36 @@ mod tests {
         assert!(
             shown.contains("\"Element\"") && shown.contains("Some(\"Node\")"),
             "{shown}"
+        );
+    }
+
+    #[test]
+    fn test_hook_entry_is_a_boundary_point_under_zeal() {
+        let mut cx = Context::new();
+        cx.set_gc_zeal(1);
+        cx.scope(|s| {
+            let m = s.new_host_object(None, Box::new(Mirror));
+            let before = s.cx().heap.collections();
+            // Entry into the get hook, then the return of `Scope::get`.
+            let v = s.get(m, "self").unwrap();
+            assert_eq!(s.cx().heap.collections() - before, 2);
+            assert!(s.strict_equals(v, m.value()));
+            // An ordinary object runs no hook: only the return collects.
+            let o = s.new_object();
+            let before = s.cx().heap.collections();
+            s.get(o, "x").unwrap();
+            assert_eq!(s.cx().heap.collections() - before, 1);
+        });
+        cx.set_gc_zeal(0);
+        let before = cx.heap.collections();
+        cx.scope(|s| {
+            let m = s.new_host_object(None, Box::new(Mirror));
+            s.get(m, "self").unwrap();
+        });
+        assert_eq!(
+            cx.heap.collections(),
+            before,
+            "no zeal, no boundary collection"
         );
     }
 }

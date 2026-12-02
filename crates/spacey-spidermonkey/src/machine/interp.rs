@@ -935,12 +935,20 @@ impl Context {
     /// from Rust into a function
     /// ([`Scope::call`](crate::machine::Scope::call), accessors,
     /// conversions, callbacks of built-ins), the points where the engine
-    /// may already collect. It adds no collection points.
+    /// may already collect. Under zeal only, it also counts boundary
+    /// points: entry into every host function and class hook, once its
+    /// arguments are rooted, and the return of every
+    /// [`Scope`](crate::machine::Scope) method that ran script or a hook,
+    /// once its result is rooted.
     ///
     /// A testing aid: with `n = 1`, a value some Rust code forgot to root
     /// is freed at the first chance, so the bug shows up at once (in a
     /// debug build, as a panic naming the hazard) instead of
     /// when a collection happens to run. It makes scripts much slower.
+    ///
+    /// A new context starts with the zeal the `SPACEY_GC_ZEAL` environment
+    /// variable gives, if it holds a number, so a whole test suite can run
+    /// under zeal without changing its code.
     ///
     /// # Examples
     ///

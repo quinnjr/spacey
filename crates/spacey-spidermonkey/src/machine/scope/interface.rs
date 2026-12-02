@@ -558,34 +558,28 @@ mod tests {
     #[test]
     fn test_registry_is_per_realm() {
         let mut cx = Context::new();
-        let other = cx.create_realm();
-        let first = cx.current_realm();
         cx.scope(|s| {
+            // A realm handle keeps the realm alive across collections.
+            let first = s.current_realm();
+            let other = s.create_realm();
             let p1 = s.new_object();
             s.registry_set(&CLASS, RegistrySlot::Prototype, p1);
             assert!(s.registry_get(&CLASS, RegistrySlot::Constructor).is_none());
             let got = s.registry_get(&CLASS, RegistrySlot::Prototype).unwrap();
             assert!(s.strict_equals(got.value(), p1.value()));
-            s.cx().enter_realm(other, |_| {});
-        });
-        cx.enter_realm(other, |cx| {
-            cx.scope(|s| {
+            s.enter_realm(&other, |s| {
                 assert!(s.registry_get(&CLASS, RegistrySlot::Prototype).is_none());
                 let p2 = s.new_object();
                 s.registry_set(&CLASS, RegistrySlot::Prototype, p2);
                 let got = s.registry_get(&CLASS, RegistrySlot::Prototype).unwrap();
                 assert!(s.strict_equals(got.value(), p2.value()));
             });
-        });
-        assert_eq!(cx.current_realm(), first);
-        cx.scope(|s| {
+            assert!(s.current_realm() == first);
             let got = s.registry_get(&CLASS, RegistrySlot::Prototype).unwrap();
             let tagged = s.number(1.0);
             s.set(got, "tag", tagged).unwrap();
             assert!(s.has_own(got, "tag").unwrap());
-        });
-        cx.enter_realm(other, |cx| {
-            cx.scope(|s| {
+            s.enter_realm(&other, |s| {
                 let got = s.registry_get(&CLASS, RegistrySlot::Prototype).unwrap();
                 assert!(!s.has_own(got, "tag").unwrap());
             });

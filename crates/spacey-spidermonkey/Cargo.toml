@@ -43,4 +43,7 @@ bench = false
 name = "engine"
 harness = false
 
-
+[lints.rust]
+# `--cfg spacey_gc_zeal` marks a build for the CI job that runs the tests
+# with `SPACEY_GC_ZEAL=1`; tests too slow under zeal are ignored there.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(spacey_gc_zeal)"] }

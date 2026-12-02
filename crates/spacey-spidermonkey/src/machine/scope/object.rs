@@ -325,8 +325,9 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn get(&mut self, obj: Local<'_, Obj>, key: impl IntoKey) -> JsResult<Local<'s>> {
         let o = self.object(obj);
-        let v = self.with_key(key, |cx, k| cx.get(o, k))?;
-        Ok(self.root_local(v))
+        let r = self.with_key(key, |cx, k| cx.get(o, k));
+        let r = r.map(|v| self.root_local(v));
+        self.boundary_then(r)
     }
 
     /// `[[Put]]`: sets `key` on `obj` to `value`; a setter runs with `obj`
@@ -357,7 +358,8 @@ impl<'s> Scope<'s> {
         value: Local<'_, impl Kind>,
     ) -> JsResult<bool> {
         let (o, v) = (self.object(obj), self.raw(value));
-        self.with_key(key, |cx, k| cx.set(o, k, v))
+        let r = self.with_key(key, |cx, k| cx.set(o, k, v));
+        self.boundary_then(r)
     }
 
     /// Whether `obj` or its prototype chain has `key`.
@@ -380,7 +382,8 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn has(&mut self, obj: Local<'_, Obj>, key: impl IntoKey) -> JsResult<bool> {
         let o = self.object(obj);
-        self.with_key(key, |cx, k| cx.has(o, k))
+        let r = self.with_key(key, |cx, k| cx.has(o, k));
+        self.boundary_then(r)
     }
 
     /// Whether `obj` itself has `key`.
@@ -402,7 +405,8 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn has_own(&mut self, obj: Local<'_, Obj>, key: impl IntoKey) -> JsResult<bool> {
         let o = self.object(obj);
-        self.with_key(key, |cx, k| cx.has_own_property(o, k))
+        let r = self.with_key(key, |cx, k| cx.has_own_property(o, k));
+        self.boundary_then(r)
     }
 
     /// `[[Delete]]`: removes `key` from `obj`; `false` if it is not
@@ -428,7 +432,8 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn delete(&mut self, obj: Local<'_, Obj>, key: impl IntoKey) -> JsResult<bool> {
         let o = self.object(obj);
-        self.with_key(key, |cx, k| cx.delete(o, k))
+        let r = self.with_key(key, |cx, k| cx.delete(o, k));
+        self.boundary_then(r)
     }
 
     /// `[[DefineOwnProperty]]`: `false` if `obj` rejects the definition.
@@ -459,7 +464,8 @@ impl<'s> Scope<'s> {
     ) -> JsResult<bool> {
         let o = self.object(obj);
         let desc = self.raw_descriptor(desc);
-        self.with_key(key, |cx, k| cx.define_property(o, k, desc))
+        let r = self.with_key(key, |cx, k| cx.define_property(o, k, desc));
+        self.boundary_then(r)
     }
 
     /// The own property `key` of `obj` as a descriptor, if `obj` has it.
@@ -485,18 +491,21 @@ impl<'s> Scope<'s> {
         key: impl IntoKey,
     ) -> JsResult<Option<Descriptor<'s>>> {
         let o = self.object(obj);
-        let Some(raw) = self.with_key(key, |cx, k| cx.get_own_property(o, k))? else {
-            return Ok(None);
-        };
-        let mut root = |v: Option<Value>| v.map(|v| self.root_local(v));
-        Ok(Some(Descriptor {
-            value: root(raw.value),
-            get: root(raw.get),
-            set: root(raw.set),
-            writable: raw.writable,
-            enumerable: raw.enumerable,
-            configurable: raw.configurable,
-        }))
+        let r = self.with_key(key, |cx, k| cx.get_own_property(o, k));
+        let r = r.map(|raw| {
+            raw.map(|raw| {
+                let mut root = |v: Option<Value>| v.map(|v| self.root_local(v));
+                Descriptor {
+                    value: root(raw.value),
+                    get: root(raw.get),
+                    set: root(raw.set),
+                    writable: raw.writable,
+                    enumerable: raw.enumerable,
+                    configurable: raw.configurable,
+                }
+            })
+        });
+        self.boundary_then(r)
     }
 
     /// The own property keys of `obj`: indices in ascending order, then
@@ -522,9 +531,10 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn own_keys(&mut self, obj: Local<'_, Obj>) -> JsResult<Vec<Key<'s>>> {
         let o = self.object(obj);
-        let raw = self.cx().own_keys(o)?;
+        let r = self.cx().own_keys(o);
         // No collection happens between here and the end of the loop.
-        Ok(raw.into_iter().map(|k| self.root_key(k)).collect())
+        let r = r.map(|raw| raw.into_iter().map(|k| self.root_key(k)).collect());
+        self.boundary_then(r)
     }
 
     /// `key` as a [`Key`] of this scope, its string or symbol rooted. The
@@ -622,8 +632,9 @@ impl<'s> Scope<'s> {
     ) -> JsResult<Local<'s>> {
         let (callee, this) = (self.raw(callee), self.raw(this));
         let args = self.raws(args);
-        let v = self.cx().call(callee, this, &args)?;
-        Ok(self.root_local(v))
+        let r = self.cx().call(callee, this, &args);
+        let r = r.map(|v| self.root_local(v));
+        self.boundary_then(r)
     }
 
     /// Applies `new` to `callee` with `args`.
@@ -655,8 +666,9 @@ impl<'s> Scope<'s> {
     ) -> JsResult<Local<'s>> {
         let callee = self.raw(callee);
         let args = self.raws(args);
-        let v = self.cx().construct(callee, &args)?;
-        Ok(self.root_local(v))
+        let r = self.cx().construct(callee, &args);
+        let r = r.map(|v| self.root_local(v));
+        self.boundary_then(r)
     }
 
     /// Makes `value` the pending exception and returns the marker to
@@ -751,7 +763,8 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn error_report(&mut self, exception: Local<'_>) -> ErrorReport {
         let raw = self.raw(exception);
-        self.cx().error_report(raw)
+        let report = self.cx().error_report(raw);
+        self.boundary_then(report)
     }
 }
 

@@ -608,6 +608,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        spacey_gc_zeal,
+        ignore = "a collection per comparator call over 200,000 elements takes minutes under zeal"
+    )]
     fn test_interrupt_during_native_sort() {
         let mut cx = Context::new();
         terminate(

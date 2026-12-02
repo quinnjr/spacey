@@ -798,7 +798,8 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn to_number(&mut self, v: Local<'_>) -> JsResult<f64> {
         let raw = self.raw(v);
-        self.cx.to_number(raw)
+        let r = self.cx.to_number(raw);
+        self.boundary_then(r)
     }
 
     /// ToInt32 (ES5 9.5); may run script.
@@ -821,7 +822,8 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn to_int32(&mut self, v: Local<'_>) -> JsResult<i32> {
         let raw = self.raw(v);
-        self.cx.to_int32(raw)
+        let r = self.cx.to_int32(raw);
+        self.boundary_then(r)
     }
 
     /// ToUint32 (ES5 9.6); may run script.
@@ -844,7 +846,8 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn to_uint32(&mut self, v: Local<'_>) -> JsResult<u32> {
         let raw = self.raw(v);
-        self.cx.to_uint32(raw)
+        let r = self.cx.to_uint32(raw);
+        self.boundary_then(r)
     }
 
     /// ToString (ES5 9.8); may run script.
@@ -868,8 +871,9 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn to_js_string(&mut self, v: Local<'_>) -> JsResult<Local<'s, Str>> {
         let raw = self.raw(v);
-        let s = self.cx.to_string(raw)?;
-        Ok(self.root_local(Value::string(s)))
+        let r = self.cx.to_string(raw);
+        let r = r.map(|s| self.root_local(Value::string(s)));
+        self.boundary_then(r)
     }
 
     /// ToString, then the result as a Rust string (lone surrogates become
@@ -892,7 +896,8 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn to_rust_string(&mut self, v: Local<'_>) -> JsResult<String> {
         let raw = self.raw(v);
-        self.cx.to_rust_string(raw)
+        let r = self.cx.to_rust_string(raw);
+        self.boundary_then(r)
     }
 
     /// ToObject (ES5 9.9): wraps a primitive in a new wrapper object; an
@@ -1004,8 +1009,9 @@ impl<'s> Scope<'s> {
     /// });
     /// ```
     pub fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Local<'s>> {
-        let v = self.cx.evaluate(source, origin)?;
-        Ok(self.root_local(v))
+        let r = self.cx.evaluate(source, origin);
+        let r = r.map(|v| self.root_local(v));
+        self.boundary_then(r)
     }
 
     /// The string form of `v` for showing to a person, as an
@@ -1030,8 +1036,7 @@ impl<'s> Scope<'s> {
     pub fn display(&mut self, v: Local<'_>) -> String {
         let raw = self.raw(v);
         let text = self.cx.display_string(raw);
-        self.boundary();
-        text
+        self.boundary_then(text)
     }
 
     /// A copy of `v` that holds no reference into the heap (see
@@ -1074,12 +1079,14 @@ impl<'s> Scope<'s> {
         }
     }
 
-    /// A boundary collection point: with [`Context::set_gc_zeal`] on, a
-    /// scope method that ran script or a hook passes one just before it
-    /// returns, once its result is rooted, so a value some Rust code
-    /// forgot to root is freed at once. Without zeal it does nothing.
-    pub(crate) fn boundary(&mut self) {
+    /// Passes a boundary collection point, then gives `result`. A scope
+    /// method that ran script or a hook returns through here once its
+    /// result is rooted (a pending exception is a root too): with
+    /// [`Context::set_gc_zeal`] on, the collection there frees at once any
+    /// value some Rust code forgot to root. Without zeal it does nothing.
+    pub(crate) fn boundary_then<T>(&mut self, result: T) -> T {
         self.cx.zeal_point();
+        result
     }
 }
 
@@ -1308,5 +1315,43 @@ mod tests {
             let local: Local<'_> = Local::from_handle(stale);
             let _ = s.type_of(local);
         });
+    }
+
+    #[test]
+    fn test_scope_methods_that_run_script_are_boundary_points() {
+        let mut cx = Context::new();
+        cx.set_gc_zeal(1);
+        cx.scope(|s| {
+            let st = s.string("12");
+            let count = |s: &mut Scope<'_>| s.cx().heap.collections();
+            let before = count(s);
+            assert_eq!(s.to_number(st.value()).unwrap(), 12.0);
+            assert_eq!(s.to_int32(st.value()).unwrap(), 12);
+            assert_eq!(s.to_uint32(st.value()).unwrap(), 12);
+            assert_eq!(s.to_rust_string(st.value()).unwrap(), "12");
+            let again = s.to_js_string(st.value()).unwrap();
+            assert_eq!(s.display(again.value()), "12");
+            assert_eq!(
+                s.to_owned_value(again.value()),
+                crate::OwnedValue::String("12".into())
+            );
+            assert_eq!(count(s) - before, 7);
+            // Methods that run no script are not.
+            let before = count(s);
+            s.number(1.0);
+            s.to_boolean(st.value());
+            s.to_object(st.value()).unwrap();
+            assert_eq!(count(s), before);
+            // `evaluate` passes one when it returns, after rooting its
+            // result, as on error.
+            let v = s.evaluate("'a' + 'b';", &ORIGIN).unwrap();
+            assert_eq!(s.to_rust_string(v).unwrap(), "ab");
+            let before = count(s);
+            assert!(s.evaluate("throw new Error('x');", &ORIGIN).is_err());
+            assert!(count(s) > before);
+            let e = s.take_exception().unwrap();
+            assert_eq!(s.error_report(e).message, "x");
+        });
+        cx.set_gc_zeal(0);
     }
 }
