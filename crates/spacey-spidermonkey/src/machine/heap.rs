@@ -642,6 +642,12 @@ impl Heap {
         // The survivors' external bytes, recounted from scratch.
         let mut external = 0usize;
         let mut link: *mut Option<NonNull<GcHeader>> = &mut self.head;
+        // Aliasing rule for this loop: while `link` is live it may point at
+        // `self.head`, so nothing here may borrow the whole heap (`&self` or
+        // `&mut self`, including method calls), which would invalidate
+        // `link` under Stacked or Tree Borrows. Only fields disjoint from
+        // `head` are touched, each by its own place expression: `live`,
+        // `bytes`, and the quarantine fields passed to `release`.
         // SAFETY: `link` always points at either `self.head` or the `next`
         // field of a live, linked cell; freed cells are unlinked before they
         // are freed, so no pointer into them is followed afterwards.
@@ -658,7 +664,10 @@ impl Heap {
                     self.bytes -= vtable.size;
                     // The header was unlinked just above and is released
                     // once; `cell` is not used again.
-                    self.release(header);
+                    #[cfg(not(debug_assertions))]
+                    Self::release(header);
+                    #[cfg(debug_assertions)]
+                    Self::release(&mut self.quarantine, &mut self.quarantine_bytes, header);
                 }
             }
         }
@@ -666,27 +675,35 @@ impl Heap {
         EXTERNAL_GROWTH.with(|g| g.set(0));
     }
 
-    /// Frees a cell the sweep has unlinked and counted out.
+    /// Frees a cell the sweep has unlinked and counted out. An associated
+    /// function, so that the sweep can call it without borrowing the heap
+    /// (see the aliasing rule in `sweep`).
     ///
     /// # Safety
     ///
     /// `header` must head a cell allocated by [`Heap::alloc`], unlinked
     /// from the list, that is released exactly once.
     #[cfg(not(debug_assertions))]
-    unsafe fn release(&mut self, header: NonNull<GcHeader>) {
+    unsafe fn release(header: NonNull<GcHeader>) {
         // SAFETY: guaranteed by the caller.
         unsafe { (header.as_ref().vtable.free)(header) };
     }
 
     /// Drops a cell's value and quarantines its shell, freeing the oldest
     /// shells beyond `QUARANTINE_BYTES` (see the
-    /// [module documentation](self)).
+    /// [module documentation](self)). Takes the heap's quarantine fields
+    /// rather than the heap, so that the sweep's `link` into `head` stays
+    /// valid (see the aliasing rule in `sweep`).
     ///
     /// # Safety
     ///
     /// As the release-build `release`.
     #[cfg(debug_assertions)]
-    unsafe fn release(&mut self, header: NonNull<GcHeader>) {
+    unsafe fn release(
+        quarantine: &mut VecDeque<NonNull<GcHeader>>,
+        quarantine_bytes: &mut usize,
+        header: NonNull<GcHeader>,
+    ) {
         // SAFETY: the cell is allocated and unlinked (caller's guarantee).
         // The shell is quarantined before its value is dropped, so a
         // panicking `Drop` still leaves it owned by the quarantine, which
@@ -697,13 +714,13 @@ impl Heap {
             let cell = header.as_ref();
             cell.dead.set(true);
             let vtable = cell.vtable;
-            self.quarantine.push_back(header);
-            self.quarantine_bytes += vtable.size;
+            quarantine.push_back(header);
+            *quarantine_bytes += vtable.size;
             (vtable.drop_value)(header);
-            while self.quarantine_bytes > QUARANTINE_BYTES && self.quarantine.len() > 1 {
-                let oldest = self.quarantine.pop_front().expect("more than one shell");
+            while *quarantine_bytes > QUARANTINE_BYTES && quarantine.len() > 1 {
+                let oldest = quarantine.pop_front().expect("more than one shell");
                 let old_vtable = oldest.as_ref().vtable;
-                self.quarantine_bytes -= old_vtable.size;
+                *quarantine_bytes -= old_vtable.size;
                 (old_vtable.dealloc)(oldest);
             }
         }
@@ -756,6 +773,8 @@ impl Drop for Heap {
             // when it left the quarantine.
             unsafe { (shell.as_ref().vtable.dealloc)(shell) };
         }
+        // No pointer into the heap's fields is held across this loop: the
+        // list is taken out of `head` first and walked through the cells.
         let mut next = self.head.take();
         while let Some(header) = next {
             // SAFETY: every linked header is a live cell allocated by `alloc`;
