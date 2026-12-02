@@ -13,6 +13,8 @@
 //! persistent roots, the pending exception and whatever the embedder tracer
 //! marks.
 
+use std::panic::AssertUnwindSafe;
+
 use crate::machine::exception::{ErrorKind, JsResult, Thrown};
 use crate::machine::realm::Realm;
 use crate::machine::roots::{Handle, Persistent, PersistentRoots, RootStack};
@@ -522,8 +524,8 @@ impl Context {
 
     /// Runs `f`, then drops every root `f` pushed with [`Context::root`].
     ///
-    /// If `f` unwinds, its roots stay on the stack until an enclosing scope
-    /// exits; they are only ever kept alive too long, never freed early.
+    /// The roots are dropped whether `f` returns or unwinds; an unwind is
+    /// caught, the stack truncated, and the panic resumed.
     ///
     /// # Examples
     ///
@@ -540,9 +542,14 @@ impl Context {
     /// ```
     pub fn root_scope<R>(&mut self, f: impl FnOnce(&mut Context) -> R) -> R {
         let depth = self.root_stack.len();
-        let result = f(self);
+        // A drop guard cannot reach the root stack while `f` holds `&mut self`,
+        // so catch the unwind, truncate, and resume it.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| f(self)));
         self.root_stack.truncate(depth);
-        result
+        match result {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     /// Roots `value` until the enclosing [`Context::root_scope`] exits.
@@ -1063,6 +1070,27 @@ mod tests {
         });
         assert!(kept.is_object());
         assert_eq!(ctx.root_stack.len(), 0);
+        ctx.collect_garbage();
+        assert_eq!(ctx.heap_live_count(), base);
+    }
+
+    #[test]
+    fn test_root_scope_truncates_on_unwind() {
+        let mut ctx = Context::new();
+        ctx.collect_garbage();
+        let base = ctx.heap_live_count();
+        let outer = ctx.root(num(7.0));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.root_scope(|ctx| {
+                let o = ctx.new_object();
+                ctx.root(Value::object(o));
+                // A quiet payload: no panic hook runs, so no message is printed.
+                std::panic::resume_unwind(Box::new("test unwind"));
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(ctx.root_stack.len(), 1, "the scope's roots were dropped");
+        assert_eq!(ctx.rooted(outer), num(7.0));
         ctx.collect_garbage();
         assert_eq!(ctx.heap_live_count(), base);
     }
