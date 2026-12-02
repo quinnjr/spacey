@@ -34,6 +34,10 @@ fn eval(engine: &mut Engine, source: &str) -> String {
     engine.display(v)
 }
 
+/// The number of assertions in `tests/es3_compliance.js`. Update it when the
+/// JS file gains (or loses) tests.
+const ES3_COMPLIANCE_TESTS: f64 = 191.0;
+
 #[test]
 fn test_es3_compliance_full() {
     let test_file = "../../tests/es3_compliance.js";
@@ -48,10 +52,11 @@ fn test_es3_compliance_full() {
     };
     let failures: Vec<&String> = lines.iter().filter(|l| l.starts_with("FAIL:")).collect();
     let failed = engine.eval("testsFailed;").unwrap().as_number();
+    let passed = engine.eval("testsPassed;").unwrap().as_number();
+    println!("ES3 compliance: testsPassed {passed:?}, testsFailed {failed:?}");
     assert_eq!(failed, Some(0.0), "failures:\n{failures:#?}");
     assert!(failures.is_empty(), "failures:\n{failures:#?}");
-    let passed = engine.eval("testsPassed;").unwrap().as_number();
-    assert!(passed.is_some_and(|n| n > 0.0), "testsPassed is {passed:?}");
+    assert_eq!(passed, Some(ES3_COMPLIANCE_TESTS), "testsPassed");
 }
 
 // Individual feature tests that can run with current engine state
