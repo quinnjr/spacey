@@ -771,6 +771,7 @@ impl<'s> Scope<'s> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machine::scope::{Class, HostObject};
     use crate::machine::{Context, ScriptOrigin};
 
     const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
@@ -966,6 +967,95 @@ mod tests {
             assert_eq!(s.as_number(len), Some(2.0));
             let second = s.get(arr, 1u32).unwrap();
             assert_eq!(s.as_number(second), Some(2.0));
+        });
+    }
+
+    /// The key name the hooks below look for; made at run time, so no
+    /// script or property table holds it.
+    fn keyed_name() -> String {
+        format!("only{}", 7 * 6)
+    }
+
+    /// Whether `key` is [`keyed_name`].
+    fn is_keyed(s: &Scope<'_>, key: Key<'_>) -> bool {
+        matches!(key, Key::Str(k) if String::from_utf16_lossy(&s.string_units(k)) == keyed_name())
+    }
+
+    /// Churns garbage and collects when asked [`keyed_name`], then falls
+    /// through to the prototype.
+    fn passing_get<'s>(
+        s: &mut Scope<'s>,
+        _holder: Local<'s, Obj>,
+        key: Key<'s>,
+        _receiver: Local<'s>,
+    ) -> JsResult<Option<Local<'s>>> {
+        if is_keyed(s, key) {
+            s.evaluate(
+                "var junk = []; for (var i = 0; i < 200; i++) junk.push({i: i}); junk = null;",
+                &ORIGIN,
+            )?;
+            s.collect_garbage();
+        }
+        Ok(None)
+    }
+
+    /// Answers [`keyed_name`] with 42 and records the key in slot 0.
+    fn keyed_get<'s>(
+        s: &mut Scope<'s>,
+        holder: Local<'s, Obj>,
+        key: Key<'s>,
+        _receiver: Local<'s>,
+    ) -> JsResult<Option<Local<'s>>> {
+        if !is_keyed(s, key) {
+            return Ok(None);
+        }
+        let Key::Str(k) = key else { unreachable!() };
+        s.set_host_slot(holder, 0, k.value());
+        Ok(Some(s.number(42.0)))
+    }
+
+    static PASSING: Class = Class {
+        get: Some(passing_get),
+        ..Class::new("Passing")
+    };
+    struct Passing;
+    impl HostObject for Passing {
+        const CLASS: &'static Class = &PASSING;
+    }
+
+    static KEYED: Class = Class {
+        get: Some(keyed_get),
+        slot_count: 1,
+        ..Class::new("Keyed")
+    };
+    struct Keyed;
+    impl HostObject for Keyed {
+        const CLASS: &'static Class = &KEYED;
+    }
+
+    #[test]
+    fn test_str_key_survives_collecting_hook() {
+        let mut cx = Context::new();
+        cx.set_gc_zeal(1);
+        cx.scope(|s| {
+            let proto = s.new_host_object(None, Box::new(Keyed));
+            let o = s.new_host_object(Some(proto), Box::new(Passing));
+            let name = keyed_name();
+            // `name` is a `&str`: no local, script or property table holds
+            // its interned key, only `with_key` (and each hook's own
+            // roots). `o`'s hook allocates and collects, then the lookup
+            // goes on to `proto` with the same key.
+            let v = s.get(o, name.as_str()).unwrap();
+            assert_eq!(s.as_number(v), Some(42.0));
+            let first = s.host_slot(proto, 0);
+            assert!(s.has(o, name.as_str()).unwrap());
+            // A second access interns the same key: slot 0 keeps the
+            // first one alive, so it is the same cell.
+            let v = s.get(o, name.as_str()).unwrap();
+            assert_eq!(s.as_number(v), Some(42.0));
+            let second = s.host_slot(proto, 0);
+            let (a, b) = (s.raw(first).as_string(), s.raw(second).as_string());
+            assert!(a.is_some() && a == b, "the same interned key");
         });
     }
 
