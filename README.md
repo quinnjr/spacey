@@ -134,16 +134,16 @@ fn main() {
 }
 ```
 
-To keep a value between scopes, turn the `Local` into a `Global`. A `Global`
-roots its value until it is dropped, and `Scope::local` turns it back into a
-`Local` in a later scope:
+To keep a value between scopes, turn the `Local` into a `GlobalHandle`. A
+`GlobalHandle` roots its value until it is dropped, and `Scope::local` turns it
+back into a `Local` in a later scope:
 
 ```rust
-use spacey_spidermonkey::{Engine, Global, Obj};
+use spacey_spidermonkey::{Engine, GlobalHandle, Obj};
 
 fn main() {
     let mut engine = Engine::new();
-    let config: Global<Obj> = engine.scope(|s| {
+    let config: GlobalHandle<Obj> = engine.scope(|s| {
         let o = s.new_object();
         let debug = s.boolean(true);
         s.set(o, "debug", debug).unwrap();

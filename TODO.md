@@ -347,9 +347,9 @@ collection and read a freed cell.
 
 - [x] `Engine::scope` / `Context::scope` hand out a `Scope`; values are `Local`
   handles tied to the scope's lifetime, backed by the root stack
-- [x] `Global` (rooting), `Weak` (cleared on death, optional callback, traced by
-  an owning host object) and `PinnedKey` handles; a stale or foreign handle
-  panics with a message instead of reading memory
+- [x] `GlobalHandle` (rooting), `WeakHandle` (cleared on death, optional
+  callback, traced by an owning host object) and `PinnedKey` handles; a stale
+  or foreign handle panics with a message instead of reading memory
 - [x] Raw `Value`, `Gc<T>` and `PropertyKey` are crate-private; `Engine::eval`
   returns an `OwnedValue`
 - [x] Scoped host functions and typed host objects (`Class`, `HostObject`,

@@ -15,7 +15,7 @@
 //! Embedder data is Rust data the embedder keeps on the context or on a
 //! realm, in [`EMBEDDER_DATA_SLOTS`] slots each, and gets back with its
 //! type. It is not traced; the engine references it may hold are a
-//! [`Global`] and a [`Weak`](crate::machine::Weak). A `Global` in a
+//! [`GlobalHandle`] and a [`WeakHandle`](crate::machine::WeakHandle). A `GlobalHandle` in a
 //! realm's data that reaches the realm keeps it alive for good.
 //!
 //! # Examples
@@ -42,7 +42,7 @@ use std::ptr;
 
 use crate::machine::realm::check_data_slot;
 use crate::machine::scope::class::typed_parts;
-use crate::machine::scope::{Global, HostObject, Local, Obj, Scope};
+use crate::machine::scope::{GlobalHandle, HostObject, Local, Obj, Scope};
 use crate::machine::{ErrorReport, Gc, Realm, Tracer, Value};
 
 /// The number of embedder data slots of the context and of each realm.
@@ -64,7 +64,7 @@ pub const EMBEDDER_DATA_SLOTS: usize = 4;
 /// A realm, kept alive until the handle is dropped. Handles to the same
 /// realm compare equal; a clone is another handle to the same realm.
 ///
-/// Like a [`Global`], it releases its root when dropped, without the
+/// Like a [`GlobalHandle`], it releases its root when dropped, without the
 /// context; dropping it after its context is a no-op. Using it with a
 /// context other than the one that made it panics with a message saying
 /// it was used with a different context. It is neither `Send` nor `Sync`.
@@ -94,7 +94,7 @@ pub const EMBEDDER_DATA_SLOTS: usize = 4;
 /// ```
 pub struct RealmHandle {
     /// Roots the realm's global object, which keeps the realm alive.
-    global: Global<Obj>,
+    global: GlobalHandle<Obj>,
     /// The realm's address, which identifies it while `global` roots it.
     realm: usize,
 }
@@ -346,8 +346,8 @@ impl<'s> Scope<'s> {
     /// Stores `data` in the context's embedder data slot `slot`, dropping
     /// what was there; `None` empties the slot. The data lives until it is
     /// replaced or the context is dropped. It is not traced: the engine
-    /// references it may hold are [`Global`]s, which keep their values
-    /// alive, and [`Weak`](crate::machine::Weak)s.
+    /// references it may hold are [`GlobalHandle`]s, which keep their values
+    /// alive, and [`WeakHandle`](crate::machine::WeakHandle)s.
     ///
     /// # Panics
     ///
@@ -396,9 +396,9 @@ impl<'s> Scope<'s> {
     /// Stores `data` in `realm`'s embedder data slot `slot`, dropping what
     /// was there; `None` empties the slot. The data lives until it is
     /// replaced or the realm is collected. It is not traced: the engine
-    /// references it may hold are [`Global`]s, which keep their values
+    /// references it may hold are [`GlobalHandle`]s, which keep their values
     /// alive (one that reaches the realm keeps it alive for good), and
-    /// [`Weak`](crate::machine::Weak)s.
+    /// [`WeakHandle`](crate::machine::WeakHandle)s.
     ///
     /// # Panics
     ///
@@ -632,7 +632,7 @@ impl<'s> Scope<'s> {
     }
 
     /// Collects garbage now. Every [`Local`] of every open scope, and
-    /// every [`Global`], stays valid.
+    /// every [`GlobalHandle`], stays valid.
     ///
     /// # Examples
     ///
@@ -657,7 +657,7 @@ impl<'s> Scope<'s> {
 
     /// Installs (or with `None`, removes) a tracer that runs during every
     /// collection, for the embedder's own owners of
-    /// [`Weak`](crate::machine::Weak)s: what it
+    /// [`WeakHandle`](crate::machine::WeakHandle)s: what it
     /// marks with [`Tracer::mark_weak`] stays alive for that collection,
     /// as if an object the collector reached held it. It gets no scope, so
     /// it cannot run script or reach the context.

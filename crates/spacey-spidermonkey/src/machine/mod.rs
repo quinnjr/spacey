@@ -6,7 +6,7 @@
 
 //! The VM core: a tracing garbage-collected heap, the interpreter and
 //! the built-ins, owned by a [`Context`], and the scoped handle API
-//! ([`Scope`], [`Local`], [`Global`], [`Weak`]) through which embedders
+//! ([`Scope`], [`Local`], [`GlobalHandle`], [`WeakHandle`]) through which embedders
 //! reach JavaScript values.
 //!
 //! The raw value representation (NaN-boxed values, heap pointers and
@@ -97,9 +97,9 @@ pub(crate) use property::{PropertyDescriptor, PropertyKey};
 pub(crate) use realm::Realm;
 pub(crate) use roots::Handle;
 pub use scope::{
-    AccessorSpec, Any, Args, Class, ConstantSpec, ConstantValue, Descriptor, EMBEDDER_DATA_SLOTS,
-    Global, HostFn, HostObject, IntoKey, Key, Kind, Local, MethodSpec, Obj, PinnedKey, RealmHandle,
-    RegistrySlot, Scope, Str, Sym, ValueType, Weak,
+    AccessorSpec, AnyValue, Args, Class, ConstantSpec, ConstantValue, Descriptor,
+    EMBEDDER_DATA_SLOTS, GlobalHandle, HostFn, HostObject, IntoKey, Key, Kind, Local, MethodSpec,
+    Obj, PinnedKey, RealmHandle, RegistrySlot, Scope, Str, Sym, ValueType, WeakHandle,
 };
 pub(crate) use string::Interner;
 pub(crate) use string::{JsString, Symbol};

@@ -50,7 +50,7 @@ use crate::machine::{CallArgs, Context, JsResult, Value};
 /// [`Scope::throw`] and [`Scope::throw_error`]). A local it makes is
 /// released when it returns; its result and arguments are locals of the
 /// call's scope, so none can be kept beyond the call (use a
-/// [`Global`](crate::machine::Global) for that).
+/// [`GlobalHandle`](crate::machine::GlobalHandle) for that).
 ///
 /// # Examples
 ///

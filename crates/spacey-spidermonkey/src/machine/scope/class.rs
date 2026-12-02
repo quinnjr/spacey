@@ -199,23 +199,23 @@ impl fmt::Debug for Class {
 /// [`Scope::new_host_object`]).
 ///
 /// The value is dropped when the collector sweeps its object, or when the
-/// context is dropped. Its `Drop` may drop [`Global`], [`Weak`] and
+/// context is dropped. Its `Drop` may drop [`GlobalHandle`], [`WeakHandle`] and
 /// [`PinnedKey`] handles, but cannot reach the engine otherwise. A `Drop`
 /// that panics during a collection unwinds out of that collection (the
 /// heap stays consistent); one that panics while the context is dropped
 /// leaks the cells not yet freed.
 ///
-/// [`Global`]: crate::machine::Global
-/// [`Weak`]: crate::machine::Weak
+/// [`GlobalHandle`]: crate::machine::GlobalHandle
+/// [`WeakHandle`]: crate::machine::WeakHandle
 /// [`PinnedKey`]: crate::machine::PinnedKey
 ///
 /// # Examples
 ///
 /// A value that keeps another object alive for as long as it lives, by
-/// tracing a [`Weak`] to it:
+/// tracing a [`WeakHandle`] to it:
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{Class, Context, HostObject, Tracer, Weak};
+/// use spacey_spidermonkey::machine::{Class, Context, HostObject, Tracer, WeakHandle};
 ///
 /// static OWNER: Class = Class {
 ///     name: "Owner", parent: None, slot_count: 0, get: None, set: None,
@@ -223,7 +223,7 @@ impl fmt::Debug for Class {
 /// };
 ///
 /// struct Owner {
-///     child: Weak,
+///     child: WeakHandle,
 /// }
 ///
 /// impl HostObject for Owner {
@@ -253,10 +253,10 @@ pub trait HostObject: 'static {
     const CLASS: &'static Class;
 
     /// Marks the script values the value keeps alive, while its object is
-    /// alive: call [`Tracer::mark_weak`] for each [`Weak`] it holds whose
+    /// alive: call [`Tracer::mark_weak`] for each [`WeakHandle`] it holds whose
     /// target must live as long as it does. The default marks nothing.
     ///
-    /// [`Weak`]: crate::machine::Weak
+    /// [`WeakHandle`]: crate::machine::WeakHandle
     ///
     /// # Examples
     ///
@@ -919,7 +919,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::machine::scope::{Args, Global, PinnedKey, Weak};
+    use crate::machine::scope::{Args, GlobalHandle, PinnedKey, WeakHandle};
     use crate::machine::{ErrorKind, ScriptOrigin};
 
     const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
@@ -1027,7 +1027,7 @@ mod tests {
 
     /// Keeps `child` alive by tracing it, and counts its drops.
     struct Owner {
-        child: Weak,
+        child: WeakHandle,
         drops: Rc<Cell<u32>>,
     }
     static OWNER: Class = plain("Owner", None, 0);
@@ -1448,8 +1448,8 @@ mod tests {
     /// Holds handles of every kind, which its `Drop` releases.
     #[expect(dead_code, reason = "the handles are held only to be dropped")]
     struct Holder {
-        globals: Vec<Global>,
-        weak: Weak,
+        globals: Vec<GlobalHandle>,
+        weak: WeakHandle,
         key: PinnedKey,
         drops: Rc<Cell<u32>>,
     }

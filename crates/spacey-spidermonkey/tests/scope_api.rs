@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use spacey_spidermonkey::{
     Args, Class, Engine, Error, HostObject, JsResult, Key, Local, Obj, OwnedValue, Scope,
-    ScriptOrigin, Weak,
+    ScriptOrigin, WeakHandle,
 };
 
 const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
@@ -192,7 +192,7 @@ fn test_host_function_calls_back_into_script() {
 /// A cache of objects by name that does not keep them alive.
 #[derive(Default)]
 struct WeakCache {
-    entries: HashMap<String, Weak<Obj>>,
+    entries: HashMap<String, WeakHandle<Obj>>,
 }
 
 impl WeakCache {

@@ -14,8 +14,8 @@
 //!   stripped at parse time) and a bytecode compiler.
 //! - The embedding core in [`machine`]: a tracing garbage-collected heap,
 //!   an interpreter and the ES5 built-ins, owned by one [`Context`] per
-//!   thread, and the scoped handle API ([`Scope`], [`Local`], [`Global`],
-//!   [`Weak`]) through which embedders reach JavaScript values.
+//!   thread, and the scoped handle API ([`Scope`], [`Local`], [`GlobalHandle`],
+//!   [`WeakHandle`]) through which embedders reach JavaScript values.
 //! - [`Engine`], a convenience wrapper that owns a [`Context`], returns
 //!   completion values as [`OwnedValue`]s and maps uncaught exceptions to
 //!   [`Error`]; [`AsyncEngine`] runs one on its own thread for async code.
@@ -42,7 +42,7 @@
 //! [`Engine::scope`] (or [`Context::scope`]) opens a [`Scope`]: every
 //! JavaScript value it hands out is a [`Local`], rooted for as long as the
 //! scope is open and unusable after, so safe code cannot hold a value
-//! across a collection. Keep a value longer in a [`Global`] or a [`Weak`].
+//! across a collection. Keep a value longer in a [`GlobalHandle`] or a [`WeakHandle`].
 //! Host functions ([`HostFn`]), host classes ([`Class`], [`HostObject`]),
 //! realms ([`RealmHandle`]) and interface tables ([`MethodSpec`] and its
 //! siblings) all work through the scope.
@@ -95,11 +95,11 @@ pub mod stack_budget;
 pub mod async_engine;
 
 pub use machine::{
-    AccessorSpec, Any, Args, Class, ConsoleLevel, ConsoleSink, ConstantSpec, ConstantValue,
-    Context, Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, ErrorReport, Global, HostFn, HostObject,
-    InterruptHandle, InterruptHandler, IntoKey, JsResult, Key, Kind, Local, MethodSpec, Obj,
-    PinnedKey, RealmHandle, RegistrySlot, Scope, ScriptOrigin, Str, Sym, Thrown, Tracer, ValueType,
-    Weak, WellKnown,
+    AccessorSpec, AnyValue, Args, Class, ConsoleLevel, ConsoleSink, ConstantSpec, ConstantValue,
+    Context, Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, ErrorReport, GlobalHandle, HostFn,
+    HostObject, InterruptHandle, InterruptHandler, IntoKey, JsResult, Key, Kind, Local, MethodSpec,
+    Obj, PinnedKey, RealmHandle, RegistrySlot, Scope, ScriptOrigin, Str, Sym, Thrown, Tracer,
+    ValueType, WeakHandle, WellKnown,
 };
 
 #[cfg(feature = "async")]

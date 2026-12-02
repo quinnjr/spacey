@@ -23,8 +23,8 @@
 //! reading memory. A local used with a scope of another context panics
 //! with "handle used with a different context".
 //!
-//! To keep a value beyond its scope, use a [`Global`], which roots it, or
-//! a [`Weak`], which does not.
+//! To keep a value beyond its scope, use a [`GlobalHandle`], which roots it, or
+//! a [`WeakHandle`], which does not.
 //!
 //! # Examples
 //!
@@ -61,7 +61,7 @@ pub use class::{Class, HostObject};
 pub use embedder::{EMBEDDER_DATA_SLOTS, RealmHandle};
 pub(crate) use function::call_host;
 pub use function::{Args, HostFn};
-pub use global::{Global, PinnedKey, Weak};
+pub use global::{GlobalHandle, PinnedKey, WeakHandle};
 pub use interface::{AccessorSpec, ConstantSpec, ConstantValue, MethodSpec, RegistrySlot};
 pub use object::{Descriptor, IntoKey, Key};
 
@@ -77,7 +77,7 @@ mod sealed {
     }
 }
 
-/// What a [`Local`] is known to hold: [`Any`] value, or an object
+/// What a [`Local`] is known to hold: any value ([`AnyValue`]), or an object
 /// ([`Obj`]), string ([`Str`]) or symbol ([`Sym`]). The set of kinds is
 /// closed.
 ///
@@ -102,16 +102,16 @@ pub trait Kind: sealed::Sealed {}
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{Any, Context, Local};
+/// use spacey_spidermonkey::machine::{AnyValue, Context, Local};
 ///
 /// let mut cx = Context::new();
 /// cx.scope(|s| {
-///     let v: Local<'_, Any> = s.number(1.0);
+///     let v: Local<'_, AnyValue> = s.number(1.0);
 ///     assert_eq!(s.as_number(v), Some(1.0));
 /// });
 /// ```
 #[derive(Clone, Copy, Debug)]
-pub struct Any;
+pub struct AnyValue;
 
 /// The [`Kind`] of a [`Local`] that holds an object.
 ///
@@ -161,7 +161,7 @@ pub struct Str;
 #[derive(Clone, Copy, Debug)]
 pub struct Sym;
 
-impl sealed::Sealed for Any {
+impl sealed::Sealed for AnyValue {
     fn admits(_: Value) -> bool {
         true
     }
@@ -181,7 +181,7 @@ impl sealed::Sealed for Sym {
         v.is_symbol()
     }
 }
-impl Kind for Any {}
+impl Kind for AnyValue {}
 impl Kind for Obj {}
 impl Kind for Str {}
 impl Kind for Sym {}
@@ -235,7 +235,7 @@ pub enum ValueType {
 ///     assert!(s.strict_equals(a, b));
 /// });
 /// ```
-pub struct Local<'s, K: Kind = Any> {
+pub struct Local<'s, K: Kind = AnyValue> {
     handle: Handle,
     /// Invariant in `'s`, so a local cannot be passed off as one of a
     /// longer-lived scope, and neither `Send` nor `Sync`.

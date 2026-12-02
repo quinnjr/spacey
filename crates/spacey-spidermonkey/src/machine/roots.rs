@@ -15,7 +15,7 @@
 //! The safe embedding API is built on the root stack: every
 //! [`Local`](crate::machine::Local) a [`Scope`](crate::machine::Scope)
 //! hands out is a [`Handle`] whose lifetime the compiler tracks, and
-//! every [`Global`](crate::machine::Global), [`Weak`](crate::machine::Weak)
+//! every [`GlobalHandle`](crate::machine::GlobalHandle), [`WeakHandle`](crate::machine::WeakHandle)
 //! and [`PinnedKey`](crate::machine::PinnedKey) is a slot of the context's
 //! handle table.
 //!
@@ -348,8 +348,8 @@ impl Slots {
     }
 }
 
-/// The slots behind a context's [`Global`](crate::machine::Global),
-/// [`Weak`](crate::machine::Weak) and
+/// The slots behind a context's [`GlobalHandle`](crate::machine::GlobalHandle),
+/// [`WeakHandle`](crate::machine::WeakHandle) and
 /// [`PinnedKey`](crate::machine::PinnedKey) handles.
 ///
 /// The context owns the table through an `Rc` and every handle holds a

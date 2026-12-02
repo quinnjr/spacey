@@ -218,7 +218,7 @@ pub struct Context {
     persistent: PersistentRoots,
     /// The identity every handle of this context carries.
     id: ContextId,
-    /// The slots of the context's `Global`, `Weak` and `PinnedKey` handles,
+    /// The slots of the context's `GlobalHandle`, `WeakHandle` and `PinnedKey` handles,
     /// shared with the handles so that they can release them on drop.
     handles: Rc<HandleTable>,
     pending_exception: Option<Value>,
@@ -1462,7 +1462,7 @@ impl Context {
         self.id
     }
 
-    /// The table of the context's `Global`, `Weak` and `PinnedKey` slots.
+    /// The table of the context's `GlobalHandle`, `WeakHandle` and `PinnedKey` slots.
     pub(crate) fn handles(&self) -> &Rc<HandleTable> {
         &self.handles
     }

@@ -4,11 +4,11 @@
 //
 // Copyright (c) 2025 Joseph R. Quinn
 
-//! Handles that outlive a scope: [`Global`], [`Weak`] and [`PinnedKey`].
+//! Handles that outlive a scope: [`GlobalHandle`], [`WeakHandle`] and [`PinnedKey`].
 //!
 //! A [`Local`] lives as long as its [`Scope`]. To keep a value across
-//! scopes, make a [`Global`] of it, which roots the value until the
-//! `Global` is dropped, or a [`Weak`], which refers to it without keeping
+//! scopes, make a [`GlobalHandle`] of it, which roots the value until the
+//! `GlobalHandle` is dropped, or a [`WeakHandle`], which refers to it without keeping
 //! it alive: the collection that finds the target unreachable clears the
 //! weak handle and, after it has finished, runs the handle's callback if
 //! it has one. A [`PinnedKey`] is a property key interned once and kept
@@ -44,7 +44,7 @@ use std::rc::{Rc, Weak as RcWeak};
 
 use crate::machine::roots::{ContextId, HandleTable, SlotRef, WeakCallback};
 use crate::machine::scope::object::sealed::Sealed;
-use crate::machine::scope::{Any, IntoKey, Kind, Local, Scope};
+use crate::machine::scope::{AnyValue, IntoKey, Kind, Local, Scope};
 use crate::machine::{PropertyKey, Tracer, Value};
 
 /// A slot of a context's handle table, released when dropped.
@@ -93,16 +93,16 @@ impl fmt::Debug for TableSlot {
 /// A value rooted until this handle is dropped, independent of any scope.
 /// Get a [`Local`] for it with [`Scope::local`].
 ///
-/// Dropping a `Global` releases the root; dropping it after its context
+/// Dropping a `GlobalHandle` releases the root; dropping it after its context
 /// is a no-op. It is neither `Send` nor `Sync`.
 ///
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{Context, Global, Obj};
+/// use spacey_spidermonkey::machine::{Context, GlobalHandle, Obj};
 ///
 /// let mut cx = Context::new();
-/// let g: Global<Obj> = cx.scope(|s| {
+/// let g: GlobalHandle<Obj> = cx.scope(|s| {
 ///     let o = s.new_object();
 ///     let one = s.number(1.0);
 ///     s.set(o, "x", one).unwrap();
@@ -117,23 +117,23 @@ impl fmt::Debug for TableSlot {
 /// assert_eq!(x, Some(1.0));
 /// ```
 ///
-/// A `Global` stays on its context's thread:
+/// A `GlobalHandle` stays on its context's thread:
 ///
 /// ```compile_fail
-/// use spacey_spidermonkey::machine::Global;
+/// use spacey_spidermonkey::machine::GlobalHandle;
 ///
 /// fn assert_send<T: Send>() {}
-/// assert_send::<Global>();
+/// assert_send::<GlobalHandle>();
 /// ```
-pub struct Global<K: Kind = Any> {
+pub struct GlobalHandle<K: Kind = AnyValue> {
     slot: TableSlot,
     marker: PhantomData<K>,
 }
 
-impl<K: Kind> Global<K> {
+impl<K: Kind> GlobalHandle<K> {
     /// Another root of the same value. A copy of a handle whose context
     /// is gone is inert too.
-    pub(super) fn duplicate(&self) -> Global<K> {
+    pub(super) fn duplicate(&self) -> GlobalHandle<K> {
         let slot = match self.slot.table() {
             Some(table) => {
                 let value = table
@@ -143,7 +143,7 @@ impl<K: Kind> Global<K> {
             }
             None => self.slot.slot,
         };
-        Global {
+        GlobalHandle {
             slot: TableSlot {
                 table: self.slot.table.clone(),
                 context: self.slot.context,
@@ -160,19 +160,21 @@ impl<K: Kind> Global<K> {
     }
 }
 
-impl<K: Kind> fmt::Debug for Global<K> {
+impl<K: Kind> fmt::Debug for GlobalHandle<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Global").field("slot", &self.slot).finish()
+        f.debug_struct("GlobalHandle")
+            .field("slot", &self.slot)
+            .finish()
     }
 }
 
 /// A reference to a value that does not keep it alive. Once a collection
 /// finds the value unreachable the handle is cleared: [`Scope::upgrade`]
-/// returns `None` and [`Weak::is_cleared`] returns `true`.
+/// returns `None` and [`WeakHandle::is_cleared`] returns `true`.
 ///
 /// An owner that should keep the target alive while the owner itself is
 /// alive marks it from its tracer with [`Tracer::mark_weak`]. Dropping a
-/// `Weak` releases its slot (and drops a callback that has not run);
+/// `WeakHandle` releases its slot (and drops a callback that has not run);
 /// dropping it after its context is a no-op. It is neither `Send` nor
 /// `Sync`.
 ///
@@ -191,26 +193,28 @@ impl<K: Kind> fmt::Debug for Global<K> {
 /// assert!(cx.scope(|s| s.upgrade(&w).is_none()));
 /// ```
 ///
-/// A `Weak` stays on its context's thread:
+/// A `WeakHandle` stays on its context's thread:
 ///
 /// ```compile_fail
-/// use spacey_spidermonkey::machine::Weak;
+/// use spacey_spidermonkey::machine::WeakHandle;
 ///
 /// fn assert_send<T: Send>() {}
-/// assert_send::<Weak>();
+/// assert_send::<WeakHandle>();
 /// ```
-pub struct Weak<K: Kind = Any> {
+pub struct WeakHandle<K: Kind = AnyValue> {
     slot: TableSlot,
     marker: PhantomData<K>,
 }
 
-impl<K: Kind> fmt::Debug for Weak<K> {
+impl<K: Kind> fmt::Debug for WeakHandle<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Weak").field("slot", &self.slot).finish()
+        f.debug_struct("WeakHandle")
+            .field("slot", &self.slot)
+            .finish()
     }
 }
 
-impl<K: Kind> Weak<K> {
+impl<K: Kind> WeakHandle<K> {
     /// Whether a collection has found the target unreachable. A weak
     /// handle whose context has been dropped is cleared too. A target that
     /// is not a heap value (a number, say) is never cleared.
@@ -324,11 +328,11 @@ impl Tracer {
     /// cx.scope(|s| s.collect_garbage());
     /// assert!(!w.is_cleared());
     /// ```
-    pub fn mark_weak<K: Kind>(&mut self, w: &Weak<K>) {
+    pub fn mark_weak<K: Kind>(&mut self, w: &WeakHandle<K>) {
         let context = self.context();
         assert!(
             context == Some(w.slot.context),
-            "Weak used with a different context"
+            "WeakHandle used with a different context"
         );
         let table = w
             .slot
@@ -359,8 +363,8 @@ impl<'s> Scope<'s> {
     }
 
     /// A handle rooting `value`, which must be live and of kind `K`.
-    pub(super) fn global_from_raw<K: Kind>(&mut self, value: Value) -> Global<K> {
-        Global {
+    pub(super) fn global_from_raw<K: Kind>(&mut self, value: Value) -> GlobalHandle<K> {
+        GlobalHandle {
             slot: self.table_slot(|t| t.insert_strong(value)),
             marker: PhantomData,
         }
@@ -372,7 +376,7 @@ impl<'s> Scope<'s> {
     ///
     /// Panics if `g` was made by another context; `what` names the handle
     /// type in the message.
-    pub(super) fn global_value<K: Kind>(&self, g: &Global<K>, what: &str) -> Value {
+    pub(super) fn global_value<K: Kind>(&self, g: &GlobalHandle<K>, what: &str) -> Value {
         g.slot.check_context(self.cx.id(), what);
         self.cx
             .handles()
@@ -399,7 +403,7 @@ impl<'s> Scope<'s> {
     /// });
     /// assert_eq!(text, "kept");
     /// ```
-    pub fn global<K: Kind>(&mut self, v: Local<'_, K>) -> Global<K> {
+    pub fn global<K: Kind>(&mut self, v: Local<'_, K>) -> GlobalHandle<K> {
         let value = self.raw(v);
         self.global_from_raw(value)
     }
@@ -426,9 +430,9 @@ impl<'s> Scope<'s> {
     /// });
     /// assert_eq!(n, Some(5.0));
     /// ```
-    pub fn local<K: Kind>(&mut self, g: &Global<K>) -> Local<'s, K> {
+    pub fn local<K: Kind>(&mut self, g: &GlobalHandle<K>) -> Local<'s, K> {
         let value = self
-            .table_value(&g.slot, "Global")
+            .table_value(&g.slot, "GlobalHandle")
             .expect("a global's slot holds its root");
         self.root_local(value)
     }
@@ -447,9 +451,9 @@ impl<'s> Scope<'s> {
     ///     assert!(s.upgrade(&w).is_some());
     /// });
     /// ```
-    pub fn weak<K: Kind>(&mut self, v: Local<'_, K>) -> Weak<K> {
+    pub fn weak<K: Kind>(&mut self, v: Local<'_, K>) -> WeakHandle<K> {
         let value = self.raw(v);
-        Weak {
+        WeakHandle {
             slot: self.table_slot(|t| t.insert_weak(value, None)),
             marker: PhantomData,
         }
@@ -485,10 +489,10 @@ impl<'s> Scope<'s> {
         &mut self,
         v: Local<'_, K>,
         on_collected: Box<dyn FnOnce()>,
-    ) -> Weak<K> {
+    ) -> WeakHandle<K> {
         let value = self.raw(v);
         let callback: WeakCallback = on_collected;
-        Weak {
+        WeakHandle {
             slot: self.table_slot(|t| t.insert_weak(value, Some(callback))),
             marker: PhantomData,
         }
@@ -514,8 +518,8 @@ impl<'s> Scope<'s> {
     ///     assert_eq!(s.string_units(back), [120]);
     /// });
     /// ```
-    pub fn upgrade<K: Kind>(&mut self, w: &Weak<K>) -> Option<Local<'s, K>> {
-        let value = self.table_value(&w.slot, "Weak")?;
+    pub fn upgrade<K: Kind>(&mut self, w: &WeakHandle<K>) -> Option<Local<'s, K>> {
+        let value = self.table_value(&w.slot, "WeakHandle")?;
         Some(self.root_local(value))
     }
 
@@ -937,8 +941,8 @@ mod tests {
             let o = s.new_object();
             (s.global(o), s.weak(o), s.pin_key("k"))
         });
-        assert!(format!("{g:?}").starts_with("Global"));
-        assert!(format!("{w:?}").starts_with("Weak"));
+        assert!(format!("{g:?}").starts_with("GlobalHandle"));
+        assert!(format!("{w:?}").starts_with("WeakHandle"));
         assert!(format!("{k:?}").starts_with("PinnedKey"));
     }
 }
