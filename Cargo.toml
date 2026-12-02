@@ -17,9 +17,7 @@ repository = "https://github.com/quinnjr/spacey"
 
 [workspace.dependencies]
 # Shared dependencies across workspace
-spacey-macros = { path = "crates/spacey-macros" }
 spacey-spidermonkey = { path = "crates/spacey-spidermonkey" }
-spacey-servo = { path = "crates/spacey-servo" }
 tokio = { version = "1.42", features = ["rt-multi-thread", "fs", "sync", "macros"] }
 
 [package]
@@ -38,9 +36,6 @@ spacey-spidermonkey = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true }
-
-# CLI argument parsing
-clap = { version = "4.5", features = ["derive"] }
 
 # REPL dependencies
 rustyline = { version = "14.0", features = ["derive"] }

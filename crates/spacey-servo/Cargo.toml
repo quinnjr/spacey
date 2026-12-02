@@ -12,7 +12,6 @@ categories = ["web-programming", "gui"]
 [dependencies]
 # Spacey JavaScript engine
 spacey-spidermonkey = { workspace = true }
-spacey-macros = { workspace = true }
 
 # Servo components (optional - for future full integration)
 # Note: Servo is modular, we'll use the main components when available
@@ -27,8 +26,6 @@ spacey-macros = { workspace = true }
 tokio = { workspace = true }
 
 # Utilities
-log = "0.4"
-tracing = "0.1"
 parking_lot = "0.12"
 
 [features]
