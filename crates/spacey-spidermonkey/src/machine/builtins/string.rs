@@ -445,23 +445,81 @@ fn split(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     })
 }
 
+/// How many characters `convert_case` gathers before it looks for a place
+/// to convert what it has; bounds its scratch memory.
+const CASE_CHUNK: usize = 4096;
+
+/// Whether `convert_case` may convert the text before `next` separately
+/// from the text from `next` on, given that `prev` ends the former. The
+/// only context-dependent mapping is a final sigma (SpecialCasing), whose
+/// context is the nearest cased characters around it skipping
+/// case-ignorable ones. Splitting after a character that is neither (an
+/// ASCII digit, space or punctuation that is not case-ignorable) or
+/// between two cased characters other than `Σ` leaves every sigma's
+/// context inside its own piece, so the result is the same.
+fn case_split_point(prev: char, next: char) -> bool {
+    let stopper = prev.is_ascii_digit()
+        || prev.is_ascii_whitespace()
+        || (prev.is_ascii_punctuation() && !matches!(prev, '\'' | '.' | ':' | '^' | '`'));
+    let cased = |c: char| c != '\u{03A3}' && (c.is_lowercase() || c.is_uppercase());
+    stopper || (cased(prev) && cased(next))
+}
+
 /// Applies `convert` to every well-formed stretch of `units`, keeping lone
-/// surrogates as they are.
-fn convert_case(units: &[u16], convert: fn(&str) -> String) -> Vec<u16> {
-    let mut out = Vec::with_capacity(units.len());
+/// surrogates as they are, a chunk at a time (see [`case_split_point`]),
+/// and gives up with `Err(())` as soon as the result would be longer than
+/// `limit` code units. A case mapping can triple a string's length, so
+/// the check runs as the result grows rather than after.
+fn convert_case(units: &[u16], convert: fn(&str) -> String, limit: usize) -> Result<Vec<u16>, ()> {
+    fn flush(
+        out: &mut Vec<u16>,
+        run: &mut String,
+        convert: fn(&str) -> String,
+        limit: usize,
+    ) -> Result<(), ()> {
+        out.extend(convert(run).encode_utf16());
+        run.clear();
+        if out.len() > limit { Err(()) } else { Ok(()) }
+    }
+    let mut out = Vec::with_capacity(units.len().min(limit));
     let mut run = String::new();
+    let mut gathered = 0;
+    let mut prev = None;
     for decoded in char::decode_utf16(units.iter().copied()) {
         match decoded {
-            Ok(c) => run.push(c),
+            Ok(c) => {
+                if gathered >= CASE_CHUNK && prev.is_some_and(|p| case_split_point(p, c)) {
+                    flush(&mut out, &mut run, convert, limit)?;
+                    gathered = 0;
+                }
+                run.push(c);
+                gathered += 1;
+                prev = Some(c);
+            }
             Err(lone) => {
-                out.extend(convert(&run).encode_utf16());
-                run.clear();
+                flush(&mut out, &mut run, convert, limit)?;
                 out.push(lone.unpaired_surrogate());
+                gathered = 0;
+                prev = None;
             }
         }
     }
-    out.extend(convert(&run).encode_utf16());
-    out
+    flush(&mut out, &mut run, convert, limit)?;
+    Ok(out)
+}
+
+/// `s` converted by `convert` as a new string, or `RangeError: Invalid
+/// string length` if the result would be too long.
+fn case_converted(
+    cx: &mut Context,
+    s: Gc<JsString>,
+    convert: fn(&str) -> String,
+) -> JsResult<Value> {
+    let limit = cx.max_string_length;
+    let Ok(units) = convert_case(s.code_units(), convert, limit) else {
+        return Err(range_error(cx, "Invalid string length"));
+    };
+    Ok(Value::string(cx.heap.alloc(JsString::from_vec(units))))
 }
 
 /// `String.prototype.toLowerCase()` and `toLocaleLowerCase()` (ES5
@@ -470,9 +528,7 @@ fn convert_case(units: &[u16], convert: fn(&str) -> String) -> Vec<u16> {
 fn to_lower_case(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
         let s = this_str(cx, args, "toLowerCase")?;
-        let units = convert_case(s.code_units(), str::to_lowercase);
-        cx.check_string_length(units.len())?;
-        Ok(new_string_from_units(cx, &units))
+        case_converted(cx, s, str::to_lowercase)
     })
 }
 
@@ -482,9 +538,7 @@ fn to_lower_case(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 fn to_upper_case(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
         let s = this_str(cx, args, "toUpperCase")?;
-        let units = convert_case(s.code_units(), str::to_uppercase);
-        cx.check_string_length(units.len())?;
-        Ok(new_string_from_units(cx, &units))
+        case_converted(cx, s, str::to_uppercase)
     })
 }
 
@@ -509,6 +563,7 @@ fn trim(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 
 #[cfg(test)]
 mod tests {
+    use super::{CASE_CHUNK, convert_case};
     use crate::machine::interp::tests::{eval, ok, ok_gc};
 
     fn error_name(src: &str) -> String {
@@ -946,6 +1001,70 @@ mod tests {
             &format!("{s} s.toUpperCase();"),
             &format!("{s} s.toLowerCase();"),
         );
+    }
+
+    /// Input characters handed to `counting_upper`.
+    static CONVERTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn counting_upper(s: &str) -> String {
+        CONVERTED.fetch_add(s.chars().count(), std::sync::atomic::Ordering::Relaxed);
+        s.to_uppercase()
+    }
+
+    #[test]
+    fn test_case_conversion_stops_once_over_the_limit() {
+        // `ΐ` upper-cases to three units. With a limit of 1000 the
+        // conversion must give up after its first chunk, not convert (and
+        // hold) the whole million-character string first.
+        let units: Vec<u16> = "\u{0390}".repeat(1_000_000).encode_utf16().collect();
+        CONVERTED.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(convert_case(&units, counting_upper, 1000), Err(()));
+        let converted = CONVERTED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            converted <= 2 * CASE_CHUNK && converted < 10_000,
+            "converted {converted} characters"
+        );
+        // And script sees the RangeError.
+        let s = "var s = new Array(400).join('\\u0390');";
+        throws_length_error(
+            &format!("{s} s.toUpperCase();"),
+            &format!("{s} s.toLowerCase();"),
+        );
+    }
+
+    #[test]
+    fn test_chunked_case_conversion_matches_whole_string_conversion() {
+        // Final sigmas next to every kind of chunk boundary: cased letters,
+        // case-ignorable marks and punctuation, spaces and digits.
+        let pieces = [
+            "\u{0391}\u{03A3}",
+            "\u{03A3}",
+            " ",
+            "\u{0391}\u{03A3}\u{0301}",
+            "1",
+            "\u{0391}'\u{03A3}",
+            ".",
+            "\u{03B1}",
+            "\u{0390}",
+            "\u{00DF}",
+            "Ab",
+            "\u{03A3}\u{03A3}",
+            ":",
+            "\u{0301}",
+        ];
+        for stride in 1..pieces.len() {
+            let mut text = String::new();
+            let mut i = 0;
+            while text.chars().count() < 3 * CASE_CHUNK {
+                text.push_str(pieces[i % pieces.len()]);
+                i += stride;
+            }
+            let units: Vec<u16> = text.encode_utf16().collect();
+            for convert in [str::to_lowercase, str::to_uppercase] {
+                let expected: Vec<u16> = convert(&text).encode_utf16().collect();
+                assert_eq!(convert_case(&units, convert, usize::MAX), Ok(expected));
+            }
+        }
     }
 
     #[test]
