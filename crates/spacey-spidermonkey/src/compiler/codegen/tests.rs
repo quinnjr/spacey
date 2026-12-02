@@ -1227,3 +1227,36 @@ fn test_call_inside_with_of_unshadowable_local_is_plain_call() {
         "g() may be shadowed"
     );
 }
+
+/// The line of the first instruction with `opcode`.
+fn line_of(template: &FunctionTemplate, opcode: OpCode) -> u32 {
+    let pc = template
+        .code
+        .instructions
+        .iter()
+        .position(|i| i.opcode == opcode)
+        .expect("the opcode is emitted");
+    template.line_at(pc)
+}
+
+#[test]
+fn test_lines_after_nested_bodies_belong_to_the_loop() {
+    // `for` update (its `GetProperty` is the only one in this script).
+    let t = compile_script_ok("for (var i = 0; i < 1;\n i.q) {\n i = 1;\n}\n");
+    assert_eq!(line_of(&t, OpCode::GetProperty), 1);
+    // `do`-`while` test.
+    let t = compile_script_ok("var a;\ndo {\n a = 1;\n} while (a < 0);");
+    assert_eq!(line_of(&t, OpCode::Lt), 2);
+    // `for`-`in` back edge and `ForInDone`.
+    let t = compile_script_ok("var o = {};\nfor (var k in o) {\n o.x = 1;\n}");
+    assert_eq!(line_of(&t, OpCode::ForInDone), 2);
+    // `while` back edge.
+    let t = compile_script_ok("var n = 0;\nwhile (n < 1) {\n n = 1;\n}");
+    let back_edge = t
+        .code
+        .instructions
+        .iter()
+        .rposition(|i| i.opcode == OpCode::Jump)
+        .unwrap();
+    assert_eq!(t.line_at(back_edge), 2);
+}

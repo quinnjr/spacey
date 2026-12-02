@@ -555,6 +555,21 @@ mod tests {
         assert!(cx.evaluate("var a = 1;\nnull.x;", &origin).is_err());
         let e = cx.take_exception().unwrap();
         assert_eq!(cx.error_report(e).line, 11);
+        // Code after a nested body is on the loop statement's line, not on
+        // the body's last line: a `for` update and a `do`-`while` test.
+        let src = "for (var i = 0; i < 1;\n null.z) {\n 1;\n}";
+        assert!(cx.evaluate(src, &origin).is_err());
+        let e = cx.take_exception().unwrap();
+        assert_eq!(cx.error_report(e).line, 10);
+        let src = "var x = 0;\ndo {\n x++;\n} while (null.y);";
+        assert!(cx.evaluate(src, &origin).is_err());
+        let e = cx.take_exception().unwrap();
+        assert_eq!(cx.error_report(e).line, 11);
+        // After a `while` body, the next statement has its own line again.
+        let src = "var n = 0;\nwhile (n < 1) {\n n++;\n}\nnull.w;";
+        assert!(cx.evaluate(src, &origin).is_err());
+        let e = cx.take_exception().unwrap();
+        assert_eq!(cx.error_report(e).line, 14);
         // CR LF counts once; non-ASCII text before the error is no problem.
         let src = "var s = \"\u{e9}\";\r\n\r\nnull.x;";
         assert!(cx.evaluate(src, &origin).is_err());

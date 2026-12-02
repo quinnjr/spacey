@@ -596,6 +596,11 @@ impl Context {
     /// every frame above `entry` popped, when no frame above `entry` has a
     /// handler or the exception is not catchable.
     fn unwind(&mut self, entry: usize) -> Option<usize> {
+        debug_assert!(
+            self.exception_is_catchable(),
+            "Err(Thrown) without a pending exception is reserved for terminating a script \
+             (Task 15)"
+        );
         if self.exception_is_catchable() {
             while self.vm.frames.len() > entry {
                 let frame = self.current_frame();

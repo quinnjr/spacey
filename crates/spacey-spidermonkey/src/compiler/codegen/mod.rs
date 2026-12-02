@@ -928,11 +928,11 @@ impl Compiler {
             Statement::While(while_stmt) => self.compile_while_statement(while_stmt)?,
             Statement::For(for_stmt) => self.compile_for_statement(for_stmt)?,
             Statement::ForIn(for_in) => {
-                self.compile_for_in_like(&for_in.left, &for_in.right, &for_in.body)?
+                self.compile_for_in_like(&for_in.left, &for_in.right, &for_in.body, for_in.line)?
             }
             Statement::ForOf(for_of) => {
                 // ES6 for-of is approximated with for-in iteration.
-                self.compile_for_in_like(&for_of.left, &for_of.right, &for_of.body)?
+                self.compile_for_in_like(&for_of.left, &for_of.right, &for_of.body, 0)?
             }
             Statement::DoWhile(do_while) => self.compile_do_while_statement(do_while)?,
             Statement::Switch(switch_stmt) => self.compile_switch_statement(switch_stmt)?,
@@ -1130,6 +1130,8 @@ impl Compiler {
             Operand::Jump(0),
         ));
         self.compile_statement(&while_stmt.body, false)?;
+        // Code after a nested body belongs to the loop statement again.
+        self.mark_line(while_stmt.line);
         self.emit(Instruction::with_operand(
             OpCode::Jump,
             Operand::Jump(loop_start as i32),
@@ -1171,6 +1173,8 @@ impl Compiler {
         };
 
         self.compile_statement(&for_stmt.body, false)?;
+        // The update belongs to the `for` statement, not to its body.
+        self.mark_line(for_stmt.line);
 
         // Continue target is before the update expression
         let continue_target = self.bytecode.instructions.len();
@@ -1201,6 +1205,7 @@ impl Compiler {
         left: &ForInLeft,
         right: &Expression,
         body: &Statement,
+        line: u32,
     ) -> Result<(), Error> {
         let held = self.state.held + 2;
         self.enter_loop(JumpScope::Loop, held, held);
@@ -1265,6 +1270,8 @@ impl Compiler {
         }
 
         self.compile_statement(body, false)?;
+        // The back edge and `ForInDone` belong to the loop statement.
+        self.mark_line(line);
         self.emit(Instruction::with_operand(
             OpCode::Jump,
             Operand::Jump(loop_start as i32),
@@ -1285,6 +1292,8 @@ impl Compiler {
 
         let loop_start = self.bytecode.instructions.len();
         self.compile_statement(&do_while.body, false)?;
+        // The test belongs to the `do` statement, not to its body.
+        self.mark_line(do_while.line);
 
         // Continue target is before the condition test
         let continue_target = self.bytecode.instructions.len();
