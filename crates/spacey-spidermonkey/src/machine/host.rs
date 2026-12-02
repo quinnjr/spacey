@@ -23,12 +23,10 @@
 //!
 //! # Realms
 //!
-//! A host object of a class with a `call` or `construct` hook records the
-//! realm current when it was created and keeps it alive; those hooks run
-//! in that realm, as a native function runs in its own (see
-//! [`Context::realm_of`]). Any other host object is realm-agnostic: it
-//! records no realm and keeps none alive, and its property hooks run in
-//! whatever realm is current.
+//! Every host object records the realm current when it was created and
+//! keeps it alive (see [`Context::realm_of`]). Its `call` and `construct`
+//! hooks run in that realm, as a native function runs in its own; its
+//! property hooks run in whatever realm is current.
 //!
 //! # Re-entrancy and the collector
 //!
@@ -68,44 +66,61 @@ use std::ffi::c_void;
 use std::fmt;
 
 use crate::machine::builtins::root_key;
+use crate::machine::scope::TypedHost;
 use crate::machine::{
     Context, Gc, JsResult, NativeFn, Object, ObjectKind, PropertyDescriptor, PropertyKey, Realm,
     Thrown, Tracer, Value,
 };
 
 /// A [`HostClass::get`] hook: the value of a property, or `None` to fall
-/// through.
+/// through. It receives the host object (the holder), the key and the
+/// receiver of the access: the object the lookup started on, which differs
+/// from the holder when the host object is on its prototype chain.
 ///
 /// # Examples
 ///
 /// ```
 /// use spacey_spidermonkey::machine::{Context, Gc, HostGetFn, JsResult, Object, PropertyKey, Value};
 ///
-/// fn nothing(_cx: &mut Context, _obj: Gc<Object>, _key: PropertyKey) -> JsResult<Option<Value>> {
+/// fn nothing(
+///     _cx: &mut Context,
+///     _holder: Gc<Object>,
+///     _key: PropertyKey,
+///     _receiver: Value,
+/// ) -> JsResult<Option<Value>> {
 ///     Ok(None)
 /// }
 ///
 /// let hook: HostGetFn = nothing;
 /// # let _ = hook;
 /// ```
-pub type HostGetFn = fn(&mut Context, Gc<Object>, PropertyKey) -> JsResult<Option<Value>>;
+pub type HostGetFn =
+    fn(&mut Context, Gc<Object>, PropertyKey, receiver: Value) -> JsResult<Option<Value>>;
 
 /// A [`HostClass::set`] hook: whether a property was stored, or `None` to
-/// fall through.
+/// fall through. It receives the host object (the holder), the key, the
+/// value and the receiver of the assignment (see [`HostGetFn`]).
 ///
 /// # Examples
 ///
 /// ```
 /// use spacey_spidermonkey::machine::{Context, Gc, HostSetFn, JsResult, Object, PropertyKey, Value};
 ///
-/// fn refuse(_cx: &mut Context, _o: Gc<Object>, _k: PropertyKey, _v: Value) -> JsResult<Option<bool>> {
+/// fn refuse(
+///     _cx: &mut Context,
+///     _holder: Gc<Object>,
+///     _key: PropertyKey,
+///     _value: Value,
+///     _receiver: Value,
+/// ) -> JsResult<Option<bool>> {
 ///     Ok(Some(false))
 /// }
 ///
 /// let hook: HostSetFn = refuse;
 /// # let _ = hook;
 /// ```
-pub type HostSetFn = fn(&mut Context, Gc<Object>, PropertyKey, Value) -> JsResult<Option<bool>>;
+pub type HostSetFn =
+    fn(&mut Context, Gc<Object>, PropertyKey, Value, receiver: Value) -> JsResult<Option<bool>>;
 
 /// A [`HostClass::has`] or [`HostClass::delete`] hook: the answer, or
 /// `None` to fall through.
@@ -157,8 +172,10 @@ pub type HostOwnKeysFn = fn(&mut Context, Gc<Object>, &mut Vec<PropertyKey>) -> 
 /// The property hooks refine ES internal methods. Each receives the object
 /// it is attached to, which is the *holder* the engine reached while
 /// walking a prototype chain: when a host object is the prototype of the
-/// object being accessed, its hooks are called with the host object, and
-/// the receiver of the access is not available to them.
+/// object being accessed, its hooks are called with the host object. The
+/// `get` and `set` hooks also receive the receiver of the access, the
+/// object the lookup or assignment started on; the query hooks (`has`,
+/// `delete`, `own_keys`) do not.
 ///
 /// - [`get`](HostClass::get) overrides `[[Get]]` at this object: `Some(v)`
 ///   is the property's value, `None` continues with the object's ordinary
@@ -370,10 +387,14 @@ pub struct HostData {
     class: &'static HostClass,
     private: *mut c_void,
     slots: Box<[Cell<Value>]>,
-    /// For a class with a `call` or `construct` hook, the realm the object
-    /// was created in, which those hooks run in; `None` otherwise, so that
-    /// a host object does not keep a realm alive.
-    realm: Option<Gc<Realm>>,
+    /// The realm the object was created in, which its `call` and
+    /// `construct` hooks run in.
+    realm: Gc<Realm>,
+    /// The Rust value of an object made by
+    /// [`Scope::new_host_object`](crate::machine::Scope::new_host_object),
+    /// which owns it; `None` for an object made by
+    /// [`Context::new_host_object`].
+    typed: Option<TypedHost>,
 }
 
 impl HostData {
@@ -388,19 +409,26 @@ impl HostData {
         self.class
     }
 
-    /// The realm a callable host object was created in; `None` for a class
-    /// without `call` and `construct` hooks.
-    pub(crate) fn realm(&self) -> Option<Gc<Realm>> {
+    /// The realm the object was created in.
+    pub(crate) fn realm(&self) -> Gc<Realm> {
         self.realm
     }
 
-    /// Marks the slots, then lets the class mark what the private holds.
+    /// The typed Rust value the object owns, if it was made through the
+    /// scoped API.
+    pub(crate) fn typed(&self) -> Option<&TypedHost> {
+        self.typed.as_ref()
+    }
+
+    /// Marks the realm and the slots, then lets the Rust value or the
+    /// class mark what they hold.
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
-        if let Some(realm) = self.realm {
-            tracer.mark(realm);
-        }
+        tracer.mark(self.realm);
         for slot in &self.slots {
             tracer.mark_value(slot.get());
+        }
+        if let Some(typed) = &self.typed {
+            typed.trace(tracer);
         }
         if let Some(trace) = self.class.trace {
             // SAFETY: the embedder guarantees (see `HostClass` and the
@@ -526,6 +554,24 @@ impl Context {
         proto: Option<Gc<Object>>,
         private: *mut c_void,
     ) -> Gc<Object> {
+        // SAFETY: the caller upholds this function's contract, which is
+        // `alloc_host_object`'s; there is no typed value.
+        unsafe { self.alloc_host_object(class, proto, private, None) }
+    }
+
+    /// Allocates a host object of `class` in the current realm, owning
+    /// `typed` if given. The result is not rooted.
+    ///
+    /// # Safety
+    ///
+    /// As [`Context::new_host_object`] for `class` and `private`.
+    pub(crate) unsafe fn alloc_host_object(
+        &mut self,
+        class: &'static HostClass,
+        proto: Option<Gc<Object>>,
+        private: *mut c_void,
+        typed: Option<TypedHost>,
+    ) -> Gc<Object> {
         let slots = (0..class.slot_count)
             .map(|_| Cell::new(Value::UNDEFINED))
             .collect();
@@ -533,7 +579,8 @@ impl Context {
             class,
             private,
             slots,
-            realm: (class.call.is_some() || class.construct.is_some()).then_some(self.realm),
+            realm: self.realm,
+            typed,
         };
         self.heap.alloc(Object::new(proto, ObjectKind::Host(data)))
     }
@@ -700,7 +747,7 @@ impl Context {
             return Ok(None);
         };
         self.run_hook(&[Value::object(holder), receiver], Some(key), |cx| {
-            get(cx, holder, key)
+            get(cx, holder, key, receiver)
         })
     }
 
@@ -717,7 +764,7 @@ impl Context {
             return Ok(None);
         };
         self.run_hook(&[Value::object(holder), receiver, value], Some(key), |cx| {
-            set(cx, holder, key, value)
+            set(cx, holder, key, value, receiver)
         })
     }
 
@@ -967,7 +1014,12 @@ mod tests {
         }
     }
 
-    fn element_get(cx: &mut Context, obj: Gc<Object>, key: PropertyKey) -> JsResult<Option<Value>> {
+    fn element_get(
+        cx: &mut Context,
+        obj: Gc<Object>,
+        key: PropertyKey,
+        _receiver: Value,
+    ) -> JsResult<Option<Value>> {
         if PANIC.get() {
             std::panic::resume_unwind(Box::new("hook unwind"));
         }
@@ -990,6 +1042,7 @@ mod tests {
         obj: Gc<Object>,
         key: PropertyKey,
         value: Value,
+        _receiver: Value,
     ) -> JsResult<Option<bool>> {
         stress(cx);
         let Some(name) = key_name(key) else {

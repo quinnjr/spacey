@@ -173,7 +173,7 @@ fn function_prototype_call(
 /// realm. A realm is a heap cell: it lives while something reaches it,
 /// namely the context (its first realm, the current realm and the realms
 /// entered with [`Context::enter_realm`]), a function created in it (see
-/// [`Context::realm_of`]), a callable host object created in it, or its
+/// [`Context::realm_of`]), a host object created in it, or its
 /// global object, which refers back to it. A `Gc<Realm>` held in a Rust
 /// variable is not a root: if nothing else reaches the realm, it dangles
 /// after the next collection. To keep a realm across collections, keep its
@@ -873,7 +873,7 @@ mod tests {
     };
 
     #[test]
-    fn test_non_callable_host_object_does_not_keep_its_realm() {
+    fn test_non_callable_host_object_keeps_its_realm() {
         use crate::machine::HostClass;
         static PLAIN: HostClass = HostClass {
             name: "Plain",
@@ -898,13 +898,14 @@ mod tests {
         });
         let p = cx.persist(Value::object(h));
         cx.collect_garbage();
-        assert_eq!(
-            cx.heap_live_count(),
-            base + 1,
-            "only the host object is left"
+        assert!(
+            cx.heap_live_count() > base + 1,
+            "the host object keeps its realm alive"
         );
-        assert_eq!(cx.realm_of(h), cx.current_realm());
+        assert_eq!(cx.realm_of(h), transient);
         cx.unpersist(p);
+        cx.collect_garbage();
+        assert_eq!(cx.heap_live_count(), base, "both are freed together");
     }
 
     #[test]

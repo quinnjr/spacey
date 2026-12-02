@@ -48,10 +48,13 @@ use crate::machine::{
     Context, Handle, JsResult, JsString, ScriptOrigin, Value, WellKnown, same_value,
 };
 
+mod class;
 mod function;
 mod global;
 mod object;
 
+pub(crate) use class::TypedHost;
+pub use class::{Class, HostObject};
 pub(crate) use function::call_host;
 pub use function::{Args, HostFn};
 pub use global::{Global, PinnedKey, Weak};
@@ -399,7 +402,7 @@ impl<'s> Scope<'s> {
     }
 
     /// `v` as a local of kind `K`, if it holds such a value; the same slot.
-    fn downcast<K: Kind>(&self, v: Local<'_>) -> Option<Local<'s, K>> {
+    fn downcast_kind<K: Kind>(&self, v: Local<'_>) -> Option<Local<'s, K>> {
         K::admits(self.raw(v)).then(|| Local::from_handle(v.handle))
     }
 
@@ -710,7 +713,7 @@ impl<'s> Scope<'s> {
     /// });
     /// ```
     pub fn to_object_local(&self, v: Local<'_>) -> Option<Local<'s, Obj>> {
-        self.downcast(v)
+        self.downcast_kind(v)
     }
 
     /// `v` as a string local, if it holds a string; no conversion (see
@@ -730,7 +733,7 @@ impl<'s> Scope<'s> {
     /// });
     /// ```
     pub fn to_string_local(&self, v: Local<'_>) -> Option<Local<'s, Str>> {
-        self.downcast(v)
+        self.downcast_kind(v)
     }
 
     /// `v` as a symbol local, if it holds a symbol; no conversion.
@@ -748,7 +751,7 @@ impl<'s> Scope<'s> {
     /// });
     /// ```
     pub fn to_symbol_local(&self, v: Local<'_>) -> Option<Local<'s, Sym>> {
-        self.downcast(v)
+        self.downcast_kind(v)
     }
 
     /// ToBoolean (ES5 9.2).

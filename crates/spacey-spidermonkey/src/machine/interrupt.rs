@@ -948,6 +948,7 @@ mod tests {
         _cx: &mut Context,
         _o: Gc<Object>,
         _key: PropertyKey,
+        _receiver: Value,
     ) -> JsResult<Option<Value>> {
         quiet_panic()
     }
@@ -1046,6 +1047,7 @@ mod tests {
         cx: &mut Context,
         _o: Gc<Object>,
         key: PropertyKey,
+        _receiver: Value,
     ) -> JsResult<Option<Value>> {
         if !matches!(key, PropertyKey::String(s) if s.to_rust_string_lossy() == "x") {
             return Ok(None);

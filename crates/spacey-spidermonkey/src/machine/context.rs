@@ -434,12 +434,10 @@ impl Context {
     }
 
     /// The realm `function` runs in: the realm a script or native function,
-    /// or a host object whose class has a `call` or `construct` hook, was
-    /// created in; for a bound function, its target's realm (as ES2015
-    /// 7.3.22 GetFunctionRealm). A realm's global object gives that realm,
-    /// so an embedder that keeps a global can get its realm back. Any other
-    /// object (including a host object without those hooks, which records
-    /// no realm) gives the current realm.
+    /// or a host object, was created in; for a bound function, its
+    /// target's realm (as ES2015 7.3.22 GetFunctionRealm). A realm's global
+    /// object gives that realm, so an embedder that keeps a global can get
+    /// its realm back. Any other object gives the current realm.
     ///
     /// # Examples
     ///
@@ -461,7 +459,7 @@ impl Context {
                     ..
                 }) => *target,
                 ObjectKind::Function(data) => return data.realm,
-                ObjectKind::Host(data) => return data.realm().unwrap_or(self.realm),
+                ObjectKind::Host(data) => return data.realm(),
                 ObjectKind::Global(realm) => return *realm,
                 _ => return self.realm,
             };

@@ -521,14 +521,18 @@ impl<'s> Scope<'s> {
         let o = self.object(obj);
         let raw = self.cx().own_keys(o)?;
         // No collection happens between here and the end of the loop.
-        Ok(raw
-            .into_iter()
-            .map(|k| match k {
-                PropertyKey::Index(i) => Key::Index(i),
-                PropertyKey::String(s) => Key::Str(self.root_local(Value::string(s))),
-                PropertyKey::Symbol(s) => Key::Sym(self.root_local(Value::symbol(s))),
-            })
-            .collect())
+        Ok(raw.into_iter().map(|k| self.root_key(k)).collect())
+    }
+
+    /// `key` as a [`Key`] of this scope, its string or symbol rooted. The
+    /// caller guarantees the key is live: rooted, or made since the last
+    /// collection point.
+    pub(in crate::machine::scope) fn root_key(&mut self, key: PropertyKey) -> Key<'s> {
+        match key {
+            PropertyKey::Index(i) => Key::Index(i),
+            PropertyKey::String(s) => Key::Str(self.root_local(Value::string(s))),
+            PropertyKey::Symbol(s) => Key::Sym(self.root_local(Value::symbol(s))),
+        }
     }
 
     /// The prototype of `obj`, if it has one.
