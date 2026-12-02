@@ -11,8 +11,10 @@
 
 pub mod bigint;
 pub mod context;
+pub mod convert;
 pub mod exception;
 pub mod heap;
+pub mod interp;
 pub mod object;
 pub mod property;
 mod realm;
@@ -22,8 +24,10 @@ pub mod value;
 
 pub use bigint::BigInt;
 pub use context::{Context, EmbedderTracer};
+pub use convert::Hint;
 pub use exception::{ErrorKind, JsResult, Thrown};
 pub use heap::{Gc, Heap, Marks, Trace, Tracer};
+pub use interp::ScriptOrigin;
 pub use object::{FunctionData, HostData, Object, ObjectKind, RegExpData};
 pub use property::{PropertyDescriptor, PropertyKey};
 pub use roots::{Handle, Persistent};

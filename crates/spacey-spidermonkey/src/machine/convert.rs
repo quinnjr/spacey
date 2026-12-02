@@ -1,0 +1,828 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Copyright (c) 2025 Joseph R. Quinn
+
+//! Type conversions (ES5 clause 9) and the equality algorithms (ES5 11.9).
+//!
+//! Converting an object runs its `valueOf`/`toString` methods, so it can run
+//! script and collect. These functions keep the object they convert rooted
+//! while they do; a caller holding other values across a conversion must root
+//! those itself (the interpreter keeps its operands on its stack).
+
+use crate::machine::context::is_callable;
+use crate::machine::{
+    Context, ErrorKind, Gc, JsResult, JsString, Object, ObjectKind, Value, same_value,
+};
+
+/// The preferred result type of [`Context::to_primitive`] (ES5 8.12.8).
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{Context, Hint, Value};
+///
+/// let mut cx = Context::new();
+/// assert_eq!(cx.to_primitive(Value::TRUE, Hint::Number).unwrap(), Value::TRUE);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hint {
+    /// No preference: `Number`, except for `Date` objects, which prefer
+    /// `String`.
+    Default,
+    /// Try `valueOf` before `toString`.
+    Number,
+    /// Try `toString` before `valueOf`.
+    String,
+}
+
+/// The language types, for the equality algorithms.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Type {
+    Undefined,
+    Null,
+    Boolean,
+    Number,
+    String,
+    Symbol,
+    BigInt,
+    Object,
+}
+
+fn type_of_value(v: Value) -> Type {
+    if v.is_undefined() {
+        Type::Undefined
+    } else if v.is_null() {
+        Type::Null
+    } else if v.is_boolean() {
+        Type::Boolean
+    } else if v.is_number() {
+        Type::Number
+    } else if v.is_string() {
+        Type::String
+    } else if v.is_symbol() {
+        Type::Symbol
+    } else if v.is_bigint() {
+        Type::BigInt
+    } else {
+        Type::Object
+    }
+}
+
+/// ToUint32 (ES5 9.6) of a number.
+pub(crate) fn f64_to_uint32(n: f64) -> u32 {
+    if !n.is_finite() {
+        return 0;
+    }
+    // In [0, 2^32), so the cast is exact.
+    n.trunc().rem_euclid(4_294_967_296.0) as u32
+}
+
+/// ToInt32 (ES5 9.5) of a number.
+pub(crate) fn f64_to_int32(n: f64) -> i32 {
+    f64_to_uint32(n) as i32
+}
+
+/// ToString of a number (ES5 9.8.1): the shortest digits that round-trip,
+/// laid out by the exponent rules of step 6-10.
+pub(crate) fn number_to_string(m: f64) -> String {
+    if m.is_nan() {
+        return "NaN".to_owned();
+    }
+    if m == 0.0 {
+        return "0".to_owned();
+    }
+    if m.is_infinite() {
+        return if m > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
+    }
+    if m < 0.0 {
+        return format!("-{}", number_to_string(-m));
+    }
+    // `{:e}` prints the shortest round-trip digits as `d[.ddd]e<exp>`.
+    let scientific = format!("{m:e}");
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("LowerExp output has an exponent");
+    let exponent: i32 = exponent.parse().expect("LowerExp exponent is an integer");
+    let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+    let k = digits.len() as i32;
+    let n = exponent + 1;
+    if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        let (int, frac) = digits.split_at(n as usize);
+        format!("{int}.{frac}")
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let e = n - 1;
+        let sign = if e >= 0 { '+' } else { '-' };
+        let (first, rest) = digits.split_at(1);
+        if rest.is_empty() {
+            format!("{first}e{sign}{}", e.abs())
+        } else {
+            format!("{first}.{rest}e{sign}{}", e.abs())
+        }
+    }
+}
+
+/// StrWhiteSpaceChar (ES5 9.3.1): WhiteSpace and LineTerminator.
+fn is_str_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{9}' | '\u{A}' | '\u{B}' | '\u{C}' | '\u{D}' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
+/// The number of ASCII digits at the start of `b`.
+fn count_digits(b: &[u8]) -> usize {
+    b.iter().take_while(|c| c.is_ascii_digit()).count()
+}
+
+/// Whether `s` is an unsigned StrDecimalLiteral other than `Infinity`.
+fn is_decimal_literal(s: &str) -> bool {
+    let b = s.as_bytes();
+    let int_digits = count_digits(b);
+    let mut i = int_digits;
+    let mut frac_digits = 0;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        frac_digits = count_digits(&b[i..]);
+        i += frac_digits;
+    }
+    if int_digits + frac_digits == 0 {
+        return false;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let exp_digits = count_digits(&b[i..]);
+        if exp_digits == 0 {
+            return false;
+        }
+        i += exp_digits;
+    }
+    i == b.len()
+}
+
+/// ToNumber of a string (ES5 9.3.1): surrounding white space is ignored, an
+/// empty string is 0, `0x` introduces hex digits, and anything that is not a
+/// StringNumericLiteral is NaN.
+pub(crate) fn string_to_number(units: &[u16]) -> f64 {
+    let owned = String::from_utf16_lossy(units);
+    let s = owned.trim_matches(is_str_whitespace);
+    if s.is_empty() {
+        return 0.0;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return f64::NAN;
+        }
+        return hex.chars().fold(0.0, |acc, c| {
+            acc * 16.0 + f64::from(c.to_digit(16).expect("checked hex digit"))
+        });
+    }
+    let (sign, unsigned) = match s.as_bytes()[0] {
+        b'+' => (1.0, &s[1..]),
+        b'-' => (-1.0, &s[1..]),
+        _ => (1.0, s),
+    };
+    if unsigned == "Infinity" {
+        return sign * f64::INFINITY;
+    }
+    if !is_decimal_literal(unsigned) {
+        return f64::NAN;
+    }
+    sign * unsigned.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+impl Context {
+    /// ToBoolean (ES5 9.2).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// assert!(!cx.to_boolean(Value::number(0.0)));
+    /// let s = cx.new_string("x");
+    /// assert!(cx.to_boolean(s));
+    /// ```
+    pub fn to_boolean(&self, v: Value) -> bool {
+        if let Some(b) = v.as_boolean() {
+            return b;
+        }
+        if let Some(n) = v.as_number() {
+            return !(n == 0.0 || n.is_nan());
+        }
+        if let Some(s) = v.as_string() {
+            return !s.is_empty();
+        }
+        if let Some(b) = v.as_bigint_gc() {
+            return b.get().sign() != num_bigint::Sign::NoSign;
+        }
+        // Symbols and objects are true; undefined and null false.
+        !v.is_nullish()
+    }
+
+    /// ToNumber (ES5 9.3).
+    ///
+    /// # Errors
+    ///
+    /// Throws a `TypeError` for a Symbol or BigInt, and for an object that
+    /// cannot be converted to a primitive; propagates exceptions thrown by
+    /// its `valueOf`/`toString`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// let s = cx.new_string(" 0x1F ");
+    /// assert_eq!(cx.to_number(s).unwrap(), 31.0);
+    /// assert!(cx.to_number(Value::UNDEFINED).unwrap().is_nan());
+    /// ```
+    pub fn to_number(&mut self, v: Value) -> JsResult<f64> {
+        match type_of_value(v) {
+            Type::Number => Ok(v.as_number().expect("a number")),
+            Type::Undefined => Ok(f64::NAN),
+            Type::Null => Ok(0.0),
+            Type::Boolean => Ok(if v.as_boolean() == Some(true) {
+                1.0
+            } else {
+                0.0
+            }),
+            Type::String => Ok(string_to_number(
+                v.as_string().expect("a string").code_units(),
+            )),
+            Type::Symbol => {
+                Err(self.throw_error(ErrorKind::Type, "Cannot convert a Symbol value to a number"))
+            }
+            Type::BigInt => {
+                Err(self.throw_error(ErrorKind::Type, "Cannot convert a BigInt value to a number"))
+            }
+            Type::Object => {
+                let primitive = self.to_primitive(v, Hint::Number)?;
+                self.to_number(primitive)
+            }
+        }
+    }
+
+    /// ToString (ES5 9.8).
+    ///
+    /// # Errors
+    ///
+    /// Throws a `TypeError` for a Symbol and for an object that cannot be
+    /// converted to a primitive; propagates exceptions thrown by its
+    /// `toString`/`valueOf`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// let s = cx.to_string(Value::number(1e21)).unwrap();
+    /// assert_eq!(s.to_rust_string_lossy(), "1e+21");
+    /// ```
+    pub fn to_string(&mut self, v: Value) -> JsResult<Gc<JsString>> {
+        match type_of_value(v) {
+            Type::String => Ok(v.as_string().expect("a string")),
+            Type::Number => {
+                let s = number_to_string(v.as_number().expect("a number"));
+                Ok(self.heap.alloc(JsString::from_str(&s)))
+            }
+            Type::Undefined => Ok(self.intern("undefined")),
+            Type::Null => Ok(self.intern("null")),
+            Type::Boolean => Ok(self.intern(if v.as_boolean() == Some(true) {
+                "true"
+            } else {
+                "false"
+            })),
+            Type::BigInt => {
+                let s = v.as_bigint_gc().expect("a bigint").get().to_string();
+                Ok(self.heap.alloc(JsString::from_str(&s)))
+            }
+            Type::Symbol => {
+                Err(self.throw_error(ErrorKind::Type, "Cannot convert a Symbol value to a string"))
+            }
+            Type::Object => {
+                let primitive = self.to_primitive(v, Hint::String)?;
+                self.to_string(primitive)
+            }
+        }
+    }
+
+    /// ToString, then the result as a Rust string (lone surrogates become
+    /// U+FFFD).
+    ///
+    /// # Errors
+    ///
+    /// As [`Context::to_string`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// assert_eq!(cx.to_rust_string(Value::NULL).unwrap(), "null");
+    /// ```
+    pub fn to_rust_string(&mut self, v: Value) -> JsResult<String> {
+        Ok(self.to_string(v)?.to_rust_string_lossy())
+    }
+
+    /// ToObject (ES5 9.9): wraps a boolean, number or string in a new
+    /// wrapper object; an object is returned unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Throws a `TypeError` for `undefined` and `null`, and (until their
+    /// wrapper objects exist) for Symbols and BigInts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ObjectKind, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// let o = cx.to_object(Value::TRUE).unwrap();
+    /// assert!(matches!(*o.kind(), ObjectKind::Boolean(true)));
+    /// assert!(cx.to_object(Value::NULL).is_err());
+    /// # cx.take_exception();
+    /// ```
+    pub fn to_object(&mut self, v: Value) -> JsResult<Gc<Object>> {
+        let kind = match type_of_value(v) {
+            Type::Object => return Ok(v.as_object().expect("an object")),
+            Type::Boolean => ObjectKind::Boolean(v.as_boolean() == Some(true)),
+            Type::Number => ObjectKind::Number(v.as_number().expect("a number")),
+            Type::String => ObjectKind::String(v.as_string().expect("a string")),
+            Type::Undefined | Type::Null => {
+                let which = if v.is_null() { "null" } else { "undefined" };
+                let message = format!("Cannot convert {which} to object");
+                return Err(self.throw_error(ErrorKind::Type, &message));
+            }
+            Type::Symbol | Type::BigInt => {
+                return Err(self.throw_error(
+                    ErrorKind::Type,
+                    "Symbol and BigInt wrapper objects are not supported yet",
+                ));
+            }
+        };
+        // Until the wrapper prototypes exist, wrappers inherit from
+        // Object.prototype.
+        let proto = Some(self.realm.object_prototype);
+        Ok(self.heap.alloc(Object::new(proto, kind)))
+    }
+
+    /// ToPrimitive (ES5 9.1, 8.12.8 `[[DefaultValue]]`): a primitive is
+    /// returned unchanged; an object's `valueOf` and `toString` are called
+    /// in the order `hint` gives until one returns a primitive.
+    ///
+    /// # Errors
+    ///
+    /// Throws a `TypeError` when neither method exists or returns a
+    /// primitive; propagates exceptions thrown while finding or calling them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Hint, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// assert_eq!(cx.to_primitive(Value::NULL, Hint::Default).unwrap(), Value::NULL);
+    /// // A plain object has no methods yet, so it cannot be converted.
+    /// let o = Value::object(cx.new_object());
+    /// assert!(cx.to_primitive(o, Hint::Default).is_err());
+    /// # cx.take_exception();
+    /// ```
+    pub fn to_primitive(&mut self, v: Value, hint: Hint) -> JsResult<Value> {
+        let Some(obj) = v.as_object() else {
+            return Ok(v);
+        };
+        let is_date = matches!(*obj.kind(), ObjectKind::Date(_));
+        let order = match hint {
+            Hint::String => ["toString", "valueOf"],
+            Hint::Default if is_date => ["toString", "valueOf"],
+            Hint::Default | Hint::Number => ["valueOf", "toString"],
+        };
+        self.root_scope(|cx| {
+            cx.root(v);
+            for name in order {
+                let key = cx.key(name);
+                let method = cx.get(obj, key)?;
+                if is_callable(method) {
+                    let result = cx.call_function(method, v, &[])?;
+                    if !result.is_object() {
+                        return Ok(result);
+                    }
+                }
+            }
+            Err(cx.throw_error(ErrorKind::Type, "Cannot convert object to primitive value"))
+        })
+    }
+
+    /// ToInt32 (ES5 9.5).
+    ///
+    /// # Errors
+    ///
+    /// As [`Context::to_number`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// assert_eq!(cx.to_int32(Value::number(2147483648.0)).unwrap(), -2147483648);
+    /// ```
+    pub fn to_int32(&mut self, v: Value) -> JsResult<i32> {
+        Ok(f64_to_int32(self.to_number(v)?))
+    }
+
+    /// ToUint32 (ES5 9.6).
+    ///
+    /// # Errors
+    ///
+    /// As [`Context::to_number`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// assert_eq!(cx.to_uint32(Value::number(-1.0)).unwrap(), u32::MAX);
+    /// ```
+    pub fn to_uint32(&mut self, v: Value) -> JsResult<u32> {
+        Ok(f64_to_uint32(self.to_number(v)?))
+    }
+
+    /// The Strict Equality Comparison Algorithm (ES5 11.9.6), `===`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let cx = Context::new();
+    /// assert!(cx.strict_equals(Value::number(0.0), Value::number(-0.0)));
+    /// assert!(!cx.strict_equals(Value::number(f64::NAN), Value::number(f64::NAN)));
+    /// ```
+    pub fn strict_equals(&self, a: Value, b: Value) -> bool {
+        if let (Some(x), Some(y)) = (a.as_number(), b.as_number()) {
+            return x == y;
+        }
+        // Strings and BigInts by content, everything else by identity.
+        same_value(a, b)
+    }
+
+    /// The Abstract Equality Comparison Algorithm (ES5 11.9.3), `==`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates exceptions from converting an object operand with
+    /// [`Context::to_primitive`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// let one = cx.new_string("1");
+    /// assert!(cx.loose_equals(one, Value::number(1.0)).unwrap());
+    /// assert!(cx.loose_equals(Value::NULL, Value::UNDEFINED).unwrap());
+    /// ```
+    pub fn loose_equals(&mut self, a: Value, b: Value) -> JsResult<bool> {
+        let (ta, tb) = (type_of_value(a), type_of_value(b));
+        if ta == tb {
+            return Ok(self.strict_equals(a, b));
+        }
+        match (ta, tb) {
+            (Type::Undefined | Type::Null, Type::Undefined | Type::Null) => Ok(true),
+            (Type::Number, Type::String) | (Type::String, Type::Number) => {
+                Ok(self.to_number(a)? == self.to_number(b)?)
+            }
+            (Type::Boolean, _) => {
+                let a = Value::number(self.to_number(a)?);
+                self.loose_equals(a, b)
+            }
+            (_, Type::Boolean) => {
+                let b = Value::number(self.to_number(b)?);
+                self.loose_equals(a, b)
+            }
+            (Type::Number | Type::String | Type::Symbol | Type::BigInt, Type::Object) => {
+                let b = self.root_scope(|cx| {
+                    cx.root(a);
+                    cx.to_primitive(b, Hint::Default)
+                })?;
+                self.loose_equals(a, b)
+            }
+            (Type::Object, Type::Number | Type::String | Type::Symbol | Type::BigInt) => {
+                let a = self.root_scope(|cx| {
+                    cx.root(b);
+                    cx.to_primitive(a, Hint::Default)
+                })?;
+                self.loose_equals(a, b)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// The `typeof` operator (ES5 11.4.3).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// assert_eq!(cx.type_of(Value::NULL), "object");
+    /// let o = Value::object(cx.new_object());
+    /// assert_eq!(cx.type_of(o), "object");
+    /// ```
+    pub fn type_of(&self, v: Value) -> &'static str {
+        match type_of_value(v) {
+            Type::Undefined => "undefined",
+            Type::Null => "object",
+            Type::Boolean => "boolean",
+            Type::Number => "number",
+            Type::String => "string",
+            Type::Symbol => "symbol",
+            Type::BigInt => "bigint",
+            Type::Object if is_callable(v) => "function",
+            Type::Object => "object",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::{Context, ObjectKind, PropertyDescriptor, Value};
+
+    fn units(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn take_error_name(cx: &mut Context) -> String {
+        let e = cx.take_exception().expect("an exception is pending");
+        let e = e.as_object().expect("errors are objects");
+        let name = cx.key("name");
+        let name = cx.get(e, name).unwrap();
+        name.as_string().unwrap().to_rust_string_lossy()
+    }
+
+    #[test]
+    fn test_number_to_string_uses_es_exponent_rules() {
+        assert_eq!(number_to_string(1e21), "1e+21");
+        assert_eq!(number_to_string(1e-7), "1e-7");
+        assert_eq!(
+            number_to_string(123456789012345680000.0),
+            "123456789012345680000"
+        );
+        assert_eq!(number_to_string(-0.0), "0");
+    }
+
+    #[test]
+    fn test_number_to_string_other_forms() {
+        assert_eq!(number_to_string(0.1 + 0.2), "0.30000000000000004");
+        assert_eq!(number_to_string(f64::NAN), "NaN");
+        assert_eq!(number_to_string(f64::INFINITY), "Infinity");
+        assert_eq!(number_to_string(f64::NEG_INFINITY), "-Infinity");
+        assert_eq!(number_to_string(42.0), "42");
+        assert_eq!(number_to_string(-1.5), "-1.5");
+        assert_eq!(number_to_string(0.000001), "0.000001");
+        assert_eq!(number_to_string(1.5e-7), "1.5e-7");
+        assert_eq!(number_to_string(1.25e30), "1.25e+30");
+        assert_eq!(number_to_string(123.456), "123.456");
+        assert_eq!(number_to_string(1e20), "100000000000000000000");
+    }
+
+    #[test]
+    fn test_string_to_number_follows_es_grammar() {
+        let n = |s: &str| string_to_number(&units(s));
+        assert_eq!(n("  42\n\t"), 42.0);
+        assert_eq!(n(""), 0.0);
+        assert_eq!(n(" \u{A0}\u{FEFF}\u{2028} "), 0.0);
+        assert_eq!(n("0x1F"), 31.0);
+        assert_eq!(n("0XfF"), 255.0);
+        assert_eq!(n("Infinity"), f64::INFINITY);
+        assert_eq!(n("-Infinity"), f64::NEG_INFINITY);
+        assert_eq!(n("+Infinity"), f64::INFINITY);
+        assert_eq!(n("1.5e3"), 1500.0);
+        assert_eq!(n(".5"), 0.5);
+        assert_eq!(n("5."), 5.0);
+        assert_eq!(n("-2E-2"), -0.02);
+        assert!(n("-0").is_sign_negative());
+        for bad in [
+            "abc", "1a", "0x", "0xg", "-0x10", "inf", "infinity", "NaN", ".", "1e", "1e+", "+",
+            "1 2", "e5",
+        ] {
+            assert!(n(bad).is_nan(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_to_boolean_of_each_type() {
+        let mut cx = Context::new();
+        assert!(!cx.to_boolean(Value::UNDEFINED));
+        assert!(!cx.to_boolean(Value::NULL));
+        assert!(!cx.to_boolean(Value::FALSE));
+        assert!(cx.to_boolean(Value::TRUE));
+        assert!(!cx.to_boolean(Value::number(0.0)));
+        assert!(!cx.to_boolean(Value::number(-0.0)));
+        assert!(!cx.to_boolean(Value::number(f64::NAN)));
+        assert!(cx.to_boolean(Value::number(2.0)));
+        let empty = cx.new_string("");
+        let full = cx.new_string("x");
+        assert!(!cx.to_boolean(empty));
+        assert!(cx.to_boolean(full));
+        let o = Value::object(cx.new_object());
+        assert!(cx.to_boolean(o));
+    }
+
+    #[test]
+    fn test_to_number_of_primitives() {
+        let mut cx = Context::new();
+        assert!(cx.to_number(Value::UNDEFINED).unwrap().is_nan());
+        assert_eq!(cx.to_number(Value::NULL).unwrap(), 0.0);
+        assert_eq!(cx.to_number(Value::TRUE).unwrap(), 1.0);
+        assert_eq!(cx.to_number(Value::FALSE).unwrap(), 0.0);
+        let s = cx.new_string(" 0x10 ");
+        assert_eq!(cx.to_number(s).unwrap(), 16.0);
+    }
+
+    #[test]
+    fn test_to_primitive_of_object_without_methods_throws_type_error() {
+        let mut cx = Context::new();
+        let o = Value::object(cx.new_object());
+        for hint in [Hint::Default, Hint::Number, Hint::String] {
+            assert!(cx.to_primitive(o, hint).is_err());
+            assert_eq!(take_error_name(&mut cx), "TypeError");
+        }
+        assert!(cx.to_number(o).is_err());
+        assert_eq!(take_error_name(&mut cx), "TypeError");
+        assert!(cx.to_string(o).is_err());
+        assert_eq!(take_error_name(&mut cx), "TypeError");
+        // A primitive is its own primitive value.
+        assert_eq!(
+            cx.to_primitive(Value::TRUE, Hint::String).unwrap(),
+            Value::TRUE
+        );
+    }
+
+    #[test]
+    fn test_to_primitive_goes_through_call_hook() {
+        // Until functions exist the hook throws "not callable"; that error
+        // shows the method was found and called rather than skipped.
+        let mut cx = Context::new();
+        let o = cx.new_object();
+        let f = cx.new_function_kind_object_for_test();
+        let value_of = cx.key("valueOf");
+        cx.define_property(o, value_of, PropertyDescriptor::data(f, true, true, true))
+            .unwrap();
+        assert!(cx.to_number(Value::object(o)).is_err());
+        let e = cx.take_exception().unwrap().as_object().unwrap();
+        let message = cx.key("message");
+        let m = cx.get(e, message).unwrap();
+        assert_eq!(
+            m.as_string().unwrap().to_rust_string_lossy(),
+            "not callable"
+        );
+    }
+
+    #[test]
+    fn test_to_string_of_primitives() {
+        let mut cx = Context::new();
+        let cases = [
+            (Value::UNDEFINED, "undefined"),
+            (Value::NULL, "null"),
+            (Value::TRUE, "true"),
+            (Value::FALSE, "false"),
+            (Value::number(-0.0), "0"),
+            (Value::number(2.5), "2.5"),
+        ];
+        for (v, expected) in cases {
+            assert_eq!(cx.to_rust_string(v).unwrap(), expected);
+        }
+        let s = cx.new_string("same");
+        assert_eq!(Value::string(cx.to_string(s).unwrap()), s);
+        let big = cx.new_bigint_for_test(-12);
+        assert_eq!(cx.to_rust_string(big).unwrap(), "-12");
+    }
+
+    #[test]
+    fn test_to_object_wraps_primitives_and_rejects_nullish() {
+        let mut cx = Context::new();
+        let o = cx.to_object(Value::TRUE).unwrap();
+        assert!(matches!(*o.kind(), ObjectKind::Boolean(true)));
+        let o = cx.to_object(Value::number(3.0)).unwrap();
+        assert!(matches!(*o.kind(), ObjectKind::Number(n) if n == 3.0));
+        let s = cx.new_string("s");
+        let o = cx.to_object(s).unwrap();
+        assert!(matches!(*o.kind(), ObjectKind::String(_)));
+        let plain = cx.new_object();
+        assert_eq!(cx.to_object(Value::object(plain)).unwrap(), plain);
+        for v in [Value::UNDEFINED, Value::NULL] {
+            assert!(cx.to_object(v).is_err());
+            assert_eq!(take_error_name(&mut cx), "TypeError");
+        }
+    }
+
+    #[test]
+    fn test_to_int32_and_to_uint32() {
+        let mut cx = Context::new();
+        let cases = [
+            (0.0, 0, 0),
+            (-1.0, -1, 4294967295),
+            (4294967296.0, 0, 0),
+            (2147483648.0, -2147483648, 2147483648),
+            (-5.7, -5, 4294967291),
+            (f64::NAN, 0, 0),
+            (f64::INFINITY, 0, 0),
+            (1e20, 1661992960, 1661992960),
+        ];
+        for (n, i, u) in cases {
+            assert_eq!(cx.to_int32(Value::number(n)).unwrap(), i, "{n}");
+            assert_eq!(cx.to_uint32(Value::number(n)).unwrap(), u, "{n}");
+        }
+        let s = cx.new_string("7");
+        assert_eq!(cx.to_int32(s).unwrap(), 7);
+    }
+
+    #[test]
+    fn test_strict_equals() {
+        let mut cx = Context::new();
+        assert!(cx.strict_equals(Value::number(0.0), Value::number(-0.0)));
+        assert!(!cx.strict_equals(Value::number(f64::NAN), Value::number(f64::NAN)));
+        let (a, b) = (cx.new_string("ab"), cx.new_string("ab"));
+        assert!(cx.strict_equals(a, b));
+        assert!(!cx.strict_equals(a, Value::number(1.0)));
+        let (o1, o2) = (
+            Value::object(cx.new_object()),
+            Value::object(cx.new_object()),
+        );
+        assert!(cx.strict_equals(o1, o1));
+        assert!(!cx.strict_equals(o1, o2));
+        assert!(cx.strict_equals(Value::NULL, Value::NULL));
+        assert!(!cx.strict_equals(Value::NULL, Value::UNDEFINED));
+    }
+
+    #[test]
+    fn test_loose_equals() {
+        let mut cx = Context::new();
+        let one = cx.new_string("1");
+        let empty = cx.new_string("");
+        let num = |n: f64| Value::number(n);
+        assert!(cx.loose_equals(Value::NULL, Value::UNDEFINED).unwrap());
+        assert!(cx.loose_equals(Value::UNDEFINED, Value::NULL).unwrap());
+        assert!(cx.loose_equals(one, num(1.0)).unwrap());
+        assert!(cx.loose_equals(num(1.0), one).unwrap());
+        assert!(cx.loose_equals(Value::TRUE, one).unwrap());
+        assert!(cx.loose_equals(num(0.0), Value::FALSE).unwrap());
+        assert!(cx.loose_equals(empty, num(0.0)).unwrap());
+        assert!(!cx.loose_equals(num(f64::NAN), num(f64::NAN)).unwrap());
+        assert!(!cx.loose_equals(Value::NULL, num(0.0)).unwrap());
+        assert!(!cx.loose_equals(Value::UNDEFINED, Value::FALSE).unwrap());
+        let o = Value::object(cx.new_object());
+        assert!(cx.loose_equals(o, o).unwrap());
+        assert!(!cx.loose_equals(o, Value::NULL).unwrap());
+        // Comparing an object with a primitive needs ToPrimitive, which
+        // throws while the object has no valueOf/toString.
+        assert!(cx.loose_equals(o, num(1.0)).is_err());
+        assert_eq!(take_error_name(&mut cx), "TypeError");
+        assert!(cx.loose_equals(one, o).is_err());
+        assert_eq!(take_error_name(&mut cx), "TypeError");
+    }
+
+    #[test]
+    fn test_type_of() {
+        let mut cx = Context::new();
+        let s = cx.new_string("");
+        let o = Value::object(cx.new_object());
+        let f = cx.new_function_kind_object_for_test();
+        let big = cx.new_bigint_for_test(1);
+        assert_eq!(cx.type_of(Value::UNDEFINED), "undefined");
+        assert_eq!(cx.type_of(Value::NULL), "object");
+        assert_eq!(cx.type_of(Value::TRUE), "boolean");
+        assert_eq!(cx.type_of(Value::number(1.0)), "number");
+        assert_eq!(cx.type_of(s), "string");
+        assert_eq!(cx.type_of(o), "object");
+        assert_eq!(cx.type_of(f), "function");
+        assert_eq!(cx.type_of(big), "bigint");
+    }
+}

@@ -8,14 +8,16 @@
 //!
 //! The context owns the heap and is the only thing that collects it, always
 //! together with the weak intern table. Collection runs only from
-//! [`Context::collect_garbage`] (and, later, interpreter safepoints), never
-//! from an allocation. The roots are the realm, the root stack, the
+//! [`Context::collect_garbage`], which the interpreter also calls at its
+//! safepoints, never from an allocation. The roots are the realm, the
+//! interpreter's frames, operand stack and locals, the root stack, the
 //! persistent roots, the pending exception and whatever the embedder tracer
 //! marks.
 
 use std::panic::AssertUnwindSafe;
 
 use crate::machine::exception::{ErrorKind, JsResult, Thrown};
+use crate::machine::interp::VmState;
 use crate::machine::realm::Realm;
 use crate::machine::roots::{Handle, Persistent, PersistentRoots, RootStack};
 use crate::machine::{
@@ -36,22 +38,26 @@ fn parse_array_index(s: &str) -> Option<u32> {
     s.parse::<u32>().ok().filter(|&i| i != u32::MAX)
 }
 
+/// [`parse_array_index`] over UTF-16 code units.
+fn parse_array_index_units(units: &[u16]) -> Option<u32> {
+    // At most ten digits; anything longer is not an index.
+    if units.len() > 10 || !units.iter().all(|&u| (0x30..=0x39).contains(&u)) {
+        return None;
+    }
+    let digits: String = units.iter().map(|&u| char::from(u as u8)).collect();
+    parse_array_index(&digits)
+}
+
 fn is_array(obj: Gc<Object>) -> bool {
     matches!(*obj.kind(), ObjectKind::Array)
 }
 
-fn is_length_key(key: PropertyKey) -> bool {
+pub(crate) fn is_length_key(key: PropertyKey) -> bool {
     matches!(key, PropertyKey::String(s) if s.code_units().iter().copied().eq("length".encode_utf16()))
 }
 
-/// Whether `v` is a number that is exactly a valid array length.
-fn is_valid_array_length(v: Value) -> bool {
-    v.as_number()
-        .is_some_and(|n| n >= 0.0 && n <= f64::from(u32::MAX) && n.fract() == 0.0)
-}
-
 /// Whether `v` can be called. Only function objects are callable.
-fn is_callable(v: Value) -> bool {
+pub(crate) fn is_callable(v: Value) -> bool {
     v.as_object()
         .is_some_and(|o| matches!(*o.kind(), ObjectKind::Function(_)))
 }
@@ -92,9 +98,11 @@ pub type EmbedderTracer = Box<dyn FnMut(&mut Tracer)>;
 /// assert_send::<Context>();
 /// ```
 pub struct Context {
-    heap: Heap,
+    pub(crate) heap: Heap,
     interner: Interner,
-    realm: Realm,
+    pub(crate) realm: Realm,
+    /// The interpreter's frames, operand stack and locals.
+    pub(crate) vm: VmState,
     root_stack: RootStack,
     persistent: PersistentRoots,
     pending_exception: Option<Value>,
@@ -102,7 +110,8 @@ pub struct Context {
 }
 
 impl Context {
-    /// Creates a runtime with a fresh realm entered.
+    /// Creates a runtime with a fresh realm entered. The global object has
+    /// its value properties `NaN`, `Infinity` and `undefined`.
     ///
     /// # Examples
     ///
@@ -115,14 +124,33 @@ impl Context {
     pub fn new() -> Context {
         let mut heap = Heap::new();
         let realm = Realm::new(&mut heap);
-        Context {
+        let mut cx = Context {
             heap,
             interner: Interner::new(),
             realm,
+            vm: VmState::new(),
             root_stack: RootStack::default(),
             persistent: PersistentRoots::default(),
             pending_exception: None,
             embedder_tracer: None,
+        };
+        cx.define_global_values();
+        cx
+    }
+
+    /// The value properties of the global object (ES5 15.1.1): read-only,
+    /// non-enumerable and non-configurable.
+    fn define_global_values(&mut self) {
+        let global = self.global();
+        for (name, value) in [
+            ("NaN", Value::number(f64::NAN)),
+            ("Infinity", Value::number(f64::INFINITY)),
+            ("undefined", Value::UNDEFINED),
+        ] {
+            let key = self.key(name);
+            let defined = global
+                .define_own_property(key, PropertyDescriptor::data(value, false, false, false));
+            debug_assert!(defined, "a fresh global object accepts new properties");
         }
     }
 
@@ -361,10 +389,15 @@ impl Context {
 
     /// `[[DefineOwnProperty]]`: false when the definition is rejected.
     ///
+    /// A value for an array's `length` is converted as ES5 15.4.5.1 step 3
+    /// says: it must satisfy `ToUint32(v) == ToNumber(v)`, and the property
+    /// receives that number.
+    ///
     /// # Errors
     ///
     /// Throws a `RangeError` when `desc` gives an array's `length` a value
-    /// that is not a valid array length (ES5 15.4.5.1 step 3.d).
+    /// that is not a valid array length (ES5 15.4.5.1 step 3.d), and
+    /// propagates an exception thrown while converting it.
     ///
     /// # Examples
     ///
@@ -382,16 +415,45 @@ impl Context {
         &mut self,
         obj: Gc<Object>,
         key: PropertyKey,
-        desc: PropertyDescriptor,
+        mut desc: PropertyDescriptor,
     ) -> JsResult<bool> {
         if let Some(v) = desc.value
             && is_length_key(key)
             && is_array(obj)
-            && !is_valid_array_length(v)
         {
-            return Err(self.throw_error(ErrorKind::Range, "Invalid array length"));
+            desc.value = Some(Value::number(f64::from(
+                self.array_length_value(obj, key, v)?,
+            )));
         }
         Ok(obj.define_own_property(key, desc))
+    }
+
+    /// ES5 15.4.5.1 steps 3.c-3.d: the new length `v` denotes for `array`.
+    /// `key` is the `length` key, used again once the conversion is done.
+    fn array_length_value(
+        &mut self,
+        array: Gc<Object>,
+        key: PropertyKey,
+        v: Value,
+    ) -> JsResult<u32> {
+        let (len, number) = if let Some(n) = v.as_number() {
+            (crate::machine::convert::f64_to_uint32(n), n)
+        } else {
+            // Conversion may run script, so keep both alive meanwhile. The
+            // spec converts twice, and so may call `valueOf` twice.
+            self.root_scope(|cx| {
+                cx.root(Value::object(array));
+                cx.root(v);
+                if let PropertyKey::String(s) = key {
+                    cx.root(Value::string(s));
+                }
+                Ok((cx.to_uint32(v)?, cx.to_number(v)?))
+            })?
+        };
+        if f64::from(len) != number {
+            return Err(self.throw_error(ErrorKind::Range, "Invalid array length"));
+        }
+        Ok(len)
     }
 
     /// `[[OwnPropertyKeys]]`: indices ascending, then strings in insertion
@@ -444,6 +506,18 @@ impl Context {
         }
     }
 
+    /// [`Context::key`] for a string already on the heap.
+    pub(crate) fn key_from_string(&mut self, s: Gc<JsString>) -> PropertyKey {
+        let units = s.code_units();
+        if let Some(i) = parse_array_index_units(units) {
+            return PropertyKey::Index(i);
+        }
+        if s.is_interned() {
+            return PropertyKey::String(s);
+        }
+        PropertyKey::String(self.interner.intern_units(&mut self.heap, units))
+    }
+
     /// Makes `value` the pending exception and returns the marker to
     /// propagate.
     ///
@@ -479,11 +553,18 @@ impl Context {
     /// assert_eq!(m.as_string().unwrap().to_rust_string_lossy(), "nope");
     /// ```
     pub fn throw_error(&mut self, kind: ErrorKind, message: &str) -> Thrown {
+        self.throw_named_error(kind.name(), message)
+    }
+
+    /// Throws a plain object with own `name` and `message` properties; used
+    /// for error names that have no [`ErrorKind`], such as the interpreter's
+    /// `InternalError`.
+    pub(crate) fn throw_named_error(&mut self, name: &str, message: &str) -> Thrown {
         // Allocation never collects, so nothing here needs rooting.
         let error = self.new_object();
         let name_key = self.key("name");
         let message_key = self.key("message");
-        let name = self.new_string(kind.name());
+        let name = self.new_string(name);
         let message = self.new_string(message);
         for (key, value) in [(name_key, name), (message_key, message)] {
             let defined =
@@ -682,6 +763,7 @@ impl Context {
             heap,
             interner,
             realm,
+            vm,
             root_stack,
             persistent,
             pending_exception,
@@ -690,6 +772,7 @@ impl Context {
         heap.collect_with(
             &mut |t| {
                 realm.trace(t);
+                vm.trace(t);
                 root_stack.trace(t);
                 persistent.trace(t);
                 if let Some(v) = *pending_exception {
@@ -701,6 +784,7 @@ impl Context {
             },
             &mut |marks| interner.trace_weak(&|s| marks.is_marked(s)),
         );
+        vm.collected(heap.bytes_allocated());
     }
 
     /// The number of cells on the heap.
@@ -722,7 +806,12 @@ impl Context {
     /// Internal hook that calls `callee` with `this` and `args`; accessors go
     /// through it. Functions do not exist yet, so it throws a `TypeError`.
     // TODO(task 7): invoke real function objects here.
-    fn call_function(&mut self, callee: Value, this: Value, args: &[Value]) -> JsResult<Value> {
+    pub(crate) fn call_function(
+        &mut self,
+        callee: Value,
+        this: Value,
+        args: &[Value],
+    ) -> JsResult<Value> {
         let _ = (callee, this, args);
         Err(self.throw_error(ErrorKind::Type, "not callable"))
     }
@@ -735,12 +824,26 @@ impl Default for Context {
 }
 
 #[cfg(test)]
+impl Context {
+    /// A function-kind object, standing in for a callable until Task 7.
+    pub(crate) fn new_function_kind_object_for_test(&mut self) -> Value {
+        let proto = Some(self.realm.object_prototype);
+        let kind = ObjectKind::Function(crate::machine::FunctionData::default());
+        Value::object(self.heap.alloc(Object::new(proto, kind)))
+    }
+
+    /// A BigInt value; script cannot make one yet.
+    pub(crate) fn new_bigint_for_test(&mut self, n: i64) -> Value {
+        Value::bigint(self.heap.alloc(crate::machine::BigInt::new(n.into())))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
     use super::*;
-    use crate::machine::FunctionData;
 
     fn num(n: f64) -> Value {
         Value::number(n)
@@ -757,12 +860,7 @@ mod tests {
 
     /// A function-kind object, standing in for a callable until Task 7.
     fn function_object(ctx: &mut Context) -> Value {
-        let proto = Some(ctx.realm.object_prototype);
-        let f = ctx.heap.alloc(Object::new(
-            proto,
-            ObjectKind::Function(FunctionData::default()),
-        ));
-        Value::object(f)
+        ctx.new_function_kind_object_for_test()
     }
 
     /// Takes the pending exception and returns its `name` and `message`.

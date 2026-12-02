@@ -1,0 +1,1215 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Copyright (c) 2025 Joseph R. Quinn
+
+//! The bytecode interpreter.
+//!
+//! One dispatch loop, [`Context::run`], executes the frame on top of the
+//! context's frame stack until the frame it was entered for has finished.
+//! The loop is re-entrant: Rust code running inside it (a conversion calling
+//! `valueOf`, later a native function) may push another frame and enter the
+//! loop again, and the inner loop returns when that frame is done.
+//!
+//! Frames, the operand stack and the local slots all live in [`VmState`] on
+//! the [`Context`], so a collection sees them as roots. A frame's operand
+//! stack is the part of the shared stack above its `stack_base`; its locals
+//! are the slots from its `locals_base`. A local listed in
+//! [`FunctionTemplate::captured_locals`] is a [`VarCell`] on the heap that
+//! closures can share (see [`crate::compiler::bytecode`]).
+//!
+//! Operands stay on the stack while an instruction converts them, because a
+//! conversion may run script and collect; a converted operand replaces the
+//! original in its slot. Collection happens only at safepoints: backward
+//! jumps (and, later, calls), when the heap has doubled since the last
+//! collection, and never below 1 MiB.
+//!
+//! An exception leaves the loop through [`Context::unwind`], the single place
+//! that will consult the code's handler table once `try` is executed.
+
+use std::cell::Cell;
+use std::sync::Arc;
+
+use crate::Error;
+use crate::compiler::{Compiler, Constant, FunctionTemplate, Instruction, OpCode, Operand};
+use crate::machine::context::is_length_key;
+use crate::machine::convert::{f64_to_int32, f64_to_uint32, number_to_string};
+use crate::machine::{
+    Context, ErrorKind, Gc, Hint, JsResult, JsString, PropertyDescriptor, PropertyKey, Thrown,
+    Trace, Tracer, Value,
+};
+use crate::parser::Parser;
+
+/// The heap size below which a safepoint never collects.
+const MIN_GC_THRESHOLD: usize = 1 << 20;
+
+/// Where a script comes from, for error reports.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::ScriptOrigin;
+///
+/// let origin = ScriptOrigin { name: "main.js", line: 1 };
+/// assert_eq!(origin.line, 1);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptOrigin<'a> {
+    /// The script's name, such as a file name or URL.
+    pub name: &'a str,
+    /// The line number of the script's first line.
+    pub line: u32,
+}
+
+/// A heap cell holding a captured local variable.
+pub(crate) struct VarCell {
+    value: Cell<Value>,
+}
+
+impl VarCell {
+    fn new(value: Value) -> VarCell {
+        VarCell {
+            value: Cell::new(value),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Value {
+        self.value.get()
+    }
+
+    pub(crate) fn set(&self, value: Value) {
+        self.value.set(value);
+    }
+}
+
+impl Trace for VarCell {
+    fn trace(&self, tracer: &mut Tracer) {
+        tracer.mark_value(self.value.get());
+    }
+}
+
+/// One local slot of a frame.
+#[derive(Clone, Copy)]
+pub(crate) enum LocalSlot {
+    /// An ordinary local.
+    Value(Value),
+    /// A captured local, shared with closures.
+    Cell(Gc<VarCell>),
+}
+
+/// An activation of a function template (or of a script).
+pub(crate) struct Frame {
+    /// The code being run.
+    pub(crate) template: Arc<FunctionTemplate>,
+    /// The instruction to resume at; up to date whenever the loop is not
+    /// running this frame, and at the faulting instruction during unwinding.
+    pub(crate) pc: usize,
+    /// Where this frame's operand stack starts in [`VmState::stack`].
+    pub(crate) stack_base: usize,
+    /// Where this frame's locals start in [`VmState::locals`].
+    pub(crate) locals_base: usize,
+}
+
+/// The interpreter's state: every frame, operand and local of every active
+/// script and function. All of it is a GC root.
+pub(crate) struct VmState {
+    pub(crate) frames: Vec<Frame>,
+    pub(crate) stack: Vec<Value>,
+    pub(crate) locals: Vec<LocalSlot>,
+    /// A safepoint collects once the heap holds this many bytes.
+    gc_threshold: usize,
+}
+
+impl VmState {
+    pub(crate) fn new() -> VmState {
+        VmState {
+            frames: Vec::new(),
+            stack: Vec::new(),
+            locals: Vec::new(),
+            gc_threshold: MIN_GC_THRESHOLD,
+        }
+    }
+
+    /// Marks the operand stack and the locals.
+    pub(crate) fn trace(&self, tracer: &mut Tracer) {
+        for &v in &self.stack {
+            tracer.mark_value(v);
+        }
+        for slot in &self.locals {
+            match *slot {
+                LocalSlot::Value(v) => tracer.mark_value(v),
+                LocalSlot::Cell(cell) => tracer.mark(cell),
+            }
+        }
+    }
+
+    /// Sets the next safepoint threshold after a collection that left
+    /// `live_bytes` on the heap.
+    ///
+    /// `live_bytes` counts only cell sizes, not the buffers cells own (an
+    /// object's property storage, a string's code units), so the heap is in
+    /// fact larger than the threshold suggests.
+    pub(crate) fn collected(&mut self, live_bytes: usize) {
+        self.gc_threshold = live_bytes.saturating_mul(2).max(MIN_GC_THRESHOLD);
+    }
+}
+
+/// What the loop does after an instruction.
+enum Flow {
+    /// Continue with the next instruction.
+    Next,
+    /// Continue at this instruction.
+    Jump(usize),
+    /// The script has finished.
+    Halt,
+}
+
+/// The message of a parse or compile error, without its kind prefix.
+fn compile_error_message(error: &Error) -> &str {
+    match error {
+        Error::SyntaxError(m)
+        | Error::TypeError(m)
+        | Error::ReferenceError(m)
+        | Error::RangeError(m)
+        | Error::InternalError(m)
+        | Error::Io(m) => m,
+    }
+}
+
+fn operand(instruction: &Instruction) -> &Operand {
+    instruction
+        .operand
+        .as_ref()
+        .unwrap_or_else(|| panic!("{:?} needs an operand", instruction.opcode))
+}
+
+/// The index operand of a `Constant`, `Local` or `Property` instruction.
+fn index_operand(instruction: &Instruction) -> usize {
+    match *operand(instruction) {
+        Operand::Constant(i) | Operand::Local(i) | Operand::Property(i) => usize::from(i),
+        ref other => panic!("{:?} has operand {other:?}", instruction.opcode),
+    }
+}
+
+fn jump_operand(instruction: &Instruction) -> usize {
+    match *operand(instruction) {
+        Operand::Jump(target) => usize::try_from(target).expect("jump targets are not negative"),
+        ref other => panic!("{:?} has operand {other:?}", instruction.opcode),
+    }
+}
+
+fn count_operand(instruction: &Instruction) -> usize {
+    match *operand(instruction) {
+        Operand::ArgCount(n) => usize::from(n),
+        ref other => panic!("{:?} has operand {other:?}", instruction.opcode),
+    }
+}
+
+/// The name a `Property` operand refers to.
+fn property_name<'t>(template: &'t FunctionTemplate, instruction: &Instruction) -> &'t str {
+    match &template.code.constants[index_operand(instruction)] {
+        Constant::String(s) => s,
+        other => panic!("property operand names {other:?}"),
+    }
+}
+
+/// A property key for an error message.
+fn describe_key(key: PropertyKey) -> String {
+    match key {
+        PropertyKey::Index(i) => i.to_string(),
+        PropertyKey::String(s) => s.to_rust_string_lossy(),
+        PropertyKey::Symbol(_) => "Symbol()".to_owned(),
+    }
+}
+
+/// A computed key value for an error message, without converting it.
+fn describe_key_value(v: Value) -> String {
+    if let Some(s) = v.as_string() {
+        s.to_rust_string_lossy()
+    } else if let Some(n) = v.as_number() {
+        number_to_string(n)
+    } else {
+        "<computed>".to_owned()
+    }
+}
+
+/// `Math.pow` (ES5 15.8.2.13), where it differs from `powf`.
+fn js_pow(base: f64, exponent: f64) -> f64 {
+    if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
+        return f64::NAN;
+    }
+    base.powf(exponent)
+}
+
+impl Context {
+    /// Parses, compiles and runs `source` as global code, returning its
+    /// completion value.
+    ///
+    /// Top-level `var` and function declarations become properties of the
+    /// global object. A parse or compile error is thrown as a `SyntaxError`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Thrown)` with the exception pending when the script
+    /// throws or does not compile.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "demo.js", line: 1 };
+    /// let v = cx.evaluate("var x = 6; x * 7;", &origin).unwrap();
+    /// assert_eq!(v, Value::number(42.0));
+    ///
+    /// assert!(cx.evaluate("var = ;", &origin).is_err());
+    /// assert!(cx.take_exception().is_some());
+    /// ```
+    pub fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
+        // TODO(task 8): record the origin for error reports.
+        let _ = origin;
+        let compiled = Parser::new(source)
+            .parse_program()
+            .and_then(|program| Compiler::new().compile_script(&program));
+        let template = match compiled {
+            Ok(template) => Arc::new(template),
+            Err(e) => {
+                return Err(self.throw_error(ErrorKind::Syntax, compile_error_message(&e)));
+            }
+        };
+        let entry = self.vm.frames.len();
+        self.push_frame(template);
+        self.run(entry)
+    }
+
+    /// Pushes a frame for `template` with every local `undefined`; captured
+    /// locals get fresh cells.
+    pub(crate) fn push_frame(&mut self, template: Arc<FunctionTemplate>) {
+        let stack_base = self.vm.stack.len();
+        let locals_base = self.vm.locals.len();
+        for slot in 0..template.local_count {
+            let local = if template.captured_locals.binary_search(&slot).is_ok() {
+                // Allocation never collects, and the cell is rooted at once.
+                LocalSlot::Cell(self.heap.alloc(VarCell::new(Value::UNDEFINED)))
+            } else {
+                LocalSlot::Value(Value::UNDEFINED)
+            };
+            self.vm.locals.push(local);
+        }
+        self.vm.frames.push(Frame {
+            template,
+            pc: 0,
+            stack_base,
+            locals_base,
+        });
+    }
+
+    /// Pops the top frame with its operands and locals.
+    pub(crate) fn pop_frame(&mut self) {
+        let frame = self.vm.frames.pop().expect("a frame to pop");
+        self.vm.stack.truncate(frame.stack_base);
+        self.vm.locals.truncate(frame.locals_base);
+    }
+
+    fn current_frame(&self) -> &Frame {
+        self.vm.frames.last().expect("a running frame")
+    }
+
+    /// Runs the top frame until the frames above `entry` have finished, and
+    /// returns the completion value. `entry` is the frame count before the
+    /// caller pushed the frame to run.
+    pub(crate) fn run(&mut self, entry: usize) -> JsResult<Value> {
+        let frame = self.current_frame();
+        let template = Arc::clone(&frame.template);
+        let mut pc = frame.pc;
+        loop {
+            let instruction = template
+                .code
+                .instructions
+                .get(pc)
+                .expect("code ends with Halt or Return");
+            match self.step(&template, instruction) {
+                Ok(Flow::Next) => pc += 1,
+                Ok(Flow::Jump(target)) => {
+                    if target <= pc {
+                        self.safepoint();
+                    }
+                    pc = target;
+                }
+                Ok(Flow::Halt) => {
+                    let frame = self.current_frame();
+                    let value = if self.vm.stack.len() > frame.stack_base {
+                        *self.vm.stack.last().expect("a completion value")
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    self.pop_frame();
+                    debug_assert_eq!(self.vm.frames.len(), entry, "Halt ends the entry frame");
+                    return Ok(value);
+                }
+                Err(thrown) => {
+                    self.vm.frames.last_mut().expect("a running frame").pc = pc;
+                    return Err(self.unwind(entry, thrown));
+                }
+            }
+        }
+    }
+
+    /// Handles an exception raised at the `pc` saved in the top frame.
+    ///
+    /// No code runs `try` yet, so this discards every frame above `entry`
+    /// and lets the exception propagate to the caller of [`Context::run`].
+    // TODO(task 8): search each frame's `code.handlers` before discarding it.
+    fn unwind(&mut self, entry: usize, thrown: Thrown) -> Thrown {
+        while self.vm.frames.len() > entry {
+            self.pop_frame();
+        }
+        thrown
+    }
+
+    /// Collects if the heap has doubled since the last collection. Called
+    /// only where every live value is on the stack or in a local.
+    fn safepoint(&mut self) {
+        if self.heap.bytes_allocated() >= self.vm.gc_threshold {
+            self.collect_garbage();
+        }
+    }
+
+    /// Throws the `InternalError` for an opcode a later task implements.
+    fn not_implemented(&mut self, opcode: OpCode, task: u8) -> Thrown {
+        let message = format!("opcode {opcode:?} is not implemented yet (Task {task})");
+        self.throw_named_error("InternalError", &message)
+    }
+
+    /// Executes one instruction of the top frame.
+    fn step(&mut self, template: &FunctionTemplate, instruction: &Instruction) -> JsResult<Flow> {
+        let op = instruction.opcode;
+        match op {
+            OpCode::LoadConst => {
+                let v = self.load_constant(&template.code.constants[index_operand(instruction)])?;
+                self.push(v);
+            }
+            OpCode::LoadUndefined => self.push(Value::UNDEFINED),
+            OpCode::LoadNull => self.push(Value::NULL),
+            OpCode::LoadTrue => self.push(Value::TRUE),
+            OpCode::LoadFalse => self.push(Value::FALSE),
+            OpCode::Pop => {
+                self.pop();
+            }
+            OpCode::Dup => self.push(self.peek(0)),
+            OpCode::Swap => {
+                let len = self.vm.stack.len();
+                self.vm.stack.swap(len - 1, len - 2);
+            }
+
+            OpCode::Add => self.op_add()?,
+            OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Mod | OpCode::Pow => {
+                self.op_arithmetic(op)?
+            }
+            OpCode::Neg => {
+                let n = self.number_operand(0)?;
+                self.set_peek(0, Value::number(-n));
+            }
+            OpCode::Eq | OpCode::Ne => {
+                let equal = self.loose_equals(self.peek(1), self.peek(0))?;
+                self.pop_n(2);
+                self.push(Value::boolean(equal == (op == OpCode::Eq)));
+            }
+            OpCode::StrictEq | OpCode::StrictNe => {
+                let equal = self.strict_equals(self.peek(1), self.peek(0));
+                self.pop_n(2);
+                self.push(Value::boolean(equal == (op == OpCode::StrictEq)));
+            }
+            OpCode::Lt | OpCode::Le | OpCode::Gt | OpCode::Ge => self.op_relational(op)?,
+            OpCode::Not => {
+                let v = self.pop();
+                self.push(Value::boolean(!self.to_boolean(v)));
+            }
+            OpCode::BitAnd
+            | OpCode::BitOr
+            | OpCode::BitXor
+            | OpCode::Shl
+            | OpCode::Shr
+            | OpCode::Ushr => self.op_bitwise(op)?,
+            OpCode::BitNot => {
+                let n = self.number_operand(0)?;
+                self.set_peek(0, Value::number(f64::from(!f64_to_int32(n))));
+            }
+            OpCode::LogicalAnd | OpCode::LogicalOr => {
+                let right = self.pop();
+                let left = self.pop();
+                let take_left = self.to_boolean(left) == (op == OpCode::LogicalOr);
+                self.push(if take_left { left } else { right });
+            }
+
+            OpCode::LoadLocal => {
+                let v = self.load_local(index_operand(instruction) as u16);
+                self.push(v);
+            }
+            OpCode::StoreLocal => {
+                let v = self.pop();
+                self.store_local(index_operand(instruction) as u16, v);
+            }
+            OpCode::LoadGlobal => {
+                let name = property_name(template, instruction);
+                let key = self.key(name);
+                let global = self.global();
+                if !self.has(global, key)? {
+                    let message = format!("{name} is not defined");
+                    return Err(self.throw_error(ErrorKind::Reference, &message));
+                }
+                let v = self.get(global, key)?;
+                self.push(v);
+            }
+            OpCode::StoreGlobal => {
+                let name = property_name(template, instruction);
+                let key = self.key(name);
+                let global = self.global();
+                if template.strict && !self.has(global, key)? {
+                    let message = format!("{name} is not defined");
+                    return Err(self.throw_error(ErrorKind::Reference, &message));
+                }
+                // The value stays on the stack while a setter may run.
+                let stored = self.set(global, key, self.peek(0))?;
+                if !stored && template.strict {
+                    let message = format!("Cannot assign to read only property '{name}'");
+                    return Err(self.throw_error(ErrorKind::Type, &message));
+                }
+                self.pop();
+            }
+            OpCode::TypeOfGlobal => {
+                let key = self.key(property_name(template, instruction));
+                let global = self.global();
+                let type_name = if self.has(global, key)? {
+                    let v = self.get(global, key)?;
+                    self.type_of(v)
+                } else {
+                    "undefined"
+                };
+                let s = self.intern(type_name);
+                self.push(Value::string(s));
+            }
+            OpCode::DeclareGlobalVar => {
+                let key = self.key(property_name(template, instruction));
+                let global = self.global();
+                if global.get_own_property(key).is_none() {
+                    let desc = PropertyDescriptor::data(Value::UNDEFINED, true, true, false);
+                    self.define_property(global, key, desc)?;
+                }
+            }
+
+            OpCode::GetProperty => self.op_get_property(template, instruction)?,
+            OpCode::SetProperty => self.op_set_property(template, instruction)?,
+            OpCode::NewObject => {
+                let o = self.new_object();
+                self.push(Value::object(o));
+            }
+            OpCode::NewArray => {
+                let start = self.vm.stack.len() - count_operand(instruction);
+                // Allocation never collects, so the elements need no rooting
+                // between here and the array.
+                let elements = self.vm.stack.split_off(start);
+                let array = self.new_array(&elements);
+                self.push(Value::object(array));
+            }
+            OpCode::TypeOf => {
+                let v = self.pop();
+                let s = self.intern(self.type_of(v));
+                self.push(Value::string(s));
+            }
+
+            OpCode::Jump => return Ok(Flow::Jump(jump_operand(instruction))),
+            OpCode::JumpIfFalse | OpCode::JumpIfTrue => {
+                let v = self.pop();
+                if self.to_boolean(v) == (op == OpCode::JumpIfTrue) {
+                    return Ok(Flow::Jump(jump_operand(instruction)));
+                }
+            }
+            OpCode::Nop => {}
+            OpCode::Halt => return Ok(Flow::Halt),
+
+            OpCode::Call
+            | OpCode::CallMethod
+            | OpCode::New
+            | OpCode::Return
+            | OpCode::Closure
+            | OpCode::LoadCallee
+            | OpCode::LoadThis
+            | OpCode::LoadArguments
+            | OpCode::LoadArgument
+            | OpCode::ArgumentsLength
+            | OpCode::LoadUpvalue
+            | OpCode::StoreUpvalue
+            | OpCode::InstanceOf => return Err(self.not_implemented(op, 7)),
+            OpCode::Throw
+            | OpCode::Leave
+            | OpCode::NormalCompletion
+            | OpCode::EndFinally
+            | OpCode::LoadException
+            | OpCode::ResetLocal => return Err(self.not_implemented(op, 8)),
+            OpCode::DeleteProperty
+            | OpCode::In
+            | OpCode::PushWith
+            | OpCode::PopWith
+            | OpCode::WithBase
+            | OpCode::ForInInit
+            | OpCode::ForInNext
+            | OpCode::ForInDone => return Err(self.not_implemented(op, 9)),
+            // Never emitted; deleted with the old VM.
+            OpCode::MakeClosure => return Err(self.not_implemented(op, 16)),
+        }
+        Ok(Flow::Next)
+    }
+
+    fn load_constant(&mut self, constant: &Constant) -> JsResult<Value> {
+        match constant {
+            Constant::Number(n) => Ok(Value::number(*n)),
+            Constant::String(s) => Ok(Value::string(self.intern(s))),
+            Constant::BigInt(digits) => match digits.parse::<num_bigint::BigInt>() {
+                Ok(n) => Ok(Value::bigint(
+                    self.heap.alloc(crate::machine::BigInt::new(n)),
+                )),
+                Err(_) => Err(self.throw_error(ErrorKind::Syntax, "Invalid BigInt literal")),
+            },
+            Constant::RegExp { .. } => Err(self.throw_named_error(
+                "InternalError",
+                "RegExp literals are not implemented yet (Task 12)",
+            )),
+            Constant::Function(_) => Err(self.throw_named_error(
+                "InternalError",
+                "LoadConst of a function constant; functions are made by Closure",
+            )),
+        }
+    }
+
+    /// The value of local `slot` of the running frame.
+    pub(crate) fn load_local(&self, slot: u16) -> Value {
+        let base = self.current_frame().locals_base;
+        match self.vm.locals[base + usize::from(slot)] {
+            LocalSlot::Value(v) => v,
+            LocalSlot::Cell(cell) => cell.get(),
+        }
+    }
+
+    /// Assigns local `slot` of the running frame.
+    pub(crate) fn store_local(&mut self, slot: u16, value: Value) {
+        let base = self.current_frame().locals_base;
+        match &mut self.vm.locals[base + usize::from(slot)] {
+            LocalSlot::Value(v) => *v = value,
+            LocalSlot::Cell(cell) => cell.set(value),
+        }
+    }
+
+    fn push(&mut self, v: Value) {
+        self.vm.stack.push(v);
+    }
+
+    fn pop(&mut self) -> Value {
+        debug_assert!(self.vm.stack.len() > self.current_frame().stack_base);
+        self.vm.stack.pop().expect("operand stack underflow")
+    }
+
+    fn pop_n(&mut self, n: usize) {
+        let len = self.vm.stack.len();
+        self.vm.stack.truncate(len - n);
+    }
+
+    /// The operand `depth` slots below the top (0 is the top).
+    fn peek(&self, depth: usize) -> Value {
+        self.vm.stack[self.vm.stack.len() - 1 - depth]
+    }
+
+    fn set_peek(&mut self, depth: usize, v: Value) {
+        let len = self.vm.stack.len();
+        self.vm.stack[len - 1 - depth] = v;
+    }
+
+    /// ToPrimitive of the operand at `depth`, which it replaces.
+    fn primitive_operand(&mut self, depth: usize, hint: Hint) -> JsResult<Value> {
+        let v = self.peek(depth);
+        if !v.is_object() {
+            return Ok(v);
+        }
+        let primitive = self.to_primitive(v, hint)?;
+        self.set_peek(depth, primitive);
+        Ok(primitive)
+    }
+
+    /// ToNumber of the operand at `depth`, which it replaces.
+    fn number_operand(&mut self, depth: usize) -> JsResult<f64> {
+        let v = self.peek(depth);
+        if let Some(n) = v.as_number() {
+            return Ok(n);
+        }
+        let n = self.to_number(v)?;
+        self.set_peek(depth, Value::number(n));
+        Ok(n)
+    }
+
+    /// The property key of the operand at `depth`, which a string key
+    /// replaces so that it stays rooted.
+    fn key_operand(&mut self, depth: usize) -> JsResult<PropertyKey> {
+        let v = self.peek(depth);
+        if let Some(n) = v.as_number()
+            && n >= 0.0
+            && n < f64::from(u32::MAX)
+            && n.fract() == 0.0
+        {
+            return Ok(PropertyKey::Index(n as u32));
+        }
+        if let Some(symbol) = v.as_symbol() {
+            return Ok(PropertyKey::Symbol(symbol));
+        }
+        let s = self.to_string(v)?;
+        let key = self.key_from_string(s);
+        if let PropertyKey::String(k) = key {
+            self.set_peek(depth, Value::string(k));
+        }
+        Ok(key)
+    }
+
+    /// The addition operator (ES5 11.6.1): `[a, b] -> [a + b]`.
+    fn op_add(&mut self) -> JsResult<()> {
+        let a = self.primitive_operand(1, Hint::Default)?;
+        let b = self.primitive_operand(0, Hint::Default)?;
+        let result = if a.is_string() || b.is_string() {
+            // Primitives convert without running script, and allocation
+            // never collects.
+            let a = self.to_string(a)?;
+            let b = self.to_string(b)?;
+            let units = [a.code_units(), b.code_units()].concat();
+            Value::string(self.heap.alloc(JsString::from_units(&units)))
+        } else {
+            Value::number(self.to_number(a)? + self.to_number(b)?)
+        };
+        self.pop_n(2);
+        self.push(result);
+        Ok(())
+    }
+
+    /// `-`, `*`, `/`, `%` and `**`: `[a, b] -> [a op b]`.
+    fn op_arithmetic(&mut self, op: OpCode) -> JsResult<()> {
+        let a = self.number_operand(1)?;
+        let b = self.number_operand(0)?;
+        let result = match op {
+            OpCode::Sub => a - b,
+            OpCode::Mul => a * b,
+            OpCode::Div => a / b,
+            // Rust's `%` is C's fmod, which ES5 11.5.3 describes.
+            OpCode::Mod => a % b,
+            OpCode::Pow => js_pow(a, b),
+            _ => unreachable!("{op:?} is not arithmetic"),
+        };
+        self.pop_n(2);
+        self.push(Value::number(result));
+        Ok(())
+    }
+
+    /// The bitwise and shift operators (ES5 11.7, 11.10): `[a, b] -> [r]`.
+    fn op_bitwise(&mut self, op: OpCode) -> JsResult<()> {
+        let a = self.number_operand(1)?;
+        let b = self.number_operand(0)?;
+        let (x, y) = (f64_to_int32(a), f64_to_int32(b));
+        let shift = f64_to_uint32(b) & 31;
+        let result = match op {
+            OpCode::BitAnd => f64::from(x & y),
+            OpCode::BitOr => f64::from(x | y),
+            OpCode::BitXor => f64::from(x ^ y),
+            OpCode::Shl => f64::from(x << shift),
+            OpCode::Shr => f64::from(x >> shift),
+            OpCode::Ushr => f64::from(f64_to_uint32(a) >> shift),
+            _ => unreachable!("{op:?} is not bitwise"),
+        };
+        self.pop_n(2);
+        self.push(Value::number(result));
+        Ok(())
+    }
+
+    /// `<`, `<=`, `>`, `>=` (ES5 11.8): `[a, b] -> [bool]`. Both operands
+    /// are converted to primitives left first, as the spec's LeftFirst
+    /// ordering requires for every one of them.
+    fn op_relational(&mut self, op: OpCode) -> JsResult<()> {
+        let a = self.primitive_operand(1, Hint::Number)?;
+        let b = self.primitive_operand(0, Hint::Number)?;
+        let result = match op {
+            OpCode::Lt => self.less_than(a, b)? == Some(true),
+            OpCode::Gt => self.less_than(b, a)? == Some(true),
+            OpCode::Le => self.less_than(b, a)? == Some(false),
+            OpCode::Ge => self.less_than(a, b)? == Some(false),
+            _ => unreachable!("{op:?} is not relational"),
+        };
+        self.pop_n(2);
+        self.push(Value::boolean(result));
+        Ok(())
+    }
+
+    /// The Abstract Relational Comparison (ES5 11.8.5) of two primitives;
+    /// `None` stands for the spec's `undefined` (a NaN was involved).
+    fn less_than(&mut self, a: Value, b: Value) -> JsResult<Option<bool>> {
+        if let (Some(x), Some(y)) = (a.as_string(), b.as_string()) {
+            return Ok(Some(x.code_units() < y.code_units()));
+        }
+        let x = self.to_number(a)?;
+        let y = self.to_number(b)?;
+        if x.is_nan() || y.is_nan() {
+            return Ok(None);
+        }
+        Ok(Some(x < y))
+    }
+
+    /// `GetProperty`: `[obj] -> [v]` with a name operand, `[obj, key] ->
+    /// [v]` without.
+    fn op_get_property(
+        &mut self,
+        template: &FunctionTemplate,
+        instruction: &Instruction,
+    ) -> JsResult<()> {
+        let named = instruction.operand.is_some();
+        let base_depth = usize::from(!named);
+        let base = self.peek(base_depth);
+        if base.is_nullish() {
+            let name = if named {
+                property_name(template, instruction).to_owned()
+            } else {
+                describe_key_value(self.peek(0))
+            };
+            let message = format!("Cannot read property '{name}' of {}", self.type_name(base));
+            return Err(self.throw_error(ErrorKind::Type, &message));
+        }
+        let key = if named {
+            self.key(property_name(template, instruction))
+        } else {
+            self.key_operand(0)?
+        };
+        let value = self.get_value(base, key)?;
+        self.pop_n(base_depth + 1);
+        self.push(value);
+        Ok(())
+    }
+
+    /// `SetProperty`: `[obj, value] -> [value]` with a name operand,
+    /// `[obj, value, key] -> [value]` without.
+    fn op_set_property(
+        &mut self,
+        template: &FunctionTemplate,
+        instruction: &Instruction,
+    ) -> JsResult<()> {
+        let named = instruction.operand.is_some();
+        let (base_depth, value_depth) = if named { (1, 0) } else { (2, 1) };
+        let base = self.peek(base_depth);
+        if base.is_nullish() {
+            let name = if named {
+                property_name(template, instruction).to_owned()
+            } else {
+                describe_key_value(self.peek(0))
+            };
+            let message = format!("Cannot set property '{name}' of {}", self.type_name(base));
+            return Err(self.throw_error(ErrorKind::Type, &message));
+        }
+        let key = if named {
+            self.key(property_name(template, instruction))
+        } else {
+            self.key_operand(0)?
+        };
+        let object = match base.as_object() {
+            Some(o) => o,
+            None => {
+                // ES5 8.7.2: the assignment goes to a transient wrapper.
+                let wrapper = self.to_object(base)?;
+                self.set_peek(base_depth, Value::object(wrapper));
+                wrapper
+            }
+        };
+        let value = self.peek(value_depth);
+        let stored = self.set(object, key, value)?;
+        if !stored && template.strict {
+            let message = format!(
+                "Cannot assign to read only property '{}'",
+                describe_key(key)
+            );
+            return Err(self.throw_error(ErrorKind::Type, &message));
+        }
+        self.pop_n(base_depth + 1);
+        self.push(value);
+        Ok(())
+    }
+
+    /// GetValue of a property reference (ES5 8.7.1) whose base is not
+    /// `undefined` or `null`. A string's `length` and characters are read
+    /// directly; other primitives go through a wrapper object.
+    fn get_value(&mut self, base: Value, key: PropertyKey) -> JsResult<Value> {
+        if let Some(o) = base.as_object() {
+            return self.get(o, key);
+        }
+        if let Some(s) = base.as_string() {
+            if is_length_key(key) {
+                return Ok(Value::number(s.len() as f64));
+            }
+            if let PropertyKey::Index(i) = key
+                && let Some(&unit) = s.code_units().get(i as usize)
+            {
+                return Ok(Value::string(
+                    self.heap.alloc(JsString::from_units(&[unit])),
+                ));
+            }
+        }
+        let wrapper = self.to_object(base)?;
+        self.get(wrapper, key)
+    }
+
+    /// `"undefined"` or `"null"`, for error messages.
+    fn type_name(&self, v: Value) -> &'static str {
+        if v.is_null() { "null" } else { self.type_of(v) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::{Context, Value};
+
+    const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
+        name: "test.js",
+        line: 1,
+    };
+
+    /// Renders a thrown value as `name: message` when it has string `name`
+    /// and `message` properties, otherwise with ToString.
+    fn render_thrown(cx: &mut Context, v: Value) -> String {
+        if let Some(o) = v.as_object() {
+            let (name_key, message_key) = (cx.key("name"), cx.key("message"));
+            let name = cx.get(o, name_key).unwrap();
+            let message = cx.get(o, message_key).unwrap();
+            if let (Some(n), Some(m)) = (name.as_string(), message.as_string()) {
+                return format!("{}: {}", n.to_rust_string_lossy(), m.to_rust_string_lossy());
+            }
+        }
+        cx.to_rust_string(v)
+            .expect("the thrown value converts to a string")
+    }
+
+    fn eval_in(cx: &mut Context, src: &str) -> Result<String, String> {
+        match cx.evaluate(src, &ORIGIN) {
+            Ok(v) => Ok(cx
+                .to_rust_string(v)
+                .expect("the result converts to a string")),
+            Err(_) => {
+                let e = cx.take_exception().expect("an exception is pending");
+                Err(render_thrown(cx, e))
+            }
+        }
+    }
+
+    fn eval(src: &str) -> Result<String, String> {
+        eval_in(&mut Context::new(), src)
+    }
+
+    fn ok(src: &str) -> String {
+        eval(src).unwrap_or_else(|e| panic!("{src:?} threw {e}"))
+    }
+
+    #[test]
+    fn test_arithmetic_and_operators() {
+        assert_eq!(ok("1 + 2 * 3;"), "7");
+        assert_eq!(ok("\"a\" + 1;"), "a1");
+        assert_eq!(ok("1 / 0;"), "Infinity");
+        assert_eq!(ok("0.1 + 0.2;"), "0.30000000000000004");
+        assert_eq!(ok("7 % -3;"), "1");
+        assert_eq!(ok("-5 >>> 0;"), "4294967291");
+        assert_eq!(ok("1 << 33;"), "2");
+    }
+
+    #[test]
+    fn test_more_operators() {
+        assert_eq!(ok("10 - 4;"), "6");
+        assert_eq!(ok("-7 % 3;"), "-1");
+        assert_eq!(ok("1 - \"x\";"), "NaN");
+        assert_eq!(ok("\"3\" * \"4\";"), "12");
+        assert_eq!(ok("true + 1;"), "2");
+        assert_eq!(ok("null + 1;"), "1");
+        assert_eq!(ok("undefined + 1;"), "NaN");
+        assert_eq!(ok("1 + null + \"x\";"), "1x");
+        assert_eq!(ok("-(\"2\");"), "-2");
+        assert_eq!(ok("6 & 3;"), "2");
+        assert_eq!(ok("6 | 3;"), "7");
+        assert_eq!(ok("6 ^ 3;"), "5");
+        assert_eq!(ok("~5;"), "-6");
+        assert_eq!(ok("-16 >> 2;"), "-4");
+        assert_eq!(ok("!0;"), "true");
+        assert_eq!(ok("!\"a\";"), "false");
+        assert_eq!(ok("void 1;"), "undefined");
+        assert_eq!(ok("(1, 2);"), "2");
+    }
+
+    #[test]
+    fn test_relational_operators() {
+        assert_eq!(ok("1 < 2;"), "true");
+        assert_eq!(ok("2 <= 2;"), "true");
+        assert_eq!(ok("3 > 4;"), "false");
+        assert_eq!(ok("3 >= 4;"), "false");
+        assert_eq!(ok("\"a\" < \"b\";"), "true");
+        assert_eq!(ok("\"b\" < \"a\";"), "false");
+        assert_eq!(ok("\"10\" < \"9\";"), "true");
+        assert_eq!(ok("\"10\" < 9;"), "false");
+        assert_eq!(ok("1 < NaN;"), "false");
+        assert_eq!(ok("1 >= NaN;"), "false");
+        assert_eq!(ok("NaN <= 1;"), "false");
+        assert_eq!(ok("undefined > 0;"), "false");
+    }
+
+    #[test]
+    fn test_equality() {
+        assert_eq!(ok("null == undefined;"), "true");
+        assert_eq!(ok("\"1\" == 1;"), "true");
+        assert_eq!(ok("NaN == NaN;"), "false");
+        assert_eq!(ok("\"1\" === 1;"), "false");
+        assert_eq!(ok("\"1\" != 1;"), "false");
+        assert_eq!(ok("1 !== 1;"), "false");
+        assert_eq!(ok("\"ab\" === \"a\" + \"b\";"), "true");
+        assert_eq!(ok("var o = {}; o == o;"), "true");
+        assert_eq!(ok("({}) === ({});"), "false");
+    }
+
+    #[test]
+    fn test_variables_and_control_flow() {
+        // `s += i` is not parsed yet (compound assignment); see the report.
+        assert_eq!(
+            ok("var s = 0; for (var i = 0; i < 5; i++) s = s + i; s;"),
+            "10"
+        );
+        assert_eq!(ok("var n = 0; while (n < 3) n++; n;"), "3");
+        assert_eq!(ok("var n = 10; do { n++; } while (n < 3); n;"), "11");
+        assert_eq!(
+            ok("var x; if (1 < 2) x = \"yes\"; else x = \"no\"; x;"),
+            "yes"
+        );
+        assert_eq!(
+            ok("var x; if (1 > 2) x = \"yes\"; else x = \"no\"; x;"),
+            "no"
+        );
+        assert_eq!(ok("1 ? \"a\" : \"b\";"), "a");
+        assert_eq!(ok("0 ? \"a\" : \"b\";"), "b");
+        assert_eq!(
+            ok("var k = 0; for (;;) { k++; if (k == 4) break; } k;"),
+            "4"
+        );
+        assert_eq!(
+            ok("var c = 0; for (var j = 0; j < 5; j++) { if (j % 2) continue; c++; } c;"),
+            "3"
+        );
+        assert_eq!(ok("var p = 5; --p; p--; p;"), "3");
+        assert_eq!(ok("var q = 1; q++;"), "1");
+        assert_eq!(ok("var q = 1; ++q;"), "2");
+    }
+
+    #[test]
+    fn test_logical_operators_short_circuit() {
+        assert_eq!(ok("0 || \"x\";"), "x");
+        assert_eq!(ok("1 || \"x\";"), "1");
+        assert_eq!(ok("0 && \"x\";"), "0");
+        assert_eq!(ok("1 && \"x\";"), "x");
+        // The right operand is not evaluated when the left decides.
+        assert_eq!(ok("1 || nope;"), "1");
+        assert_eq!(ok("0 && nope;"), "0");
+    }
+
+    #[test]
+    fn test_objects_and_arrays() {
+        assert_eq!(ok("var o = {a: 1}; o.b = 2; o.a + o.b;"), "3");
+        assert_eq!(ok("var a = [1,2,3]; a.length;"), "3");
+        assert_eq!(ok("var a = [1,2,3]; a[5] = 1; a.length;"), "6");
+        assert_eq!(ok("var a = [1,2,3]; a[1];"), "2");
+        assert_eq!(ok("var a = [1,2,3]; a[\"2\"];"), "3");
+        assert_eq!(ok("var o = {}; o[\"k\" + 1] = 4; o.k1;"), "4");
+        assert_eq!(ok("var o = {}; o[\"1.5\"] = \"x\"; o[1.5];"), "x");
+        assert_eq!(ok("var o = {}; o.missing;"), "undefined");
+        assert_eq!(ok("var o = {a: {b: 7}}; o.a.b;"), "7");
+        assert_eq!(ok("var o = {}; o.x = 9;"), "9");
+        assert_eq!(ok("[,1].length;"), "2");
+    }
+
+    #[test]
+    fn test_primitive_member_access() {
+        assert_eq!(ok("\"abc\".length;"), "3");
+        assert_eq!(ok("\"abc\"[1];"), "b");
+        assert_eq!(ok("\"abc\"[5];"), "undefined");
+        assert_eq!(ok("(5).x;"), "undefined");
+        assert_eq!(ok("true.x = 1;"), "1");
+    }
+
+    #[test]
+    fn test_member_access_on_nullish_throws_type_error() {
+        let e = eval("var u; u.x;").unwrap_err();
+        assert!(e.starts_with("TypeError"), "{e}");
+        let e = eval("null[0];").unwrap_err();
+        assert!(e.starts_with("TypeError"), "{e}");
+        let e = eval("var u; u.x = 1;").unwrap_err();
+        assert!(e.starts_with("TypeError"), "{e}");
+        let e = eval("var u; u[0] = 1;").unwrap_err();
+        assert!(e.starts_with("TypeError"), "{e}");
+    }
+
+    #[test]
+    fn test_array_length_converts_assigned_value() {
+        assert_eq!(ok("var a = [1,2,3]; a.length = \"1\"; a.length;"), "1");
+        assert_eq!(ok("var a = [1,2,3]; a.length = \"1\"; a[1];"), "undefined");
+        let e = eval("var a = [1,2,3]; a.length = -1;").unwrap_err();
+        assert!(e.starts_with("RangeError"), "{e}");
+        let e = eval("var a = []; a.length = \"x\";").unwrap_err();
+        assert!(e.starts_with("RangeError"), "{e}");
+    }
+
+    #[test]
+    fn test_undeclared_read_throws_reference_error() {
+        assert_eq!(
+            eval("nope;"),
+            Err("ReferenceError: nope is not defined".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_typeof_undeclared_is_undefined() {
+        assert_eq!(ok("typeof nope;"), "undefined");
+    }
+
+    #[test]
+    fn test_typeof_values() {
+        assert_eq!(ok("typeof 1;"), "number");
+        assert_eq!(ok("typeof \"\";"), "string");
+        assert_eq!(ok("typeof true;"), "boolean");
+        assert_eq!(ok("typeof null;"), "object");
+        assert_eq!(ok("typeof undefined;"), "undefined");
+        assert_eq!(ok("typeof {};"), "object");
+        assert_eq!(ok("var g = 1; typeof g;"), "number");
+    }
+
+    #[test]
+    fn test_syntax_error_is_thrown() {
+        let e = eval("var = ;").unwrap_err();
+        assert!(e.starts_with("SyntaxError"), "{e}");
+        let e = eval("break;").unwrap_err();
+        assert!(e.starts_with("SyntaxError"), "{e}");
+    }
+
+    #[test]
+    fn test_globals_are_properties_of_global_object() {
+        let mut cx = Context::new();
+        assert_eq!(eval_in(&mut cx, "var g = 1;"), Ok("undefined".to_owned()));
+        let key = cx.key("g");
+        assert_eq!(cx.get(cx.global(), key).unwrap(), Value::number(1.0));
+        // Declared but unassigned vars exist, holding undefined, and are
+        // not configurable.
+        eval_in(&mut cx, "var h;").unwrap();
+        let h = cx.key("h");
+        let desc = cx.global().get_own_property(h).unwrap();
+        assert_eq!(desc.value, Some(Value::UNDEFINED));
+        assert_eq!(desc.configurable, Some(false));
+        // A later script sees earlier globals, and redeclaring keeps them.
+        assert_eq!(eval_in(&mut cx, "var g; g + 1;"), Ok("2".to_owned()));
+        // Assignment to an undeclared name creates a global.
+        eval_in(&mut cx, "fresh = 3;").unwrap();
+        let fresh = cx.key("fresh");
+        assert_eq!(cx.get(cx.global(), fresh).unwrap(), Value::number(3.0));
+    }
+
+    #[test]
+    fn test_strict_assignment_to_undeclared_throws_reference_error() {
+        let e = eval("\"use strict\"; undeclared = 1;").unwrap_err();
+        assert!(e.starts_with("ReferenceError"), "{e}");
+    }
+
+    #[test]
+    fn test_global_values_are_read_only() {
+        assert_eq!(ok("NaN = 1; NaN;"), "NaN");
+        assert_eq!(ok("undefined = 1; typeof undefined;"), "undefined");
+        assert_eq!(ok("Infinity;"), "Infinity");
+        let e = eval("\"use strict\"; NaN = 1;").unwrap_err();
+        assert!(e.starts_with("TypeError"), "{e}");
+    }
+
+    #[test]
+    fn test_script_let_uses_locals() {
+        assert_eq!(ok("let a = 2; const b = 3; a * b;"), "6");
+        assert_eq!(ok("let a; a;"), "undefined");
+    }
+
+    #[test]
+    fn test_empty_script_and_statement_completion() {
+        assert_eq!(ok(""), "undefined");
+        assert_eq!(ok("if (0) 1;"), "undefined");
+        assert_eq!(ok("{}"), "undefined");
+    }
+
+    #[test]
+    fn test_deferred_opcodes_throw_internal_error() {
+        for (src, op) in [
+            ("this;", "LoadThis"),
+            ("var f; f();", "Call"),
+            ("throw 1;", "Throw"),
+            ("var o = {}; delete o.x;", "DeleteProperty"),
+            ("/a/;", "RegExp"),
+        ] {
+            let e = eval(src).unwrap_err();
+            assert!(e.starts_with("InternalError"), "{src}: {e}");
+            assert!(e.contains(op), "{src}: {e}");
+        }
+    }
+
+    #[test]
+    fn test_evaluate_leaves_no_interpreter_state_behind() {
+        let mut cx = Context::new();
+        eval_in(&mut cx, "var a = [1, 2]; a[0] + a[1];").unwrap();
+        assert!(eval_in(&mut cx, "1 + nope;").is_err());
+        assert!(cx.vm.frames.is_empty());
+        assert!(cx.vm.stack.is_empty());
+        assert!(cx.vm.locals.is_empty());
+    }
+
+    #[test]
+    fn test_safepoint_collects_garbage_in_loop() {
+        let mut cx = Context::new();
+        eval_in(&mut cx, "for (var i = 0; i < 200000; i++) { var o = {}; }").unwrap();
+        assert!(cx.heap_live_count() < 50_000, "{}", cx.heap_live_count());
+    }
+
+    #[test]
+    fn test_collection_keeps_interpreter_stack_and_locals() {
+        // Captured script locals live in cells; values on the operand stack
+        // and in locals survive a collection triggered mid-loop.
+        let mut cx = Context::new();
+        let src = "let keep = {v: 1}; var arr = [{w: 2}];
+                   var t = 0;
+                   for (var i = 0; i < 100000; i++) { t = {}; }
+                   keep.v + arr[0].w;";
+        assert_eq!(eval_in(&mut cx, src), Ok("3".to_owned()));
+    }
+
+    #[test]
+    fn test_collect_garbage_traces_frames_and_cells() {
+        let mut cx = Context::new();
+        let program = crate::parser::Parser::new("let a = 1; var f = function () { a; };")
+            .parse_program()
+            .unwrap();
+        let template = crate::compiler::Compiler::new()
+            .compile_script(&program)
+            .unwrap();
+        assert_eq!(template.captured_locals, vec![0]);
+        cx.collect_garbage();
+        let base = cx.heap_live_count();
+        cx.push_frame(std::sync::Arc::new(template));
+        let o = cx.new_object();
+        cx.vm.stack.push(Value::object(o));
+        cx.store_local(0, Value::object(o));
+        cx.collect_garbage();
+        // The object and the cell of the captured local are both alive.
+        assert_eq!(cx.heap_live_count(), base + 2);
+        cx.vm.stack.pop();
+        cx.collect_garbage();
+        assert_eq!(cx.load_local(0), Value::object(o));
+        cx.pop_frame();
+        cx.collect_garbage();
+        assert_eq!(cx.heap_live_count(), base);
+    }
+}
