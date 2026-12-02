@@ -23,7 +23,8 @@
 //! about with `[[HasProperty]]`, as ES5 does. `join` and
 //! `toLocaleString` are the exception: their result holds a separator per
 //! index, so they take time (and memory) in `length`, and throw a
-//! `RangeError` when the string would be longer than [`MAX_STRING_LENGTH`].
+//! `RangeError` when the string would be longer than the context's string
+//! length limit ([`MAX_STRING_LENGTH`]).
 //!
 //! Where ES5 leaves an array result's `length` at its last element
 //! (`concat`, `slice`, `splice`), it is set to the full count as ES2015
@@ -38,6 +39,8 @@ use crate::machine::builtins::{
 };
 use crate::machine::host::host_class_of;
 use crate::machine::realm::Intrinsic;
+#[cfg(doc)]
+use crate::machine::string::MAX_STRING_LENGTH;
 use crate::machine::{
     CallArgs, Context, Gc, JsResult, JsString, NativeFn, Object, ObjectKind, PropertyDescriptor,
     PropertyKey, Value,
@@ -46,11 +49,6 @@ use crate::machine::{
 /// How many comparisons of a sort without a comparison function pass
 /// between two looks at the interrupt flag.
 const SORT_POLL: u32 = 4096;
-
-/// The most code units `join` and `toLocaleString` build.
-/// 2^29 - 24 units keeps the buffer (and the string made from it, which
-/// takes the buffer over) under 1 GiB.
-pub(crate) const MAX_STRING_LENGTH: usize = (1 << 29) - 24;
 
 /// Defines `Array`, `Array.isArray` and the methods of `Array.prototype`.
 pub(crate) fn install(cx: &mut Context) {
@@ -401,9 +399,7 @@ fn join_with(
         return Ok(Value::string(cx.intern("")));
     }
     let separators = (len as usize - 1).saturating_mul(separator.len());
-    if separators > MAX_STRING_LENGTH {
-        return Err(range_error(cx, "Invalid string length"));
-    }
+    cx.check_string_length(separators)?;
     let mut out: Vec<u16> = Vec::new();
     // The index whose separator comes next: separators before absent
     // elements are added in bulk.
@@ -414,9 +410,7 @@ fn join_with(
         let last = next.map_or(u64::from(len) - 1, u64::from);
         let count = (last + 1).saturating_sub(k.max(1)) as usize;
         if !separator.is_empty() && count > 0 {
-            if out.len() + count * separator.len() > MAX_STRING_LENGTH {
-                return Err(range_error(cx, "Invalid string length"));
-            }
+            cx.check_string_length(out.len() + count * separator.len())?;
             for _ in 0..count {
                 out.extend_from_slice(separator);
             }
@@ -427,9 +421,7 @@ fn join_with(
         let element = cx.get(o, PropertyKey::Index(i))?;
         if !element.is_nullish() {
             let s = render(cx, element)?;
-            if out.len() + s.len() > MAX_STRING_LENGTH {
-                return Err(range_error(cx, "Invalid string length"));
-            }
+            cx.check_string_length(out.len() + s.len())?;
             out.extend_from_slice(s.code_units());
         }
         k = u64::from(i) + 1;

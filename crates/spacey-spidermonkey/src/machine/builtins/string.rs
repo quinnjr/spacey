@@ -17,7 +17,7 @@
 
 use crate::machine::builtins::regexp::{self, expand_replacement};
 use crate::machine::builtins::{
-    define_constructor, define_method, new_string_from_units, to_integer, type_error,
+    define_constructor, define_method, new_string_from_units, range_error, to_integer, type_error,
 };
 use crate::machine::convert::is_str_whitespace;
 use crate::machine::realm::Intrinsic;
@@ -92,6 +92,7 @@ fn string_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 /// `String.fromCharCode(...codes)` (ES5 15.5.3.2): one code unit per
 /// argument, by ToUint16.
 fn from_char_code(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    cx.check_string_length(args.args.len())?;
     let mut units = Vec::with_capacity(args.args.len());
     for &v in args.args {
         units.push(cx.to_uint32(v)? as u16);
@@ -225,7 +226,9 @@ fn concat(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let s = this_str(cx, args, "concat")?;
         let mut units = s.code_units().to_vec();
         for &v in args.args {
-            units.extend_from_slice(cx.to_string(v)?.code_units());
+            let next = cx.to_string(v)?;
+            cx.check_string_length(units.len() + next.len())?;
+            units.extend_from_slice(next.code_units());
         }
         Ok(new_string_from_units(cx, &units))
     })
@@ -322,13 +325,21 @@ fn replace(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
                 let matched = new_string_from_units(cx, &units[position..end]);
                 let call_args = [matched, Value::number(position as f64), Value::string(s)];
                 let replacement = cx.call(replace_value, Value::UNDEFINED, &call_args)?;
-                result.extend_from_slice(cx.to_string(replacement)?.code_units());
+                let replacement = cx.to_string(replacement)?;
+                cx.check_string_length(result.len() + replacement.len())?;
+                result.extend_from_slice(replacement.code_units());
             }
             Some(template) => {
                 let caps = [Some((position, end))];
-                expand_replacement(&mut result, template.code_units(), units, &caps);
+                let limit = cx.max_string_length;
+                if expand_replacement(&mut result, template.code_units(), units, &caps, limit)
+                    .is_err()
+                {
+                    return Err(range_error(cx, "Invalid string length"));
+                }
             }
         }
+        cx.check_string_length(result.len() + (units.len() - end))?;
         result.extend_from_slice(&units[end..]);
         Ok(new_string_from_units(cx, &result))
     })
@@ -460,6 +471,7 @@ fn to_lower_case(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
         let s = this_str(cx, args, "toLowerCase")?;
         let units = convert_case(s.code_units(), str::to_lowercase);
+        cx.check_string_length(units.len())?;
         Ok(new_string_from_units(cx, &units))
     })
 }
@@ -471,6 +483,7 @@ fn to_upper_case(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
         let s = this_str(cx, args, "toUpperCase")?;
         let units = convert_case(s.code_units(), str::to_uppercase);
+        cx.check_string_length(units.len())?;
         Ok(new_string_from_units(cx, &units))
     })
 }
@@ -819,5 +832,144 @@ mod tests {
                    }};
                    String.prototype.indexOf.call(o, arg) + String.prototype.concat.call(o, arg);";
         assert_eq!(ok_gc(src), "2abcc");
+    }
+
+    /// Runs `src` in a context whose strings may have at most 1000 code
+    /// units, returning its result or the thrown error as text.
+    fn limited(src: &str) -> Result<String, String> {
+        let mut cx = crate::machine::Context::new();
+        cx.max_string_length = 1000;
+        crate::machine::interp::tests::eval_in(&mut cx, src)
+    }
+
+    /// Whether `src` throws `RangeError: Invalid string length` under
+    /// [`limited`], while `ok_src` (the same at a smaller size) does not.
+    fn throws_length_error(src: &str, ok_src: &str) {
+        assert_eq!(
+            limited(src),
+            Err("RangeError: Invalid string length".to_string()),
+            "{src}"
+        );
+        assert!(limited(ok_src).is_ok(), "{ok_src}: {:?}", limited(ok_src));
+    }
+
+    #[test]
+    fn test_doubling_string_throws_catchable_range_error_at_max_length() {
+        let mut cx = crate::machine::Context::new();
+        let src = "var s = 'x'; var caught; \
+                   try { while (true) s += s; } catch (e) { caught = e instanceof RangeError; } \
+                   s = ''; caught;";
+        let start = std::time::Instant::now();
+        assert_eq!(
+            crate::machine::interp::tests::eval_in(&mut cx, src),
+            Ok("true".into())
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+        cx.collect_garbage();
+        assert_eq!(
+            crate::machine::interp::tests::eval_in(&mut cx, "1 + 1;"),
+            Ok("2".into())
+        );
+        assert!(cx.heap_bytes() < 16 << 20, "the huge strings were freed");
+    }
+
+    #[test]
+    fn test_string_length_limit_on_addition() {
+        throws_length_error(
+            "var s = 'x'; for (var i = 0; i < 10; i++) s += s;",
+            "var s = 'x'; for (var i = 0; i < 9; i++) s += s;",
+        );
+        assert_eq!(
+            limited("var s = 'x'; try { while (true) s += s; } catch (e) {} s.length;"),
+            Ok("512".into())
+        );
+    }
+
+    #[test]
+    fn test_string_length_limit_on_concat() {
+        throws_length_error(
+            "var s = new Array(401).join('x'); s.concat(s, s);",
+            "var s = new Array(301).join('x'); s.concat(s, s);",
+        );
+    }
+
+    #[test]
+    fn test_string_length_limit_on_string_replace() {
+        let s = "var s = new Array(41).join('x');";
+        throws_length_error(
+            &format!("{s} s.replace(s, new Array(31).join('$&'));"),
+            &format!("{s} s.replace(s, new Array(21).join('$&'));"),
+        );
+        throws_length_error(
+            &format!("{s} s.replace('x', function () {{ return new Array(1001).join('y'); }});"),
+            &format!("{s} s.replace('x', function () {{ return new Array(901).join('y'); }});"),
+        );
+    }
+
+    #[test]
+    fn test_string_length_limit_on_regexp_replace() {
+        let s = "var s = new Array(41).join('x');";
+        throws_length_error(
+            &format!("{s} s.replace(/x/g, 'abcdefghijklmnopqrstuvwxyz');"),
+            &format!("{s} s.replace(/x/g, 'abcdefghijklmnopqrstuvw');"),
+        );
+        throws_length_error(
+            &format!(
+                "{s} s.replace(/x/g, function () {{ return 'abcdefghijklmnopqrstuvwxyz'; }});"
+            ),
+            &format!("{s} s.replace(/x/g, function () {{ return 'abcdefghijklmnopqrstuvw'; }});"),
+        );
+    }
+
+    #[test]
+    fn test_string_length_limit_on_join_and_array_to_string() {
+        throws_length_error("new Array(1002).join();", "new Array(1001).join();");
+        throws_length_error(
+            "var a = []; for (var i = 0; i < 300; i++) a.push('abcd'); String(a);",
+            "var a = []; for (var i = 0; i < 200; i++) a.push('abcd'); String(a);",
+        );
+    }
+
+    #[test]
+    fn test_string_length_limit_on_from_char_code() {
+        throws_length_error(
+            "var a = []; for (var i = 0; i < 1001; i++) a.push(65); String.fromCharCode.apply(null, a);",
+            "var a = []; for (var i = 0; i < 1000; i++) a.push(65); String.fromCharCode.apply(null, a);",
+        );
+    }
+
+    #[test]
+    fn test_string_length_limit_on_case_conversion() {
+        // `ß` upper-cases to `SS`, doubling the length.
+        let s = "var s = new Array(601).join('\\u00df');";
+        throws_length_error(
+            &format!("{s} s.toUpperCase();"),
+            &format!("{s} s.toLowerCase();"),
+        );
+    }
+
+    #[test]
+    fn test_string_length_limit_on_uri_encoding() {
+        // Each `é` becomes `%C3%A9`, six units.
+        throws_length_error(
+            "encodeURIComponent(new Array(201).join('\\u00e9'));",
+            "encodeURIComponent(new Array(151).join('\\u00e9'));",
+        );
+    }
+
+    #[test]
+    fn test_string_length_limit_on_error_to_string() {
+        throws_length_error(
+            "var e = new Error(new Array(600).join('m')); e.name = new Array(600).join('n'); String(e);",
+            "var e = new Error(new Array(400).join('m')); e.name = new Array(400).join('n'); String(e);",
+        );
+    }
+
+    #[test]
+    fn test_string_length_limit_on_function_constructor() {
+        throws_length_error(
+            "Function('a', new Array(1000).join(' '));",
+            "Function('a', new Array(900).join(' '));",
+        );
     }
 }

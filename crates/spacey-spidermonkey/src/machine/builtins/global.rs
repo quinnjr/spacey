@@ -225,7 +225,10 @@ fn encode(cx: &mut Context, v: Value, unescaped: impl Fn(u16) -> bool) -> JsResu
         };
         let ch = char::from_u32(code_point).expect("not a surrogate");
         let mut bytes = [0; 4];
-        for &byte in ch.encode_utf8(&mut bytes).as_bytes() {
+        let bytes = ch.encode_utf8(&mut bytes).as_bytes();
+        // Each escaped unit becomes up to 12 units; check as `out` grows.
+        cx.check_string_length(out.len() + 3 * bytes.len() + (units.len() - k))?;
+        for &byte in bytes {
             out.extend(format!("%{byte:02X}").encode_utf16());
         }
     }

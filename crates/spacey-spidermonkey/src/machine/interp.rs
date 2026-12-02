@@ -1315,6 +1315,7 @@ impl Context {
             // never collects.
             let a = self.to_string(a)?;
             let b = self.to_string(b)?;
+            self.check_string_length(a.len() + b.len())?;
             let units = [a.code_units(), b.code_units()].concat();
             Value::string(self.heap.alloc(JsString::from_vec(units)))
         } else {

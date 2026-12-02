@@ -100,15 +100,23 @@ fn is_lone_function(cx: &Context, source: &str) -> bool {
 /// list, the body a function body; the function is compiled as global code,
 /// so it sees only the global scope.
 fn function_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    // Converted to Rust strings at once, so nothing needs rooting.
+    // Converted to Rust strings at once, so nothing needs rooting. The
+    // source is the parts, a comma between parameters, and a few units more.
+    let mut length = 32usize;
     let (params, body) = match args.args.split_last() {
         None => (String::new(), String::new()),
         Some((&last, rest)) => {
             let mut params = Vec::with_capacity(rest.len());
             for &p in rest {
-                params.push(cx.to_rust_string(p)?);
+                let p = cx.to_string(p)?;
+                length += p.len() + 1;
+                cx.check_string_length(length)?;
+                params.push(p.to_rust_string_lossy());
             }
-            (params.join(","), cx.to_rust_string(last)?)
+            let body = cx.to_string(last)?;
+            length += body.len();
+            cx.check_string_length(length)?;
+            (params.join(","), body.to_rust_string_lossy())
         }
     };
     if !is_lone_function(cx, &format!("(function ({params}\n) {{}})")) {

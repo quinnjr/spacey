@@ -232,6 +232,9 @@ pub struct Context {
     /// The interrupt state: the request flag, the handler and whether the
     /// running script is being terminated (see `machine::interrupt`).
     pub(crate) interrupt: InterruptState,
+    /// The most code units a string built from script-controlled sizes may
+    /// have: `MAX_STRING_LENGTH`, lowered only by tests.
+    pub(crate) max_string_length: usize,
 }
 
 impl Context {
@@ -276,6 +279,7 @@ impl Context {
             regexp_backtrack_limit: crate::machine::regex::DEFAULT_BACKTRACK_BYTES,
             regexp_literals: LiteralTable::default(),
             interrupt: InterruptState::default(),
+            max_string_length: crate::machine::string::MAX_STRING_LENGTH,
         };
         cx.define_global_values();
         crate::machine::builtins::install(&mut cx);
@@ -496,6 +500,17 @@ impl Context {
     /// ```
     pub fn new_string(&mut self, s: &str) -> Value {
         Value::string(self.heap.alloc(JsString::from_str(s)))
+    }
+
+    /// Throws `RangeError: Invalid string length` if a string of `len`
+    /// code units would be longer than the most a string may have (see
+    /// `machine::string::MAX_STRING_LENGTH`). Every place that builds a
+    /// string whose length script controls checks before it builds.
+    pub(crate) fn check_string_length(&mut self, len: usize) -> JsResult<()> {
+        if len > self.max_string_length {
+            return Err(self.throw_error(ErrorKind::Range, "Invalid string length"));
+        }
+        Ok(())
     }
 
     /// Allocates an ordinary object inheriting from the realm's
@@ -1284,6 +1299,7 @@ impl Context {
             regexp_literals: _,
             // Holds no GC values.
             interrupt: _,
+            max_string_length: _,
         } = self;
         heap.collect_with(
             &mut |t| {

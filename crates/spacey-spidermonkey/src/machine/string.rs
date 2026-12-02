@@ -16,6 +16,12 @@ use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::machine::{Gc, Heap, Trace, Tracer};
 
+/// The most code units a string built from script-controlled sizes may
+/// have; building a longer one throws `RangeError: Invalid string length`.
+/// 2^29 - 24 units keeps a string's buffer under 1 GiB (as V8's limit on
+/// 64-bit platforms).
+pub(crate) const MAX_STRING_LENGTH: usize = (1 << 29) - 24;
+
 fn hash_units(units: &[u16]) -> u64 {
     let mut hasher = FxHasher::default();
     for &u in units {

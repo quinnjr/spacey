@@ -98,6 +98,7 @@ fn error_to_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             return Ok(Value::string(name));
         }
         let separator: Vec<u16> = ": ".encode_utf16().collect();
+        cx.check_string_length(name.len() + separator.len() + message.len())?;
         let units = [name.code_units(), &separator, message.code_units()].concat();
         Ok(Value::string(cx.heap.alloc(JsString::from_units(&units))))
     })

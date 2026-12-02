@@ -664,11 +664,19 @@ pub(crate) fn string_replace(
     let units = s.code_units();
     let mut result = Vec::with_capacity(units.len());
     let mut last = 0;
+    let limit = cx.max_string_length;
     for caps in &matches {
         let (start, end) = caps[0].expect("a match has a whole-match range");
+        cx.check_string_length(result.len() + (start - last))?;
         result.extend_from_slice(&units[last..start]);
         match template {
-            Some(template) => expand_replacement(&mut result, template.code_units(), units, caps),
+            Some(template) => {
+                if expand_replacement(&mut result, template.code_units(), units, caps, limit)
+                    .is_err()
+                {
+                    return Err(range_error(cx, "Invalid string length"));
+                }
+            }
             None => {
                 // Allocation never collects; the call roots its arguments.
                 let mut call_args: Vec<Value> =
@@ -676,11 +684,14 @@ pub(crate) fn string_replace(
                 call_args.push(Value::number(start as f64));
                 call_args.push(Value::string(s));
                 let replacement = cx.call(replace_value, Value::UNDEFINED, &call_args)?;
-                result.extend_from_slice(cx.to_string(replacement)?.code_units());
+                let replacement = cx.to_string(replacement)?;
+                cx.check_string_length(result.len() + replacement.len())?;
+                result.extend_from_slice(replacement.code_units());
             }
         }
         last = end;
     }
+    cx.check_string_length(result.len() + (units.len() - last))?;
     result.extend_from_slice(&units[last..]);
     Ok(new_string_from_units(cx, &result))
 }
@@ -691,23 +702,31 @@ pub(crate) fn string_replace(
 /// captures 1-99 that exist (empty when the capture did not take part).
 /// `caps[0]` is the match. A `$` that starts no pattern is kept, and so is
 /// `$nn` naming a capture that does not exist (but `$n` with its first
-/// digit is tried before giving up).
+/// digit is tried before giving up). `Err(())` when `out` would grow past
+/// `limit` code units; `out` is then left part-built.
 pub(crate) fn expand_replacement(
     out: &mut Vec<u16>,
     template: &[u16],
     subject: &[u16],
     caps: &[Option<(usize, usize)>],
-) {
+    limit: usize,
+) -> Result<(), ()> {
     const DOLLAR: u16 = b'$' as u16;
     let (start, end) = caps[0].expect("a match has a whole-match range");
     let digit = |u: Option<&u16>| {
         u.filter(|&&u| (0x30..=0x39).contains(&u))
             .map(|&u| usize::from(u - 0x30))
     };
-    let push_capture = |out: &mut Vec<u16>, n: usize| {
-        if let Some((s, e)) = caps[n] {
-            out.extend_from_slice(&subject[s..e]);
+    let push = |out: &mut Vec<u16>, piece: &[u16]| {
+        if out.len() + piece.len() > limit {
+            return Err(());
         }
+        out.extend_from_slice(piece);
+        Ok(())
+    };
+    let push_capture = |out: &mut Vec<u16>, n: usize| match caps[n] {
+        Some((s, e)) => push(out, &subject[s..e]),
+        None => Ok(()),
     };
     let mut i = 0;
     while i < template.len() {
@@ -721,7 +740,7 @@ pub(crate) fn expand_replacement(
                 _ => None,
             };
             if let Some(piece) = piece {
-                out.extend_from_slice(piece);
+                push(out, piece)?;
                 i += 2;
                 continue;
             }
@@ -729,21 +748,22 @@ pub(crate) fn expand_replacement(
                 if let Some(d2) = digit(template.get(i + 2)) {
                     let nn = d1 * 10 + d2;
                     if (1..caps.len()).contains(&nn) {
-                        push_capture(out, nn);
+                        push_capture(out, nn)?;
                         i += 3;
                         continue;
                     }
                 }
                 if (1..caps.len()).contains(&d1) {
-                    push_capture(out, d1);
+                    push_capture(out, d1)?;
                     i += 2;
                     continue;
                 }
             }
         }
-        out.push(unit);
+        push(out, &[unit])?;
         i += 1;
     }
+    Ok(())
 }
 
 /// `String.prototype.split(separator, limit)` (ES5 15.5.4.14) for the
