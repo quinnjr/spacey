@@ -10,8 +10,14 @@
 //! with spaces into one message and hand it to the context's sink (see
 //! [`Context::set_console_sink`]); without a sink, `log`, `info` and
 //! `debug` write to stdout and `warn` and `error` to stderr, with the
-//! prefixes the old engine used. `console.clear` clears a terminal when
-//! there is no sink and does nothing otherwise.
+//! prefixes the old engine used. `console.trace`, `dir` and `table` log as
+//! `log` does (no stack trace, no table), and the global `print` (the
+//! shell function of SpiderMonkey and V8) is `console.log` too.
+//! `console.assert(condition, ...data)` logs `Assertion failed` (followed
+//! by `: ` and the data, if any) at the `Error` level when `condition` is
+//! falsy. `console.clear` clears a terminal when there is no sink and does
+//! nothing otherwise; `group`, `groupCollapsed`, `groupEnd`, `time`,
+//! `timeEnd` and `count` do nothing.
 //!
 //! A string argument is used as it is; any other value goes through a
 //! display conversion that runs no script and cannot throw: it reads data
@@ -63,13 +69,26 @@ pub enum ConsoleLevel {
 /// ```
 pub type ConsoleSink = Box<dyn FnMut(ConsoleLevel, &str)>;
 
-/// The levels in slot order.
-const LEVELS: [(&str, ConsoleLevel); 5] = [
+/// The logging methods and their levels, in slot order.
+const LEVELS: [(&str, ConsoleLevel); 8] = [
     ("log", ConsoleLevel::Log),
     ("info", ConsoleLevel::Info),
     ("warn", ConsoleLevel::Warn),
     ("error", ConsoleLevel::Error),
     ("debug", ConsoleLevel::Debug),
+    ("trace", ConsoleLevel::Log),
+    ("dir", ConsoleLevel::Log),
+    ("table", ConsoleLevel::Log),
+];
+
+/// The methods that do nothing.
+const NO_OPS: [&str; 6] = [
+    "group",
+    "groupCollapsed",
+    "groupEnd",
+    "time",
+    "timeEnd",
+    "count",
 ];
 
 /// How deep the display conversion looks into nested objects.
@@ -84,10 +103,18 @@ impl Context {
     /// which writes to stdout (`log`, `info`, `debug`) or stderr (`warn`,
     /// `error`).
     ///
+    /// The text is the arguments' display forms joined by spaces; format
+    /// specifiers are not interpreted, so `console.log("%d", 1)` gives
+    /// `%d 1`.
+    ///
     /// The sink runs while the context is mutably borrowed, so it cannot
     /// call back into the engine; it should only record or forward the
     /// text. The garbage collector does not trace it, so it must not hold
-    /// `Gc` handles or values.
+    /// `Gc` handles or values. A panic in the sink is not caught: it
+    /// unwinds out of the `console` call and the script running it, out of
+    /// [`Context::evaluate`] (or whichever call ran the script) to the
+    /// embedder, and the context may be left in the middle of that call,
+    /// so it should be dropped rather than used again.
     ///
     /// # Examples
     ///
@@ -118,33 +145,72 @@ pub(crate) fn install(cx: &mut Context) {
         let f = cx.new_native_function(name, 0, console_message, &[Value::number(i as f64)]);
         super::define_hidden(cx, console, name, Value::object(f));
     }
+    let assert: NativeFn = console_assert;
+    define_method(cx, console, "assert", 0, assert);
     let clear: NativeFn = console_clear;
     define_method(cx, console, "clear", 0, clear);
+    for name in NO_OPS {
+        let nothing: NativeFn = console_nothing;
+        define_method(cx, console, name, 0, nothing);
+    }
     let global = cx.global();
     super::define_hidden(cx, global, "console", Value::object(console));
+    let print = cx.new_native_function("print", 0, console_message, &[Value::number(0.0)]);
+    super::define_hidden(cx, global, "print", Value::object(print));
 }
 
 /// `console.log(...)` and its siblings; slot 0 is the index of the level
 /// in [`LEVELS`].
 fn console_message(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let level = LEVELS[args.slot(0).as_number().unwrap_or(0.0) as usize].1;
-    let mut parts = Vec::with_capacity(args.args.len());
-    for &v in args.args {
+    let message = join_display(cx, args.args);
+    emit(cx, level, &message);
+    Ok(Value::UNDEFINED)
+}
+
+/// `console.assert(condition, ...data)`: logs at the `Error` level when
+/// `condition` is falsy.
+fn console_assert(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    if cx.to_boolean(args.get(0)) {
+        return Ok(Value::UNDEFINED);
+    }
+    let data = args.args.get(1..).unwrap_or_default();
+    let message = if data.is_empty() {
+        "Assertion failed".to_owned()
+    } else {
+        format!("Assertion failed: {}", join_display(cx, data))
+    };
+    emit(cx, ConsoleLevel::Error, &message);
+    Ok(Value::UNDEFINED)
+}
+
+/// The `console` methods that do nothing.
+fn console_nothing(_cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+    Ok(Value::UNDEFINED)
+}
+
+/// The display forms of `values` joined by spaces.
+fn join_display(cx: &mut Context, values: &[Value]) -> String {
+    let mut parts = Vec::with_capacity(values.len());
+    for &v in values {
         parts.push(display(cx, v, 0, &mut Vec::new()));
     }
-    let message = parts.join(" ");
+    parts.join(" ")
+}
+
+/// Hands `message` to the sink, or writes it out without one.
+fn emit(cx: &mut Context, level: ConsoleLevel, message: &str) {
     match cx.console_sink.as_mut() {
-        Some(sink) => sink(level, &message),
+        Some(sink) => sink(level, message),
         None => {
             let _ = match level {
                 ConsoleLevel::Warn | ConsoleLevel::Error => {
-                    write_default(level, &message, &mut std::io::stderr())
+                    write_default(level, message, &mut std::io::stderr())
                 }
-                _ => write_default(level, &message, &mut std::io::stdout()),
+                _ => write_default(level, message, &mut std::io::stdout()),
             };
         }
     }
-    Ok(Value::UNDEFINED)
 }
 
 /// Writes `message` the way the old engine did: `warn`, `info` and
@@ -193,6 +259,15 @@ fn inherited_data(cx: &mut Context, o: Gc<Object>, name: &str) -> Option<Value> 
     None
 }
 
+/// A number as `console` shows it: as ToString does, but `-0` for -0.
+fn show_number(n: f64) -> String {
+    if n == 0.0 && n.is_sign_negative() {
+        "-0".to_owned()
+    } else {
+        number_to_string(n)
+    }
+}
+
 fn lossy(v: Value) -> Option<String> {
     v.as_string().map(|s| s.to_rust_string_lossy())
 }
@@ -211,7 +286,7 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         return format!("Symbol({description})");
     }
     if let Some(n) = v.as_number() {
-        return number_to_string(n);
+        return show_number(n);
     }
     let Some(o) = v.as_object() else {
         // undefined, null, booleans and BigInts convert without script.
@@ -230,7 +305,7 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         ObjectKind::Function(_) => Shape::Text(String::new()),
         ObjectKind::Error(_) => Shape::Text(String::new()),
         ObjectKind::Boolean(b) => Shape::Text(format!("[Boolean: {b}]")),
-        ObjectKind::Number(n) => Shape::Text(format!("[Number: {}]", number_to_string(*n))),
+        ObjectKind::Number(n) => Shape::Text(format!("[Number: {}]", show_number(*n))),
         ObjectKind::String(s) => Shape::Text(format!("[String: \"{}\"]", s.to_rust_string_lossy())),
         ObjectKind::Date(t) => Shape::Text(iso_string(*t).unwrap_or_else(|| "Invalid Date".into())),
         ObjectKind::RegExp(r) => Shape::Text(format!(
@@ -397,8 +472,8 @@ mod tests {
     #[test]
     fn test_console_formats_values_without_running_script() {
         assert_eq!(
-            logged("console.log(1.5, true, null, undefined, \"s\", -0);"),
-            ["1.5 true null undefined s 0"]
+            logged("console.log(1.5, true, null, undefined, \"s\", -0, 0);"),
+            ["1.5 true null undefined s -0 0"]
         );
         assert_eq!(
             logged("console.log([1, \"a\", [2, [3, [4, [5]]]], , {}]);"),
@@ -446,6 +521,37 @@ mod tests {
         );
         let long = logged("var a = []; a.length = 102; console.log(a);");
         assert!(long[0].ends_with("<empty>, ... 2 more]"), "{}", long[0]);
+    }
+
+    #[test]
+    fn test_console_extra_methods_and_print() {
+        let (mut cx, log) = context_with_sink();
+        let src = "console.trace(\"t\"); console.dir({a: 1}); console.table([1]);
+                   print(\"p\", -0); console.log(\"%d%%\", 5, new Number(-0));
+                   console.assert(1, \"no\"); console.assert(0, \"yes\", 2);
+                   console.assert(\"\"); console.group(\"g\"); console.groupCollapsed();
+                   console.groupEnd(); console.time(); console.timeEnd(); console.count();";
+        assert_eq!(eval_in(&mut cx, src), Ok("undefined".to_owned()));
+        assert_eq!(
+            *log.borrow(),
+            [
+                (ConsoleLevel::Log, "t".to_owned()),
+                (ConsoleLevel::Log, "{a: 1}".to_owned()),
+                (ConsoleLevel::Log, "[1]".to_owned()),
+                (ConsoleLevel::Log, "p -0".to_owned()),
+                (ConsoleLevel::Log, "%d%% 5 [Number: -0]".to_owned()),
+                (ConsoleLevel::Error, "Assertion failed: yes 2".to_owned()),
+                (ConsoleLevel::Error, "Assertion failed".to_owned()),
+            ]
+        );
+        assert_eq!(
+            ok("typeof print + typeof console.assert + typeof console.count;"),
+            "functionfunctionfunction"
+        );
+        assert_eq!(
+            ok("Object.prototype.propertyIsEnumerable.call(this, \"print\");"),
+            "false"
+        );
     }
 
     #[test]

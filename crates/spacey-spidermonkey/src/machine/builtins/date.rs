@@ -52,10 +52,28 @@ const MILLISECONDS: usize = 6;
 /// The day of the week; read-only.
 const WEEKDAY: usize = 7;
 
+/// The names of the fields in the `get`/`set` methods, by field index.
+const FIELD_NAMES: [&str; 8] = [
+    "FullYear",
+    "Month",
+    "Date",
+    "Hours",
+    "Minutes",
+    "Seconds",
+    "Milliseconds",
+    "Day",
+];
+
+/// The largest offset of local time from UTC `set_local_offset` may give:
+/// a day, in minutes.
+const MAX_OFFSET_MINUTES: f64 = 24.0 * 60.0;
+
 impl Context {
     /// Sets the clock `Date` reads: `clock` returns the current time in
-    /// milliseconds since the epoch. `None` restores the system clock. Like
-    /// every callback the context keeps, it must not hold `Gc` values.
+    /// milliseconds since the epoch, which goes through TimeClip (ES5
+    /// 15.9.1.14: whole milliseconds, NaN beyond ±8.64e15 or when not
+    /// finite). `None` restores the system clock. Like every callback the
+    /// context keeps, it must not hold `Gc` values.
     ///
     /// # Examples
     ///
@@ -74,9 +92,10 @@ impl Context {
 
     /// Sets the local time zone: `offset(t)` is the offset of local time
     /// from UTC in minutes (positive east of Greenwich, daylight saving
-    /// included) at the time value `t`. `None`, the default, makes local
-    /// time UTC. Like every callback the context keeps, it must not hold
-    /// `Gc` values.
+    /// included) at the time value `t`. The value is rounded to whole
+    /// minutes and clamped to ±24 hours; one that is not finite counts as 0.
+    /// `None`, the default, makes local time UTC. Like every callback the
+    /// context keeps, it must not hold `Gc` values.
     ///
     /// # Examples
     ///
@@ -98,18 +117,22 @@ impl Context {
 /// The current time value.
 fn now(cx: &mut Context) -> f64 {
     match cx.clock.as_mut() {
-        Some(clock) => clock().floor(),
+        Some(clock) => time_clip(clock()),
         None => SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| d.as_millis() as f64),
     }
 }
 
-/// LocalTZA + DaylightSavingTA(`t`) in milliseconds; 0 without an offset.
+/// LocalTZA + DaylightSavingTA(`t`) in milliseconds: 0 without an offset,
+/// otherwise the offset rounded to whole minutes and clamped to ±24 hours.
 fn offset_ms(cx: &Context, t: f64) -> f64 {
     let minutes = cx.local_offset.as_ref().map_or(0.0, |f| f(t));
     if minutes.is_finite() {
-        minutes * MS_PER_MINUTE
+        minutes
+            .round()
+            .clamp(-MAX_OFFSET_MINUTES, MAX_OFFSET_MINUTES)
+            * MS_PER_MINUTE
     } else {
         0.0
     }
@@ -266,11 +289,13 @@ fn pad2(n: f64) -> String {
     format!("{:02}", n as i64)
 }
 
+/// The year as `toString` and `toUTCString` write it: at least four
+/// digits, with a `-` before a negative one (`-0001`).
 fn year_string(y: f64) -> String {
     if y >= 0.0 {
         format!("{:04}", y as i64)
     } else {
-        format!("-{:06}", -y as i64)
+        format!("-{:04}", -y as i64)
     }
 }
 
@@ -378,7 +403,8 @@ fn digits(b: &[u8], i: &mut usize, count: usize) -> Option<f64> {
 }
 
 /// The ES5 15.9.1.15 format: `YYYY[-MM[-DD]][THH:mm[:ss[.sss]][Z|±HH:mm]]`,
-/// with `±YYYYYY` years. An absent offset is UTC.
+/// with `±YYYYYY` years. An absent offset is UTC. As browsers do, a space
+/// may stand for the `T` (`2020-01-15 12:30:00`).
 fn parse_iso(s: &str) -> Option<f64> {
     let b = s.as_bytes();
     let mut i = 0;
@@ -409,7 +435,7 @@ fn parse_iso(s: &str) -> Option<f64> {
         return None;
     }
     let (mut h, mut m, mut sec, mut ms, mut offset) = (0.0, 0.0, 0.0, 0.0, 0.0);
-    if b.get(i) == Some(&b'T') {
+    if b.get(i) == Some(&b'T') || b.get(i) == Some(&b' ') && i + 1 < b.len() {
         i += 1;
         h = digits(b, &mut i, 2)?;
         if b.get(i) != Some(&b':') {
@@ -922,19 +948,25 @@ fn set_time(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     Ok(Value::number(t))
 }
 
+/// The name of the `get`/`set` method for `field`, local or UTC.
+fn accessor_name(prefix: &str, field: usize, local: bool) -> String {
+    let utc = if local { "" } else { "UTC" };
+    format!("{prefix}{utc}{}", FIELD_NAMES[field])
+}
+
 /// The `get[UTC]X` methods (ES5 15.9.5.10-25); slot 0 is the field, slot 1
 /// whether it is read in local time.
 fn date_get(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let (_, t) = this_date(cx, args.this, "get")?;
+    let field = args.slot(0).as_number().unwrap_or(0.0) as usize;
+    let local = args.slot(1) == Value::TRUE;
+    let Some(t) = date_value(args.this) else {
+        let name = accessor_name("get", field, local);
+        return this_date(cx, args.this, &name).map(|_| Value::UNDEFINED);
+    };
     if t.is_nan() {
         return Ok(Value::number(f64::NAN));
     }
-    let field = args.slot(0).as_number().unwrap_or(0.0) as usize;
-    let t = if args.slot(1) == Value::TRUE {
-        local_time(cx, t)
-    } else {
-        t
-    };
+    let t = if local { local_time(cx, t) } else { t };
     Ok(Value::number(fields(t)[field]))
 }
 
@@ -943,10 +975,10 @@ fn date_get(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 /// in local time. Every argument is converted, even when the date is
 /// invalid; `setFullYear` starts an invalid date from `+0`.
 fn date_set(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let (o, t) = this_date(cx, args.this, "set")?;
     let first = args.slot(0).as_number().unwrap_or(0.0) as usize;
     let count = args.slot(1).as_number().unwrap_or(1.0) as usize;
     let local = args.slot(2) == Value::TRUE;
+    let (o, t) = this_date(cx, args.this, &accessor_name("set", first, local))?;
     let t = if local { local_time(cx, t) } else { t };
     let t = if first == YEAR && t.is_nan() { 0.0 } else { t };
     let given = args.args.len().clamp(1, count);
@@ -1253,6 +1285,36 @@ mod tests {
     }
 
     #[test]
+    fn test_date_local_offset_is_rounded_and_clamped() {
+        let mut cx = Context::new();
+        let run = |cx: &mut Context, src: &str| eval_in(cx, src).unwrap();
+        cx.set_local_offset(Some(Box::new(|_t| 1e300)));
+        assert_eq!(run(&mut cx, "new Date(0).getHours();"), "0");
+        assert_eq!(run(&mut cx, "new Date(0).getDate();"), "2");
+        assert_eq!(run(&mut cx, "new Date(0).getTimezoneOffset();"), "-1440");
+        cx.set_local_offset(Some(Box::new(|_t| -1e300)));
+        assert_eq!(run(&mut cx, "new Date(0).getTimezoneOffset();"), "1440");
+        cx.set_local_offset(Some(Box::new(|_t| 59.6)));
+        assert_eq!(run(&mut cx, "new Date(0).getTimezoneOffset();"), "-60");
+        assert_eq!(run(&mut cx, "new Date(0).getSeconds();"), "0");
+    }
+
+    #[test]
+    fn test_date_clock_goes_through_time_clip() {
+        let mut cx = Context::new();
+        cx.set_clock(Some(Box::new(|| 1e300)));
+        assert_eq!(eval_in(&mut cx, "Date.now();"), Ok("NaN".to_owned()));
+        assert_eq!(eval_in(&mut cx, "Date();"), Ok("Invalid Date".to_owned()));
+        cx.set_clock(Some(Box::new(|| f64::INFINITY)));
+        assert_eq!(
+            eval_in(&mut cx, "new Date().getTime();"),
+            Ok("NaN".to_owned())
+        );
+        cx.set_clock(Some(Box::new(|| -1.5)));
+        assert_eq!(eval_in(&mut cx, "Date.now();"), Ok("-1".to_owned()));
+    }
+
+    #[test]
     fn test_date_setters() {
         let set = |call: &str| {
             ok(&format!(
@@ -1340,6 +1402,68 @@ mod tests {
         assert_eq!(ok("new Date(NaN).toUTCString();"), "Invalid Date");
         assert_eq!(error_name("new Date(NaN).toISOString();"), "RangeError");
         assert_eq!(error_name("Date.prototype.toString.call(1);"), "TypeError");
+    }
+
+    #[test]
+    fn test_date_negative_years_print_signed_and_round_trip() {
+        let src = "var d = new Date(Date.UTC(-1, 0, 1)); d.getUTCFullYear();";
+        assert_eq!(ok(src), "-1");
+        assert_eq!(
+            ok("new Date(Date.UTC(-1, 0, 1)).toUTCString();"),
+            "Fri, 01 Jan -0001 00:00:00 GMT"
+        );
+        assert_eq!(
+            ok("new Date(Date.UTC(-1, 0, 1)).toString();"),
+            "Fri Jan 01 -0001 00:00:00 GMT+0000"
+        );
+        assert_eq!(
+            ok("new Date(Date.UTC(-12345, 5, 1)).toDateString();"),
+            "Tue Jun 01 -12345"
+        );
+        for form in ["toString", "toUTCString", "toDateString"] {
+            let src = format!(
+                "var d = new Date(Date.UTC(-1, 6, 4)); Date.parse(d.{form}()) === d.getTime();"
+            );
+            assert_eq!(ok(&src), "true", "{form}");
+        }
+        assert_eq!(
+            ok(
+                "var d = new Date(Date.UTC(-12345, 5, 1)); Date.parse(d.toString()) === d.getTime();"
+            ),
+            "true"
+        );
+    }
+
+    #[test]
+    fn test_date_parse_accepts_a_space_for_t() {
+        assert_eq!(
+            ok("Date.parse(\"2020-01-15 12:30:00\") === Date.parse(\"2020-01-15T12:30:00\");"),
+            "true"
+        );
+        assert_eq!(ok("Date.parse(\"2020-01-15 12:30:00\");"), "1579091400000");
+        assert_eq!(ok("Date.parse(\"2020-01-15 12:30\");"), "1579091400000");
+        assert_eq!(ok("Date.parse(\"2020-01-15 nonsense\");"), "NaN");
+    }
+
+    #[test]
+    fn test_date_type_errors_name_the_method() {
+        let message = |src: &str| eval(src).expect_err(src);
+        assert_eq!(
+            message("Date.prototype.getHours.call({});"),
+            "TypeError: Date.prototype.getHours called on an object that is not a Date"
+        );
+        assert_eq!(
+            message("Date.prototype.getUTCDay.call(1);"),
+            "TypeError: Date.prototype.getUTCDay called on an object that is not a Date"
+        );
+        assert_eq!(
+            message("Date.prototype.setUTCMonth.call({}, 1);"),
+            "TypeError: Date.prototype.setUTCMonth called on an object that is not a Date"
+        );
+        assert_eq!(
+            message("Date.prototype.setFullYear.call({}, 1);"),
+            "TypeError: Date.prototype.setFullYear called on an object that is not a Date"
+        );
     }
 
     #[test]
