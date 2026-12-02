@@ -178,18 +178,53 @@ jobs:
         run: cargo +nightly miri setup
 
       - name: Run heap tests under Miri
+        # Of the scoped API's tests, only the fast modules: the full
+        # machine::scope filter takes Miri over 20 minutes.
         run: >-
           cargo +nightly miri test -p spacey-spidermonkey --lib --
           machine::heap machine::roots machine::string machine::host
+          machine::scope::function machine::scope::interface
         env:
           # Context::new seeds Math.random from the system clock, which
           # Miri's isolation forbids.
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-disable-isolation
 
+  zeal:
+    name: Test under GC zeal
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-zeal-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-zeal-
+
+      - name: Run tests collecting at every collection point
+        # Every context collects at every collection point, boundary
+        # points included, so a value some Rust code forgot to root is
+        # freed at once. `--cfg spacey_gc_zeal` ignores the few tests
+        # marked too slow under zeal.
+        run: cargo test --workspace --release
+        env:
+          SPACEY_GC_ZEAL: 1
+          RUSTFLAGS: --cfg spacey_gc_zeal
+
   # Ensure all jobs pass before merging
   ci-success:
     name: CI Success
-    needs: [check, fmt, clippy, test, docs, miri]
+    needs: [check, fmt, clippy, test, docs, miri, zeal]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -200,7 +235,8 @@ jobs:
              [[ "${{ needs.clippy.result }}" != "success" ]] || \
              [[ "${{ needs.test.result }}" != "success" ]] || \
              [[ "${{ needs.docs.result }}" != "success" ]] || \
-             [[ "${{ needs.miri.result }}" != "success" ]]; then
+             [[ "${{ needs.miri.result }}" != "success" ]] || \
+             [[ "${{ needs.zeal.result }}" != "success" ]]; then
             echo "One or more jobs failed"
             exit 1
           fi
