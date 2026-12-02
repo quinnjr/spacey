@@ -550,7 +550,10 @@ pub enum OpCode {
     /// operand: `[obj, value, key] -> [value]`.
     SetProperty,
     /// Delete a property. `Property(name)`: `[obj] -> [bool]`; no operand:
-    /// `[obj, key] -> [bool]`.
+    /// `[obj, key] -> [bool]`. Throws `TypeError` if `obj` is `undefined` or
+    /// `null`; a primitive is converted to an object. Pushes false when the
+    /// property is non-configurable, which strict code turns into a
+    /// `TypeError`.
     DeleteProperty,
 
     // Control flow
@@ -644,7 +647,9 @@ pub enum OpCode {
     /// `TypeError` if `constructor` is not callable or (for an object
     /// `value`) its `prototype` property is not an object.
     InstanceOf,
-    /// in operator
+    /// The `in` operator: `[key, object] -> [bool]`. Throws `TypeError` if
+    /// `object` is not an object; otherwise converts `key` to a property key
+    /// and tests HasProperty.
     In,
 
     // Scope operations

@@ -1,0 +1,382 @@
+//! Script-level tests of the ES3 statements and operators: `switch`,
+//! labels, `for`-`in`, `with`, `delete`, `in`, the comma operator, `void`,
+//! compound assignment, `++`/`--` and `do`-`while`.
+
+use crate::machine::interp::tests::eval_in;
+use crate::machine::{CallArgs, Context, JsResult, Value};
+
+/// Evaluates `src` in `cx` and checks that the interpreter is back to its
+/// resting state: no frames, operands, locals, `with` objects or Rust calls.
+fn run(cx: &mut Context, src: &str) -> Result<String, String> {
+    let r = eval_in(cx, src);
+    assert!(cx.vm.frames.is_empty(), "frames left by {src:?}");
+    assert!(cx.vm.stack.is_empty(), "operands left by {src:?}");
+    assert!(cx.vm.locals.is_empty(), "locals left by {src:?}");
+    assert!(cx.vm.with_stack.is_empty(), "with objects left by {src:?}");
+    assert_eq!(cx.vm.rust_depth, 0, "{src:?}");
+    assert!(!cx.has_pending_exception(), "{src:?}");
+    r
+}
+
+fn ok(src: &str) -> String {
+    run(&mut Context::new(), src).unwrap_or_else(|e| panic!("{src:?} threw {e}"))
+}
+
+/// A context with a global `gc()` that collects garbage.
+fn context_with_gc() -> Context {
+    fn gc(cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+        cx.collect_garbage();
+        Ok(Value::UNDEFINED)
+    }
+    let mut cx = Context::new();
+    let f = cx.new_native_function("gc", 0, gc, &[]);
+    let key = cx.key("gc");
+    let global = cx.global();
+    cx.set(global, key, Value::object(f)).unwrap();
+    cx
+}
+
+fn err(src: &str) -> String {
+    match run(&mut Context::new(), src) {
+        Ok(v) => panic!("{src:?} returned {v}"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn test_switch_falls_through_with_default_in_the_middle() {
+    let src = "function f(x) {
+                   var r = '';
+                   switch (x) {
+                       case 1: r = r + 'a';
+                       default: r = r + 'd';
+                       case 2: r = r + 'b'; break;
+                       case 3: r = r + 'c';
+                   }
+                   return r;
+               }
+               f(1) + ',' + f(2) + ',' + f(3) + ',' + f(9);";
+    assert_eq!(ok(src), "adb,b,c,db");
+    // Cases compare with ===, and a switch with no match and no default
+    // runs nothing.
+    assert_eq!(ok("var r = 0; switch ('1') { case 1: r = 1; } r;"), "0");
+    // The case expressions are evaluated in order, stopping at the match.
+    assert_eq!(
+        ok("var log = ''; function t(v) { log = log + v; return v; }
+            switch (2) { case t(1): case t(2): case t(3): } log;"),
+        "12"
+    );
+}
+
+#[test]
+fn test_labeled_break_and_continue_leave_nested_loops() {
+    let src = "var out = '';
+               outer: for (var i = 0; i < 3; i++) {
+                   for (var j = 0; j < 3; j++) {
+                       if (j == 1) continue outer;
+                       if (i == 2) break outer;
+                       out = out + i + j;
+                   }
+               }
+               out + '|' + i;";
+    assert_eq!(ok(src), "0010|2");
+    let src = "var n = 0;
+               a: while (true) {
+                   do {
+                       n++;
+                       if (n == 3) break a;
+                       continue a;
+                   } while (false);
+               }
+               n;";
+    assert_eq!(ok(src), "3");
+    assert_eq!(ok("var r = 1; b: { r = 2; break b; r = 3; } r;"), "2");
+    // A labelled continue out of a switch inside a loop.
+    let src = "var s = '';
+               l: for (var i = 0; i < 3; i++) {
+                   switch (i) { case 1: continue l; default: s = s + i; }
+               }
+               s;";
+    assert_eq!(ok(src), "02");
+}
+
+#[test]
+fn test_do_while_runs_body_first() {
+    assert_eq!(ok("var n = 10; do { n++; } while (n < 3); n;"), "11");
+    assert_eq!(ok("var n = 0; do n++; while (n < 5); n;"), "5");
+    assert_eq!(
+        ok("var n = 0; do { n++; if (n == 2) continue; } while (n < 4); n;"),
+        "4"
+    );
+}
+
+#[test]
+fn test_comma_and_void_operators() {
+    assert_eq!(ok("var a = (1, 2, 3); a;"), "3");
+    assert_eq!(ok("void 0;"), "undefined");
+}
+
+#[test]
+fn test_in_operator() {
+    assert_eq!(ok("'a' in {a: 1};"), "true");
+    assert_eq!(ok("'b' in {a: 1};"), "false");
+    assert_eq!(ok("var o = {a: undefined}; 'a' in o;"), "true");
+    assert_eq!(
+        ok("function P() {} P.prototype.z = 1; 'z' in new P();"),
+        "true"
+    );
+    assert_eq!(ok("0 in [1];"), "true");
+    assert_eq!(ok("1 in [1];"), "false");
+    assert_eq!(ok("'length' in [];"), "true");
+    let e = err("'x' in 5;");
+    assert!(e.starts_with("TypeError"), "{e}");
+    let e = err("'x' in null;");
+    assert!(e.starts_with("TypeError"), "{e}");
+    // The key is converted with ToString.
+    assert_eq!(
+        ok("var k = {toString: function () { return 'a'; }}; k in {a: 1};"),
+        "true"
+    );
+}
+
+#[test]
+fn test_delete_member_results_and_effects() {
+    assert_eq!(ok("var o = {a: 1}; delete o.a;"), "true");
+    assert_eq!(ok("var o = {a: 1}; delete o.a; 'a' in o;"), "false");
+    assert_eq!(ok("var o = {a: 1}; delete o['a']; o.a;"), "undefined");
+    assert_eq!(ok("var o = {}; delete o.nothing;"), "true");
+    assert_eq!(ok("var a = [1, 2]; delete a[0];"), "true");
+    assert_eq!(
+        ok("var a = [1, 2]; delete a[0]; a[0] + ',' + a.length + ',' + (0 in a);"),
+        "undefined,2,false"
+    );
+    assert_eq!(ok("var a = [1, 2]; delete a.length;"), "false");
+    // Only own properties go: an inherited one stays visible.
+    assert_eq!(
+        ok("function P() {} P.prototype.z = 1; var p = new P(); delete p.z; p.z;"),
+        "1"
+    );
+    // A primitive base is converted to an object.
+    assert_eq!(ok("delete (5).x;"), "true");
+    let e = err("var u; delete u.x;");
+    assert!(e.starts_with("TypeError"), "{e}");
+    let e = err("'use strict'; var a = []; delete a.length;");
+    assert!(e.starts_with("TypeError"), "{e}");
+    // Deleting a mapped argument unmaps it.
+    assert_eq!(
+        ok("function f(a) { delete arguments[0]; arguments[0] = 9; return a; } f(1);"),
+        "1"
+    );
+}
+
+#[test]
+fn test_for_in_enumerates_own_then_inherited_keys_once() {
+    let src = "function P() { this.own1 = 1; this.shared = 2; }
+               P.prototype.inh = 3;
+               P.prototype.shared = 4;
+               var o = new P();
+               o.own2 = 5;
+               var ks = '';
+               for (var k in o) ks = ks + k + ',';
+               ks;";
+    assert_eq!(ok(src), "own1,shared,own2,inh,");
+    // Array indices ascend, come before other keys, are strings, and
+    // `length` is not enumerable.
+    let src = "var a = [5, 6, 7]; a.x = 1; var s = ''; var t = '';
+               for (var i in a) { s = s + i; t = typeof i; }
+               s + ':' + t;";
+    assert_eq!(ok(src), "012x:string");
+    // Non-enumerable properties of an arguments object are skipped; mapped
+    // values are read through the parameters.
+    let src = "(function (a, b) {
+                   var s = '';
+                   for (var k in arguments) s = s + k + '=' + arguments[k] + ';';
+                   return s;
+               })(7, 8);";
+    assert_eq!(ok(src), "0=7;1=8;");
+    // The function's own `prototype`, `length` and `name` are not
+    // enumerable either.
+    assert_eq!(
+        ok("function f() {} var s = ''; for (var k in f) s = s + k; s;"),
+        ""
+    );
+}
+
+#[test]
+fn test_for_in_skips_keys_deleted_during_iteration() {
+    let src = "var o = {a: 1, b: 2, c: 3}; var s = '';
+               for (var k in o) { if (k == 'a') delete o.b; s = s + k; }
+               s;";
+    assert_eq!(ok(src), "ac");
+    // A key deleted from the object but still inherited is visited.
+    let src = "function P() { this.a = 1; this.b = 2; } P.prototype.b = 3;
+               var o = new P(); var s = '';
+               for (var k in o) { if (k == 'a') delete o.b; s = s + k + o[k]; }
+               s;";
+    assert_eq!(ok(src), "a1b3");
+}
+
+#[test]
+fn test_for_in_over_null_undefined_and_primitives() {
+    assert_eq!(
+        ok("var n = 0; for (var k in null) n++; for (var k in undefined) n++; n;"),
+        "0"
+    );
+    assert_eq!(
+        ok("var n = 0; for (var k in 5) n++; for (var k in true) n++; n;"),
+        "0"
+    );
+    // The loop variable keeps its value when there is nothing to visit.
+    assert_eq!(ok("var k = 'x'; for (var k in {}) ; k;"), "x");
+}
+
+#[test]
+fn test_for_in_break_continue_return_and_throw_restore_the_stack() {
+    let src =
+        "var s = ''; for (var k in {a: 1, b: 2, c: 3}) { if (k == 'b') break; s = s + k; } s;";
+    assert_eq!(ok(src), "a");
+    let src =
+        "var s = ''; for (var k in {a: 1, b: 2, c: 3}) { if (k == 'b') continue; s = s + k; } s;";
+    assert_eq!(ok(src), "ac");
+    let src =
+        "function f(o) { for (var k in o) { for (var j in o) { if (j == 'b') return k + j; } } }
+               f({a: 1, b: 2});";
+    assert_eq!(ok(src), "ab");
+    let src = "var r; try { for (var k in {a: 1}) { for (var j in {b: 1}) throw k + j; } }
+               catch (e) { r = e; } r;";
+    assert_eq!(ok(src), "ab");
+    let src = "var s = ''; outer: for (var k in {a: 1, b: 2}) {
+                   for (var j in {x: 1, y: 2}) { if (j == 'y') continue outer; s = s + k + j; }
+               } s;";
+    assert_eq!(ok(src), "axbx");
+}
+
+#[test]
+fn test_for_in_state_survives_collection() {
+    let mut cx = context_with_gc();
+    let src = "var s = '';
+               for (var k in {a: 1, b: 2}) { gc(); s = s + k; }
+               s;";
+    assert_eq!(run(&mut cx, src), Ok("ab".to_owned()));
+    let src = "var o = {}; var keys = 'k0,k1,k2,k3,k4,k5,k6,k7,k8,k9';
+               for (var i = 0; i < 10; i++) o['k' + i] = i;
+               var sum = 0;
+               for (var k in o) {
+                   for (var j = 0; j < 30000; j++) { var t = {s: 'x' + j}; }
+                   sum = sum + o[k];
+               }
+               sum;";
+    assert_eq!(run(&mut cx, src), Ok("45".to_owned()));
+}
+
+#[test]
+fn test_with_assigns_to_object_property_or_global() {
+    let src = "var o = {x: 0};
+               with (o) { x = 1; y = 2; }
+               o.x + ',' + y + ',' + (typeof o.y);";
+    assert_eq!(ok(src), "1,2,undefined");
+    // Reads see the object's properties, including inherited ones.
+    let src = "function P() {} P.prototype.z = 4; var z = 1; var r;
+               with (new P()) { r = z; } r;";
+    assert_eq!(ok(src), "4");
+    let e = err("with (null) {}");
+    assert!(e.starts_with("TypeError"), "{e}");
+    // A primitive is converted to an object.
+    assert_eq!(ok("var r = 'g'; with (5) { r = r + 1; } r;"), "g1");
+    // Nested `with` statements search innermost first.
+    let src = "var r; with ({a: 1, b: 1}) with ({b: 2}) { r = a + b; } r;";
+    assert_eq!(ok(src), "3");
+}
+
+#[test]
+fn test_with_binding_rules_from_the_compiler() {
+    assert_eq!(
+        ok("var r; with ({x: 5}) { r = (function () { var x = 2; return x; })(); } r;"),
+        "2"
+    );
+    assert_eq!(
+        ok("var r; with ({x: 5}) { r = (function (x) { return x; })(3); } r;"),
+        "3"
+    );
+    assert_eq!(
+        ok("var r; with ({x: 5}) { try { throw 1; } catch (x) { r = x; } } r;"),
+        "1"
+    );
+    // A `with` object shadows a local declared before the `with`.
+    assert_eq!(
+        ok("function f() { var x = 1; with ({x: 2}) { return x; } } f();"),
+        "2"
+    );
+    // typeof looks through the `with` object.
+    assert_eq!(
+        ok("var r; with ({u: 'v'}) { r = typeof u + typeof nope; } r;"),
+        "stringundefined"
+    );
+}
+
+#[test]
+fn test_with_method_call_gets_object_as_this() {
+    let src = "var o = {v: 7, m: function () { return this.v; }}; var v = 'global'; var r;
+               with (o) { r = m(); } r;";
+    assert_eq!(ok(src), "7");
+    // A function not found on the object is called with an undefined
+    // `this`, which a non-strict function sees as the global object.
+    let src = "var v = 'global'; function g() { return this.v; } var r;
+               with ({}) { r = g(); } r;";
+    assert_eq!(ok(src), "global");
+}
+
+#[test]
+fn test_closure_created_in_with_keeps_seeing_the_object() {
+    let src = "var o = {x: 1}; var f;
+               with (o) { f = function () { return x; }; }
+               o.x = 5;
+               f();";
+    assert_eq!(ok(src), "5");
+    let src = "function outer(o) { with (o) { return function () { x = x + 1; return x; }; } }
+               var o = {x: 9}; var g = outer(o); g(); g() + ',' + o.x;";
+    assert_eq!(ok(src), "11,11");
+    // Two levels of functions inside a `with`.
+    let src = "var f; with ({x: 'w'}) { f = function () { return function () { return x; }; }; }
+               f()();";
+    assert_eq!(ok(src), "w");
+}
+
+#[test]
+fn test_throw_break_and_return_out_of_with_restore_the_scope() {
+    let src = "var x = 'g'; var o = {x: 1};
+               try { with (o) { throw 0; } } catch (e) {}
+               x;";
+    assert_eq!(ok(src), "g");
+    assert_eq!(
+        ok("var x = 'g'; for (;;) { with ({x: 1}) { break; } } x;"),
+        "g"
+    );
+    assert_eq!(
+        ok("var x = 'g'; for (var i = 0; i < 2; i++) { with ({x: 1}) { continue; } } x;"),
+        "g"
+    );
+    assert_eq!(
+        ok("var x = 'g'; function f() { with ({x: 1}) { return x; } } f() + x;"),
+        "1g"
+    );
+    // A throw from a function called inside `with` unwinds the caller's
+    // with-stack too.
+    let src = "var x = 'g'; function t() { throw 'e'; }
+               try { with ({x: 1}) { t(); } } catch (e) { x = x + e; } x;";
+    assert_eq!(ok(src), "ge");
+    let mut cx = Context::new();
+    let e = run(&mut cx, "with ({}) { null.x; }").unwrap_err();
+    assert!(e.starts_with("TypeError"), "{e}");
+}
+
+#[test]
+fn test_with_objects_survive_collection() {
+    let mut cx = context_with_gc();
+    // Only the with-stack holds the object.
+    let src = "var r; with ({x: 'kept'}) { gc(); r = x; } r;";
+    assert_eq!(run(&mut cx, src), Ok("kept".to_owned()));
+    // Only the closure holds it.
+    let src = "var f; with ({x: 'closed'}) { f = function () { return x; }; } gc(); f();";
+    assert_eq!(run(&mut cx, src), Ok("closed".to_owned()));
+}

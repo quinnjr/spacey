@@ -198,6 +198,9 @@ pub(crate) enum FunctionImpl {
     Script {
         template: Arc<FunctionTemplate>,
         captures: Box<[Gc<VarCell>]>,
+        /// The `with` objects active where the function was created,
+        /// innermost first (see `OpCode::WithBase`).
+        withs: Box<[Gc<Object>]>,
         /// The script the function was defined in, for error locations.
         script: Rc<ScriptSource>,
     },
@@ -234,9 +237,14 @@ pub struct FunctionData {
 impl FunctionData {
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
         match &self.imp {
-            FunctionImpl::Script { captures, .. } => {
+            FunctionImpl::Script {
+                captures, withs, ..
+            } => {
                 for &cell in captures.iter() {
                     tracer.mark(cell);
+                }
+                for &o in withs.iter() {
+                    tracer.mark(o);
                 }
             }
             FunctionImpl::Native { slots, .. } => {
@@ -407,13 +415,24 @@ impl Context {
                 }
             })
             .collect();
+        // The running frame's `with` objects, innermost first, then those
+        // the running closure recorded.
+        let mut withs: Vec<Gc<Object>> = self.vm.with_stack[frame.with_base..]
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        if frame.callee.is_some() {
+            withs.extend_from_slice(&closure_withs(frame));
+        }
         let imp = FunctionImpl::Script {
             template: Arc::clone(template),
             captures,
+            withs: withs.into(),
             script: Rc::clone(&frame.script),
         };
-        // Allocation never collects: the cells stay reachable from the
-        // frame until the function object holds them.
+        // Allocation never collects: the cells and `with` objects stay
+        // reachable from the frame until the function object holds them.
         let function = self.new_function_object(imp);
         let arity = u32::try_from(template.params.len()).expect("too many parameters");
         self.define_function_properties(function, template.name.as_deref().unwrap_or(""), arity);
@@ -779,6 +798,7 @@ impl Context {
             arguments: None,
             construct,
             exception: Value::UNDEFINED,
+            with_base: self.vm.with_stack.len(),
         });
         if uses_arguments {
             let arguments = self.new_arguments_object(base, argc, mapped);
@@ -875,6 +895,20 @@ impl Context {
     /// The cell of capture `index` of the running closure.
     pub(crate) fn upvalue(&self, index: usize) -> Gc<VarCell> {
         closure_capture(self.vm.frames.last().expect("a running frame"), index)
+    }
+}
+
+/// The `with` objects the closure running in `frame` recorded when it was
+/// created, innermost first.
+pub(crate) fn closure_withs(frame: &Frame) -> Box<[Gc<Object>]> {
+    let callee = frame
+        .callee
+        .expect("recorded with objects exist only in function frames");
+    match &*callee.kind() {
+        ObjectKind::Function(FunctionData {
+            imp: FunctionImpl::Script { withs, .. },
+        }) => withs.clone(),
+        _ => panic!("a function frame runs a script function"),
     }
 }
 

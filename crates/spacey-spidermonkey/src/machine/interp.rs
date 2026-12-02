@@ -243,6 +243,8 @@ pub(crate) struct Frame {
     /// The exception register: the exception that transferred control to
     /// a catch block, until its `LoadException` takes it.
     pub(crate) exception: Value,
+    /// Where this frame's `with` objects start in [`VmState::with_stack`].
+    pub(crate) with_base: usize,
 }
 
 impl Frame {
@@ -252,12 +254,15 @@ impl Frame {
     }
 }
 
-/// The interpreter's state: every frame, operand and local of every active
-/// script and function. All of it is a GC root.
+/// The interpreter's state: every frame, operand, local and `with` object of
+/// every active script and function. All of it is a GC root.
 pub(crate) struct VmState {
     pub(crate) frames: Vec<Frame>,
     pub(crate) stack: Vec<Value>,
     pub(crate) locals: Vec<LocalSlot>,
+    /// The objects of the active `with` statements of every frame, outermost
+    /// first; a frame's own start at its `with_base`.
+    pub(crate) with_stack: Vec<Gc<Object>>,
     /// A safepoint collects once the heap holds this many bytes.
     gc_threshold: usize,
     /// The most frames that may be active.
@@ -275,6 +280,7 @@ impl VmState {
             frames: Vec::new(),
             stack: Vec::new(),
             locals: Vec::new(),
+            with_stack: Vec::new(),
             gc_threshold: MIN_GC_THRESHOLD,
             max_frames: DEFAULT_STACK_LIMIT,
             stack_budget: DEFAULT_STACK_BUDGET,
@@ -302,6 +308,9 @@ impl VmState {
                 LocalSlot::Value(v) => tracer.mark_value(v),
                 LocalSlot::Cell(cell) => tracer.mark(cell),
             }
+        }
+        for &o in &self.with_stack {
+            tracer.mark(o);
         }
     }
 
@@ -504,15 +513,17 @@ impl Context {
             arguments: None,
             construct: false,
             exception: Value::UNDEFINED,
+            with_base: self.vm.with_stack.len(),
         });
     }
 
-    /// Pops the top frame with its operands, its call's slots and its
-    /// locals, and returns it.
+    /// Pops the top frame with its operands, its call's slots, its locals
+    /// and its `with` objects, and returns it.
     pub(crate) fn pop_frame(&mut self) -> Frame {
         let frame = self.vm.frames.pop().expect("a frame to pop");
         self.vm.stack.truncate(frame.call_base);
         self.vm.locals.truncate(frame.locals_base);
+        self.vm.with_stack.truncate(frame.with_base);
         frame
     }
 
@@ -978,14 +989,26 @@ impl Context {
                     self.vm.locals[index] = LocalSlot::Value(Value::UNDEFINED);
                 }
             }
-            OpCode::DeleteProperty
-            | OpCode::In
-            | OpCode::PushWith
-            | OpCode::PopWith
-            | OpCode::WithBase
-            | OpCode::ForInInit
-            | OpCode::ForInNext
-            | OpCode::ForInDone => return Err(self.not_implemented(op, 9)),
+            OpCode::DeleteProperty => self.op_delete_property(template, instruction)?,
+            OpCode::In => self.op_in()?,
+            OpCode::PushWith => {
+                // The value stays on the stack until its wrapper is rooted.
+                let o = self.to_object(self.peek(0))?;
+                self.pop();
+                self.vm.with_stack.push(o);
+            }
+            OpCode::PopWith => {
+                debug_assert!(self.vm.with_stack.len() > self.current_frame().with_base);
+                self.vm.with_stack.pop();
+            }
+            OpCode::WithBase => self.op_with_base(template, instruction)?,
+            OpCode::ForInInit => self.op_for_in_init()?,
+            OpCode::ForInNext => {
+                if !self.op_for_in_next()? {
+                    return Ok(Flow::Jump(jump_operand(instruction)));
+                }
+            }
+            OpCode::ForInDone => self.pop_n(2),
             // Never emitted; deleted with the old VM.
             OpCode::MakeClosure | OpCode::LoadArgument | OpCode::ArgumentsLength => {
                 return Err(self.not_implemented(op, 16));
@@ -1306,7 +1329,190 @@ impl Context {
     fn type_name(&self, v: Value) -> &'static str {
         if v.is_null() { "null" } else { self.type_of(v) }
     }
+
+    /// `DeleteProperty` (ES3 11.4.1): `[obj] -> [bool]` with a name operand,
+    /// `[obj, key] -> [bool]` without. A primitive base is converted to an
+    /// object; in strict code a refused deletion throws a `TypeError`.
+    fn op_delete_property(
+        &mut self,
+        template: &FunctionTemplate,
+        instruction: &Instruction,
+    ) -> JsResult<()> {
+        let named = instruction.operand.is_some();
+        let base_depth = usize::from(!named);
+        let base = self.peek(base_depth);
+        if base.is_nullish() {
+            let name = if named {
+                property_name(template, instruction).to_owned()
+            } else {
+                describe_key_value(self.peek(0))
+            };
+            let message = format!(
+                "Cannot delete property '{name}' of {}",
+                self.type_name(base)
+            );
+            return Err(self.throw_error(ErrorKind::Type, &message));
+        }
+        let key = if named {
+            self.key(property_name(template, instruction))
+        } else {
+            self.key_operand(0)?
+        };
+        let object = self.to_object(base)?;
+        // A fresh wrapper is rooted in the base's slot.
+        self.set_peek(base_depth, Value::object(object));
+        let deleted = self.delete(object, key)?;
+        if !deleted && template.strict {
+            let message = format!("Cannot delete property '{}'", describe_key(key));
+            return Err(self.throw_error(ErrorKind::Type, &message));
+        }
+        self.pop_n(base_depth + 1);
+        self.push(Value::boolean(deleted));
+        Ok(())
+    }
+
+    /// The `in` operator (ES3 11.8.7): `[key, obj] -> [bool]`.
+    fn op_in(&mut self) -> JsResult<()> {
+        let Some(object) = self.peek(0).as_object() else {
+            let message = format!(
+                "Cannot use 'in' operator to search for '{}' in {}",
+                describe_key_value(self.peek(1)),
+                self.type_name(self.peek(0))
+            );
+            return Err(self.throw_error(ErrorKind::Type, &message));
+        };
+        // The object stays on the stack while the key converts.
+        let key = self.key_operand(1)?;
+        let result = self.has(object, key)?;
+        self.pop_n(2);
+        self.push(Value::boolean(result));
+        Ok(())
+    }
+
+    /// `WithBase { name, count }`: pushes the first of the first `count`
+    /// objects of the running frame's with chain that has `name`, or
+    /// `undefined`.
+    fn op_with_base(
+        &mut self,
+        template: &FunctionTemplate,
+        instruction: &Instruction,
+    ) -> JsResult<()> {
+        let Operand::With { name, count } = *operand(instruction) else {
+            panic!("WithBase has operand {:?}", instruction.operand);
+        };
+        let Constant::String(name) = &template.code.constants[name as usize] else {
+            panic!("WithBase names a string constant");
+        };
+        let key = self.key(name);
+        let frame = self.current_frame();
+        // Every object of the chain is rooted: the frame's in the with-stack,
+        // the closure's by the callee.
+        let mut chain: Vec<Gc<Object>> = self.vm.with_stack[frame.with_base..]
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        let count = usize::from(count);
+        if chain.len() < count && frame.callee.is_some() {
+            chain.extend_from_slice(&crate::machine::function::closure_withs(frame));
+        }
+        debug_assert!(
+            chain.len() >= count,
+            "WithBase counts more with objects than exist"
+        );
+        for o in chain.into_iter().take(count) {
+            if self.has(o, key)? {
+                self.push(Value::object(o));
+                return Ok(());
+            }
+        }
+        self.push(Value::UNDEFINED);
+        Ok(())
+    }
+
+    /// `ForInInit` (ES5 12.6.4): `[obj] -> [keys, next]`.
+    ///
+    /// `keys` is an internal array holding the object at index 0 and, from
+    /// index 1, the names to visit: the enumerable string keys of the object
+    /// and its prototypes, own before inherited, each name once (a shadowed
+    /// name is listed where it first appears, enumerable or not). `next` is
+    /// the index of the next name. `null` and `undefined` give `undefined`
+    /// for `keys`: nothing to visit.
+    fn op_for_in_init(&mut self) -> JsResult<()> {
+        let v = self.peek(0);
+        if v.is_nullish() {
+            self.set_peek(0, Value::UNDEFINED);
+            self.push(Value::number(1.0));
+            return Ok(());
+        }
+        let object = self.to_object(v)?;
+        // A fresh wrapper is rooted in the operand's slot.
+        self.set_peek(0, Value::object(object));
+        let mut seen = std::collections::HashSet::new();
+        let mut names = vec![Value::object(object)];
+        let mut cursor = Some(object);
+        while let Some(o) = cursor {
+            // Nothing below runs script or collects: string keys stay alive
+            // through the properties they name until the array holds them.
+            for key in self.own_keys(o)? {
+                if matches!(key, PropertyKey::Symbol(_)) || !seen.insert(key) {
+                    continue;
+                }
+                let enumerable = o
+                    .get_own_property(key)
+                    .is_some_and(|desc| desc.enumerable == Some(true));
+                if enumerable {
+                    names.push(match key {
+                        PropertyKey::Index(i) => Value::string(self.intern(&i.to_string())),
+                        PropertyKey::String(s) => Value::string(s),
+                        PropertyKey::Symbol(_) => unreachable!("symbols are skipped"),
+                    });
+                }
+            }
+            cursor = o.prototype();
+        }
+        let keys = self.new_array(&names);
+        self.set_peek(0, Value::object(keys));
+        self.push(Value::number(1.0));
+        Ok(())
+    }
+
+    /// `ForInNext`: `[keys, next] -> [keys, next, name]` for the next name
+    /// still present on the object (a property deleted since `ForInInit` is
+    /// skipped); false, with the stack unchanged, when there is none.
+    fn op_for_in_next(&mut self) -> JsResult<bool> {
+        let Some(keys) = self.peek(1).as_object() else {
+            return Ok(false);
+        };
+        let object = keys
+            .get_own_property(PropertyKey::Index(0))
+            .and_then(|desc| desc.value)
+            .and_then(Value::as_object)
+            .expect("for-in state holds its object");
+        loop {
+            let next = self
+                .peek(0)
+                .as_number()
+                .expect("for-in state holds an index") as u32;
+            let Some(name) = keys
+                .get_own_property(PropertyKey::Index(next))
+                .and_then(|desc| desc.value)
+            else {
+                return Ok(false);
+            };
+            self.set_peek(0, Value::number(f64::from(next + 1)));
+            let key = self.key_from_string(name.as_string().expect("for-in names are strings"));
+            if self.has(object, key)? {
+                self.push(name);
+                return Ok(true);
+            }
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "interp_es3_tests.rs"]
+mod es3_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1592,15 +1798,10 @@ pub(crate) mod tests {
 
     #[test]
     fn test_deferred_opcodes_throw_internal_error() {
-        for (src, op) in [
-            ("\"a\" in {};", "In"),
-            ("var o = {}; delete o.x;", "DeleteProperty"),
-            ("/a/;", "RegExp"),
-        ] {
-            let e = eval(src).unwrap_err();
-            assert!(e.starts_with("InternalError"), "{src}: {e}");
-            assert!(e.contains(op), "{src}: {e}");
-        }
+        // RegExp literals arrive with Task 12.
+        let e = eval("/a/;").unwrap_err();
+        assert!(e.starts_with("InternalError"), "{e}");
+        assert!(e.contains("RegExp"), "{e}");
     }
 
     #[test]

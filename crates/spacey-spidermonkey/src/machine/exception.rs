@@ -615,10 +615,11 @@ mod tests {
 
     #[test]
     fn test_internal_error_has_its_own_name() {
-        let e = eval("\"a\" in {};").unwrap_err();
+        // RegExp literals are not implemented until Task 12.
+        let e = eval("/a/;").unwrap_err();
         assert!(e.starts_with("InternalError: "), "{e}");
         assert_eq!(
-            eval("try { \"a\" in {}; } catch (e) { e instanceof Error; }"),
+            eval("try { /a/; } catch (e) { e instanceof Error; }"),
             Ok("true".to_owned())
         );
     }
