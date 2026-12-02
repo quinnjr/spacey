@@ -695,13 +695,33 @@ mod tests {
         assert_eq!(engine.eval("2;").unwrap(), OwnedValue::Number(2.0));
     }
 
+    /// Runs `source` with a safety net: an interrupt after ten seconds, so
+    /// a limit that never fires fails the test (as `Error::Terminated`)
+    /// instead of hanging it.
+    fn eval_guarded(engine: &mut Engine, source: &str) -> Result<OwnedValue, Error> {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        let handle = engine.context().interrupt_handle();
+        let (done, wait) = mpsc::channel::<()>();
+        let net = std::thread::spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_secs(10)) {
+                handle.request();
+            }
+        });
+        let result = engine.eval(source);
+        let _ = done.send(());
+        net.join().unwrap();
+        result
+    }
+
     #[test]
     fn test_eval_out_of_memory_is_range_error() {
         let mut engine = Engine::new();
         let limit = engine.context().heap_bytes() + (1 << 20);
         engine.context().scope(|s| s.set_heap_limit(Some(limit)));
         assert_eq!(
-            engine.eval("var a = []; while (true) a.push({});"),
+            eval_guarded(&mut engine, "var a = []; while (true) a.push({});"),
             Err(Error::RangeError("Out of memory".to_owned()))
         );
         assert!(!engine.context().has_pending_exception());
