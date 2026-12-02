@@ -348,10 +348,11 @@ macro_rules! parameterized_test {
 /// ```
 /// use spacey_macros::skip_test;
 ///
-/// #[test]
 /// fn test_feature() {
 ///     skip_test!("Feature not implemented yet");
 /// }
+///
+/// test_feature();
 /// ```
 #[macro_export]
 macro_rules! skip_test {
@@ -426,6 +427,7 @@ mod tests {
         #[derive(Debug)]
         enum E {
             A(i32),
+            #[allow(dead_code, reason = "only named in patterns")]
             B,
         }
         assert_matches!(E::A(42), E::A(_));
@@ -484,7 +486,7 @@ mod tests {
 
     #[test]
     fn test_assert_not_empty() {
-        let v = vec![1];
+        let v = [1];
         assert_not_empty!(v);
     }
 }

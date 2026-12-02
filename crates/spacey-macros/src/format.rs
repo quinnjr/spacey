@@ -372,7 +372,7 @@ mod tests {
 
     #[test]
     fn test_join() {
-        let items = vec!["a", "b", "c"];
+        let items = ["a", "b", "c"];
         assert_eq!(join!(items, ", "), "a, b, c");
     }
 

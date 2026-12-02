@@ -152,6 +152,10 @@ macro_rules! string_newtype {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
 
+        #[allow(
+            dead_code,
+            reason = "generated API; not every item is used by every expansion"
+        )]
         impl $name {
             pub fn new(s: impl Into<String>) -> Self {
                 Self(s.into())
@@ -221,6 +225,7 @@ macro_rules! bitflags {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub struct $name($repr);
 
+        #[allow(dead_code, reason = "generated API; not every item is used by every expansion")]
         impl $name {
             $(pub const $flag: Self = Self($value);)+
 
