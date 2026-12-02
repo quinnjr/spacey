@@ -141,7 +141,6 @@ impl<'a> InterruptPoll<'a> {
 mod tests {
     use super::*;
 
-    #[inline(never)]
     /// Measures the stack used from `n + 1` frames below the caller. Never
     /// inlined, so that even `recurse(0)` measures from a frame of its own:
     /// in release builds a measurement taken in the caller's frame can
