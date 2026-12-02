@@ -364,6 +364,13 @@ pub enum Operand {
         /// Operand-stack height at `target`.
         depth: u16,
     },
+    /// Operand of [`OpCode::WithBase`].
+    With {
+        /// Index of a [`Constant::String`] naming the identifier.
+        name: u16,
+        /// How many `with` objects to search, innermost first (at least 1).
+        count: u16,
+    },
 }
 
 /// Operation codes for the VM.
@@ -544,8 +551,8 @@ pub enum OpCode {
     Call,
     /// Call a method: `ArgCount(n)`,
     /// `[receiver, callee, arg1..argn] -> [result]`, with `this = receiver`.
-    /// Emitted for `o.m(..)`, `o[k](..)` and, inside `with`, for calls of
-    /// identifiers (the receiver is then the result of `WithBase`).
+    /// Emitted for `o.m(..)`, `o[k](..)` and for calls of identifiers that
+    /// carry a `WithBase` guard (the receiver is then its result).
     CallMethod,
     /// Construct: `ArgCount(n)`, `[constructor, arg1..argn] -> [object]`
     /// (the `new` operator).
@@ -593,14 +600,38 @@ pub enum OpCode {
     /// Leave a `with` body: `[] -> []`; pops the frame's with-stack. Emitted
     /// only as the cleanup (`finally_target`) of the `with` handler.
     PopWith,
-    /// Find the object a name resolves to through `with`:
-    /// `Property(name)`, `[] -> [object or undefined]`. Searches the frame's
-    /// with-stack innermost first, then the `with` objects recorded by the
-    /// running closure when it was created, and pushes the first object for
-    /// which HasProperty(name) is true, or `undefined` if none has it.
-    /// Emitted before every identifier reference lexically inside a `with`
-    /// statement (also in nested functions), followed by `Dup; JumpIfFalse`
-    /// to choose between the property access and the static access.
+    /// Find the `with` object that shadows a binding:
+    /// `With { name, count }`, `[] -> [object or undefined]`.
+    ///
+    /// The *with chain* of a reference is the frame's with-stack innermost
+    /// first, followed by the `with` objects the running closure recorded
+    /// when it was created (see `Closure`), which are themselves innermost
+    /// first. `WithBase` looks at only the first `count` objects of that
+    /// chain and pushes the first for which HasProperty(name) is true, or
+    /// `undefined` if none of them has it. Objects beyond `count` are never
+    /// consulted: they enclose the binding, so the binding wins over them.
+    ///
+    /// `count` is the number of `with` statements lying lexically between
+    /// the reference and the binding it resolves to statically:
+    ///
+    /// - a local: the `with` statements of the current function opened
+    ///   after the local was declared. Parameters, hoisted `var`s and
+    ///   function declarations are declared before any `with`, so every
+    ///   enclosing `with` of the function counts; a catch parameter or
+    ///   `let` declared inside a `with` body is not shadowed by it;
+    /// - a capture: the current function's enclosing `with`s, plus those of
+    ///   each function in between at the point the inner one is defined,
+    ///   plus those of the declaring function opened after the declaration;
+    /// - a global: every enclosing `with` in every enclosing function.
+    ///
+    /// The compiler emits a guard only when `count > 0`: `WithBase; Dup;
+    /// JumpIfFalse` then chooses between the property access on the found
+    /// object and the static access. For example, in
+    /// `with ({x: 5}) { (function (x) { return x; })(3); }` the inner `x`
+    /// is a parameter of a function with no `with` of its own, so it has no
+    /// guard and the call yields 3; in `with ({x: 5}) { try { throw 1; }
+    /// catch (x) { x; } }` the catch parameter is declared inside the `with`,
+    /// so `x` is 1.
     WithBase,
 
     // Iteration

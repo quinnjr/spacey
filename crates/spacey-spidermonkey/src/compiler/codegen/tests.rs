@@ -1114,3 +1114,112 @@ fn test_compile_error_inside_function_restores_parent() {
     assert_eq!(compiler.scope.depth, 0);
     assert_eq!(compiler.scope.resolve("a"), None);
 }
+
+// ----------------------------------------------------------------------------
+// `with` guards are scoped to the bindings they can shadow
+// ----------------------------------------------------------------------------
+
+/// `(name, count)` of every `WithBase` in `bytecode`.
+fn with_guards(bytecode: &Bytecode) -> Vec<(String, u16)> {
+    bytecode
+        .instructions
+        .iter()
+        .filter(|i| i.opcode == OpCode::WithBase)
+        .map(|i| match i.operand {
+            Some(Operand::With { name, count }) => match &bytecode.constants[name as usize] {
+                Constant::String(s) => (s.clone(), count),
+                other => panic!("WithBase name must be a string, got {other:?}"),
+            },
+            ref other => panic!("WithBase needs a With operand, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn test_with_does_not_guard_inner_function_var() {
+    let bytecode = compile_ok("with ({x: 5}) { (function(){ var x = 2; return x; })(); }");
+    assert!(with_guards(&bytecode).is_empty());
+    assert!(with_guards(&only_template(&bytecode).code).is_empty());
+}
+
+#[test]
+fn test_with_does_not_guard_inner_function_parameter() {
+    let bytecode = compile_ok("with ({x: 5}) { (function(x){ return x; })(3); }");
+    assert!(with_guards(&only_template(&bytecode).code).is_empty());
+}
+
+#[test]
+fn test_with_does_not_guard_catch_parameter_declared_inside() {
+    let bytecode = compile_ok("with ({x: 5}) { try { throw 1; } catch (x) { x; } }");
+    assert!(with_guards(&bytecode).is_empty());
+}
+
+#[test]
+fn test_with_does_not_guard_let_declared_inside() {
+    let bytecode = compile_ok("with (a) { let q = 1; with (b) { q; } }");
+    // `b` is evaluated inside `with (a)`; `q` is shadowable only by `b`.
+    assert_eq!(
+        with_guards(&bytecode),
+        vec![("b".to_string(), 1), ("q".to_string(), 1)]
+    );
+}
+
+#[test]
+fn test_with_guard_counts_nested_withs_for_global() {
+    let bytecode = compile_ok("with (a) { with (b) { y; } }");
+    assert_eq!(
+        with_guards(&bytecode),
+        vec![("b".to_string(), 1), ("y".to_string(), 2)]
+    );
+}
+
+#[test]
+fn test_with_guards_function_var_declared_before_with() {
+    let bytecode = compile_ok("function f(){ var v; with (o) { v; arguments; } }");
+    let f = only_template(&bytecode);
+    assert_eq!(
+        with_guards(&f.code),
+        vec![("v".to_string(), 1), ("arguments".to_string(), 1)]
+    );
+}
+
+#[test]
+fn test_with_guard_count_for_captures_and_globals_across_functions() {
+    let bytecode = compile_ok(
+        "function f(){ var v; with (o) { return function(){ var w; with (p) { return v + w + g; } }; } }",
+    );
+    let inner = only_template(&only_template(&bytecode).code);
+    assert_eq!(
+        with_guards(&inner.code),
+        vec![
+            ("p".to_string(), 1),
+            ("v".to_string(), 2),
+            ("w".to_string(), 1),
+            ("g".to_string(), 2)
+        ]
+    );
+}
+
+#[test]
+fn test_with_does_not_guard_capture_declared_inside_with() {
+    let bytecode =
+        compile_ok("function f(){ with (o) { let z = 1; return function(){ return z; }; } }");
+    let inner = only_template(&only_template(&bytecode).code);
+    assert!(with_guards(&inner.code).is_empty());
+}
+
+#[test]
+fn test_call_inside_with_of_unshadowable_local_is_plain_call() {
+    let bytecode = compile_ok("with (o) { let h = 1; h(); g(); }");
+    let ops = opcodes(&bytecode);
+    assert_eq!(
+        ops.iter().filter(|op| **op == OpCode::Call).count(),
+        1,
+        "h() is a plain call"
+    );
+    assert_eq!(
+        ops.iter().filter(|op| **op == OpCode::CallMethod).count(),
+        1,
+        "g() may be shadowed"
+    );
+}

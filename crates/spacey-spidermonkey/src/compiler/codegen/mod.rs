@@ -29,8 +29,9 @@
 //! 4. otherwise a property of the global object (script-level `var`s and
 //!    function declarations are always globals).
 //!
-//! Inside a `with` statement (including functions nested in one) each
-//! reference is additionally guarded by `WithBase`.
+//! A reference with a `with` statement lexically between it and its binding
+//! (including in an enclosing function) is additionally guarded by
+//! `WithBase`, which searches only those `with` objects.
 
 mod scope;
 
@@ -91,7 +92,8 @@ struct FunctionState {
     pending_label: Option<String>,
     /// The function's captures
     captures: Vec<Capture>,
-    /// Names of `captures`, index for index
+    /// Names of `captures`, index for index.
+    /// LEGACY(task-16): only feeds `legacy_capture_names`.
     capture_names: Vec<String>,
     /// Local slots captured by inner functions
     captured_locals: BTreeSet<u16>,
@@ -101,8 +103,6 @@ struct FunctionState {
     held: u16,
     /// Open try/catch regions (with a `finally`) and `with` bodies
     cleanups: usize,
-    /// Open `with` statements
-    with_depth: usize,
     /// Whether the code is strict
     strict: bool,
     /// Whether `LoadArguments` was emitted
@@ -527,6 +527,7 @@ impl Compiler {
             captured_locals: state.captured_locals.into_iter().collect(),
             strict: state.strict,
             uses_arguments: state.uses_arguments,
+            // LEGACY(task-16): names for the old VM.
             legacy_capture_names: state.capture_names,
         }
     }
@@ -640,44 +641,67 @@ impl Compiler {
     }
 
     /// Resolves a name, recording any capture it needs.
-    fn resolve(&mut self, name: &str) -> Binding {
-        if let Some(slot) = self.scope.resolve(name) {
-            return Binding::Local(slot as u16);
+    ///
+    /// Also returns how many `with` statements lie lexically between the
+    /// reference and the binding: those whose objects can shadow it.
+    fn resolve(&mut self, name: &str) -> (Binding, u16) {
+        let own_withs = self.scope.with_depth;
+        if let Some(local) = self.scope.resolve_local(name) {
+            let withs = own_withs - local.with_depth;
+            return (Binding::Local(local.slot as u16), withs as u16);
         }
         if self.state.is_function && name == "arguments" {
-            return Binding::Arguments;
+            // `arguments` is bound by the function itself.
+            return (Binding::Arguments, own_withs as u16);
         }
         match Self::capture_for_child(&mut self.enclosing, name) {
-            Some(capture) => Binding::Capture(add_capture(&mut self.state, capture, name)),
-            None => Binding::Global,
+            Ok((capture, withs)) => (
+                Binding::Capture(add_capture(&mut self.state, capture, name)),
+                (own_withs + withs) as u16,
+            ),
+            Err(withs) => (Binding::Global, (own_withs + withs) as u16),
         }
     }
 
     /// How a function directly inside `frames.last()` obtains `name`, adding
-    /// the captures that requires to the intermediate functions.
-    fn capture_for_child(frames: &mut [EnclosingFrame], name: &str) -> Option<Capture> {
-        let (parent, outer) = frames.split_last_mut()?;
-        if let Some(slot) = parent.scope.resolve(name) {
-            let index = slot as u16;
+    /// the captures that requires to the intermediate functions, with the
+    /// number of `with` statements of `frames` lying between that function
+    /// and the binding. `Err` carries the count for a global (every `with`).
+    fn capture_for_child(
+        frames: &mut [EnclosingFrame],
+        name: &str,
+    ) -> Result<(Capture, usize), usize> {
+        let Some((parent, outer)) = frames.split_last_mut() else {
+            return Err(0);
+        };
+        // `scope.with_depth` of a suspended frame is its nesting at the point
+        // where the inner function is defined.
+        let parent_withs = parent.scope.with_depth;
+        if let Some(local) = parent.scope.resolve_local(name) {
+            let index = local.slot as u16;
+            let withs = parent_withs - local.with_depth;
             parent.state.captured_locals.insert(index);
-            return Some(Capture {
-                from_parent_local: true,
-                index,
-            });
+            return Ok((
+                Capture {
+                    from_parent_local: true,
+                    index,
+                },
+                withs,
+            ));
         }
         if !parent.state.is_function {
-            return None;
+            let outer_withs: usize = outer.iter().map(|f| f.scope.with_depth).sum();
+            return Err(parent_withs + outer_withs);
         }
-        let capture = Self::capture_for_child(outer, name)?;
-        Some(Capture {
-            from_parent_local: false,
-            index: add_capture(&mut parent.state, capture, name),
-        })
-    }
-
-    /// Whether the current code is lexically inside a `with` statement.
-    fn in_with(&self) -> bool {
-        self.state.with_depth > 0 || self.enclosing.iter().any(|f| f.state.with_depth > 0)
+        let (capture, withs) =
+            Self::capture_for_child(outer, name).map_err(|withs| withs + parent_withs)?;
+        Ok((
+            Capture {
+                from_parent_local: false,
+                index: add_capture(&mut parent.state, capture, name),
+            },
+            withs + parent_withs,
+        ))
     }
 
     /// `[] -> [value]` for a resolved name, ignoring `with`.
@@ -727,11 +751,11 @@ impl Compiler {
     /// `[] -> [object]` then `Dup; JumpIfFalse`: leaves the `with` object
     /// that has `name` on the stack, or jumps (with `undefined` on the stack)
     /// to the instruction the returned index is patched to.
-    fn emit_with_test(&mut self, name: &str) -> usize {
+    fn emit_with_test(&mut self, name: &str, count: u16) -> usize {
         let idx = self.string_constant(name);
         self.emit(Instruction::with_operand(
             OpCode::WithBase,
-            Operand::Property(idx),
+            Operand::With { name: idx, count },
         ));
         self.emit(Instruction::simple(OpCode::Dup));
         self.emit(Instruction::with_operand(
@@ -750,12 +774,12 @@ impl Compiler {
 
     /// `[] -> [value]` for an identifier reference.
     fn emit_load_name(&mut self, name: &str) {
-        let binding = self.resolve(name);
-        if !self.in_with() {
+        let (binding, withs) = self.resolve(name);
+        if withs == 0 {
             self.emit_static_load(binding, name);
             return;
         }
-        let not_found = self.emit_with_test(name);
+        let not_found = self.emit_with_test(name, withs);
         self.emit_get_named(name);
         let done = self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
         self.patch_jump_here(not_found);
@@ -766,11 +790,11 @@ impl Compiler {
 
     /// `[value] -> []` for an assignment to an identifier.
     fn emit_store_name(&mut self, name: &str) -> Result<(), Error> {
-        let binding = self.resolve(name);
-        if !self.in_with() {
+        let (binding, withs) = self.resolve(name);
+        if withs == 0 {
             return self.emit_static_store(binding, name);
         }
-        let not_found = self.emit_with_test(name);
+        let not_found = self.emit_with_test(name, withs);
         self.emit(Instruction::simple(OpCode::Swap));
         let idx = self.string_constant(name);
         self.emit(Instruction::with_operand(
@@ -788,11 +812,10 @@ impl Compiler {
 
     /// `[] -> [type string]` for `typeof identifier`.
     fn emit_typeof_name(&mut self, name: &str) {
-        let binding = self.resolve(name);
-        let in_with = self.in_with();
+        let (binding, withs) = self.resolve(name);
         let mut pending = None;
-        if in_with {
-            let not_found = self.emit_with_test(name);
+        if withs > 0 {
+            let not_found = self.emit_with_test(name, withs);
             self.emit_get_named(name);
             self.emit(Instruction::simple(OpCode::TypeOf));
             let done = self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
@@ -815,10 +838,10 @@ impl Compiler {
         }
     }
 
-    /// `[] -> [receiver, callee]` for a call of an identifier inside `with`.
-    fn emit_with_callee(&mut self, name: &str) {
-        let binding = self.resolve(name);
-        let not_found = self.emit_with_test(name);
+    /// `[] -> [receiver, callee]` for a call of an identifier that a `with`
+    /// object may shadow (`withs > 0`).
+    fn emit_with_callee(&mut self, name: &str, binding: Binding, withs: u16) {
+        let not_found = self.emit_with_test(name, withs);
         self.emit(Instruction::simple(OpCode::Dup));
         self.emit_get_named(name);
         let done = self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
@@ -913,9 +936,9 @@ impl Compiler {
         let depth = self.state.held;
         let start = self.bytecode.instructions.len();
         self.state.cleanups += 1;
-        self.state.with_depth += 1;
+        self.scope.with_depth += 1;
         let body = self.compile_statement(&with_stmt.body, false);
-        self.state.with_depth -= 1;
+        self.scope.with_depth -= 1;
         self.state.cleanups -= 1;
         body?;
         self.emit(Instruction::simple(OpCode::NormalCompletion));
@@ -1457,9 +1480,15 @@ impl Compiler {
                 self.compile_property_get(&member.property)?;
                 OpCode::CallMethod
             }
-            Expression::Identifier(id) if self.in_with() => {
-                self.emit_with_callee(&id.name);
-                OpCode::CallMethod
+            Expression::Identifier(id) => {
+                let (binding, withs) = self.resolve(&id.name);
+                if withs == 0 {
+                    self.emit_static_load(binding, &id.name);
+                    OpCode::Call
+                } else {
+                    self.emit_with_callee(&id.name, binding, withs);
+                    OpCode::CallMethod
+                }
             }
             callee => {
                 self.compile_expression(callee)?;
@@ -1804,11 +1833,13 @@ impl Compiler {
 }
 
 /// Adds `capture` to a function's captures (once), returning its index.
+/// LEGACY(task-16): `name` only feeds `legacy_capture_names`.
 fn add_capture(state: &mut FunctionState, capture: Capture, name: &str) -> u16 {
     if let Some(idx) = state.captures.iter().position(|c| *c == capture) {
         return idx as u16;
     }
     state.captures.push(capture);
+    // LEGACY(task-16): names for the old VM.
     state.capture_names.push(name.to_string());
     (state.captures.len() - 1) as u16
 }

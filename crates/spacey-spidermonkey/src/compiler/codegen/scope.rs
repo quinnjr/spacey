@@ -15,6 +15,8 @@ pub struct Local {
     pub initialized: bool,
     /// The frame slot holding the variable
     pub slot: usize,
+    /// Number of `with` statements of this function enclosing the declaration
+    pub with_depth: usize,
 }
 
 /// A scope for variable resolution.
@@ -27,6 +29,9 @@ pub struct Scope {
     /// Number of slots handed out so far; slots are never reused, so this is
     /// the number of local slots a frame needs.
     pub slot_count: usize,
+    /// Number of `with` statements of this function enclosing the current
+    /// position; maintained by the compiler.
+    pub with_depth: usize,
 }
 
 impl Scope {
@@ -36,6 +41,7 @@ impl Scope {
             locals: Vec::new(),
             depth: 0,
             slot_count: 0,
+            with_depth: 0,
         }
     }
 
@@ -78,6 +84,7 @@ impl Scope {
             mutable,
             initialized: false,
             slot,
+            with_depth: self.with_depth,
         });
         Ok(slot)
     }
@@ -91,11 +98,12 @@ impl Scope {
 
     /// Resolve a local variable by name, returning its slot.
     pub fn resolve(&self, name: &str) -> Option<usize> {
-        self.locals
-            .iter()
-            .rev()
-            .find(|local| local.name == name)
-            .map(|local| local.slot)
+        self.resolve_local(name).map(|local| local.slot)
+    }
+
+    /// Resolve a local variable by name, returning its declaration.
+    pub fn resolve_local(&self, name: &str) -> Option<&Local> {
+        self.locals.iter().rev().find(|local| local.name == name)
     }
 
     /// Check if a variable is a local (vs global).
@@ -155,6 +163,17 @@ mod tests {
         assert_eq!(scope.declare("b".to_string(), true).unwrap(), 1);
         assert_eq!(scope.resolve("b"), Some(1));
         assert_eq!(scope.slot_count, 2);
+    }
+
+    #[test]
+    fn test_scope_records_with_depth_of_declaration() {
+        let mut scope = Scope::new();
+        scope.declare("a".to_string(), true).unwrap();
+        scope.with_depth = 2;
+        scope.declare("b".to_string(), true).unwrap();
+        assert_eq!(scope.resolve_local("a").unwrap().with_depth, 0);
+        assert_eq!(scope.resolve_local("b").unwrap().with_depth, 2);
+        assert!(scope.resolve_local("c").is_none());
     }
 
     #[test]
