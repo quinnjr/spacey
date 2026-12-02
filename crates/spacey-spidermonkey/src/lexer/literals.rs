@@ -142,19 +142,7 @@ mod tests {
 
     #[test]
     fn test_float_no_leading_zero() {
-        // Scanner returns Dot + Number for ".5", not a single token
-        // This is handled by the parser, not the lexer
-        let mut scanner = Scanner::new(".5");
-        let first = scanner.next_token();
-        // First token could be either Dot or directly the number depending on implementation
-        if matches!(first.kind, TokenKind::Dot) {
-            // Dot followed by number
-            let second = scanner.next_token();
-            assert!(matches!(second.kind, TokenKind::Number(_)));
-        } else {
-            // Number directly (scan_dot handles .123 as number)
-            assert!(matches!(first.kind, TokenKind::Number(n) if n == 0.5));
-        }
+        assert!(matches!(scan_single(".5"), TokenKind::Number(n) if n == 0.5));
     }
 
     #[test]

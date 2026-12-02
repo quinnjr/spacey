@@ -182,6 +182,10 @@ impl<'a> Scanner<'a> {
     }
 
     fn scan_dot(&mut self) -> TokenKind {
+        // A decimal literal without an integer part, such as `.5`.
+        if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            return self.scan_decimal_tail(String::from("0."));
+        }
         if self.peek() == Some('.') {
             self.advance();
             if self.peek() == Some('.') {
@@ -579,6 +583,15 @@ impl<'a> Scanner<'a> {
         if self.peek() == Some('.') {
             value.push('.');
             self.advance();
+        }
+        self.scan_decimal_tail(value)
+    }
+
+    /// Finishes a decimal literal whose integer part (and `.`, if any) is
+    /// already in `value`: the fraction digits, the exponent and a BigInt
+    /// suffix.
+    fn scan_decimal_tail(&mut self, mut value: String) -> TokenKind {
+        if value.ends_with('.') {
             while let Some(ch) = self.peek() {
                 if ch.is_ascii_digit() || ch == '_' {
                     if ch != '_' {
@@ -1060,6 +1073,44 @@ mod tests {
         assert!(matches!(scanner.next_token().kind, TokenKind::Dot));
         assert!(matches!(scanner.next_token().kind, TokenKind::Ellipsis));
         assert!(matches!(scanner.next_token().kind, TokenKind::Invalid)); // ".." is invalid
+    }
+
+    #[test]
+    fn test_scan_leading_dot_number_returns_number() {
+        for (src, expected) in [(".5", 0.5), (".5e1", 5.0), (".25E-1", 0.025), (".0", 0.0)] {
+            let mut scanner = Scanner::new(src);
+            let token = scanner.next_token();
+            assert!(
+                matches!(token.kind, TokenKind::Number(n) if n == expected),
+                "{src}: {:?}",
+                token.kind
+            );
+            assert_eq!((token.span.start, token.span.end), (0, src.len()), "{src}");
+            assert!(matches!(scanner.next_token().kind, TokenKind::Eof));
+        }
+    }
+
+    #[test]
+    fn test_scan_member_access_and_spread_are_not_numbers() {
+        // `a.b`, `1..toString`, `x.e5` and `...` keep their dots.
+        let mut scanner = Scanner::new("a.b 1..toString ...xs x.e5");
+        let kinds: Vec<TokenKind> = std::iter::from_fn(|| {
+            let t = scanner.next_token();
+            (!matches!(t.kind, TokenKind::Eof)).then_some(t.kind)
+        })
+        .collect();
+        assert!(matches!(kinds[0], TokenKind::Identifier(_)));
+        assert!(matches!(kinds[1], TokenKind::Dot));
+        assert!(matches!(kinds[2], TokenKind::Identifier(_)));
+        assert!(matches!(kinds[3], TokenKind::Number(n) if n == 1.0));
+        assert!(matches!(kinds[4], TokenKind::Dot));
+        assert!(matches!(kinds[5], TokenKind::Identifier(_)));
+        assert!(matches!(kinds[6], TokenKind::Ellipsis));
+        assert!(matches!(kinds[7], TokenKind::Identifier(_)));
+        assert!(matches!(kinds[8], TokenKind::Identifier(_)));
+        assert!(matches!(kinds[9], TokenKind::Dot));
+        assert!(matches!(kinds[10], TokenKind::Identifier(_)));
+        assert_eq!(kinds.len(), 11);
     }
 
     #[test]
