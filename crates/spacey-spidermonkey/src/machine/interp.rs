@@ -408,7 +408,7 @@ fn describe_key(key: PropertyKey) -> String {
     match key {
         PropertyKey::Index(i) => i.to_string(),
         PropertyKey::String(s) => s.to_rust_string_lossy(),
-        PropertyKey::Symbol(_) => "Symbol()".to_owned(),
+        PropertyKey::Symbol(s) => crate::machine::builtins::symbol::descriptive_string(s),
     }
 }
 
@@ -418,6 +418,8 @@ fn describe_key_value(v: Value) -> String {
         s.to_rust_string_lossy()
     } else if let Some(n) = v.as_number() {
         number_to_string(n)
+    } else if let Some(s) = v.as_symbol() {
+        crate::machine::builtins::symbol::descriptive_string(s)
     } else {
         "<computed>".to_owned()
     }
@@ -1367,6 +1369,8 @@ impl Context {
             Some(self.realm.intrinsic(Intrinsic::NumberPrototype))
         } else if base.is_boolean() {
             Some(self.realm.intrinsic(Intrinsic::BooleanPrototype))
+        } else if base.is_symbol() {
+            Some(self.realm.intrinsic(Intrinsic::SymbolPrototype))
         } else {
             self.to_object(base)?.prototype()
         };
@@ -1390,7 +1394,7 @@ impl Context {
 
     /// GetValue of a property reference (ES5 8.7.1) whose base is not
     /// `undefined` or `null`. A string's `length` and characters are read
-    /// directly; any other property of a boolean, number or string is
+    /// directly; any other property of a boolean, number, string or symbol is
     /// looked up on its wrapper prototype without making a wrapper, and a
     /// getter found there gets the primitive as `this`. Other primitives go
     /// through a wrapper object.
@@ -1412,6 +1416,8 @@ impl Context {
             Intrinsic::NumberPrototype
         } else if base.is_boolean() {
             Intrinsic::BooleanPrototype
+        } else if base.is_symbol() {
+            Intrinsic::SymbolPrototype
         } else {
             let wrapper = self.to_object(base)?;
             return self.get(wrapper, key);

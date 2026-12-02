@@ -64,7 +64,7 @@ use crate::machine::interp::{Frame, LocalSlot, ScriptSource, VarCell};
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
     Context, ErrorKind, Gc, JsResult, Object, ObjectKind, PropertyDescriptor, PropertyKey, Tracer,
-    Value,
+    Value, WellKnown,
 };
 use crate::stack_budget::{self, StackScope};
 
@@ -854,13 +854,44 @@ impl Context {
         arguments
     }
 
-    /// `v instanceof f` (ES5 11.8.6 and 15.3.5.3 [[HasInstance]]).
+    /// `v instanceof f` (ES2015 12.9.4 InstanceofOperator): `f`'s
+    /// `@@hasInstance` method decides if it has one; otherwise `f` must be
+    /// callable and the ordinary algorithm runs. `v` and `f` are the
+    /// caller's operands, reachable from the stack.
     pub(crate) fn instance_of(&mut self, v: Value, f: Value) -> JsResult<bool> {
-        if !self.is_callable(f) {
-            return Err(self.throw_error(
+        let not_callable = |cx: &mut Context| {
+            cx.throw_error(
                 ErrorKind::Type,
                 "Right-hand side of 'instanceof' is not callable",
-            ));
+            )
+        };
+        let Some(target) = f.as_object() else {
+            return Err(not_callable(self));
+        };
+        let key = PropertyKey::Symbol(self.well_known(WellKnown::HasInstance));
+        let method = self.get(target, key)?;
+        if method.is_nullish() {
+            if !self.is_callable(f) {
+                return Err(not_callable(self));
+            }
+            return self.ordinary_has_instance(f, v);
+        }
+        // The default method runs inline: no call, and the same answer.
+        if method.as_object() == Some(self.realm.intrinsic(Intrinsic::FunctionHasInstance)) {
+            return self.ordinary_has_instance(f, v);
+        }
+        if !self.is_callable(method) {
+            return Err(self.throw_error(ErrorKind::Type, "Symbol.hasInstance is not a function"));
+        }
+        let result = self.call(method, f, &[v])?;
+        Ok(self.to_boolean(result))
+    }
+
+    /// OrdinaryHasInstance (ES5 15.3.5.3, ES2015 7.3.19): whether `f`'s
+    /// `prototype` is on the chain of `v`; `false` if `f` is not callable.
+    pub(crate) fn ordinary_has_instance(&mut self, f: Value, v: Value) -> JsResult<bool> {
+        if !self.is_callable(f) {
+            return Ok(false);
         }
         let mut function = f.as_object().expect("callables are objects");
         // A bound function defers to its target (ES5 15.3.4.5.3).

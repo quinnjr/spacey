@@ -279,11 +279,7 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         return if depth == 0 { s } else { format!("\"{s}\"") };
     }
     if let Some(symbol) = v.as_symbol() {
-        let description = symbol
-            .description
-            .map(|d| d.to_rust_string_lossy())
-            .unwrap_or_default();
-        return format!("Symbol({description})");
+        return crate::machine::builtins::symbol::descriptive_string(symbol);
     }
     if let Some(n) = v.as_number() {
         return show_number(n);
@@ -307,6 +303,10 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         ObjectKind::Boolean(b) => Shape::Text(format!("[Boolean: {b}]")),
         ObjectKind::Number(n) => Shape::Text(format!("[Number: {}]", show_number(*n))),
         ObjectKind::String(s) => Shape::Text(format!("[String: \"{}\"]", s.to_rust_string_lossy())),
+        ObjectKind::Symbol(s) => Shape::Text(format!(
+            "[Symbol: {}]",
+            crate::machine::builtins::symbol::descriptive_string(*s)
+        )),
         ObjectKind::Date(t) => Shape::Text(iso_string(*t).unwrap_or_else(|| "Invalid Date".into())),
         ObjectKind::RegExp(r) => Shape::Text(format!(
             "/{}/{}",

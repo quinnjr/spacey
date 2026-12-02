@@ -27,7 +27,7 @@ pub mod value;
 
 pub use bigint::BigInt;
 pub use builtins::console::{ConsoleLevel, ConsoleSink};
-pub use context::{Context, EmbedderTracer};
+pub use context::{Context, EmbedderTracer, WellKnown};
 pub use convert::Hint;
 pub use exception::{ErrorData, ErrorKind, ErrorReport, JsResult, Thrown};
 pub use function::{ArgumentsData, CallArgs, FunctionData, NativeFn};

@@ -13,12 +13,14 @@
 
 use crate::ast::{Expression, Statement};
 use crate::machine::builtins::global::caller_origin;
-use crate::machine::builtins::{define_constructor, define_method, type_error};
+use crate::machine::builtins::{
+    define_constructor, define_method, define_symbol_method, type_error,
+};
 use crate::machine::function::FunctionImpl;
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
     CallArgs, Context, ErrorKind, JsResult, NativeFn, ObjectKind, PropertyDescriptor, PropertyKey,
-    ScriptOrigin, Value,
+    ScriptOrigin, Value, WellKnown,
 };
 use crate::parser::Parser;
 use crate::stack_budget::StackScope;
@@ -27,11 +29,31 @@ use crate::stack_budget::StackScope;
 /// SpiderMonkey's `ARGS_LENGTH_MAX`); a longer array-like is a `RangeError`.
 const MAX_APPLY_ARGUMENTS: u32 = 500_000;
 
+/// `Function.prototype[@@hasInstance](V)` (ES2015 19.2.3.6): the ordinary
+/// `[[HasInstance]]` of `this`.
+fn function_has_instance(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    Ok(Value::boolean(
+        cx.ordinary_has_instance(args.this, args.get(0))?,
+    ))
+}
+
 /// Gives `Function.prototype` its properties and defines `Function`.
 pub(crate) fn install(cx: &mut Context) {
     let proto = cx.realm.intrinsic(Intrinsic::FunctionPrototype);
     // ES5 15.3.4: `Function.prototype.length` is 0.
     cx.define_function_properties(proto, "", 0);
+    // ES2015 19.2.3.6: not writable, enumerable or configurable.
+    let has_instance = define_symbol_method(
+        cx,
+        proto,
+        WellKnown::HasInstance,
+        1,
+        function_has_instance,
+        false,
+        false,
+    );
+    cx.realm
+        .set_intrinsic(Intrinsic::FunctionHasInstance, has_instance);
     define_constructor(
         cx,
         "Function",

@@ -112,8 +112,8 @@ fn report_string(cx: &mut Context, v: Value) -> String {
             let _ = cx.take_exception();
             if v.is_object() {
                 "[object Object]".to_owned()
-            } else if v.is_symbol() {
-                "Symbol()".to_owned()
+            } else if let Some(s) = v.as_symbol() {
+                crate::machine::builtins::symbol::descriptive_string(s)
             } else {
                 String::new()
             }

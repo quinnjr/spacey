@@ -23,8 +23,8 @@ use crate::machine::interp::VmState;
 use crate::machine::realm::{Intrinsic, Realm};
 use crate::machine::roots::{Handle, Persistent, PersistentRoots, RootStack};
 use crate::machine::{
-    Gc, Heap, Interner, JsString, Object, ObjectKind, PropertyDescriptor, PropertyKey, Tracer,
-    Value,
+    Gc, Heap, Interner, JsString, Object, ObjectKind, PropertyDescriptor, PropertyKey, Symbol,
+    Tracer, Value,
 };
 
 /// Parses a canonical array index: decimal digits without a leading zero,
@@ -104,6 +104,57 @@ fn random_seed() -> u64 {
 /// ```
 pub type EmbedderTracer = Box<dyn FnMut(&mut Tracer)>;
 
+/// The well-known symbols a [`Context`] creates once; every realm of the
+/// runtime shares them (see [`Context::well_known`]).
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{Context, WellKnown};
+///
+/// let cx = Context::new();
+/// let a = cx.well_known(WellKnown::Iterator);
+/// assert_eq!(a.description.unwrap().to_rust_string_lossy(), "Symbol.iterator");
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WellKnown {
+    /// `Symbol.iterator`; only defined as a value so far.
+    Iterator,
+    /// `Symbol.toStringTag`, read by `Object.prototype.toString`.
+    ToStringTag,
+    /// `Symbol.hasInstance`, read by `instanceof`.
+    HasInstance,
+    /// `Symbol.toPrimitive`, read by ToPrimitive.
+    ToPrimitive,
+}
+
+impl WellKnown {
+    /// Every well-known symbol, in index order.
+    pub(crate) const ALL: [WellKnown; 4] = [
+        WellKnown::Iterator,
+        WellKnown::ToStringTag,
+        WellKnown::HasInstance,
+        WellKnown::ToPrimitive,
+    ];
+    /// The number of well-known symbols.
+    pub(crate) const COUNT: usize = WellKnown::ALL.len();
+
+    /// The name of the `Symbol` property that holds it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            WellKnown::Iterator => "iterator",
+            WellKnown::ToStringTag => "toStringTag",
+            WellKnown::HasInstance => "hasInstance",
+            WellKnown::ToPrimitive => "toPrimitive",
+        }
+    }
+
+    /// The symbol's description, `Symbol.` and its name.
+    fn description(self) -> String {
+        format!("Symbol.{}", self.name())
+    }
+}
+
 /// A JavaScript runtime with one realm entered.
 ///
 /// # Examples
@@ -128,6 +179,9 @@ pub type EmbedderTracer = Box<dyn FnMut(&mut Tracer)>;
 /// ```
 pub struct Context {
     pub(crate) heap: Heap,
+    /// The well-known symbols, indexed by [`WellKnown`]; shared by every
+    /// realm of the runtime and GC roots.
+    pub(crate) well_known: [Gc<Symbol>; WellKnown::COUNT],
     interner: Interner,
     pub(crate) realm: Realm,
     /// The interpreter's frames, operand stack and locals.
@@ -172,8 +226,15 @@ impl Context {
     pub fn new() -> Context {
         let mut heap = Heap::new();
         let realm = Realm::new(&mut heap);
+        let well_known = WellKnown::ALL.map(|which| {
+            let description = heap.alloc(JsString::from_str(&which.description()));
+            heap.alloc(Symbol {
+                description: Some(description),
+            })
+        });
         let mut cx = Context {
             heap,
+            well_known,
             interner: Interner::new(),
             realm,
             vm: VmState::new(),
@@ -881,6 +942,7 @@ impl Context {
     pub fn collect_garbage(&mut self) {
         let Context {
             heap,
+            well_known,
             interner,
             realm,
             vm,
@@ -900,6 +962,9 @@ impl Context {
         heap.collect_with(
             &mut |t| {
                 realm.trace(t);
+                for symbol in well_known.iter() {
+                    t.mark(*symbol);
+                }
                 vm.trace(t);
                 root_stack.trace(t);
                 persistent.trace(t);

@@ -14,7 +14,8 @@
 use crate::machine::context::is_callable;
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
-    Context, ErrorKind, Gc, JsResult, JsString, Object, ObjectKind, Value, same_value,
+    Context, ErrorKind, Gc, JsResult, JsString, Object, ObjectKind, PropertyKey, Value, WellKnown,
+    same_value,
 };
 
 /// The preferred result type of [`Context::to_primitive`] (ES5 8.12.8).
@@ -29,8 +30,8 @@ use crate::machine::{
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hint {
-    /// No preference: `Number`, except for `Date` objects, which prefer
-    /// `String`.
+    /// No preference: `Number`, unless the object's `@@toPrimitive` method
+    /// says otherwise (a `Date`'s prefers `String`).
     Default,
     /// Try `valueOf` before `toString`.
     Number,
@@ -403,13 +404,13 @@ impl Context {
         Ok(self.to_string(v)?.to_rust_string_lossy())
     }
 
-    /// ToObject (ES5 9.9): wraps a boolean, number or string in a new
+    /// ToObject (ES5 9.9): wraps a boolean, number, string or symbol in a new
     /// wrapper object; an object is returned unchanged.
     ///
     /// # Errors
     ///
-    /// Throws a `TypeError` for `undefined` and `null`, and (until their
-    /// wrapper objects exist) for Symbols and BigInts.
+    /// Throws a `TypeError` for `undefined` and `null`, and (until its
+    /// wrapper objects exist) for BigInts.
     ///
     /// # Examples
     ///
@@ -442,10 +443,14 @@ impl Context {
                 let message = format!("Cannot convert {which} to object");
                 return Err(self.throw_error(ErrorKind::Type, &message));
             }
-            Type::Symbol | Type::BigInt => {
+            Type::Symbol => (
+                ObjectKind::Symbol(v.as_symbol().expect("a symbol")),
+                Intrinsic::SymbolPrototype,
+            ),
+            Type::BigInt => {
                 return Err(self.throw_error(
                     ErrorKind::Type,
-                    "Symbol and BigInt wrapper objects are not supported yet",
+                    "BigInt wrapper objects are not supported yet",
                 ));
             }
         };
@@ -453,9 +458,10 @@ impl Context {
         Ok(self.heap.alloc(Object::new(proto, kind)))
     }
 
-    /// ToPrimitive (ES5 9.1, 8.12.8 `[[DefaultValue]]`): a primitive is
-    /// returned unchanged; an object's `valueOf` and `toString` are called
-    /// in the order `hint` gives until one returns a primitive.
+    /// ToPrimitive (ES5 9.1, ES2015 7.1.1): a primitive is returned
+    /// unchanged; an object's `@@toPrimitive` method, if it has one, is
+    /// called with the hint; otherwise its `valueOf` and `toString` are
+    /// called in the order `hint` gives until one returns a primitive.
     ///
     /// # Errors
     ///
@@ -479,19 +485,54 @@ impl Context {
         let Some(obj) = v.as_object() else {
             return Ok(v);
         };
-        let is_date = matches!(*obj.kind(), ObjectKind::Date(_));
-        let order = match hint {
-            Hint::String => ["toString", "valueOf"],
-            Hint::Default if is_date => ["toString", "valueOf"],
-            Hint::Default | Hint::Number => ["valueOf", "toString"],
-        };
         self.root_scope(|cx| {
             cx.root(v);
+            // ES2015 7.1.1 steps 2-3: an `@@toPrimitive` method decides.
+            let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToPrimitive));
+            let exotic = cx.get(obj, key)?;
+            if exotic.is_nullish() {
+                return cx.ordinary_to_primitive(obj, hint);
+            }
+            if !is_callable(exotic) {
+                return Err(cx.throw_error(ErrorKind::Type, "Symbol.toPrimitive is not a function"));
+            }
+            let name = match hint {
+                Hint::Default => "default",
+                Hint::Number => "number",
+                Hint::String => "string",
+            };
+            let name = cx.new_string(name);
+            let result = cx.call(exotic, v, &[name])?;
+            if result.is_object() {
+                return Err(
+                    cx.throw_error(ErrorKind::Type, "Cannot convert object to primitive value")
+                );
+            }
+            Ok(result)
+        })
+    }
+
+    /// OrdinaryToPrimitive (ES2015 7.1.1.1, ES5 8.12.8): `valueOf` and
+    /// `toString` are called in the order `hint` gives until one returns a
+    /// primitive; `Hint::Default` is `Number`. `obj` must be reachable.
+    ///
+    /// # Errors
+    ///
+    /// Throws a `TypeError` when neither method returns a primitive;
+    /// propagates exceptions thrown while finding or calling them.
+    pub(crate) fn ordinary_to_primitive(&mut self, obj: Gc<Object>, hint: Hint) -> JsResult<Value> {
+        let order = match hint {
+            Hint::String => ["toString", "valueOf"],
+            Hint::Default | Hint::Number => ["valueOf", "toString"],
+        };
+        let this = Value::object(obj);
+        self.root_scope(|cx| {
+            cx.root(this);
             for name in order {
                 let key = cx.key(name);
                 let method = cx.get(obj, key)?;
                 if is_callable(method) {
-                    let result = cx.call(method, v, &[])?;
+                    let result = cx.call(method, this, &[])?;
                     if !result.is_object() {
                         return Ok(result);
                     }

@@ -71,6 +71,13 @@ pub(crate) fn install(cx: &mut Context) {
 /// `new String(value)` makes a wrapper (15.5.2.1).
 fn string_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let s = match args.args.first() {
+        // `String(symbol)` describes it (ES2015 21.1.1.1 step 2a); `new
+        // String(symbol)` throws like any other ToString.
+        Some(&v) if args.new_target.is_none() && v.is_symbol() => {
+            let symbol = v.as_symbol().expect("a symbol");
+            let text = crate::machine::builtins::symbol::descriptive_string(symbol);
+            return Ok(cx.new_string(&text));
+        }
         Some(&v) => cx.to_string(v)?,
         None => cx.intern(""),
     };

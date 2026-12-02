@@ -26,10 +26,12 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::machine::builtins::{
-    define_constructor, define_hidden, define_method, range_error, type_error,
+    define_constructor, define_hidden, define_method, define_symbol_method, range_error, type_error,
 };
 use crate::machine::realm::Intrinsic;
-use crate::machine::{CallArgs, Context, Gc, Hint, JsResult, NativeFn, Object, ObjectKind, Value};
+use crate::machine::{
+    CallArgs, Context, Gc, Hint, JsResult, NativeFn, Object, ObjectKind, Value, WellKnown,
+};
 
 const MS_PER_SECOND: f64 = 1000.0;
 const MS_PER_MINUTE: f64 = 60_000.0;
@@ -754,6 +756,15 @@ pub(crate) fn install(cx: &mut Context) {
     for (name, arity, f) in methods {
         define_method(cx, proto, name, arity, f);
     }
+    define_symbol_method(
+        cx,
+        proto,
+        WellKnown::ToPrimitive,
+        1,
+        to_primitive,
+        false,
+        true,
+    );
     let getters = [
         ("FullYear", YEAR),
         ("Month", MONTH),
@@ -874,6 +885,33 @@ fn string_method(cx: &mut Context, args: &CallArgs, method: &str, form: Form) ->
     let (_, t) = this_date(cx, args.this, method)?;
     let s = format(cx, t, form);
     Ok(cx.new_string(&s))
+}
+
+/// `Date.prototype[@@toPrimitive](hint)` (ES2015 20.3.4.45): `"default"`
+/// and `"string"` try `toString` first, `"number"` tries `valueOf` first.
+fn to_primitive(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let Some(o) = args.this.as_object() else {
+        return Err(type_error(
+            cx,
+            "Date.prototype[Symbol.toPrimitive] called on non-object",
+        ));
+    };
+    let hint = args.get(0);
+    let hint = match hint
+        .as_string()
+        .map(|h| h.to_rust_string_lossy())
+        .as_deref()
+    {
+        Some("default" | "string") => Hint::String,
+        Some("number") => Hint::Number,
+        _ => {
+            return Err(type_error(
+                cx,
+                "Invalid hint for Date.prototype[Symbol.toPrimitive]",
+            ));
+        }
+    };
+    cx.ordinary_to_primitive(o, hint)
 }
 
 /// `Date.prototype.toString()` and `toLocaleString()` (ES5 15.9.5.2, 5).

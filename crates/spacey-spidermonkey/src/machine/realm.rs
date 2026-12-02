@@ -81,6 +81,8 @@ pub(crate) enum Intrinsic {
     DatePrototype,
     /// `RegExp.prototype`, itself a `RegExp` object with the empty pattern.
     RegExpPrototype,
+    /// `Symbol.prototype`, an ordinary object.
+    SymbolPrototype,
     /// `Object`.
     Object,
     /// `Function`.
@@ -111,11 +113,16 @@ pub(crate) enum Intrinsic {
     Date,
     /// `RegExp`.
     RegExp,
+    /// `Symbol`.
+    Symbol,
+    /// The function `Function.prototype[Symbol.hasInstance]`, which
+    /// `instanceof` runs inline instead of calling.
+    FunctionHasInstance,
 }
 
 impl Intrinsic {
     /// The last variant; the table has one entry per variant up to it.
-    const LAST: Intrinsic = Intrinsic::RegExp;
+    const LAST: Intrinsic = Intrinsic::FunctionHasInstance;
     /// The number of intrinsics.
     const COUNT: usize = Intrinsic::LAST as usize + 1;
 
@@ -222,6 +229,9 @@ impl Realm {
             let proto = heap.alloc(Object::new(Some(object_prototype), kind));
             realm.set_intrinsic(which, proto);
         }
+        let symbol_prototype =
+            heap.alloc(Object::new(Some(object_prototype), ObjectKind::Ordinary));
+        realm.set_intrinsic(Intrinsic::SymbolPrototype, symbol_prototype);
         realm
     }
 
@@ -279,9 +289,9 @@ mod tests {
         heap.alloc(Object::default());
         heap.collect(&mut |t| realm.trace(t));
         // Global, Object.prototype, Function.prototype, seven error
-        // prototypes, six prototypes of other kinds and String.prototype's
+        // prototypes, six prototypes of other kinds, Symbol.prototype and String.prototype's
         // "".
-        assert_eq!(heap.live_count(), 3 + 7 + 6 + 1);
+        assert_eq!(heap.live_count(), 3 + 7 + 6 + 1 + 1);
         let string_prototype = realm.intrinsic(Intrinsic::StringPrototype);
         assert!(matches!(*string_prototype.kind(), ObjectKind::String(s) if s.is_empty()));
         let array_prototype = realm.intrinsic(Intrinsic::ArrayPrototype);
@@ -317,6 +327,6 @@ mod tests {
         realm.set_intrinsic(Intrinsic::Object, o);
         assert_eq!(realm.intrinsic(Intrinsic::Object), o);
         heap.collect(&mut |t| realm.trace(t));
-        assert_eq!(heap.live_count(), 3 + 7 + 6 + 1 + 1);
+        assert_eq!(heap.live_count(), 3 + 7 + 6 + 1 + 1 + 1);
     }
 }

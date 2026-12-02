@@ -26,7 +26,7 @@
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
     Context, ErrorKind, Gc, JsResult, NativeFn, Object, PropertyDescriptor, PropertyKey, Thrown,
-    Value,
+    Value, WellKnown,
 };
 
 pub(crate) mod array;
@@ -41,6 +41,7 @@ pub(crate) mod number;
 pub(crate) mod object;
 pub(crate) mod regexp;
 pub(crate) mod string;
+pub(crate) mod symbol;
 
 /// Installs every built-in into the context's realm.
 pub(crate) fn install(cx: &mut Context) {
@@ -54,6 +55,7 @@ pub(crate) fn install(cx: &mut Context) {
     string::install(cx);
     boolean::install(cx);
     number::install(cx);
+    symbol::install(cx);
     math::install(cx);
     date::install(cx);
     regexp::install(cx);
@@ -107,10 +109,32 @@ pub(crate) fn define_method(
     function
 }
 
+/// Defines the method `name` (a native function `f` with `length` `arity`)
+/// under the well-known symbol `which`, with the given attributes; the
+/// function is named `[name]` as ES2015 19.4.2 asks. Returns the function.
+pub(crate) fn define_symbol_method(
+    cx: &mut Context,
+    object: Gc<Object>,
+    which: WellKnown,
+    arity: u32,
+    f: NativeFn,
+    writable: bool,
+    configurable: bool,
+) -> Gc<Object> {
+    let name = format!("[Symbol.{}]", which.name());
+    let function = cx.new_native_function(&name, arity, f, &[]);
+    let key = PropertyKey::Symbol(cx.well_known(which));
+    let defined = object.define_own_property(
+        key,
+        PropertyDescriptor::data(Value::object(function), writable, false, configurable),
+    );
+    debug_assert!(defined, "a built-in object accepts its properties");
+    function
+}
+
 /// Defines the accessor property `name` on `object` with native `get` and
 /// `set` functions (`undefined` where `None`), not enumerable and
 /// configurable. The functions are named `get name` and `set name`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn define_accessor(
     cx: &mut Context,
     object: Gc<Object>,

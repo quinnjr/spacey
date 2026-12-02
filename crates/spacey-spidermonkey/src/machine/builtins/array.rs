@@ -125,7 +125,7 @@ fn put(cx: &mut Context, o: Gc<Object>, key: PropertyKey, v: Value) -> JsResult<
     let name = match key {
         PropertyKey::Index(i) => i.to_string(),
         PropertyKey::String(s) => s.to_rust_string_lossy(),
-        PropertyKey::Symbol(_) => "Symbol()".to_owned(),
+        PropertyKey::Symbol(s) => crate::machine::builtins::symbol::descriptive_string(s),
     };
     Err(type_error(
         cx,

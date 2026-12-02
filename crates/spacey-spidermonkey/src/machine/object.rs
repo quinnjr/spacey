@@ -33,8 +33,8 @@ use rustc_hash::FxHashMap;
 
 use crate::machine::regex::Regex;
 use crate::machine::{
-    ArgumentsData, ErrorData, FunctionData, Gc, JsString, PropertyDescriptor, PropertyKey, Trace,
-    Tracer, Value, same_value,
+    ArgumentsData, ErrorData, FunctionData, Gc, JsString, PropertyDescriptor, PropertyKey, Symbol,
+    Trace, Tracer, Value, same_value,
 };
 
 /// The most elements an array keeps in dense storage.
@@ -89,6 +89,8 @@ pub enum ObjectKind {
     Number(f64),
     /// A `String` wrapper.
     String(Gc<JsString>),
+    /// A `Symbol` wrapper.
+    Symbol(Gc<Symbol>),
     /// A `Date`, holding its time value.
     Date(f64),
     /// A regular expression.
@@ -947,6 +949,7 @@ impl Trace for Object {
         }
         match &*self.kind.borrow() {
             ObjectKind::String(s) => tracer.mark(*s),
+            ObjectKind::Symbol(s) => tracer.mark(*s),
             ObjectKind::Function(f) => f.trace(tracer),
             ObjectKind::Arguments(a) => a.trace(tracer),
             ObjectKind::Ordinary

@@ -18,7 +18,7 @@ use crate::machine::builtins::{
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
     CallArgs, Context, Gc, JsResult, NativeFn, Object, ObjectKind, PropertyDescriptor, PropertyKey,
-    Value,
+    Value, WellKnown,
 };
 
 /// Defines `Object`, its functions and the methods of `Object.prototype`.
@@ -32,10 +32,11 @@ pub(crate) fn install(cx: &mut Context) {
         Intrinsic::ObjectPrototype,
         Intrinsic::Object,
     );
-    let functions: [(&str, u32, NativeFn); 13] = [
+    let functions: [(&str, u32, NativeFn); 14] = [
         ("getPrototypeOf", 1, get_prototype_of),
         ("getOwnPropertyDescriptor", 2, get_own_property_descriptor),
         ("getOwnPropertyNames", 1, get_own_property_names),
+        ("getOwnPropertySymbols", 1, get_own_property_symbols),
         ("create", 2, create),
         ("defineProperty", 3, define_property),
         ("defineProperties", 2, define_properties),
@@ -76,6 +77,7 @@ pub(crate) fn class_of(o: Gc<Object>) -> &'static str {
         ObjectKind::Boolean(_) => "Boolean",
         ObjectKind::Number(_) => "Number",
         ObjectKind::String(_) => "String",
+        ObjectKind::Symbol(_) => "Symbol",
         ObjectKind::Date(_) => "Date",
         ObjectKind::RegExp(_) => "RegExp",
         ObjectKind::Arguments(_) => "Arguments",
@@ -180,7 +182,7 @@ fn define_or_throw(
     let name = match key {
         PropertyKey::Index(i) => i.to_string(),
         PropertyKey::String(s) => s.to_rust_string_lossy(),
-        PropertyKey::Symbol(_) => "Symbol()".to_owned(),
+        PropertyKey::Symbol(s) => crate::machine::builtins::symbol::descriptive_string(s),
     };
     Err(type_error(cx, &format!("Cannot define property: {name}")))
 }
@@ -298,6 +300,21 @@ fn get_own_property_names(cx: &mut Context, args: &CallArgs) -> JsResult<Value> 
     own_names(cx, o, false)
 }
 
+/// `Object.getOwnPropertySymbols(O)` (ES2015 19.1.2.8): the own symbol
+/// keys, in creation order.
+fn get_own_property_symbols(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let o = require_object(cx, args.get(0), "Object.getOwnPropertySymbols")?;
+    let symbols: Vec<Value> = cx
+        .own_keys(o)?
+        .into_iter()
+        .filter_map(|key| match key {
+            PropertyKey::Symbol(s) => Some(Value::symbol(s)),
+            PropertyKey::Index(_) | PropertyKey::String(_) => None,
+        })
+        .collect();
+    Ok(Value::object(cx.new_array(&symbols)))
+}
+
 /// `Object.keys(O)` (ES5 15.2.3.14).
 fn keys(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let o = require_object(cx, args.get(0), "Object.keys")?;
@@ -383,14 +400,27 @@ fn is_extensible(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 
 /// `Object.prototype.toString()` (ES5 15.2.4.2).
 fn to_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let class = if args.this.is_undefined() {
-        "Undefined"
+    let tag = if args.this.is_undefined() {
+        "Undefined".to_owned()
     } else if args.this.is_null() {
-        "Null"
+        "Null".to_owned()
     } else {
-        class_of(cx.to_object(args.this)?)
+        // A primitive `this` is wrapped in a fresh object, which only this
+        // function holds until the string is made.
+        let o = cx.to_object(args.this)?;
+        // ES2015 19.1.3.6 steps 15-17: a string `@@toStringTag` wins over
+        // the built-in class.
+        let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
+        let tag = cx.root_scope(|cx| {
+            cx.root(Value::object(o));
+            cx.get(o, key)
+        })?;
+        match tag.as_string() {
+            Some(s) => s.to_rust_string_lossy(),
+            None => class_of(o).to_owned(),
+        }
     };
-    Ok(cx.new_string(&format!("[object {class}]")))
+    Ok(cx.new_string(&format!("[object {tag}]")))
 }
 
 /// `Object.prototype.toLocaleString()` (ES5 15.2.4.3): calls `toString`.
