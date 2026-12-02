@@ -270,6 +270,12 @@ impl Context {
     /// another is entered and alive as long as the context. The global
     /// object has its value properties `NaN`, `Infinity` and `undefined`.
     ///
+    /// The `SPACEY_GC_ZEAL` environment variable is honoured in every
+    /// build, release builds included: when it holds a number `n`, the
+    /// context collects at every `n`th collection point (see
+    /// [`Context::set_gc_zeal`]). That makes scripts much slower and is
+    /// meant for test runs only; leave it unset in production.
+    ///
     /// # Examples
     ///
     /// ```

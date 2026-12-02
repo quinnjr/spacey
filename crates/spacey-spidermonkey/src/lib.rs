@@ -13,8 +13,9 @@
 //! - A lexer and parser for ECMAScript (with TypeScript type syntax
 //!   stripped at parse time) and a bytecode compiler.
 //! - The embedding core in [`machine`]: a tracing garbage-collected heap,
-//!   an interpreter and the ES5 built-ins, owned by one [`Context`] per
-//!   thread, and the scoped handle API ([`Scope`], [`Local`], [`GlobalHandle`],
+//!   an interpreter and the ES5 built-ins, owned by a [`Context`] (a
+//!   thread may run several; each stays on the thread that made it), and
+//!   the scoped handle API ([`Scope`], [`Local`], [`GlobalHandle`],
 //!   [`WeakHandle`]) through which embedders reach JavaScript values.
 //! - [`Engine`], a convenience wrapper that owns a [`Context`], returns
 //!   completion values as [`OwnedValue`]s and maps uncaught exceptions to
@@ -218,6 +219,11 @@ pub struct Engine {
 
 impl Engine {
     /// Creates an engine with a fresh context.
+    ///
+    /// Like [`Context::new`], it honours the `SPACEY_GC_ZEAL` environment
+    /// variable in every build: set, it makes the engine collect at its
+    /// collection points, which is much slower and meant for test runs
+    /// only.
     ///
     /// # Examples
     ///
