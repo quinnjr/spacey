@@ -1129,7 +1129,8 @@ impl Context {
     ///
     /// # Panics
     ///
-    /// Panics if the handle's scope has exited and the stack is now shallower.
+    /// Panics if the handle's scope has exited, also when a newer root now
+    /// sits at the same depth of the root stack.
     ///
     /// # Examples
     ///
@@ -1181,7 +1182,12 @@ impl Context {
     }
 
     /// Releases a persistent root; its slot may be reused by a later
-    /// [`Context::persist`]. Releasing twice is a no-op.
+    /// [`Context::persist`], under a new generation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `p` has already been released: a stale [`Persistent`]
+    /// never releases a root made later in its slot.
     ///
     /// # Examples
     ///
@@ -1706,6 +1712,33 @@ mod tests {
         ctx.unpersist(p);
         ctx.collect_garbage();
         assert_eq!(ctx.heap_live_count(), base);
+    }
+
+    #[test]
+    fn test_unpersist_stale_persistent_panics_and_keeps_reused_slot_rooted() {
+        let mut ctx = Context::new();
+        ctx.collect_garbage();
+        let base = ctx.heap_live_count();
+        let a = Value::object(ctx.new_object());
+        let p = ctx.persist(a);
+        ctx.unpersist(p);
+        let b = ctx.new_object();
+        let q = ctx.persist(Value::object(b));
+        let stale = std::panic::catch_unwind(AssertUnwindSafe(|| ctx.unpersist(p)));
+        assert!(stale.is_err(), "releasing a stale persistent panics");
+        ctx.collect_garbage();
+        assert_eq!(ctx.persisted(q), Value::object(b), "q is still rooted");
+        assert_eq!(ctx.heap_live_count(), base + 1);
+        ctx.unpersist(q);
+    }
+
+    #[test]
+    #[should_panic(expected = "handle used after its root scope exited")]
+    fn test_rooted_stale_handle_panics_after_scope_exit() {
+        let mut ctx = Context::new();
+        let stale = ctx.root_scope(|ctx| ctx.root(Value::TRUE));
+        let _fresh = ctx.root(Value::FALSE);
+        let _ = ctx.rooted(stale);
     }
 
     #[test]
