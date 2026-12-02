@@ -13,13 +13,15 @@
 //! (see `machine::builtins`) give them their properties and record their
 //! constructors with [`Realm::set_intrinsic`].
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 #[cfg(doc)]
 use crate::machine::Context;
 use crate::machine::function::{FunctionImpl, NativeCode, NativeFn};
 use crate::machine::regex::Regex;
+use crate::machine::scope::RegistrySlot;
 use crate::machine::{
     ErrorData, ErrorKind, FunctionData, Gc, Heap, JsString, Object, ObjectKind, RegExpData, Trace,
     Tracer, Value,
@@ -207,9 +209,22 @@ pub struct Realm {
     global: Gc<Object>,
     /// The intrinsics, indexed by [`Intrinsic`]; `None` until installed.
     intrinsics: [Cell<Option<Gc<Object>>>; Intrinsic::COUNT],
+    /// The embedder's per-class objects, keyed by the address of the
+    /// class and the slot (see `Scope::registry_set`). Traced with the realm.
+    registry: RefCell<HashMap<(usize, RegistrySlot), Gc<Object>>>,
 }
 
 impl Realm {
+    /// The registry entry for the class at `class` and `slot`.
+    pub(crate) fn registry_get(&self, class: usize, slot: RegistrySlot) -> Option<Gc<Object>> {
+        self.registry.borrow().get(&(class, slot)).copied()
+    }
+
+    /// Records `obj` as the registry entry for the class at `class` and `slot`.
+    pub(crate) fn registry_set(&self, class: usize, slot: RegistrySlot, obj: Gc<Object>) {
+        self.registry.borrow_mut().insert((class, slot), obj);
+    }
+
     /// Allocates a fresh realm on `heap`, with the global object and every
     /// built-in prototype. `Error.prototype` inherits from
     /// `Object.prototype`, the other error prototypes from it; like ES3
@@ -221,6 +236,7 @@ impl Realm {
         let realm = heap.alloc(Realm {
             global,
             intrinsics: std::array::from_fn(|_| Cell::new(None)),
+            registry: RefCell::new(HashMap::new()),
         });
         *global.kind_mut() = ObjectKind::Global(realm);
         let call: NativeFn = function_prototype_call;
@@ -327,6 +343,9 @@ impl Trace for Realm {
             if let Some(o) = intrinsic.get() {
                 tracer.mark(o);
             }
+        }
+        for &o in self.registry.borrow().values() {
+            tracer.mark(o);
         }
     }
 }

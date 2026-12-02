@@ -51,6 +51,7 @@ use crate::machine::{
 mod class;
 mod function;
 mod global;
+mod interface;
 mod object;
 
 pub(crate) use class::TypedHost;
@@ -58,6 +59,7 @@ pub use class::{Class, HostObject};
 pub(crate) use function::call_host;
 pub use function::{Args, HostFn};
 pub use global::{Global, PinnedKey, Weak};
+pub use interface::{AccessorSpec, ConstantSpec, ConstantValue, MethodSpec, RegistrySlot};
 pub use object::{Descriptor, IntoKey, Key};
 
 mod sealed {
