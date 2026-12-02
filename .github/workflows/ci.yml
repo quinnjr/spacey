@@ -246,7 +246,20 @@ jobs:
         # points included, so a value some Rust code forgot to root is
         # freed at once. `--cfg spacey_gc_zeal` ignores the few tests
         # marked too slow under zeal.
-        run: cargo test --workspace --release
+        run: cargo test --workspace --release --all-features
+        env:
+          SPACEY_GC_ZEAL: 1
+          RUSTFLAGS: --cfg spacey_gc_zeal
+
+      - name: Run debug-build tests under zeal
+        # A debug build quarantines and poisons freed cells, so a use of
+        # a collected value panics naming the hazard instead of reading
+        # reused memory. The engine's own tests, the scoped API's
+        # integration tests and the Servo realm glue.
+        run: |
+          cargo test -p spacey-spidermonkey --lib --all-features
+          cargo test -p spacey-spidermonkey --test scope_api --all-features
+          cargo test -p spacey-servo --all-features
         env:
           SPACEY_GC_ZEAL: 1
           RUSTFLAGS: --cfg spacey_gc_zeal

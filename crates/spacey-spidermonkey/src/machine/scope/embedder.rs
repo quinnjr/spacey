@@ -1199,7 +1199,14 @@ mod tests {
     )]
     fn test_heap_limit_terminates_runaway_allocation() {
         let mut cx = Context::new();
-        let limit = cx.heap_bytes() + (4 << 20);
+        // Under zeal every back edge collects the whole heap: a smaller
+        // headroom keeps a debug build well inside the safety net.
+        let headroom = if cfg!(spacey_gc_zeal) {
+            256 << 10
+        } else {
+            4 << 20
+        };
+        let limit = cx.heap_bytes() + headroom;
         cx.scope(|s| s.set_heap_limit(Some(limit)));
         let start = Instant::now();
         let r = evaluate_guarded(&mut cx, "var a=[]; while(true) a.push({})");
