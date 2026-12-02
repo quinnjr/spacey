@@ -122,6 +122,16 @@ struct EnclosingFrame {
     state: FunctionState,
 }
 
+/// Where a name not local to the current function comes from.
+#[derive(Debug, Clone, Copy)]
+enum Lookup {
+    /// A capture, and the `with` statements of enclosing functions between
+    /// the current function and the binding.
+    Capture(Capture, usize),
+    /// A global, and every `with` statement of the enclosing functions.
+    Global(usize),
+}
+
 /// Where a name resolves to.
 #[derive(Debug, Clone, Copy)]
 enum Binding {
@@ -212,6 +222,16 @@ impl Compiler {
     /// ```
     pub fn set_stack_budget(&mut self, bytes: usize) {
         self.stack_budget = bytes;
+    }
+
+    /// The operand-stack height held by enclosing statements plus `n`; a
+    /// `SyntaxError` past `u16::MAX` (handler depths and `Leave` depths are
+    /// `u16` operands).
+    fn held_plus(&self, n: u16) -> Result<u16, Error> {
+        self.state
+            .held
+            .checked_add(n)
+            .ok_or_else(|| Error::SyntaxError("statements nested too deeply".into()))
     }
 
     /// Fails with a `SyntaxError` once the stack budget is spent; called at
@@ -577,7 +597,8 @@ impl Compiler {
             name,
             params,
             code: std::mem::take(&mut self.bytecode),
-            local_count: scope.slot_count as u16,
+            // `Scope` hands out at most `MAX_LOCAL_SLOTS` slots.
+            local_count: u16::try_from(scope.slot_count).expect("slot count fits u16"),
             captures: state.captures,
             captured_locals: state.captured_locals.into_iter().collect(),
             strict: state.strict,
@@ -651,7 +672,7 @@ impl Compiler {
                     param.name
                 )));
             }
-            let slot = self.scope.declare_param(param.name.clone());
+            let slot = self.scope.declare_param(param.name.clone())?;
             self.scope.mark_initialized(slot);
         }
 
@@ -662,7 +683,7 @@ impl Compiler {
             && let Some(name) = name
             && self.scope.resolve(name).is_none()
         {
-            let slot = self.scope.declare_outer(name.to_string(), false);
+            let slot = self.scope.declare_outer(name.to_string(), false)?;
             self.scope.mark_initialized(slot);
             self.emit(Instruction::simple(OpCode::LoadCallee));
             self.emit(Instruction::with_operand(
@@ -716,44 +737,47 @@ impl Compiler {
     ///
     /// Also returns how many `with` statements lie lexically between the
     /// reference and the binding: those whose objects can shadow it.
-    fn resolve(&mut self, name: &str) -> (Binding, u16) {
+    ///
+    /// # Errors
+    ///
+    /// A `SyntaxError` when a function would need more than `u16::MAX`
+    /// captures.
+    fn resolve(&mut self, name: &str) -> Result<(Binding, u16), Error> {
         let own_withs = self.scope.with_depth;
         if let Some(local) = self.scope.resolve_local(name) {
             let withs = own_withs - local.with_depth;
-            return (Binding::Local(local.slot as u16), withs as u16);
+            return Ok((Binding::Local(local.slot as u16), with_count(withs)));
         }
         if self.state.is_function && name == "arguments" {
             // `arguments` is bound by the function itself.
-            return (Binding::Arguments, own_withs as u16);
+            return Ok((Binding::Arguments, with_count(own_withs)));
         }
-        match Self::capture_for_child(&mut self.enclosing, name) {
-            Ok((capture, withs)) => (
-                Binding::Capture(add_capture(&mut self.state, capture, name)),
-                (own_withs + withs) as u16,
+        Ok(match Self::capture_for_child(&mut self.enclosing, name)? {
+            Lookup::Capture(capture, withs) => (
+                Binding::Capture(add_capture(&mut self.state, capture, name)?),
+                with_count(own_withs + withs),
             ),
-            Err(withs) => (Binding::Global, (own_withs + withs) as u16),
-        }
+            Lookup::Global(withs) => (Binding::Global, with_count(own_withs + withs)),
+        })
     }
 
     /// How a function directly inside `frames.last()` obtains `name`, adding
     /// the captures that requires to the intermediate functions, with the
     /// number of `with` statements of `frames` lying between that function
-    /// and the binding. `Err` carries the count for a global (every `with`).
-    fn capture_for_child(
-        frames: &mut [EnclosingFrame],
-        name: &str,
-    ) -> Result<(Capture, usize), usize> {
+    /// and the binding (for a global, every `with`).
+    fn capture_for_child(frames: &mut [EnclosingFrame], name: &str) -> Result<Lookup, Error> {
         let Some((parent, outer)) = frames.split_last_mut() else {
-            return Err(0);
+            return Ok(Lookup::Global(0));
         };
         // `scope.with_depth` of a suspended frame is its nesting at the point
         // where the inner function is defined.
         let parent_withs = parent.scope.with_depth;
         if let Some(local) = parent.scope.resolve_local(name) {
+            // Slots are below `MAX_LOCAL_SLOTS`, so they fit.
             let index = local.slot as u16;
             let withs = parent_withs - local.with_depth;
             parent.state.captured_locals.insert(index);
-            return Ok((
+            return Ok(Lookup::Capture(
                 Capture {
                     from_parent_local: true,
                     index,
@@ -763,17 +787,18 @@ impl Compiler {
         }
         if !parent.state.is_function {
             let outer_withs: usize = outer.iter().map(|f| f.scope.with_depth).sum();
-            return Err(parent_withs + outer_withs);
+            return Ok(Lookup::Global(parent_withs + outer_withs));
         }
-        let (capture, withs) =
-            Self::capture_for_child(outer, name).map_err(|withs| withs + parent_withs)?;
-        Ok((
-            Capture {
-                from_parent_local: false,
-                index: add_capture(&mut parent.state, capture, name),
-            },
-            withs + parent_withs,
-        ))
+        Ok(match Self::capture_for_child(outer, name)? {
+            Lookup::Global(withs) => Lookup::Global(withs + parent_withs),
+            Lookup::Capture(capture, withs) => Lookup::Capture(
+                Capture {
+                    from_parent_local: false,
+                    index: add_capture(&mut parent.state, capture, name)?,
+                },
+                withs + parent_withs,
+            ),
+        })
     }
 
     /// `[] -> [value]` for a resolved name, ignoring `with`.
@@ -845,11 +870,11 @@ impl Compiler {
     }
 
     /// `[] -> [value]` for an identifier reference.
-    fn emit_load_name(&mut self, name: &str) {
-        let (binding, withs) = self.resolve(name);
+    fn emit_load_name(&mut self, name: &str) -> Result<(), Error> {
+        let (binding, withs) = self.resolve(name)?;
         if withs == 0 {
             self.emit_static_load(binding, name);
-            return;
+            return Ok(());
         }
         let not_found = self.emit_with_test(name, withs);
         self.emit_get_named(name);
@@ -858,11 +883,12 @@ impl Compiler {
         self.emit(Instruction::simple(OpCode::Pop));
         self.emit_static_load(binding, name);
         self.patch_jump_here(done);
+        Ok(())
     }
 
     /// `[value] -> []` for an assignment to an identifier.
     fn emit_store_name(&mut self, name: &str) -> Result<(), Error> {
-        let (binding, withs) = self.resolve(name);
+        let (binding, withs) = self.resolve(name)?;
         if withs == 0 {
             return self.emit_static_store(binding, name);
         }
@@ -883,8 +909,8 @@ impl Compiler {
     }
 
     /// `[] -> [type string]` for `typeof identifier`.
-    fn emit_typeof_name(&mut self, name: &str) {
-        let (binding, withs) = self.resolve(name);
+    fn emit_typeof_name(&mut self, name: &str) -> Result<(), Error> {
+        let (binding, withs) = self.resolve(name)?;
         let mut pending = None;
         if withs > 0 {
             let not_found = self.emit_with_test(name, withs);
@@ -908,6 +934,7 @@ impl Compiler {
         if let Some(done) = pending {
             self.patch_jump_here(done);
         }
+        Ok(())
     }
 
     /// `[] -> [receiver, callee]` for a call of an identifier that a `with`
@@ -1025,6 +1052,15 @@ impl Compiler {
     /// `with` object, so every way out of the body (normal completion,
     /// exception, `return`, `break`, `continue`) restores the scope.
     fn compile_with_statement(&mut self, with_stmt: &WithStatement) -> Result<(), Error> {
+        let nesting = self.scope.with_depth
+            + self
+                .enclosing
+                .iter()
+                .map(|f| f.scope.with_depth)
+                .sum::<usize>();
+        if nesting >= MAX_WITH_NESTING {
+            return Err(Error::SyntaxError("too many nested with statements".into()));
+        }
         self.compile_expression(&with_stmt.object)?;
         self.emit(Instruction::simple(OpCode::PushWith));
 
@@ -1248,7 +1284,7 @@ impl Compiler {
             self.emit_store_name(&id.name)?;
         }
 
-        let held = self.state.held + 2;
+        let held = self.held_plus(2)?;
         self.enter_loop(JumpScope::Loop, held, held);
 
         self.compile_expression(right)?;
@@ -1355,7 +1391,7 @@ impl Compiler {
     /// Compiles `switch`. The discriminant stays on the stack until the
     /// final `Pop`, which is also the `break` target.
     fn compile_switch_statement(&mut self, switch_stmt: &SwitchStatement) -> Result<(), Error> {
-        let held = self.state.held + 1;
+        let held = self.held_plus(1)?;
         self.enter_loop(JumpScope::Switch, held, held);
 
         self.compile_expression(&switch_stmt.discriminant)?;
@@ -1439,9 +1475,11 @@ impl Compiler {
     ) -> Result<(), Error> {
         let depth = self.state.held;
         let has_finally = try_stmt.finalizer.is_some();
-        let completion = (keep_value && has_finally)
-            .then(|| self.scope.declare_hidden())
-            .map(|slot| Operand::Local(slot as u16));
+        let completion = if keep_value && has_finally {
+            Some(Operand::Local(self.scope.declare_hidden()? as u16))
+        } else {
+            None
+        };
         let start = self.bytecode.instructions.len();
         let mut to_after = Vec::new();
         let mut to_finally = None;
@@ -1489,7 +1527,7 @@ impl Compiler {
                 self.patch_jump_here(jump);
             }
             // The completion record occupies two slots during the block.
-            self.state.held += 2;
+            self.state.held = self.held_plus(2)?;
             for stmt in &finalizer.body {
                 self.compile_statement(stmt, false)?;
             }
@@ -1548,10 +1586,7 @@ impl Compiler {
             Expression::Literal(lit) => self.compile_literal(lit),
             Expression::Binary(bin) => self.compile_binary(bin),
             Expression::Unary(un) => self.compile_unary(un),
-            Expression::Identifier(id) => {
-                self.emit_load_name(&id.name);
-                Ok(())
-            }
+            Expression::Identifier(id) => self.emit_load_name(&id.name),
             Expression::Assignment(assign) => self.compile_assignment(assign),
             Expression::Call(call) => self.compile_call(call),
             Expression::Member(member) => self.compile_member(member),
@@ -1642,7 +1677,7 @@ impl Compiler {
         match target {
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
-                let (binding, withs) = self.resolve(name);
+                let (binding, withs) = self.resolve(name)?;
                 if withs == 0 {
                     // [old] -> [(result,) new] -> [(result,) new]
                     self.emit_static_load(binding, name);
@@ -1777,7 +1812,7 @@ impl Compiler {
                 OpCode::CallMethod
             }
             Expression::Identifier(id) => {
-                let (binding, withs) = self.resolve(&id.name);
+                let (binding, withs) = self.resolve(&id.name)?;
                 if withs == 0 {
                     self.emit_static_load(binding, &id.name);
                     OpCode::Call
@@ -1973,8 +2008,7 @@ impl Compiler {
         match (un.operator, un.argument.as_ref()) {
             (UnaryOperator::Delete, argument) => return self.compile_delete(argument),
             (UnaryOperator::Typeof, Expression::Identifier(id)) => {
-                self.emit_typeof_name(&id.name);
-                return Ok(());
+                return self.emit_typeof_name(&id.name);
             }
             _ => {}
         }
@@ -2040,7 +2074,7 @@ impl Compiler {
                 "Delete of an unqualified identifier in strict mode".into(),
             ));
         }
-        let (binding, withs) = self.resolve(name);
+        let (binding, withs) = self.resolve(name)?;
         let mut pending = None;
         if withs > 0 {
             let not_found = self.emit_with_test(name, withs);
@@ -2142,17 +2176,30 @@ impl Compiler {
     }
 }
 
-/// Adds `capture` to a function's captures (once), returning its index.
+/// Adds `capture` to a function's captures (once), returning its index; a
+/// `SyntaxError` past `u16::MAX` captures.
 /// LEGACY(task-16): `name` only feeds `legacy_capture_names`.
-fn add_capture(state: &mut FunctionState, capture: Capture, name: &str) -> u16 {
+fn add_capture(state: &mut FunctionState, capture: Capture, name: &str) -> Result<u16, Error> {
     if let Some(idx) = state.captures.iter().position(|c| *c == capture) {
-        return idx as u16;
+        return Ok(idx as u16);
     }
+    let idx = u16::try_from(state.captures.len())
+        .map_err(|_| Error::SyntaxError("too many captured variables".into()))?;
     state.captures.push(capture);
     // LEGACY(task-16): names for the old VM.
     state.capture_names.push(name.to_string());
-    (state.captures.len() - 1) as u16
+    Ok(idx)
 }
+
+/// The `count` operand of `WithBase` for `n` enclosing `with` statements;
+/// `compile_with_statement` keeps the nesting below `u16::MAX`.
+fn with_count(n: usize) -> u16 {
+    u16::try_from(n).expect("with nesting is bounded by compile_with_statement")
+}
+
+/// The most `with` statements a reference may lie in, counting enclosing
+/// functions: `WithBase` counts are `u16` operands.
+const MAX_WITH_NESTING: usize = u16::MAX as usize;
 
 /// Whether a body starts with a `"use strict"` directive.
 fn has_use_strict(body: &[Statement]) -> bool {

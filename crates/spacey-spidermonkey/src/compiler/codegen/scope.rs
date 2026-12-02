@@ -2,6 +2,10 @@
 
 use crate::Error;
 
+/// The most local slots a function may have: slot numbers and
+/// `local_count` are `u16` operands.
+pub const MAX_LOCAL_SLOTS: usize = u16::MAX as usize;
+
 /// A local variable in a scope.
 #[derive(Debug, Clone)]
 pub struct Local {
@@ -70,48 +74,71 @@ impl Scope {
                 name
             )));
         }
-        Ok(self.push_local(name, mutable, self.depth))
+        let slot = self.next_slot()?;
+        self.locals
+            .push(self.local(name, mutable, slot, self.depth));
+        Ok(slot)
     }
 
     /// Whether `name` is declared at the current depth.
     pub fn declared_here(&self, name: &str) -> bool {
+        // Locals are ordered by depth, and deeper ones are gone.
         self.locals
             .iter()
-            .any(|local| local.depth == self.depth && local.name == name)
+            .rev()
+            .take_while(|local| local.depth >= self.depth)
+            .any(|local| local.name == name)
     }
 
     /// Declare a parameter, returning its slot. A repeated name is allowed
     /// (non-strict code): the later parameter shadows the earlier one.
-    pub fn declare_param(&mut self, name: String) -> usize {
-        self.push_local(name, true, self.depth)
+    pub fn declare_param(&mut self, name: String) -> Result<usize, Error> {
+        let slot = self.next_slot()?;
+        self.locals.push(self.local(name, true, slot, self.depth));
+        Ok(slot)
     }
 
     /// Declare a binding one depth outside the current scope, returning its
     /// slot: the name of a named function expression, which anything the
     /// function body declares shadows.
-    pub fn declare_outer(&mut self, name: String, mutable: bool) -> usize {
-        self.push_local(name, mutable, self.depth.saturating_sub(1))
+    pub fn declare_outer(&mut self, name: String, mutable: bool) -> Result<usize, Error> {
+        let slot = self.next_slot()?;
+        let depth = self.depth.saturating_sub(1);
+        // Keep the list ordered by depth.
+        let at = self
+            .locals
+            .iter()
+            .rposition(|local| local.depth <= depth)
+            .map_or(0, |i| i + 1);
+        let local = self.local(name, mutable, slot, depth);
+        self.locals.insert(at, local);
+        Ok(slot)
     }
 
     /// Allocates a slot that no name refers to, for the compiler's own use.
-    pub fn declare_hidden(&mut self) -> usize {
-        let slot = self.slot_count;
-        self.slot_count += 1;
-        slot
+    pub fn declare_hidden(&mut self) -> Result<usize, Error> {
+        self.next_slot()
     }
 
-    fn push_local(&mut self, name: String, mutable: bool, depth: usize) -> usize {
+    /// Hands out the next slot, failing past [`MAX_LOCAL_SLOTS`].
+    fn next_slot(&mut self) -> Result<usize, Error> {
+        if self.slot_count >= MAX_LOCAL_SLOTS {
+            return Err(Error::SyntaxError("too many local variables".into()));
+        }
         let slot = self.slot_count;
         self.slot_count += 1;
-        self.locals.push(Local {
+        Ok(slot)
+    }
+
+    fn local(&self, name: String, mutable: bool, slot: usize, depth: usize) -> Local {
+        Local {
             name,
             depth,
             mutable,
             initialized: false,
             slot,
             with_depth: self.with_depth,
-        });
-        slot
+        }
     }
 
     /// Mark the variable in `slot` as initialized.
@@ -205,10 +232,12 @@ mod tests {
     fn test_scope_params_may_repeat_and_outer_names_are_shadowed() {
         let mut scope = Scope::new();
         scope.begin_scope();
-        assert_eq!(scope.declare_param("a".to_string()), 0);
-        assert_eq!(scope.declare_param("a".to_string()), 1);
+        assert_eq!(scope.declare_param("a".to_string()).unwrap(), 0);
+        assert_eq!(scope.declare_param("a".to_string()).unwrap(), 1);
         assert_eq!(scope.resolve("a"), Some(1));
-        assert_eq!(scope.declare_outer("f".to_string(), false), 2);
+        assert_eq!(scope.declare_outer("f".to_string(), false).unwrap(), 2);
+        // The outer binding sorts before the parameters.
+        assert_eq!(scope.locals[0].name, "f");
         assert!(!scope.declared_here("f"));
         assert!(scope.declared_here("a"));
         assert_eq!(scope.declare("f".to_string(), true).unwrap(), 3);
@@ -216,6 +245,21 @@ mod tests {
         // A duplicate is found even when an outer binding was declared
         // after it.
         assert!(scope.declare("a".to_string(), true).is_err());
+    }
+
+    #[test]
+    fn test_scope_slots_are_limited_to_u16() {
+        let mut scope = Scope::new();
+        scope.slot_count = MAX_LOCAL_SLOTS - 1;
+        assert_eq!(scope.declare_hidden().unwrap(), MAX_LOCAL_SLOTS - 1);
+        for result in [
+            scope.declare_hidden(),
+            scope.declare("x".to_string(), true),
+            scope.declare_param("p".to_string()),
+            scope.declare_outer("o".to_string(), false),
+        ] {
+            assert!(matches!(result, Err(Error::SyntaxError(_))));
+        }
     }
 
     #[test]

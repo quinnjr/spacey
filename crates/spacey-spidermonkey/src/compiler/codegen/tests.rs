@@ -1297,3 +1297,26 @@ fn test_hoisted_function_nesting_respects_stack_budget() {
         "{outcome:?}"
     );
 }
+
+#[test]
+fn test_too_many_local_slots_is_syntax_error() {
+    // Every catch parameter takes a new slot; slots are never reused.
+    let body = "try {} catch (e) {}".repeat(70_000);
+    let Err(err) = compile_source(&format!("function f() {{ {body} }}")) else {
+        panic!("70,000 slots compiled");
+    };
+    assert!(
+        matches!(&err, Error::SyntaxError(m) if m == "too many local variables"),
+        "{err:?}"
+    );
+    // The limit itself still compiles.
+    let body = "try {} catch (e) {}".repeat(usize::from(u16::MAX));
+    let script = compile_source(&format!("function f() {{ {body} }}")).unwrap();
+    let Some(f) = script.constants.iter().find_map(|c| match c {
+        Constant::Function(f) => Some(f),
+        _ => None,
+    }) else {
+        panic!("a function constant");
+    };
+    assert_eq!(f.local_count, u16::MAX);
+}
