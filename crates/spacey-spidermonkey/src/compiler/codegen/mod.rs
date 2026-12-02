@@ -112,6 +112,10 @@ struct FunctionState {
     is_function: bool,
     /// The line table (see [`FunctionTemplate::lines`])
     lines: Vec<(u32, u32)>,
+    /// The hidden local that expression statements store their value in
+    /// while a statement whose completion value is needed is compiled (see
+    /// `compile_with_completion`).
+    completion: Option<u16>,
     /// Slots of the body's top-level `let`/`const` bindings, declared ahead
     /// by hoisting and not yet reached by their declaration.
     predeclared: Vec<usize>,
@@ -979,11 +983,28 @@ impl Compiler {
         match stmt {
             Statement::Expression(expr) => {
                 self.compile_expression(&expr.expression)?;
-                // Only pop if not the last statement (for REPL eval)
-                if !keep_value {
+                if keep_value {
+                    // The value of the script's last statement.
+                } else if let Some(slot) = self.state.completion {
+                    self.emit(Instruction::with_operand(
+                        OpCode::StoreLocal,
+                        Operand::Local(slot),
+                    ));
+                } else {
                     self.emit(Instruction::simple(OpCode::Pop));
                 }
                 return Ok(());
+            }
+            Statement::While(_)
+            | Statement::DoWhile(_)
+            | Statement::For(_)
+            | Statement::ForIn(_)
+            | Statement::Switch(_)
+            | Statement::With(_)
+            | Statement::Labeled(_)
+                if keep_value =>
+            {
+                return self.compile_with_completion(stmt);
             }
             Statement::Return(ret) => {
                 if let Some(arg) = &ret.argument {
@@ -1031,6 +1052,25 @@ impl Compiler {
         if keep_value {
             self.emit(Instruction::simple(OpCode::LoadUndefined));
         }
+        Ok(())
+    }
+
+    /// Compiles a loop, `switch`, labelled or `with` statement that must
+    /// leave its completion value (ES3 12.6, 12.10-12.12): the value of the
+    /// last expression statement its body ran, kept when the body is left
+    /// by `break` or `continue`, and `undefined` if none ran. Expression
+    /// statements in the body store into a hidden local, loaded at the end;
+    /// `finally` blocks do not (their normal completion has no effect).
+    fn compile_with_completion(&mut self, stmt: &Statement) -> Result<(), Error> {
+        let index = self.scope.declare_hidden()? as u16;
+        let slot = Operand::Local(index);
+        self.emit(Instruction::simple(OpCode::LoadUndefined));
+        self.emit(Instruction::with_operand(OpCode::StoreLocal, slot.clone()));
+        let outer = self.state.completion.replace(index);
+        let result = self.compile_statement(stmt, false);
+        self.state.completion = outer;
+        result?;
+        self.emit(Instruction::with_operand(OpCode::LoadLocal, slot));
         Ok(())
     }
 
@@ -1558,9 +1598,15 @@ impl Compiler {
             }
             // The completion record occupies two slots during the block.
             self.state.held = self.held_plus(2)?;
-            for stmt in &finalizer.body {
-                self.compile_statement(stmt, false)?;
-            }
+            // A finally block that completes normally does not change the
+            // completion value.
+            let completion = self.state.completion.take();
+            let result = finalizer
+                .body
+                .iter()
+                .try_for_each(|stmt| self.compile_statement(stmt, false));
+            self.state.completion = completion;
+            result?;
             self.state.held -= 2;
             self.emit(Instruction::simple(OpCode::EndFinally));
         }

@@ -808,3 +808,54 @@ fn test_hoisted_function_sees_function_level_let() {
     let e = err("function f() {} let d = 1; let d = 2;");
     assert!(e.starts_with("SyntaxError"), "{e}");
 }
+
+#[test]
+fn test_completion_values_of_compound_statements() {
+    let cases = [
+        ("with ({}) { 'wi'; }", "wi"),
+        ("switch (1) { case 1: 'sw'; }", "sw"),
+        (
+            "switch (2) { case 1: 'a'; default: 'd'; case 3: 'c'; }",
+            "c",
+        ),
+        ("switch (1) { case 1: 'a'; break; case 2: 'b'; }", "a"),
+        ("switch (9) { case 1: 'a'; }", "undefined"),
+        ("l: { 'lab'; }", "lab"),
+        ("l: { 'x'; break l; 'y'; }", "x"),
+        ("for (var k in {a: 1}) { 'fi'; }", "fi"),
+        ("for (var k in {}) { 'fi'; }", "undefined"),
+        ("var i = 0; while (i < 3) { i++; }", "2"),
+        ("var i = 0; while (i < 3) { i++; if (i == 2) break; }", "1"),
+        ("var i = 0; while (i < 3) { i++; 'w' + i; continue; }", "w3"),
+        ("var i = 0; while (i < 3) { 'w' + i; i++; continue; }", "2"),
+        ("var i = 0; do { i++; } while (i < 3);", "2"),
+        ("for (var i = 0; i < 3; i++) { i * 10; }", "20"),
+        ("for (var i = 0; i < 0; i++) { 1; }", "undefined"),
+        ("lbl: try { 3; break lbl; } finally {}", "3"),
+        ("var r = 0; while (r < 3) try { r++; } finally {}", "2"),
+        (
+            "var r = 0; while (r < 3) try { r++; } finally { 'no'; }",
+            "2",
+        ),
+        (
+            "with ({x: 5}) { (function () { var x = 2; return x; })(); }",
+            "2",
+        ),
+        ("with ({x: 5}) { (function (x) { return x; })(3); }", "3"),
+        ("with ({x: 5}) { try { throw 1; } catch (x) { x; } }", "1"),
+        ("with ({x: 5}) { x; }", "5"),
+        (
+            "outer: for (var i = 0; i < 3; i++) { for (;;) { 'in' + i; continue outer; } }",
+            "in2",
+        ),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(ok(src), expected, "{src}");
+    }
+    // Only the last statement of the script yields; earlier ones still pop.
+    assert_eq!(ok("while (false) {} 'end';"), "end");
+    assert_eq!(
+        ok("var s = 0; for (var i = 0; i < 4; i++) { s += i; } s;"),
+        "6"
+    );
+}
