@@ -13,6 +13,8 @@ pub struct Local {
     pub mutable: bool,
     /// Whether the variable has been initialized
     pub initialized: bool,
+    /// The frame slot holding the variable
+    pub slot: usize,
 }
 
 /// A scope for variable resolution.
@@ -22,6 +24,9 @@ pub struct Scope {
     pub locals: Vec<Local>,
     /// Current scope depth (0 = global)
     pub depth: usize,
+    /// Number of slots handed out so far; slots are never reused, so this is
+    /// the number of local slots a frame needs.
+    pub slot_count: usize,
 }
 
 impl Scope {
@@ -30,6 +35,7 @@ impl Scope {
         Self {
             locals: Vec::new(),
             depth: 0,
+            slot_count: 0,
         }
     }
 
@@ -49,7 +55,7 @@ impl Scope {
         count
     }
 
-    /// Declare a local variable.
+    /// Declare a local variable, returning its slot.
     pub fn declare(&mut self, name: String, mutable: bool) -> Result<usize, Error> {
         // Check for duplicate in same scope
         for local in self.locals.iter().rev() {
@@ -64,31 +70,32 @@ impl Scope {
             }
         }
 
-        let index = self.locals.len();
+        let slot = self.slot_count;
+        self.slot_count += 1;
         self.locals.push(Local {
             name,
             depth: self.depth,
             mutable,
             initialized: false,
+            slot,
         });
-        Ok(index)
+        Ok(slot)
     }
 
-    /// Mark a variable as initialized.
-    pub fn mark_initialized(&mut self, index: usize) {
-        if index < self.locals.len() {
-            self.locals[index].initialized = true;
+    /// Mark the variable in `slot` as initialized.
+    pub fn mark_initialized(&mut self, slot: usize) {
+        if let Some(local) = self.locals.iter_mut().rev().find(|l| l.slot == slot) {
+            local.initialized = true;
         }
     }
 
-    /// Resolve a local variable by name, returning its index.
+    /// Resolve a local variable by name, returning its slot.
     pub fn resolve(&self, name: &str) -> Option<usize> {
-        for (i, local) in self.locals.iter().enumerate().rev() {
-            if local.name == name {
-                return Some(i);
-            }
-        }
-        None
+        self.locals
+            .iter()
+            .rev()
+            .find(|local| local.name == name)
+            .map(|local| local.slot)
     }
 
     /// Check if a variable is a local (vs global).
@@ -133,6 +140,21 @@ mod tests {
         scope.declare("x".to_string(), true).unwrap();
         assert_eq!(scope.resolve("x"), Some(0));
         assert_eq!(scope.resolve("y"), None);
+    }
+
+    #[test]
+    fn test_scope_slots_are_not_reused_after_end_scope() {
+        let mut scope = Scope::new();
+        scope.begin_scope();
+        scope.begin_scope();
+        assert_eq!(scope.declare("a".to_string(), true).unwrap(), 0);
+        scope.mark_initialized(0);
+        assert!(scope.locals[0].initialized);
+        assert_eq!(scope.end_scope(), 1);
+        assert_eq!(scope.resolve("a"), None);
+        assert_eq!(scope.declare("b".to_string(), true).unwrap(), 1);
+        assert_eq!(scope.resolve("b"), Some(1));
+        assert_eq!(scope.slot_count, 2);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::Error;
-use crate::compiler::{Bytecode, OpCode, Operand};
+use crate::compiler::{Bytecode, Constant, OpCode, Operand};
 use crate::runtime::function::{CallFrame, Callable, Function};
 use crate::runtime::value::Value;
 
@@ -560,6 +560,22 @@ fn simple_regex_replace_all(pattern: &str, input: &str, replacement: &str, flags
     result
 }
 
+/// The name of the capture an `Operand::Capture` refers to.
+/// LEGACY(task-16): delete with the old VM.
+fn legacy_capture_name<'f>(
+    func: &'f Function,
+    instruction: &crate::compiler::Instruction,
+) -> Option<&'f str> {
+    let Some(Operand::Capture(idx)) = &instruction.operand else {
+        return None;
+    };
+    func.legacy_template
+        .as_ref()?
+        .legacy_capture_names
+        .get(*idx as usize)
+        .map(String::as_str)
+}
+
 /// Runtime object representation
 #[derive(Clone, Debug)]
 pub struct RuntimeObject {
@@ -947,7 +963,59 @@ impl VM {
             let instruction = &func_bytecode.instructions[self.ip];
             self.ip += 1;
 
-            match instruction.opcode {
+            match self.legacy_opcode(instruction)? {
+                // LEGACY(task-16): arms for opcodes added in task 5, each
+                // preserving what the old VM did with the code they replace.
+                OpCode::Closure => {
+                    if let Some(Operand::Constant(idx)) = &instruction.operand {
+                        let value = self.legacy_closure(
+                            &func_bytecode.constants[*idx as usize],
+                            saved_locals_len,
+                        );
+                        self.stack.push(value);
+                    }
+                }
+                OpCode::LoadUpvalue => {
+                    let value = legacy_capture_name(func, instruction)
+                        .and_then(|name| self.globals.get(name).cloned())
+                        .unwrap_or(Value::Undefined);
+                    self.stack.push(value);
+                }
+                OpCode::StoreUpvalue => {
+                    let value = self.pop()?;
+                    if let Some(name) = legacy_capture_name(func, instruction) {
+                        self.globals.insert(name.to_string(), value);
+                    }
+                }
+                OpCode::LoadArguments => {
+                    let value = self
+                        .globals
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or(Value::Undefined);
+                    self.stack.push(value);
+                }
+                OpCode::LoadCallee => {
+                    self.stack
+                        .push(func_value.clone().unwrap_or(Value::Undefined));
+                }
+                OpCode::ResetLocal => {
+                    if let Some(Operand::Local(idx)) = &instruction.operand {
+                        let local_idx = saved_locals_len + *idx as usize;
+                        if local_idx >= self.locals.len() {
+                            self.locals.resize(local_idx + 1, Value::Undefined);
+                        }
+                        self.locals[local_idx] = Value::Undefined;
+                    }
+                }
+                OpCode::TypeOfGlobal => self.legacy_typeof_global(func_bytecode, instruction),
+                OpCode::Leave => self.legacy_leave(instruction),
+                OpCode::PushWith => {
+                    self.pop()?;
+                }
+                OpCode::WithBase | OpCode::LoadException => self.stack.push(Value::Undefined),
+                OpCode::PopWith | OpCode::NormalCompletion | OpCode::EndFinally => {}
+
                 OpCode::Return => {
                     result = self.pop().unwrap_or(Value::Undefined);
                     break;
@@ -955,7 +1023,7 @@ impl VM {
 
                 OpCode::LoadConst => {
                     if let Some(Operand::Constant(idx)) = &instruction.operand {
-                        let value = func_bytecode.constants[*idx as usize].clone();
+                        let value = Value::from(&func_bytecode.constants[*idx as usize]);
                         // If loading a function, capture the current closure environment
                         let value = if let Value::Function(callable) = &value {
                             if let Callable::Function(inner_func) = callable.as_ref() {
@@ -1015,8 +1083,8 @@ impl VM {
 
                 OpCode::LoadGlobal => {
                     if let Some(Operand::Property(idx)) = &instruction.operand {
-                        let name = match &func_bytecode.constants[*idx as usize] {
-                            Value::String(s) => s.clone(),
+                        let name = match Value::from(&func_bytecode.constants[*idx as usize]) {
+                            Value::String(s) => s,
                             _ => {
                                 return Err(Error::TypeError(
                                     "Property name must be a string".into(),
@@ -1030,8 +1098,8 @@ impl VM {
 
                 OpCode::StoreGlobal => {
                     if let Some(Operand::Property(idx)) = &instruction.operand {
-                        let name = match &func_bytecode.constants[*idx as usize] {
-                            Value::String(s) => s.clone(),
+                        let name = match Value::from(&func_bytecode.constants[*idx as usize]) {
+                            Value::String(s) => s,
                             _ => {
                                 return Err(Error::TypeError(
                                     "Property name must be a string".into(),
@@ -1136,8 +1204,8 @@ impl VM {
                 // Property access
                 OpCode::GetProperty => {
                     let prop_name = if let Some(Operand::Property(idx)) = &instruction.operand {
-                        match func_bytecode.constants.get(*idx as usize) {
-                            Some(Value::String(s)) => s.clone(),
+                        match func_bytecode.constants.get(*idx as usize).map(Value::from) {
+                            Some(Value::String(s)) => s,
                             _ => {
                                 self.stack.push(Value::Undefined);
                                 continue;
@@ -1695,12 +1763,44 @@ impl VM {
             let instruction = &bytecode.instructions[self.ip];
             self.ip += 1;
 
-            match instruction.opcode {
+            match self.legacy_opcode(instruction)? {
                 OpCode::Halt => break,
+
+                // LEGACY(task-16): arms for opcodes added in task 5, each
+                // preserving what the old VM did with the code they replace.
+                OpCode::Closure => {
+                    if let Some(Operand::Constant(idx)) = &instruction.operand {
+                        let value = self.legacy_closure(&bytecode.constants[*idx as usize], 0);
+                        self.stack.push(value);
+                    }
+                }
+                OpCode::DeclareGlobalVar => {
+                    if let Some(Operand::Property(idx)) = &instruction.operand
+                        && let Value::String(name) = Value::from(&bytecode.constants[*idx as usize])
+                    {
+                        self.globals.entry(name).or_insert(Value::Undefined);
+                    }
+                }
+                OpCode::ResetLocal => {
+                    if let Some(Operand::Local(idx)) = &instruction.operand {
+                        let idx = *idx as usize;
+                        if idx >= self.locals.len() {
+                            self.locals.resize(idx + 1, Value::Undefined);
+                        }
+                        self.locals[idx] = Value::Undefined;
+                    }
+                }
+                OpCode::TypeOfGlobal => self.legacy_typeof_global(bytecode, instruction),
+                OpCode::Leave => self.legacy_leave(instruction),
+                OpCode::PushWith => {
+                    self.pop()?;
+                }
+                OpCode::WithBase | OpCode::LoadException => self.stack.push(Value::Undefined),
+                OpCode::PopWith | OpCode::NormalCompletion | OpCode::EndFinally => {}
 
                 OpCode::LoadConst => {
                     if let Some(Operand::Constant(idx)) = &instruction.operand {
-                        let value = bytecode.constants[*idx as usize].clone();
+                        let value = Value::from(&bytecode.constants[*idx as usize]);
                         // If loading a function, capture the current closure environment
                         let value = if let Value::Function(callable) = &value {
                             if let Callable::Function(func) = callable.as_ref() {
@@ -1755,19 +1855,19 @@ impl VM {
                 // Global variable operations
                 OpCode::LoadGlobal => {
                     if let Some(Operand::Property(idx)) = &instruction.operand
-                        && let Value::String(name) = &bytecode.constants[*idx as usize]
+                        && let Value::String(name) = Value::from(&bytecode.constants[*idx as usize])
                     {
-                        let value = self.globals.get(name).cloned().unwrap_or(Value::Undefined);
+                        let value = self.globals.get(&name).cloned().unwrap_or(Value::Undefined);
                         self.stack.push(value);
                     }
                 }
 
                 OpCode::StoreGlobal => {
                     if let Some(Operand::Property(idx)) = &instruction.operand
-                        && let Value::String(name) = &bytecode.constants[*idx as usize]
+                        && let Value::String(name) = Value::from(&bytecode.constants[*idx as usize])
                     {
                         let value = self.pop()?;
-                        self.globals.insert(name.clone(), value);
+                        self.globals.insert(name, value);
                     }
                 }
 
@@ -1916,8 +2016,8 @@ impl VM {
                     // Get property name from operand or stack
                     let prop_name = if let Some(Operand::Property(idx)) = &instruction.operand {
                         // Property name is in constants
-                        match bytecode.constants.get(*idx as usize) {
-                            Some(Value::String(s)) => s.clone(),
+                        match bytecode.constants.get(*idx as usize).map(Value::from) {
+                            Some(Value::String(s)) => s,
                             _ => {
                                 self.stack.push(Value::Undefined);
                                 continue;
@@ -2063,8 +2163,8 @@ impl VM {
                 OpCode::SetProperty => {
                     // Get property name from operand or stack
                     let prop_name = if let Some(Operand::Property(idx)) = &instruction.operand {
-                        match bytecode.constants.get(*idx as usize) {
-                            Some(Value::String(s)) => s.clone(),
+                        match bytecode.constants.get(*idx as usize).map(Value::from) {
+                            Some(Value::String(s)) => s,
                             _ => {
                                 self.stack.push(Value::Undefined);
                                 continue;
@@ -2104,8 +2204,8 @@ impl VM {
                 OpCode::DeleteProperty => {
                     // Get property name from operand or stack
                     let prop_name = if let Some(Operand::Property(idx)) = &instruction.operand {
-                        match bytecode.constants.get(*idx as usize) {
-                            Some(Value::String(s)) => s.clone(),
+                        match bytecode.constants.get(*idx as usize).map(Value::from) {
+                            Some(Value::String(s)) => s,
                             _ => {
                                 self.stack.push(Value::Boolean(false));
                                 continue;
@@ -2547,6 +2647,92 @@ impl VM {
         Ok(self.stack.pop().unwrap_or(Value::Undefined))
     }
 
+    /// Maps `New` and `CallMethod` onto the `Call` the old VM ran for them;
+    /// `CallMethod` first drops its receiver.
+    /// LEGACY(task-16): delete with the old VM.
+    fn legacy_opcode(
+        &mut self,
+        instruction: &crate::compiler::Instruction,
+    ) -> Result<OpCode, Error> {
+        match instruction.opcode {
+            OpCode::New => Ok(OpCode::Call),
+            OpCode::CallMethod => {
+                if let Some(Operand::ArgCount(argc)) = &instruction.operand {
+                    let receiver = self
+                        .stack
+                        .len()
+                        .checked_sub(*argc as usize + 2)
+                        .ok_or_else(|| Error::InternalError("Stack underflow".into()))?;
+                    self.stack.remove(receiver);
+                }
+                Ok(OpCode::Call)
+            }
+            op => Ok(op),
+        }
+    }
+
+    /// Instantiates a `Closure` constant the way the old VM treated the
+    /// `LoadConst` (no captures) or `LoadLocal`/`StoreGlobal`/`MakeClosure`
+    /// sequence (captures) it replaces.
+    /// LEGACY(task-16): delete with the old VM.
+    fn legacy_closure(&mut self, constant: &Constant, locals_base: usize) -> Value {
+        let value = Value::from(constant);
+        let Value::Function(callable) = &value else {
+            return value;
+        };
+        let Callable::Function(func) = callable.as_ref() else {
+            return value;
+        };
+        let mut new_func = func.clone();
+        let captures: Vec<_> = func
+            .legacy_template
+            .iter()
+            .flat_map(|t| t.captures.iter().zip(&t.legacy_capture_names))
+            .collect();
+        if captures.is_empty() {
+            new_func.closure_env = self.globals.clone();
+        } else {
+            for (capture, name) in captures {
+                let captured = if capture.from_parent_local {
+                    let local = self
+                        .locals
+                        .get(locals_base + capture.index as usize)
+                        .cloned()
+                        .unwrap_or(Value::Undefined);
+                    self.globals.insert(name.clone(), local.clone());
+                    local
+                } else {
+                    self.globals.get(name).cloned().unwrap_or(Value::Undefined)
+                };
+                new_func.closure_env.insert(name.clone(), captured);
+            }
+        }
+        Value::Function(Arc::new(Callable::Function(new_func)))
+    }
+
+    /// `TypeOfGlobal`: `typeof` of a global, `"undefined"` when missing.
+    /// LEGACY(task-16): delete with the old VM.
+    fn legacy_typeof_global(
+        &mut self,
+        bytecode: &Bytecode,
+        instruction: &crate::compiler::Instruction,
+    ) {
+        if let Some(Operand::Property(idx)) = &instruction.operand
+            && let Value::String(name) = Value::from(&bytecode.constants[*idx as usize])
+        {
+            let value = self.globals.get(&name).cloned().unwrap_or(Value::Undefined);
+            self.stack.push(Value::String(value.type_of().to_string()));
+        }
+    }
+
+    /// `Leave`: the old VM has no handlers, so it is the `Jump` it replaces.
+    /// LEGACY(task-16): delete with the old VM.
+    fn legacy_leave(&mut self, instruction: &crate::compiler::Instruction) {
+        if let Some(Operand::Leave { target, .. }) = &instruction.operand {
+            self.ip = *target as usize;
+        }
+    }
+
     fn pop(&mut self) -> Result<Value, Error> {
         self.stack
             .pop()
@@ -2885,5 +3071,157 @@ mod tests {
     fn test_eval_complex_expression() {
         let result = eval_ok("let x = 5; let y = 3; x * y + 2;");
         assert!(matches!(result, Value::Number(n) if n == 17.0));
+    }
+
+    // LEGACY(task-16): tests of the old VM's handling of task-5 bytecode.
+
+    fn eval_string(src: &str) -> String {
+        eval_ok(src).to_string()
+    }
+
+    #[test]
+    fn test_legacy_method_call_drops_receiver() {
+        assert_eq!(eval_string("'abc'.charAt(1);"), "b");
+        assert_eq!(
+            eval_string("function f(s) { return s.charAt(0); } f('xy');"),
+            "x"
+        );
+    }
+
+    #[test]
+    fn test_legacy_new_runs_as_call() {
+        assert_eq!(eval_string("typeof new Date();"), "object");
+        assert_eq!(
+            eval_string("function F() { return 4; } function g() { return new F(); } g();"),
+            "4"
+        );
+    }
+
+    #[test]
+    fn test_legacy_typeof_global() {
+        assert_eq!(eval_string("typeof nope;"), "undefined");
+        assert_eq!(eval_string("var n = 1; typeof n;"), "number");
+        assert_eq!(
+            eval_string("function f() { return typeof nope; } f();"),
+            "undefined"
+        );
+    }
+
+    #[test]
+    fn test_legacy_declare_global_var_keeps_value() {
+        let mut parser = Parser::new("var k = 7;");
+        let first = Compiler::new()
+            .compile(&parser.parse_program().unwrap())
+            .unwrap();
+        let mut parser = Parser::new("var k; k;");
+        let second = Compiler::new()
+            .compile(&parser.parse_program().unwrap())
+            .unwrap();
+        let mut vm = VM::new();
+        vm.execute(&first).unwrap();
+        assert_eq!(vm.execute(&second).unwrap().to_string(), "7");
+    }
+
+    #[test]
+    fn test_legacy_closure_reads_and_writes_captured_local() {
+        assert_eq!(
+            eval_string(
+                "function mk() { var n = 0; return function() { n = n + 1; return n; }; } \
+                 var c = mk(); c(); c();"
+            ),
+            "2"
+        );
+    }
+
+    #[test]
+    fn test_legacy_closure_through_parent_capture() {
+        assert_eq!(
+            eval_string(
+                "function a() { var x = 3; return function() { return function() { return x; }; }; } \
+                 var b = a(); var c = b(); c();"
+            ),
+            "3"
+        );
+    }
+
+    #[test]
+    fn test_legacy_script_local_captured() {
+        assert_eq!(
+            eval_string("let x = 9; var f = function() { return x; }; f();"),
+            "9"
+        );
+    }
+
+    #[test]
+    fn test_legacy_named_function_expression_recursion() {
+        assert_eq!(
+            eval_string(
+                "var f = function fact(n) { if (n <= 1) { return 1; } return n * fact(n - 1); }; f(5);"
+            ),
+            "120"
+        );
+    }
+
+    #[test]
+    fn test_legacy_arguments() {
+        assert_eq!(
+            eval_string("function f() { return arguments.length; } f(1, 2, 3);"),
+            "3"
+        );
+    }
+
+    #[test]
+    fn test_legacy_try_finally_runs_finally() {
+        assert_eq!(
+            eval_string("var r = 0; try { r = 1; } finally { r = r + 10; } r;"),
+            "11"
+        );
+        assert_eq!(
+            eval_string("var r = 0; try { r = 1; } catch (e) { r = 5; } r;"),
+            "1"
+        );
+        assert_eq!(
+            eval_string(
+                "function f() { var r = 0; try { r = 1; } catch (e) { r = 5; } finally { r = r + 1; } return r; } f();"
+            ),
+            "2"
+        );
+    }
+
+    #[test]
+    fn test_legacy_break_through_finally_terminates() {
+        assert_eq!(
+            eval_string("var n = 0; while (true) { try { n = n + 1; break; } finally { } } n;"),
+            "1"
+        );
+        assert_eq!(
+            eval_string(
+                "function f() { var n = 0; while (true) { try { n = n + 1; break; } finally { } } return n; } f();"
+            ),
+            "1"
+        );
+    }
+
+    #[test]
+    fn test_legacy_with_body_runs_without_scope() {
+        assert_eq!(
+            eval_string("var o = {}; var x = 1; with (o) { x = 2; } x;"),
+            "2"
+        );
+        assert_eq!(
+            eval_string("function f(o) { var y = 1; with (o) { y = y + 1; } return y; } f({});"),
+            "2"
+        );
+    }
+
+    #[test]
+    fn test_legacy_break_out_of_for_in_and_switch() {
+        assert_eq!(
+            eval_string(
+                "var n = 0; var o = { a: 1, b: 2 }; for (var k in o) { n = n + 1; break; } \
+                 switch (n) { case 1: n = 10; break; default: n = 20; } n;"
+            ),
+            "10"
+        );
     }
 }

@@ -1,23 +1,195 @@
 //! Bytecode definitions.
+//!
+//! A compiled program is a tree of [`FunctionTemplate`]s: the script itself
+//! (see [`Compiler::compile_script`](crate::compiler::Compiler::compile_script))
+//! and, reachable through [`Constant::Function`], every function literal in it.
+//! Nothing here refers to a runtime value: constants are plain Rust data that
+//! an interpreter turns into its own values when it loads them.
+//!
+//! # Frames, locals and cells
+//!
+//! Every template runs in a frame with `local_count` local slots. Parameters
+//! occupy slots `0..params.len()` in order; other slots hold `var`s, nested
+//! function declarations, `let`/`const` bindings, catch parameters and the
+//! self-binding of a named function expression. Slot numbers are never reused
+//! within one template.
+//!
+//! A slot listed in [`FunctionTemplate::captured_locals`] is read by at least
+//! one inner function. The interpreter keeps such a slot in a heap cell that is
+//! created when the frame is entered (holding `undefined`, or the argument for
+//! a parameter) and shared by every closure that captures it.
+//! `LoadLocal`/`StoreLocal` on such a slot read and write the cell's contents,
+//! so the cell is invisible to the code of the frame itself.
+//!
+//! # Operand stack
+//!
+//! Stack heights in this module (`Handler::stack_depth`, `Operand::Leave`) are
+//! counted from the base of the current frame's operand stack. At a statement
+//! boundary the stack holds only values owned by enclosing statements: two
+//! slots for each enclosing `for`-`in` loop (its iteration state), one for
+//! each enclosing `switch` (its discriminant) and two for each enclosing
+//! `finally` block being executed (its completion record).
+//!
+//! # Exception handlers
+//!
+//! See [`Handler`] for the meaning of a handler table entry and the opcode
+//! documentation of [`OpCode::Throw`], [`OpCode::Return`], [`OpCode::Leave`],
+//! [`OpCode::NormalCompletion`] and [`OpCode::EndFinally`] for how `finally`
+//! blocks are entered and left.
 
-use crate::runtime::value::Value;
+use std::sync::Arc;
+
+/// A constant-pool entry.
+///
+/// Constants are engine independent: they hold Rust data only, never runtime
+/// values.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::compiler::Constant;
+///
+/// let c = Constant::String("a".into());
+/// assert_eq!(c, Constant::String("a".into()));
+/// assert_ne!(c, Constant::Number(1.0));
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub enum Constant {
+    /// A number literal.
+    Number(f64),
+    /// A string literal, or the name operand of a `Property` instruction.
+    String(String),
+    /// A function literal; instantiated by [`OpCode::Closure`].
+    Function(Arc<FunctionTemplate>),
+    /// A regular-expression literal, to be turned into a fresh `RegExp`
+    /// object each time `LoadConst` evaluates it.
+    RegExp {
+        /// The pattern source between the slashes.
+        pattern: String,
+        /// The flags after the closing slash.
+        flags: String,
+    },
+    /// A BigInt literal, as its decimal digits without the `n` suffix.
+    BigInt(String),
+}
+
+/// How a closure obtains one captured variable when it is created.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::compiler::Capture;
+///
+/// // The creating function's local slot 2.
+/// let c = Capture { from_parent_local: true, index: 2 };
+/// assert!(c.from_parent_local);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Capture {
+    /// `true`: `index` is a local slot of the function executing the
+    /// `Closure` instruction (that slot is in its `captured_locals`, so it
+    /// is a cell). `false`: `index` is an entry of that function's own
+    /// `captures`.
+    pub from_parent_local: bool,
+    /// The local slot or capture index, per `from_parent_local`.
+    pub index: u16,
+}
+
+/// A compiled function, or the compiled script.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::compiler::{Compiler, Constant};
+/// use spacey_spidermonkey::parser::Parser;
+///
+/// let program = Parser::new("function f(a) { return a; }").parse_program().unwrap();
+/// let script = Compiler::new().compile_script(&program).unwrap();
+/// let f = script.code.constants.iter().find_map(|c| match c {
+///     Constant::Function(t) => Some(t.clone()),
+///     _ => None,
+/// }).unwrap();
+/// assert_eq!(f.name.as_deref(), Some("f"));
+/// assert_eq!(f.params, vec!["a".to_string()]);
+/// assert_eq!(f.local_count, 1);
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionTemplate {
+    /// The declared name; `None` for anonymous functions, arrows and the
+    /// script.
+    pub name: Option<String>,
+    /// Parameter names; parameter `i` lives in local slot `i`.
+    pub params: Vec<String>,
+    /// The function body.
+    pub code: Bytecode,
+    /// Number of local slots the frame needs (at least `params.len()`).
+    pub local_count: u16,
+    /// What the closure captures, in capture-index order; `LoadUpvalue` and
+    /// `StoreUpvalue` index into this list.
+    pub captures: Vec<Capture>,
+    /// Local slots captured by inner functions, ascending and without
+    /// duplicates. Each lives in a heap cell (see the module documentation).
+    pub captured_locals: Vec<u16>,
+    /// Whether the body (or an enclosing function) has a `"use strict"`
+    /// directive.
+    pub strict: bool,
+    /// Whether the body reads `arguments` (through [`OpCode::LoadArguments`]),
+    /// so the interpreter must create an arguments object.
+    pub uses_arguments: bool,
+    /// Names of `captures`, index for index, used only by the old VM.
+    /// LEGACY(task-16): delete with the old VM.
+    #[doc(hidden)]
+    pub legacy_capture_names: Vec<String>,
+}
 
 /// A compiled bytecode chunk.
-#[derive(Debug, Clone, Default)]
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::compiler::{Bytecode, Constant, Instruction, OpCode, Operand};
+///
+/// let mut code = Bytecode::new();
+/// let one = code.add_constant(Constant::Number(1.0));
+/// code.emit(Instruction::with_operand(OpCode::LoadConst, Operand::Constant(one)));
+/// assert_eq!(code.instructions.len(), 1);
+/// assert!(code.handlers.is_empty());
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Bytecode {
     /// The instructions
     pub instructions: Vec<Instruction>,
     /// The constant pool
-    pub constants: Vec<Value>,
+    pub constants: Vec<Constant>,
+    /// The exception handler table, innermost handler first.
+    pub handlers: Vec<Handler>,
 }
 
 impl Bytecode {
     /// Creates a new empty bytecode chunk.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::compiler::Bytecode;
+    ///
+    /// assert!(Bytecode::new().instructions.is_empty());
+    /// ```
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Adds an instruction and returns its index.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::compiler::{Bytecode, Instruction, OpCode};
+    ///
+    /// let mut code = Bytecode::new();
+    /// assert_eq!(code.emit(Instruction::simple(OpCode::Nop)), 0);
+    /// assert_eq!(code.emit(Instruction::simple(OpCode::Halt)), 1);
+    /// ```
     pub fn emit(&mut self, instruction: Instruction) -> usize {
         let index = self.instructions.len();
         self.instructions.push(instruction);
@@ -25,14 +197,98 @@ impl Bytecode {
     }
 
     /// Adds a constant and returns its index.
-    pub fn add_constant(&mut self, value: Value) -> u16 {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::compiler::{Bytecode, Constant};
+    ///
+    /// let mut code = Bytecode::new();
+    /// assert_eq!(code.add_constant(Constant::Number(1.0)), 0);
+    /// assert_eq!(code.add_constant(Constant::String("x".into())), 1);
+    /// ```
+    pub fn add_constant(&mut self, constant: Constant) -> u16 {
         let index = self.constants.len();
-        self.constants.push(value);
+        self.constants.push(constant);
         index as u16
     }
 }
 
+/// One exception-handler table entry, produced by a `try` statement or by a
+/// `with` statement.
+///
+/// Instruction indices are positions in the same [`Bytecode`]. A handler
+/// protects up to two regions:
+///
+/// - the *try region* `start..end` (the `try` block, or the `with` body);
+/// - the *catch region* `catch_target..finally_target`, present only when
+///   both targets are `Some` (the `catch` block of a `try`/`catch`/`finally`).
+///
+/// The `finally` block itself (from `finally_target` to its `EndFinally`) is
+/// not protected by its own handler. The table lists inner handlers before
+/// the handlers that enclose them, so the first entry whose region contains
+/// an instruction is the innermost one.
+///
+/// When an exception is raised by the instruction at `pc` (by `Throw`, by an
+/// instruction that fails, or by a call made at `pc` that returns abruptly),
+/// the interpreter takes the first handler whose try region or catch region
+/// contains `pc`, truncates the operand stack to `stack_depth`, and:
+///
+/// - `pc` in the try region and `catch_target` is `Some`: stores the
+///   exception in the frame's exception register and jumps to
+///   `catch_target`, whose first instructions are `ResetLocal`,
+///   `LoadException`, `StoreLocal` (binding the catch parameter);
+/// - otherwise (no catch, or `pc` in the catch region): pushes a *throw*
+///   completion record for the exception and jumps to `finally_target`.
+///
+/// If no handler of the frame matches, the frame is discarded and the search
+/// continues in the caller at its call instruction.
+///
+/// A completion record is exactly two operand-stack slots, pushed on entry
+/// to a `finally` block and popped by its `EndFinally`. Its encoding is
+/// private to the interpreter; it is one of *normal*, *throw(value)*,
+/// *return(value)* or *jump(target, depth)*. See [`OpCode::NormalCompletion`],
+/// [`OpCode::Return`], [`OpCode::Leave`] and [`OpCode::EndFinally`].
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::compiler::Compiler;
+/// use spacey_spidermonkey::parser::Parser;
+///
+/// let program = Parser::new("try { a(); } catch (e) {} finally {}").parse_program().unwrap();
+/// let code = Compiler::new().compile(&program).unwrap();
+/// let h = code.handlers[0];
+/// assert_eq!(h.catch_target, Some(h.end));
+/// assert!(h.finally_target.unwrap() > h.end);
+/// assert_eq!(h.stack_depth, 0);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Handler {
+    /// First instruction of the try region.
+    pub start: u32,
+    /// One past the last instruction of the try region.
+    pub end: u32,
+    /// Start of the catch block, if the `try` has a `catch`.
+    pub catch_target: Option<u32>,
+    /// Start of the `finally` block (or of a `with` statement's cleanup).
+    pub finally_target: Option<u32>,
+    /// Operand-stack height (from the frame's base) when the try region is
+    /// entered; the stack is truncated to it before control reaches
+    /// `catch_target` or `finally_target`.
+    pub stack_depth: u16,
+}
+
 /// A single bytecode instruction.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::compiler::{Instruction, OpCode, Operand};
+///
+/// let i = Instruction::with_operand(OpCode::LoadLocal, Operand::Local(0));
+/// assert_eq!(i.operand, Some(Operand::Local(0)));
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Instruction {
     /// The operation code
@@ -43,6 +299,14 @@ pub struct Instruction {
 
 impl Instruction {
     /// Creates a new instruction with no operand.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::compiler::{Instruction, OpCode};
+    ///
+    /// assert!(Instruction::simple(OpCode::Pop).operand.is_none());
+    /// ```
     pub fn simple(opcode: OpCode) -> Self {
         Self {
             opcode,
@@ -51,6 +315,15 @@ impl Instruction {
     }
 
     /// Creates a new instruction with an operand.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::compiler::{Instruction, OpCode, Operand};
+    ///
+    /// let i = Instruction::with_operand(OpCode::Jump, Operand::Jump(3));
+    /// assert_eq!(i.opcode, OpCode::Jump);
+    /// ```
     pub fn with_operand(opcode: OpCode, operand: Operand) -> Self {
         Self {
             opcode,
@@ -60,26 +333,57 @@ impl Instruction {
 }
 
 /// Instruction operands.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::compiler::Operand;
+///
+/// let leave = Operand::Leave { target: 10, depth: 2 };
+/// assert_ne!(leave, Operand::Jump(10));
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
     /// Constant pool index
     Constant(u16),
-    /// Local variable index
+    /// Local variable slot
     Local(u16),
-    /// Jump offset
+    /// Absolute instruction index to jump to
     Jump(i32),
     /// Number of arguments
     ArgCount(u8),
-    /// Property name index in constant pool
+    /// Index of a [`Constant::String`] naming a property or global
     Property(u16),
+    /// Index into the current function's [`FunctionTemplate::captures`]
+    Capture(u16),
+    /// Target of [`OpCode::Leave`]: the instruction to continue at and the
+    /// operand-stack height (from the frame's base) that instruction expects.
+    Leave {
+        /// Absolute instruction index.
+        target: u32,
+        /// Operand-stack height at `target`.
+        depth: u16,
+    },
 }
 
 /// Operation codes for the VM.
+///
+/// Stack effects are written `[before] -> [after]`, top of stack on the
+/// right. Opcodes without such a note are unchanged from the old VM.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::compiler::OpCode;
+///
+/// assert_ne!(OpCode::Call, OpCode::CallMethod);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum OpCode {
     // Stack operations
-    /// Push a constant onto the stack
+    /// Push a constant: `Constant(i)`, `[] -> [value]`. A
+    /// [`Constant::Function`] is never loaded this way (see `Closure`).
     LoadConst,
     /// Push undefined
     LoadUndefined,
@@ -151,65 +455,162 @@ pub enum OpCode {
     Ushr,
 
     // Variable operations
-    /// Load a local variable
+    /// Load a local slot: `Local(i)`, `[] -> [value]`. Reads through the
+    /// cell if slot `i` is captured.
     LoadLocal,
-    /// Store to a local variable
+    /// Store to a local slot: `Local(i)`, `[value] -> []`. Writes through
+    /// the cell if slot `i` is captured.
     StoreLocal,
-    /// Load a global variable
+    /// Load a global: `Property(name)`, `[] -> [value]`. Throws
+    /// `ReferenceError` if the global object has no property `name`.
     LoadGlobal,
-    /// Store to a global variable
+    /// Store a global: `Property(name)`, `[value] -> []`. Creates the
+    /// property if it is missing (non-strict assignment semantics).
     StoreGlobal,
-    /// Load from closure
+    /// Load a captured variable: `Capture(i)`, `[] -> [value]`; reads the
+    /// cell of `captures[i]` of the running closure.
     LoadUpvalue,
-    /// Store to closure
+    /// Store a captured variable: `Capture(i)`, `[value] -> []`; writes the
+    /// cell of `captures[i]` of the running closure.
     StoreUpvalue,
+    /// `typeof` of an unresolvable-safe global: `Property(name)`,
+    /// `[] -> [type string]`. Yields `"undefined"` when the global object
+    /// has no property `name` instead of throwing.
+    TypeOfGlobal,
+    /// Declare a global `var` or function: `Property(name)`, `[] -> []`. If
+    /// the global object has no own property `name`, define it as a
+    /// writable, enumerable, non-configurable (DontDelete) data property
+    /// holding `undefined`; otherwise do nothing. Emitted only at the start
+    /// of script code, once per hoisted `var` and function declaration.
+    DeclareGlobalVar,
+    /// Give a local slot a fresh binding: `Local(i)`, `[] -> []`. If slot
+    /// `i` is captured, a new cell holding `undefined` replaces the frame's
+    /// cell (closures created earlier keep the old one); otherwise the slot
+    /// is set to `undefined`. Emitted at the start of every catch block for
+    /// the catch parameter.
+    ResetLocal,
 
     // Property operations
-    /// Get a property
+    /// Get a property. `Property(name)`: `[obj] -> [value]`; no operand:
+    /// `[obj, key] -> [value]`.
     GetProperty,
-    /// Set a property
+    /// Set a property. `Property(name)`: `[obj, value] -> [value]`; no
+    /// operand: `[obj, value, key] -> [value]`.
     SetProperty,
-    /// Delete a property
+    /// Delete a property. `Property(name)`: `[obj] -> [bool]`; no operand:
+    /// `[obj, key] -> [bool]`.
     DeleteProperty,
 
     // Control flow
-    /// Unconditional jump
+    /// Unconditional jump: `Jump(target)`, stack unchanged. Never crosses a
+    /// `finally` (the compiler uses `Leave` for that).
     Jump,
     /// Jump if false
     JumpIfFalse,
     /// Jump if true
     JumpIfTrue,
+    /// Jump out of one or more protected regions: `Leave { target, depth }`.
+    /// Used for `break`/`continue` that leave a `try` block, `catch` block or
+    /// `with` body whose handler has a `finally_target`.
+    ///
+    /// Let `pc` be this instruction. Take the first handler `H` (table order)
+    /// with a `finally_target` whose try or catch region contains `pc` but
+    /// not `target`. If there is none, truncate the stack to `depth` and jump
+    /// to `target`. Otherwise truncate the stack to `H.stack_depth`, push a
+    /// *jump(target, depth)* completion record and jump to
+    /// `H.finally_target`; its `EndFinally` performs this `Leave` again from
+    /// its own position, so every crossed `finally` runs, innermost first.
+    Leave,
+    /// Push a *normal* completion record (two slots): `[] -> [c1, c2]`.
+    /// Emitted at the end of a try block, catch block or `with` body,
+    /// immediately before control reaches the `finally` block by normal flow.
+    NormalCompletion,
+    /// End of a `finally` block: `[c1, c2] -> []`, then resume the completion
+    /// record as if at this instruction:
+    ///
+    /// - *normal*: continue with the next instruction;
+    /// - *throw(v)*: throw `v` from here (handler search starts here);
+    /// - *return(v)*: execute `Return` of `v` from here;
+    /// - *jump(target, depth)*: execute `Leave { target, depth }` from here.
+    EndFinally,
+    /// Push the exception that transferred control to this catch block:
+    /// `[] -> [exception]`. Valid only at a `catch_target` (after its
+    /// `ResetLocal`).
+    LoadException,
 
     // Function operations
-    /// Call a function
+    /// Call a function: `ArgCount(n)`, `[callee, arg1..argn] -> [result]`.
+    /// `this` is `undefined` (the global object in non-strict code).
     Call,
-    /// Return from function
+    /// Call a method: `ArgCount(n)`,
+    /// `[receiver, callee, arg1..argn] -> [result]`, with `this = receiver`.
+    /// Emitted for `o.m(..)`, `o[k](..)` and, inside `with`, for calls of
+    /// identifiers (the receiver is then the result of `WithBase`).
+    CallMethod,
+    /// Construct: `ArgCount(n)`, `[constructor, arg1..argn] -> [object]`
+    /// (the `new` operator).
+    New,
+    /// Return from the function: `[value] -> (frame exits)`. If this
+    /// instruction lies in the try or catch region of a handler with a
+    /// `finally_target`, the first such handler `H` is used instead:
+    /// truncate the stack to `H.stack_depth`, push a *return(value)*
+    /// completion record and jump to `H.finally_target`.
     Return,
     /// Create a closure by capturing variables from the current scope
     /// Operand: Constant index of base function
     /// Top of stack should have a string with comma-separated variable names to capture
+    /// No longer emitted. LEGACY(task-16): delete with the old VM.
     MakeClosure,
-    /// Create a closure
+    /// Instantiate a function: `Constant(i)` naming a [`Constant::Function`],
+    /// `[] -> [function]`. Each entry of the template's `captures` is
+    /// resolved against the running frame: `from_parent_local` takes the
+    /// cell of local slot `index`, otherwise the cell of the running
+    /// closure's `captures[index]`. The new function also records the
+    /// running frame's active `with` objects followed by the running
+    /// closure's own recorded `with` objects (see `WithBase`).
     Closure,
+    /// Push the function object being executed: `[] -> [function]`. Used to
+    /// bind the name of a named function expression in its own body.
+    LoadCallee,
 
     // Object operations
     /// Create a new object
     NewObject,
     /// Create a new array
     NewArray,
-    /// typeof operator
+    /// `typeof` of the value on the stack: `[value] -> [type string]`.
     TypeOf,
     /// instanceof operator
     InstanceOf,
     /// in operator
     In,
 
+    // Scope operations
+    /// Enter a `with` body: `[value] -> []`. Converts `value` with ToObject
+    /// (throwing `TypeError` for `null`/`undefined`) and pushes it on the
+    /// frame's with-stack.
+    PushWith,
+    /// Leave a `with` body: `[] -> []`; pops the frame's with-stack. Emitted
+    /// only as the cleanup (`finally_target`) of the `with` handler.
+    PopWith,
+    /// Find the object a name resolves to through `with`:
+    /// `Property(name)`, `[] -> [object or undefined]`. Searches the frame's
+    /// with-stack innermost first, then the `with` objects recorded by the
+    /// running closure when it was created, and pushes the first object for
+    /// which HasProperty(name) is true, or `undefined` if none has it.
+    /// Emitted before every identifier reference lexically inside a `with`
+    /// statement (also in nested functions), followed by `Dup; JumpIfFalse`
+    /// to choose between the property access and the static access.
+    WithBase,
+
     // Iteration
-    /// Initialize for-in iteration (push keys array and index)
+    /// Initialize for-in iteration: `[obj] -> [s1, s2]`. The iteration state
+    /// is exactly two slots whose encoding is private to the interpreter.
     ForInInit,
-    /// Get next for-in key (checks index, pushes key or jumps)
+    /// Next for-in key: `Jump(t)`. `[s1, s2] -> [s1, s2, key]`, or jump to
+    /// `t` with `[s1, s2]` left when iteration is finished.
     ForInNext,
-    /// Clean up for-in state (pop iterator state)
+    /// Finish for-in iteration: `[s1, s2] -> []`.
     ForInDone,
 
     // Logical short-circuit
@@ -221,16 +622,125 @@ pub enum OpCode {
     // Special
     /// this keyword
     LoadThis,
-    /// arguments object
+    /// Push the arguments object of the running function: `[] -> [object]`.
+    /// Emitted only in function code; its presence sets
+    /// [`FunctionTemplate::uses_arguments`].
     LoadArguments,
     /// Load specific argument by index
     LoadArgument,
     /// Get arguments.length
     ArgumentsLength,
-    /// Throw an exception
+    /// Throw: `[value] -> (unwinds)`; see [`Handler`] for the handler search.
     Throw,
     /// No operation
     Nop,
-    /// Halt execution
+    /// End of script code; the value on top of the stack, if any, is the
+    /// completion value of the script.
     Halt,
+}
+
+/// The old VM's view of a constant.
+///
+/// LEGACY(task-16): the one reference from the compiler to the old runtime;
+/// delete with the old VM.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::compiler::Constant;
+/// use spacey_spidermonkey::runtime::value::Value;
+///
+/// assert_eq!(Value::from(&Constant::Number(2.0)), Value::Number(2.0));
+/// ```
+impl From<&Constant> for crate::runtime::value::Value {
+    fn from(constant: &Constant) -> Self {
+        use crate::runtime::function::{Callable, Function};
+        use crate::runtime::value::Value;
+
+        match constant {
+            Constant::Number(n) => Value::Number(*n),
+            Constant::String(s) => Value::String(s.clone()),
+            Constant::BigInt(s) => Value::BigInt(s.clone()),
+            Constant::RegExp { pattern, flags } => Value::String(format!("/{pattern}/{flags}")),
+            Constant::Function(template) => {
+                // The old VM binds a named function expression through
+                // `name.is_some()`; templates do that with `LoadCallee`.
+                let mut function = Function::new(
+                    None,
+                    template.params.clone(),
+                    template.code.clone(),
+                    usize::from(template.local_count),
+                );
+                function.legacy_template = Some(Arc::clone(template));
+                Value::Function(Arc::new(Callable::Function(function)))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::function::Callable;
+    use crate::runtime::value::Value;
+
+    fn template() -> FunctionTemplate {
+        FunctionTemplate {
+            name: Some("f".into()),
+            params: vec!["a".into()],
+            code: Bytecode::new(),
+            local_count: 2,
+            captures: vec![],
+            captured_locals: vec![],
+            strict: false,
+            uses_arguments: false,
+            legacy_capture_names: vec![],
+        }
+    }
+
+    // LEGACY(task-16): tests of the old-VM shim; delete with it.
+    #[test]
+    fn test_from_constant_number_string_bigint() {
+        assert_eq!(Value::from(&Constant::Number(1.5)), Value::Number(1.5));
+        assert_eq!(
+            Value::from(&Constant::String("s".into())),
+            Value::String("s".into())
+        );
+        assert_eq!(
+            Value::from(&Constant::BigInt("9".into())),
+            Value::BigInt("9".into())
+        );
+    }
+
+    #[test]
+    fn test_from_constant_regexp_uses_slash_form() {
+        let c = Constant::RegExp {
+            pattern: "a+".into(),
+            flags: "g".into(),
+        };
+        assert_eq!(Value::from(&c), Value::String("/a+/g".into()));
+    }
+
+    #[test]
+    fn test_from_constant_function_keeps_template() {
+        let t = Arc::new(template());
+        let Value::Function(callable) = Value::from(&Constant::Function(Arc::clone(&t))) else {
+            panic!("expected a function value");
+        };
+        let Callable::Function(f) = callable.as_ref() else {
+            panic!("expected a script function");
+        };
+        assert_eq!(f.name, None);
+        assert_eq!(f.params, t.params);
+        assert_eq!(f.local_count, 2);
+        assert_eq!(f.legacy_template.as_deref(), Some(&*t));
+    }
+
+    #[test]
+    fn test_bytecode_add_constant_and_emit() {
+        let mut code = Bytecode::new();
+        assert_eq!(code.add_constant(Constant::Number(0.0)), 0);
+        assert_eq!(code.emit(Instruction::simple(OpCode::Nop)), 0);
+        assert_eq!(code.clone(), code);
+    }
 }

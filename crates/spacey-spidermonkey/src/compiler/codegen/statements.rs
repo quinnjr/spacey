@@ -7,16 +7,16 @@
 //!
 //! | Statement | Key Operations | Notes |
 //! |-----------|----------------|-------|
-//! | `var/let/const` | `DefineLocal`, `SetGlobal` | Hoisted for `var` |
+//! | `var/let/const` | `DeclareGlobalVar`, `StoreLocal`, `StoreGlobal` | Hoisted for `var` |
 //! | `if/else` | `JumpIfFalse`, `Jump` | Conditional branching |
 //! | `while` | `JumpIfFalse`, `Jump` (back) | Loop with condition |
 //! | `do-while` | `JumpIfTrue` | Loop with post-condition |
 //! | `for` | Multiple jumps | Init, test, update, body |
 //! | `for-in` | `ForInInit`, `ForInNext` | Object property iteration |
 //! | `switch` | Multiple `JumpIfFalse` | Case matching |
-//! | `try/catch/finally` | `TryStart`, `TryEnd`, `Catch`, `Finally` | Exception handling |
+//! | `try/catch/finally` | Handler table, `LoadException`, `EndFinally` | Exception handling |
 //! | `return` | `Return` | Function exit |
-//! | `break/continue` | `Jump` (patched later) | Loop control |
+//! | `break/continue` | `Jump` or `Leave` (patched later) | Loop control |
 //! | `throw` | `Throw` | Exception throwing |
 //!
 //! ## Variable Hoisting
@@ -87,24 +87,34 @@
 //!
 //! ### Try-Catch-Finally
 //!
+//! A `try` statement becomes straight-line code plus one entry in the
+//! [`Handler`](crate::compiler::Handler) table (see its documentation for the
+//! exact unwinding rules):
+//!
 //! ```text
 //! try { body } catch (e) { handler } finally { cleanup }
 //!
 //! Bytecode:
-//!   TryStart catch_label, finally_label
+//! start:
 //!   [body bytecode]
-//!   TryEnd
-//!   Jump -> finally_label (or end)
-//! catch_label:
-//!   Catch
-//!   DefineLocal e
+//!   NormalCompletion
+//!   Jump -> finally_label
+//! end / catch_label:
+//!   ResetLocal e
+//!   LoadException
+//!   StoreLocal e
 //!   [handler bytecode]
-//!   Jump -> finally_label (or end)
+//!   NormalCompletion
 //! finally_label:
-//!   Finally
 //!   [cleanup bytecode]
+//!   EndFinally
 //! end_label:
+//!
+//! Handler { start, end, catch_target: catch_label, finally_target: finally_label }
 //! ```
+//!
+//! A `with` statement is compiled the same way, with `PopWith` as its
+//! `finally` block, so the scope is restored however the body is left.
 //!
 //! ## Break/Continue Handling
 //!
@@ -121,8 +131,14 @@
 //!
 //! The compiler uses `LoopContext` to track pending jumps:
 //! - `enter_loop()` - Push new context
-//! - `emit_break()` / `emit_continue()` - Record jump location
+//! - `emit_loop_exit()` - Record jump location
 //! - `exit_loop()` - Patch all recorded jumps
+//!
+//! A jump first pops what enclosing statements hold on the operand stack
+//! (`for`-`in` state, a `switch` discriminant, a `finally` completion record)
+//! down to what its target expects. A jump that leaves a `try`/`catch` block
+//! with a `finally`, or a `with` body, is emitted as `Leave` instead, which
+//! runs the crossed `finally` blocks before arriving.
 
 // This module serves as documentation. The actual implementation is in mod.rs.
 

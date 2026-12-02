@@ -11,5 +11,7 @@
 pub mod bytecode;
 pub mod codegen;
 
-pub use bytecode::{Bytecode, Instruction, OpCode, Operand};
+pub use bytecode::{
+    Bytecode, Capture, Constant, FunctionTemplate, Handler, Instruction, OpCode, Operand,
+};
 pub use codegen::Compiler;

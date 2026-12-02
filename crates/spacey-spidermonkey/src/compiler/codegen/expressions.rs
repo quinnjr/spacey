@@ -12,11 +12,11 @@
 //! | Binary | `Add`/`Sub`/etc | Pop 2, push 1 |
 //! | Unary | `Negate`/`Not`/etc | Pop 1, push 1 |
 //! | Assignment | `SetLocal`/`SetGlobal` | May push value |
-//! | Call | `Call` | Pop N+1, push result |
+//! | Call | `Call` / `CallMethod` | Pop N+1 (N+2), push result |
 //! | Member | `GetProperty` | Pop 1, push 1 |
 //! | Array | `CreateArray` | Pop N, push 1 |
 //! | Object | `CreateObject` | Pop N*2, push 1 |
-//! | Function | `CreateFunction` | Push closure |
+//! | Function | `Closure` | Push closure |
 //! | Conditional | `JumpIfFalse`, `Jump` | Pop 1, push 1 |
 //!
 //! ## Stack Machine Model
@@ -135,6 +135,16 @@
 //! [compile b]        ; stack: [func, a, b]
 //! [compile c]        ; stack: [func, a, b, c]
 //! Call 3             ; stack: [result]
+//!
+//! // obj.m(a)
+//! [compile obj]      ; stack: [obj]
+//! Dup                ; stack: [obj, obj]
+//! GetProperty "m"    ; stack: [obj, m]
+//! [compile a]        ; stack: [obj, m, a]
+//! CallMethod 1       ; stack: [result]   (this = obj)
+//!
+//! // new F(a)
+//! [compile F]; [compile a]; New 1
 //! ```
 //!
 //! ## Closures
@@ -150,7 +160,11 @@
 //! }
 //! ```
 //!
-//! The compiler tracks captured variables in `closure_env`.
+//! Captures are resolved at compile time: `inner` gets
+//! `captures == [Capture { from_parent_local: true, index: 0 }]`, reads `x`
+//! with `LoadUpvalue`, and `outer` lists slot 0 in `captured_locals` so the
+//! interpreter keeps it in a heap cell shared with the closure. `outer`
+//! creates the closure with `Closure`.
 
 // This module serves as documentation. The actual implementation is in mod.rs.
 

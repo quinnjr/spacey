@@ -25,6 +25,9 @@ pub struct Function {
     pub strict: bool,
     /// Captured closure environment (variable name -> value)
     pub closure_env: std::collections::HashMap<String, Value>,
+    /// The template this function was loaded from, for its captures.
+    /// LEGACY(task-16): delete with the old VM.
+    pub legacy_template: Option<std::sync::Arc<crate::compiler::FunctionTemplate>>,
 }
 
 impl Function {
@@ -43,6 +46,7 @@ impl Function {
             upvalues: Vec::new(),
             strict: false,
             closure_env: std::collections::HashMap::new(),
+            legacy_template: None,
         }
     }
 
@@ -62,6 +66,7 @@ impl Function {
             upvalues: Vec::new(),
             strict: false,
             closure_env,
+            legacy_template: None,
         }
     }
 
@@ -80,6 +85,7 @@ impl Function {
             upvalues: Vec::new(),
             strict: true,
             closure_env: std::collections::HashMap::new(),
+            legacy_template: None,
         }
     }
 
