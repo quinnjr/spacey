@@ -963,7 +963,7 @@ impl VM {
             let instruction = &func_bytecode.instructions[self.ip];
             self.ip += 1;
 
-            match self.legacy_opcode(instruction)? {
+            match self.legacy_opcode(func_bytecode, instruction)? {
                 // LEGACY(task-16): arms for opcodes added in task 5, each
                 // preserving what the old VM did with the code they replace.
                 OpCode::Closure => {
@@ -1777,7 +1777,7 @@ impl VM {
             let instruction = &bytecode.instructions[self.ip];
             self.ip += 1;
 
-            match self.legacy_opcode(instruction)? {
+            match self.legacy_opcode(bytecode, instruction)? {
                 OpCode::Halt => break,
 
                 // LEGACY(task-16): arms for opcodes added in task 5, each
@@ -2220,9 +2220,10 @@ impl VM {
                         if let Some(obj) = self.heap.get_mut(idx) {
                             obj.set(&prop_name, value.clone());
                         }
-                        // Push the object back (object is still on stack for chained property access)
-                        self.stack.push(Value::Object(idx));
-                        // Also push the value (result of assignment)
+                        // LEGACY(task-16): `[obj, key, value] -> [value]`, the
+                        // bytecode contract. The object used to be pushed back
+                        // too, a slot the compiler never accounted for, which
+                        // left it on top after a postfix `o.x++`.
                         self.stack.push(value);
                     } else {
                         self.stack.push(Value::Undefined);
@@ -2680,9 +2681,50 @@ impl VM {
     /// LEGACY(task-16): delete with the old VM.
     fn legacy_opcode(
         &mut self,
+        bytecode: &Bytecode,
         instruction: &crate::compiler::Instruction,
     ) -> Result<OpCode, Error> {
         match instruction.opcode {
+            // LEGACY(task-16): opcodes added in task 9, executed here for
+            // both dispatch loops; the loops then see a `Nop`.
+            OpCode::Dup2 => {
+                let len = self.stack.len();
+                if len < 2 {
+                    return Err(Error::InternalError("Stack underflow".into()));
+                }
+                self.stack.extend_from_within(len - 2..);
+                Ok(OpCode::Nop)
+            }
+            OpCode::Rot3 | OpCode::Rot4 => {
+                let depth = if instruction.opcode == OpCode::Rot3 {
+                    3
+                } else {
+                    4
+                };
+                let len = self.stack.len();
+                if len < depth {
+                    return Err(Error::InternalError("Stack underflow".into()));
+                }
+                let top = self.pop()?;
+                self.stack.insert(len - depth, top);
+                Ok(OpCode::Nop)
+            }
+            OpCode::ToNumber => {
+                let value = self.pop()?;
+                self.stack.push(Value::Number(value.to_number()));
+                Ok(OpCode::Nop)
+            }
+            // The old VM's property access converts keys itself.
+            OpCode::ToPropertyKey => Ok(OpCode::Nop),
+            OpCode::DeleteGlobal => {
+                if let Some(Operand::Property(idx)) = &instruction.operand
+                    && let Value::String(name) = Value::from(&bytecode.constants[*idx as usize])
+                {
+                    self.globals.remove(&name);
+                }
+                self.stack.push(Value::Boolean(true));
+                Ok(OpCode::Nop)
+            }
             OpCode::New => Ok(OpCode::Call),
             OpCode::CallMethod => {
                 if let Some(Operand::ArgCount(argc)) = &instruction.operand {
@@ -3283,5 +3325,57 @@ mod tests {
             ),
             "11"
         );
+    }
+}
+
+/// LEGACY(task-16): the old VM running code that uses the opcodes added in
+/// task 9; deleted with the old VM.
+#[cfg(test)]
+mod task9_legacy_tests {
+    use crate::Engine;
+    use crate::runtime::value::Value;
+
+    fn eval(src: &str) -> Value {
+        Engine::new()
+            .eval(src)
+            .unwrap_or_else(|e| panic!("{src}: {e:?}"))
+    }
+
+    #[test]
+    fn test_member_update_and_compound_assignment_in_old_vm() {
+        assert_eq!(eval("var a = [5]; ++a[0];"), Value::Number(6.0));
+        assert_eq!(eval("var a = [5]; a[0]++;"), Value::Number(5.0));
+        assert_eq!(eval("var a = [5]; a[0]++; a[0];"), Value::Number(6.0));
+        assert_eq!(eval("var o = {x: 1}; o.x++;"), Value::Number(1.0));
+        assert_eq!(eval("var o = {x: 1}; o.x++; o.x;"), Value::Number(2.0));
+        assert_eq!(eval("var o = {x: 1}; ++o.x;"), Value::Number(2.0));
+        assert_eq!(
+            eval("var o = {a: 1}; var k = 'a'; o[k] += 1;"),
+            Value::Number(2.0)
+        );
+        assert_eq!(
+            eval("var o = {a: 1}; var k = 'a'; o[k] += 1; o.a;"),
+            Value::Number(2.0)
+        );
+        assert_eq!(eval("+'3';"), Value::Number(3.0));
+        // Function bodies run in the other dispatch loop, which has no
+        // property access arms at all (`return o.n` there already fails at
+        // the base), so only the shared stack shuffles are checked there.
+        assert_eq!(
+            eval("function f() { var n = '4'; return +n + 1; } f();"),
+            Value::Number(5.0)
+        );
+    }
+
+    #[test]
+    fn test_delete_identifier_in_old_vm() {
+        assert_eq!(eval("x = 1; delete x;"), Value::Boolean(true));
+        assert_eq!(eval("delete nope;"), Value::Boolean(true));
+        assert_eq!(
+            eval("x = 1; delete x; typeof x;"),
+            Value::String("undefined".into())
+        );
+        // The operand stack stays balanced.
+        assert_eq!(eval("x = 1; delete x; 1 + 2;"), Value::Number(3.0));
     }
 }
