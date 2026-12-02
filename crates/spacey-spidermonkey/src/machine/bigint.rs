@@ -13,12 +13,15 @@ use crate::machine::{Trace, Tracer};
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{BigInt, Heap, Value};
+/// use spacey_spidermonkey::machine::{BigInt, Gc, Value};
 ///
-/// let mut heap = Heap::new();
-/// let b = heap.alloc(BigInt::new(42.into()));
+/// let b = BigInt::new(42.into());
 /// assert_eq!(b.get(), &num_bigint::BigInt::from(42));
-/// assert!(Value::bigint(b).is_bigint());
+///
+/// // On the heap, a BigInt is held by a `Gc` handle the engine hands out.
+/// fn wrap(b: Gc<BigInt>) -> Value {
+///     Value::bigint(b)
+/// }
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct BigInt {

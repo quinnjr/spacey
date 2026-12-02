@@ -334,14 +334,11 @@ impl Props {
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{
-///     Heap, Interner, Object, ObjectKind, PropertyDescriptor, PropertyKey, Value,
-/// };
+/// use spacey_spidermonkey::machine::{Context, PropertyDescriptor, PropertyKey, Value};
 ///
-/// let mut heap = Heap::new();
-/// let mut interner = Interner::new();
-/// let o = heap.alloc(Object::new(None, ObjectKind::Ordinary));
-/// let key = PropertyKey::String(interner.intern(&mut heap, "x"));
+/// let mut cx = Context::new();
+/// let o = cx.new_object();
+/// let key = PropertyKey::String(cx.intern("x"));
 /// let desc = PropertyDescriptor::data(Value::number(1.0), true, true, true);
 /// assert!(o.define_own_property(key, desc));
 /// assert_eq!(o.get_own_property(key).unwrap().value, Some(Value::number(1.0)));
@@ -470,10 +467,10 @@ impl Object {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Object, ObjectKind};
+    /// use spacey_spidermonkey::machine::{Context, Object, ObjectKind};
     ///
-    /// let mut heap = Heap::new();
-    /// let proto = heap.alloc(Object::default());
+    /// let mut cx = Context::new();
+    /// let proto = cx.new_object();
     /// let o = Object::new(Some(proto), ObjectKind::Ordinary);
     /// assert_eq!(o.prototype(), Some(proto));
     /// ```
@@ -487,11 +484,11 @@ impl Object {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Object};
+    /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let mut heap = Heap::new();
-    /// let a = heap.alloc(Object::default());
-    /// let b = heap.alloc(Object::default());
+    /// let mut cx = Context::new();
+    /// let a = cx.new_object();
+    /// let b = cx.new_object();
     /// assert!(b.set_prototype(Some(a)));
     /// assert!(!a.set_prototype(Some(b)));
     /// ```
@@ -900,10 +897,10 @@ impl Object {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Heap, JsString, Object, ObjectKind, PropertyKey};
+    /// use spacey_spidermonkey::machine::{Context, Object, ObjectKind, PropertyKey};
     ///
-    /// let mut heap = Heap::new();
-    /// let s = heap.alloc(JsString::from_str("ab"));
+    /// let mut cx = Context::new();
+    /// let s = cx.new_string("ab").as_string().unwrap();
     /// let o = Object::new(None, ObjectKind::String(s));
     /// assert_eq!(o.string_unit(PropertyKey::Index(1)), Some(u16::from(b'b')));
     /// assert_eq!(o.string_unit(PropertyKey::Index(2)), None);

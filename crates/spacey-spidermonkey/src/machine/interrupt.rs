@@ -16,8 +16,8 @@
 //! every entry into a script function in the interpreter, every call from
 //! Rust into script ([`Context::call`], accessors, conversions, callbacks of
 //! built-ins), while parsing and compiling the source given to
-//! [`Context::evaluate`], `eval` and `Function`, and inside the built-in loops whose length script controls
-//! without calling back into script (the regular-expression compiler and
+//! [`Context::evaluate`], `eval` and `Function`, and inside the built-in
+//! loops whose length script controls without calling back into script (the regular-expression compiler and
 //! matcher, the array methods' element walks, `for`-`in` and the own-keys
 //! loops of `Object`, `Function.prototype.apply`, bound-function chains).
 //! A request made while no script runs stays pending and fires at the first
@@ -658,7 +658,8 @@ mod tests {
         };
         let mut cx = Context::new();
         let proto = cx.new_object();
-        let h = cx.new_host_object(&EMPTY, Some(proto), std::ptr::null_mut());
+        // SAFETY: a static class whose hooks never read the (null) private.
+        let h = unsafe { cx.new_host_object(&EMPTY, Some(proto), std::ptr::null_mut()) };
         let (key, length) = (cx.key("h"), cx.key("length"));
         cx.set(h, length, Value::number(4294967295.0)).unwrap();
         cx.set(cx.global(), key, Value::object(h)).unwrap();
@@ -967,7 +968,8 @@ mod tests {
             construct: None,
         };
         let mut cx = Context::new();
-        let h = cx.new_host_object(&PANICKY, None, std::ptr::null_mut());
+        // SAFETY: a static class whose hooks never read the (null) private.
+        let h = unsafe { cx.new_host_object(&PANICKY, None, std::ptr::null_mut()) };
         let key = cx.key("h");
         cx.set(cx.global(), key, Value::object(h)).unwrap();
         usable_after_panic(&mut cx, |cx| {
@@ -1076,7 +1078,8 @@ mod tests {
             "var ran; swallowThenEvaluate(function () { while (true) {} });",
         );
         assert_eq!(global(&mut cx, "ran"), Value::UNDEFINED);
-        let h = cx.new_host_object(&SWALLOWING, None, std::ptr::null_mut());
+        // SAFETY: a static class whose hooks never read the (null) private.
+        let h = unsafe { cx.new_host_object(&SWALLOWING, None, std::ptr::null_mut()) };
         let key = cx.key("h");
         cx.set(cx.global(), key, Value::object(h)).unwrap();
         terminate(

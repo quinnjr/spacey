@@ -289,7 +289,10 @@ pub type HostOwnKeysFn = fn(&mut Context, Gc<Object>, &mut Vec<PropertyKey>) -> 
 /// let mut cx = Context::new();
 /// let private = Box::into_raw(Box::new(Point { x: 2.0 })).cast::<c_void>();
 /// let proto = cx.new_object();
-/// let p = cx.new_host_object(&POINT, Some(proto), private);
+/// // SAFETY: `POINT` is a static; the private is a leaked `Box<Point>`
+/// // that only `finalize_point` frees, once, and no hook touches the
+/// // context.
+/// let p = unsafe { cx.new_host_object(&POINT, Some(proto), private) };
 /// let raw = cx.host_private(p, &POINT).unwrap();
 /// // SAFETY: the object is alive, so its private has not been finalized.
 /// assert_eq!(unsafe { (*raw.cast::<Point>()).x }, 2.0);
@@ -352,7 +355,8 @@ impl fmt::Debug for HostClass {
 /// };
 ///
 /// let mut cx = Context::new();
-/// let o = cx.new_host_object(&PLAIN, None, ptr::null_mut());
+/// // SAFETY: a static class whose hooks never read the (null) private.
+/// let o = unsafe { cx.new_host_object(&PLAIN, None, ptr::null_mut()) };
 /// assert!(matches!(*o.kind(), ObjectKind::Host(_)));
 /// ```
 pub struct HostData {
@@ -442,12 +446,26 @@ impl Context {
     /// a `null` prototype) and the embedder's `private` pointer, which may
     /// be null. Its [`HostClass::slot_count`] slots start `undefined`.
     ///
-    /// The result is not rooted. `class` must be a `static` (its address is
-    /// its identity). The embedder must keep `private` valid for the class's
-    /// `trace` and `finalize` hooks until `finalize` has run, those hooks
-    /// must not touch the context, and `finalize` should not panic: one that
+    /// The result is not rooted. `finalize` should not panic: one that
     /// panics while the context is dropped leaks the remaining cells
     /// unfinalized (see the [module documentation](self)).
+    ///
+    /// # Safety
+    ///
+    /// The engine calls the class's hooks with `private` from inside
+    /// collections and property operations, so the caller must ensure:
+    ///
+    /// - `private` stays valid for every hook of `class` that reads it
+    ///   (`trace`, `finalize`, and the property and call hooks) until
+    ///   `finalize` has run for this object, or for as long as the context
+    ///   lives if the class has no `finalize`;
+    /// - `class` is a `static` (its address is its identity), and its hooks
+    ///   uphold the contracts documented on [`HostClass`]: `trace` and
+    ///   `finalize` neither touch the context nor dereference `Gc` handles
+    ///   other than marking them;
+    /// - no `&mut` reference to the private data is live across any call
+    ///   that can collect (any call into the context), because `trace` reads
+    ///   the data during a collection.
     ///
     /// # Examples
     ///
@@ -474,11 +492,28 @@ impl Context {
     /// let finalized = Rc::new(Cell::new(0));
     /// let mut cx = Context::new();
     /// let private = Box::into_raw(Box::new(finalized.clone())).cast::<c_void>();
-    /// cx.new_host_object(&COUNTED, None, private);
+    /// // SAFETY: `COUNTED` is a static; the private is a leaked box that
+    /// // only `finalize` frees, once, and it does not touch the context.
+    /// unsafe { cx.new_host_object(&COUNTED, None, private) };
     /// cx.collect_garbage();
     /// assert_eq!(finalized.get(), 1);
     /// ```
-    pub fn new_host_object(
+    ///
+    /// Calling it outside an `unsafe` block does not compile:
+    ///
+    /// ```compile_fail
+    /// use spacey_spidermonkey::machine::{Context, HostClass};
+    ///
+    /// static PLAIN: HostClass = HostClass {
+    ///     name: "Plain", slot_count: 0, finalize: None, trace: None, get: None,
+    ///     set: None, delete: None, has: None, own_keys: None, call: None,
+    ///     construct: None,
+    /// };
+    ///
+    /// let mut cx = Context::new();
+    /// cx.new_host_object(&PLAIN, None, std::ptr::null_mut());
+    /// ```
+    pub unsafe fn new_host_object(
         &mut self,
         class: &'static HostClass,
         proto: Option<Gc<Object>>,
@@ -512,7 +547,8 @@ impl Context {
     /// };
     ///
     /// let mut cx = Context::new();
-    /// let h = cx.new_host_object(&PLAIN, None, ptr::null_mut());
+    /// // SAFETY: a static class whose hooks never read the (null) private.
+    /// let h = unsafe { cx.new_host_object(&PLAIN, None, ptr::null_mut()) };
     /// assert!(ptr::eq(cx.host_class(h).unwrap(), &PLAIN));
     /// let o = cx.new_object();
     /// assert!(cx.host_class(o).is_none());
@@ -546,7 +582,9 @@ impl Context {
     /// let mut cx = Context::new();
     /// let mut datum = 7u32;
     /// let private = ptr::addr_of_mut!(datum).cast::<c_void>();
-    /// let a = cx.new_host_object(&A, None, private);
+    /// // SAFETY: `A` is a static with no hooks, so the engine never reads
+    /// // the private pointer (to `datum`, which outlives `cx`).
+    /// let a = unsafe { cx.new_host_object(&A, None, private) };
     /// assert_eq!(cx.host_private(a, &A), Some(private));
     /// assert_eq!(cx.host_private(a, &B), None);
     /// ```
@@ -578,7 +616,8 @@ impl Context {
     /// };
     ///
     /// let mut cx = Context::new();
-    /// let h = cx.new_host_object(&TWO, None, ptr::null_mut());
+    /// // SAFETY: a static class whose hooks never read the (null) private.
+    /// let h = unsafe { cx.new_host_object(&TWO, None, ptr::null_mut()) };
     /// assert_eq!(cx.host_slot(h, 1), Value::UNDEFINED);
     /// cx.set_host_slot(h, 1, Value::number(3.0));
     /// assert_eq!(cx.host_slot(h, 1), Value::number(3.0));
@@ -608,7 +647,8 @@ impl Context {
     /// };
     ///
     /// let mut cx = Context::new();
-    /// let h = cx.new_host_object(&ONE, None, ptr::null_mut());
+    /// // SAFETY: a static class whose hooks never read the (null) private.
+    /// let h = unsafe { cx.new_host_object(&ONE, None, ptr::null_mut()) };
     /// cx.set_host_slot(h, 0, Value::TRUE);
     /// assert_eq!(cx.host_slot(h, 0), Value::TRUE);
     /// ```
@@ -874,7 +914,10 @@ mod tests {
             finalized: Rc::clone(finalized),
             child: Cell::new(None),
         });
-        cx.new_host_object(class, proto, Box::into_raw(node).cast())
+        // SAFETY: every test class is a static whose `finalize` frees this
+        // leaked `Box<Node>` once and whose hooks read it only while the
+        // object is alive, without touching the context.
+        unsafe { cx.new_host_object(class, proto, Box::into_raw(node).cast()) }
     }
 
     /// The node behind `obj`, if it is a test host object.

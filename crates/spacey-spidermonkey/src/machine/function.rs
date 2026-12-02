@@ -1970,7 +1970,8 @@ mod tests {
             construct: Some(native_root_leak),
         };
         let mut cx = Context::new();
-        let host = cx.new_host_object(&LEAKY, None, std::ptr::null_mut());
+        // SAFETY: a static class whose hooks never read the (null) private.
+        let host = unsafe { cx.new_host_object(&LEAKY, None, std::ptr::null_mut()) };
         let key = cx.key("leaky");
         let global = cx.global();
         cx.set(global, key, Value::object(host)).unwrap();

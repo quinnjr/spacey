@@ -7,10 +7,10 @@
 //! The tracing garbage-collected heap.
 //!
 //! Every allocation is its own boxed cell, linked into an intrusive list owned
-//! by the [`Heap`]. Cells never move, so a [`Gc`] handle is a plain pointer.
+//! by the heap. Cells never move, so a [`Gc`] handle is a plain pointer.
 //! Collection is mark-and-sweep: the caller marks the roots, marking proceeds
 //! from an explicit worklist (never recursion), and the sweep drops and frees
-//! every unmarked cell. [`Heap::alloc`] never collects.
+//! every unmarked cell. Allocation never collects.
 //!
 //! A cell is marked when its epoch equals the epoch of the collection in
 //! progress, and each collection starts a new epoch. Marks therefore never
@@ -20,8 +20,9 @@
 //!
 //! # Handle validity
 //!
-//! A [`Gc`] stays valid while its cell is reachable from the roots passed to
-//! every [`Heap::collect`] call, and while the heap itself is alive. Using a
+//! A [`Gc`] stays valid while its cell is reachable from the roots of every
+//! collection (see [`Context::collect_garbage`](crate::machine::Context::collect_garbage)),
+//! and while the heap itself is alive. Using a
 //! handle to a cell that a collection freed, or after its heap was dropped, is
 //! undefined behaviour; keeping handles rooted is the runtime's job. For the
 //! same reason a `Drop` impl of a heap value must not dereference the [`Gc`]
@@ -34,10 +35,29 @@
 //! dead and keeps the shell in a quarantine of at most 4 MiB per heap,
 //! freeing the oldest shells beyond that. Using a
 //! [`Gc`] to a quarantined cell (dereferencing it, or handing it to
-//! [`Tracer::mark`] or [`Marks::is_marked`]) then panics with a message
+//! [`Tracer::mark`] or to the collector's weak-table check) then panics with a message
 //! naming the hazard instead of reading freed memory. Detection is
 //! best-effort: a handle to a shell that has already left the quarantine
 //! is not caught. Release builds free cells at once and check nothing.
+//!
+//! # Visibility
+//!
+//! The heap itself, its allocator and its collector are crate-private: an
+//! embedder allocates through [`Context`](crate::machine::Context) and
+//! keeps values alive with roots or an embedder tracer, so no safe public
+//! API can free a cell that a live `Gc` still points at.
+//!
+//! ```compile_fail
+//! use spacey_spidermonkey::machine::Heap;
+//! ```
+//!
+//! ```compile_fail
+//! use spacey_spidermonkey::machine::Interner;
+//! ```
+//!
+//! ```compile_fail
+//! use spacey_spidermonkey::machine::Marks;
+//! ```
 
 use std::cell::Cell;
 #[cfg(debug_assertions)]
@@ -60,32 +80,37 @@ const USE_AFTER_COLLECT: &str = "use of a garbage-collected value after it was c
      root it with Context::root, Context::persist or an embedder tracer \
      while it is in use";
 
-/// A value that can live on the [`Heap`] and report the cells it references.
+/// A value that reports the heap cells it references to a [`Tracer`].
+///
+/// Every value on the heap implements it; an embedder can implement it for
+/// its own structures that hold heap values and call it from the tracer it
+/// gives [`Context::set_embedder_tracer`](crate::machine::Context::set_embedder_tracer).
 ///
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{Gc, Heap, Trace, Tracer};
+/// use std::cell::RefCell;
+/// use std::rc::Rc;
 ///
-/// struct Pair(Gc<Leaf>, Gc<Leaf>);
-/// struct Leaf;
+/// use spacey_spidermonkey::machine::{Context, Gc, Object, Trace, Tracer};
 ///
-/// impl Trace for Leaf {
-///     fn trace(&self, _tracer: &mut Tracer) {}
-/// }
+/// /// The embedder's table of objects it keeps alive.
+/// struct Kept(Vec<Gc<Object>>);
 ///
-/// impl Trace for Pair {
+/// impl Trace for Kept {
 ///     fn trace(&self, tracer: &mut Tracer) {
-///         tracer.mark(self.0);
-///         tracer.mark(self.1);
+///         for &o in &self.0 {
+///             tracer.mark(o);
+///         }
 ///     }
 /// }
 ///
-/// let mut heap = Heap::new();
-/// let (a, b) = (heap.alloc(Leaf), heap.alloc(Leaf));
-/// let pair = heap.alloc(Pair(a, b));
-/// heap.collect(&mut |t| t.mark(pair));
-/// assert_eq!(heap.live_count(), 3);
+/// let mut cx = Context::new();
+/// let kept = Rc::new(RefCell::new(Kept(vec![cx.new_object()])));
+/// let traced = Rc::clone(&kept);
+/// cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| traced.borrow().trace(t))));
+/// cx.collect_garbage();
+/// assert!(kept.borrow().0[0].is_extensible());
 /// ```
 pub trait Trace {
     /// Marks every [`Gc`] handle (and heap-referencing [`Value`]) this value
@@ -94,7 +119,7 @@ pub trait Trace {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Trace, Tracer, Value};
+    /// use spacey_spidermonkey::machine::{Context, Trace, Tracer, Value};
     ///
     /// struct Slot(Value);
     ///
@@ -104,10 +129,12 @@ pub trait Trace {
     ///     }
     /// }
     ///
-    /// let mut heap = Heap::new();
-    /// let slot = heap.alloc(Slot(Value::NULL));
-    /// heap.collect(&mut |t| t.mark(slot));
-    /// assert_eq!(heap.live_count(), 1);
+    /// let mut cx = Context::new();
+    /// let slot = Slot(cx.new_string("kept"));
+    /// let value = slot.0;
+    /// cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| slot.trace(t))));
+    /// cx.collect_garbage();
+    /// assert_eq!(cx.to_rust_string(value).unwrap(), "kept");
     /// ```
     fn trace(&self, tracer: &mut Tracer);
 
@@ -232,7 +259,7 @@ impl<T: Trace> GcBox<T> {
     /// # Safety
     ///
     /// `header` must point at the header of a `GcBox<T>` allocated by
-    /// [`Heap::alloc`] and already unlinked from the heap's list; it is
+    /// `Heap::alloc` and already unlinked from the heap's list; it is
     /// dropped and freed here and must not be used again.
     unsafe fn free_erased(header: NonNull<GcHeader>) {
         // SAFETY: the caller guarantees this pointer came from `Box::leak` of
@@ -243,7 +270,7 @@ impl<T: Trace> GcBox<T> {
     /// # Safety
     ///
     /// `header` must point at the header of a `GcBox<T>` allocated by
-    /// [`Heap::alloc`], already unlinked from the heap's list, whose value
+    /// `Heap::alloc`, already unlinked from the heap's list, whose value
     /// has not been dropped; the value is dropped here and must not be used
     /// again, while the memory stays allocated.
     #[cfg(debug_assertions)]
@@ -258,7 +285,7 @@ impl<T: Trace> GcBox<T> {
     /// # Safety
     ///
     /// `header` must point at the header of a `GcBox<T>` allocated by
-    /// [`Heap::alloc`] whose value was dropped by `drop_value_erased`; its
+    /// `Heap::alloc` whose value was dropped by `drop_value_erased`; its
     /// memory is freed here and must not be used again.
     #[cfg(debug_assertions)]
     unsafe fn dealloc_erased(header: NonNull<GcHeader>) {
@@ -275,7 +302,7 @@ impl<T: Trace> GcBox<T> {
     }
 }
 
-/// A handle to a value on the [`Heap`].
+/// A handle to a value on the heap.
 ///
 /// `Gc` is `Copy`, dereferences to the value, and compares by pointer
 /// identity. It is `!Send`: a heap belongs to one thread. See the
@@ -284,18 +311,13 @@ impl<T: Trace> GcBox<T> {
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{Heap, Trace, Tracer};
+/// use spacey_spidermonkey::machine::Context;
 ///
-/// struct Leaf(u32);
-/// impl Trace for Leaf {
-///     fn trace(&self, _tracer: &mut Tracer) {}
-/// }
-///
-/// let mut heap = Heap::new();
-/// let a = heap.alloc(Leaf(1));
-/// let b = heap.alloc(Leaf(1));
+/// let mut cx = Context::new();
+/// let a = cx.new_object();
+/// let b = cx.new_object();
 /// let a2 = a;
-/// assert_eq!(a.0, 1);
+/// assert!(a.is_extensible());
 /// assert!(a == a2 && a != b);
 /// ```
 ///
@@ -388,7 +410,7 @@ impl<T> fmt::Debug for Gc<T> {
     }
 }
 
-/// Collects the cells reachable from the roots during [`Heap::collect`].
+/// Collects the cells reachable from the roots during a collection.
 ///
 /// Marking is iterative: [`Tracer::mark`] pushes newly reached cells onto a
 /// worklist that the heap drains, so arbitrarily deep object graphs never
@@ -417,16 +439,27 @@ pub struct Tracer {
 impl Tracer {
     /// Marks the cell behind `gc` as reachable.
     ///
+    /// This is safe for the same reason dereferencing a [`Gc`] is: a `Gc`
+    /// handed to it must be valid (see the [module documentation](self)),
+    /// and a handle whose cell was already collected is the one way to
+    /// break that, which is already undefined behaviour to use, marked or
+    /// not. Marking such a handle panics in debug builds (see "Debug
+    /// poisoning" there). Handles from another context's heap must not be
+    /// marked either.
+    ///
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Object};
+    /// use spacey_spidermonkey::machine::{Context, Tracer};
     ///
-    /// let mut heap = Heap::new();
-    /// let kept = heap.alloc(Object::default());
-    /// heap.alloc(Object::default());
-    /// heap.collect(&mut |t| t.mark(kept));
-    /// assert_eq!(heap.live_count(), 1);
+    /// let mut cx = Context::new();
+    /// cx.collect_garbage();
+    /// let before = cx.heap_live_count();
+    /// let kept = cx.new_object();
+    /// cx.new_object();
+    /// cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| t.mark(kept))));
+    /// cx.collect_garbage();
+    /// assert_eq!(cx.heap_live_count(), before + 1);
     /// ```
     pub fn mark<T: Trace>(&mut self, gc: Gc<T>) {
         #[cfg(debug_assertions)]
@@ -446,15 +479,18 @@ impl Tracer {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Object, Value};
+    /// use spacey_spidermonkey::machine::{Context, Tracer, Value};
     ///
-    /// let mut heap = Heap::new();
-    /// let v = Value::object(heap.alloc(Object::default()));
-    /// heap.collect(&mut |t| {
+    /// let mut cx = Context::new();
+    /// cx.collect_garbage();
+    /// let before = cx.heap_live_count();
+    /// let v = Value::object(cx.new_object());
+    /// cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| {
     ///     t.mark_value(v);
     ///     t.mark_value(Value::number(1.0));
-    /// });
-    /// assert_eq!(heap.live_count(), 1);
+    /// })));
+    /// cx.collect_garbage();
+    /// assert_eq!(cx.heap_live_count(), before + 1);
     /// ```
     pub fn mark_value(&mut self, v: Value) {
         if let Some(o) = v.as_object() {
@@ -471,7 +507,7 @@ impl Tracer {
 
 /// A read-only view of which cells the collection in progress marked,
 /// handed to the `after_mark` callback of [`Heap::collect_with`].
-pub struct Marks {
+pub(crate) struct Marks {
     epoch: u64,
     _not_send: PhantomData<*const ()>,
 }
@@ -479,17 +515,7 @@ pub struct Marks {
 impl Marks {
     /// Whether the cell behind `gc` survives this collection. Only meaningful
     /// for handles to cells that were live when the collection began.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Object};
-    ///
-    /// let mut heap = Heap::new();
-    /// let o = heap.alloc(Object::default());
-    /// heap.collect_with(&mut |_| {}, &mut |marks| assert!(!marks.is_marked(o)));
-    /// ```
-    pub fn is_marked<T>(&self, gc: Gc<T>) -> bool {
+    pub(crate) fn is_marked<T>(&self, gc: Gc<T>) -> bool {
         #[cfg(debug_assertions)]
         gc.assert_live();
         // SAFETY: `gc` points at a cell that is still allocated, because the
@@ -500,21 +526,10 @@ impl Marks {
 
 /// The garbage-collected heap of one runtime.
 ///
-/// Dropping the heap drops and frees every cell still on it.
-///
-/// # Examples
-///
-/// ```
-/// use spacey_spidermonkey::machine::{Heap, Object};
-///
-/// let mut heap = Heap::new();
-/// let root = heap.alloc(Object::default());
-/// heap.alloc(Object::default());
-/// assert_eq!(heap.live_count(), 2);
-/// heap.collect(&mut |t| t.mark(root));
-/// assert_eq!(heap.live_count(), 1);
-/// ```
-pub struct Heap {
+/// Dropping the heap drops and frees every cell still on it. Crate-private:
+/// only the [`Context`](crate::machine::Context) that owns it allocates and
+/// collects, always together with its weak intern table.
+pub(crate) struct Heap {
     head: Option<NonNull<GcHeader>>,
     live: usize,
     bytes: usize,
@@ -535,16 +550,7 @@ pub struct Heap {
 
 impl Heap {
     /// Creates an empty heap.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Heap;
-    ///
-    /// let heap = Heap::new();
-    /// assert_eq!(heap.live_count(), 0);
-    /// ```
-    pub fn new() -> Heap {
+    pub(crate) fn new() -> Heap {
         Heap {
             head: None,
             live: 0,
@@ -559,18 +565,7 @@ impl Heap {
     }
 
     /// Moves `value` into a new cell and returns its handle. Never collects.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Heap, JsString};
-    ///
-    /// let mut heap = Heap::new();
-    /// let s = heap.alloc(JsString::default());
-    /// assert_eq!(heap.live_count(), 1);
-    /// assert!(s == s.clone());
-    /// ```
-    pub fn alloc<T: Trace + 'static>(&mut self, value: T) -> Gc<T> {
+    pub(crate) fn alloc<T: Trace + 'static>(&mut self, value: T) -> Gc<T> {
         let external = value.external_bytes();
         let cell = Box::new(GcBox {
             header: GcHeader {
@@ -596,44 +591,16 @@ impl Heap {
     }
 
     /// Frees every cell not reachable from the roots that `roots` marks.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Object};
-    ///
-    /// let mut heap = Heap::new();
-    /// heap.alloc(Object::default());
-    /// heap.collect(&mut |_tracer| {});
-    /// assert_eq!(heap.live_count(), 0);
-    /// ```
-    pub fn collect(&mut self, roots: &mut dyn FnMut(&mut Tracer)) {
+    #[cfg(test)]
+    pub(crate) fn collect(&mut self, roots: &mut dyn FnMut(&mut Tracer)) {
         self.collect_with(roots, &mut |_| {});
     }
 
-    /// Like [`Heap::collect`], but runs `after_mark` once marking has finished
+    /// Like `Heap::collect`, but runs `after_mark` once marking has finished
     /// and before the sweep, so weak tables can drop entries for cells that
     /// are about to be freed. `after_mark` receives a [`Marks`] view that
     /// answers whether a cell survived this collection.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Object};
-    ///
-    /// let mut heap = Heap::new();
-    /// let kept = heap.alloc(Object::default());
-    /// let dead = heap.alloc(Object::default());
-    /// let mut survivors = 0;
-    /// heap.collect_with(&mut |t| t.mark(kept), &mut |marks| {
-    ///     assert!(marks.is_marked(kept));
-    ///     assert!(!marks.is_marked(dead));
-    ///     survivors += 1;
-    /// });
-    /// assert_eq!(survivors, 1);
-    /// assert_eq!(heap.live_count(), 1);
-    /// ```
-    pub fn collect_with(
+    pub(crate) fn collect_with(
         &mut self,
         roots: &mut dyn FnMut(&mut Tracer),
         after_mark: &mut dyn FnMut(&Marks),
@@ -736,17 +703,7 @@ impl Heap {
     }
 
     /// The number of cells currently on the heap.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Object};
-    ///
-    /// let mut heap = Heap::new();
-    /// heap.alloc(Object::default());
-    /// assert_eq!(heap.live_count(), 1);
-    /// ```
-    pub fn live_count(&self) -> usize {
+    pub(crate) fn live_count(&self) -> usize {
         self.live
     }
 
@@ -771,18 +728,8 @@ impl Heap {
     }
 
     /// The bytes held by the cells currently on the heap.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Object};
-    ///
-    /// let mut heap = Heap::new();
-    /// assert_eq!(heap.bytes_allocated(), 0);
-    /// heap.alloc(Object::default());
-    /// assert!(heap.bytes_allocated() > 0);
-    /// ```
-    pub fn bytes_allocated(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn bytes_allocated(&self) -> usize {
         self.bytes
     }
 }

@@ -843,7 +843,8 @@ mod tests {
         let mut cx = Context::new();
         let (a, b) = two_realms(&mut cx);
         let h = cx.enter_realm(a, |cx| {
-            cx.new_host_object(&CALLABLE, None, std::ptr::null_mut())
+            // SAFETY: a static class whose hooks never read the (null) private.
+            unsafe { cx.new_host_object(&CALLABLE, None, std::ptr::null_mut()) }
         });
         assert_eq!(cx.realm_of(h), a);
         set_global(&mut cx, b, "h", Value::object(h));
@@ -892,7 +893,8 @@ mod tests {
         let base = cx.heap_live_count();
         let transient = cx.create_realm();
         let h = cx.enter_realm(transient, |cx| {
-            cx.new_host_object(&PLAIN, None, std::ptr::null_mut())
+            // SAFETY: a static class whose hooks never read the (null) private.
+            unsafe { cx.new_host_object(&PLAIN, None, std::ptr::null_mut()) }
         });
         let p = cx.persist(Value::object(h));
         cx.collect_garbage();

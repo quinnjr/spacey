@@ -166,10 +166,10 @@ impl Value {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Object, Value};
+    /// use spacey_spidermonkey::machine::{Context, Value};
     ///
-    /// let mut heap = Heap::new();
-    /// let o = heap.alloc(Object::default());
+    /// let mut cx = Context::new();
+    /// let o = cx.new_object();
     /// assert!(Value::object(o).as_object() == Some(o));
     /// ```
     pub fn object(o: Gc<Object>) -> Value {
@@ -181,10 +181,10 @@ impl Value {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Heap, JsString, Value};
+    /// use spacey_spidermonkey::machine::{Context, Value};
     ///
-    /// let mut heap = Heap::new();
-    /// let s = heap.alloc(JsString::default());
+    /// let mut cx = Context::new();
+    /// let s = cx.intern("");
     /// assert!(Value::string(s).is_string());
     /// ```
     pub fn string(s: Gc<JsString>) -> Value {
@@ -196,10 +196,11 @@ impl Value {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Symbol, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
     ///
-    /// let mut heap = Heap::new();
-    /// let s = heap.alloc(Symbol::default());
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// let s = cx.evaluate("Symbol();", &origin).unwrap().as_symbol().unwrap();
     /// assert!(Value::symbol(s).is_symbol());
     /// ```
     pub fn symbol(s: Gc<Symbol>) -> Value {
@@ -211,11 +212,15 @@ impl Value {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{BigInt, Heap, Value};
+    /// use spacey_spidermonkey::machine::{BigInt, Gc, Value};
     ///
-    /// let mut heap = Heap::new();
-    /// let b = heap.alloc(BigInt::new(5.into()));
-    /// assert!(Value::bigint(b).is_bigint());
+    /// // The engine hands out the `Gc` handles of BigInts.
+    /// fn wrap(b: Gc<BigInt>) -> Value {
+    ///     let v = Value::bigint(b);
+    ///     assert!(v.is_bigint());
+    ///     v
+    /// }
+    /// assert!(!Value::number(5.0).is_bigint());
     /// ```
     pub fn bigint(b: Gc<BigInt>) -> Value {
         Value::from_gc(TAG_BIGINT, b)
@@ -373,10 +378,10 @@ impl Value {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Object, Value};
+    /// use spacey_spidermonkey::machine::{Context, Value};
     ///
-    /// let mut heap = Heap::new();
-    /// let o = heap.alloc(Object::default());
+    /// let mut cx = Context::new();
+    /// let o = cx.new_object();
     /// assert!(Value::object(o).as_object() == Some(o));
     /// assert!(Value::NULL.as_object().is_none());
     /// ```
@@ -389,10 +394,10 @@ impl Value {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Heap, JsString, Value};
+    /// use spacey_spidermonkey::machine::{Context, Value};
     ///
-    /// let mut heap = Heap::new();
-    /// let s = heap.alloc(JsString::default());
+    /// let mut cx = Context::new();
+    /// let s = cx.intern("");
     /// assert!(Value::string(s).as_string() == Some(s));
     /// ```
     pub fn as_string(self) -> Option<Gc<JsString>> {
@@ -404,10 +409,11 @@ impl Value {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Symbol, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
     ///
-    /// let mut heap = Heap::new();
-    /// let s = heap.alloc(Symbol::default());
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// let s = cx.evaluate("Symbol();", &origin).unwrap().as_symbol().unwrap();
     /// assert!(Value::symbol(s).as_symbol() == Some(s));
     /// ```
     pub fn as_symbol(self) -> Option<Gc<Symbol>> {
@@ -445,11 +451,11 @@ impl fmt::Debug for Value {
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{same_value, Heap, JsString, Value};
+/// use spacey_spidermonkey::machine::{same_value, Context, Value};
 ///
-/// let mut heap = Heap::new();
-/// let a = Value::string(heap.alloc(JsString::from_str("hi")));
-/// let b = Value::string(heap.alloc(JsString::from_str("hi")));
+/// let mut cx = Context::new();
+/// let a = cx.new_string("hi");
+/// let b = cx.new_string("hi");
 /// assert_ne!(a, b); // different cells
 /// assert!(same_value(a, b));
 /// assert!(same_value(Value::number(f64::NAN), Value::number(f64::NAN)));

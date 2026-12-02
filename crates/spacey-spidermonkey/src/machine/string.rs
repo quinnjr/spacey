@@ -174,15 +174,16 @@ impl JsString {
         h
     }
 
-    /// Whether this string is the canonical copy held by an [`Interner`].
+    /// Whether this string is the canonical copy held by the context's
+    /// intern table (see [`Context::intern`](crate::machine::Context::intern)).
     ///
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Interner, JsString};
+    /// use spacey_spidermonkey::machine::{Context, JsString};
     ///
-    /// let (mut heap, mut interner) = (Heap::new(), Interner::new());
-    /// assert!(interner.intern(&mut heap, "a").is_interned());
+    /// let mut cx = Context::new();
+    /// assert!(cx.intern("a").is_interned());
     /// assert!(!JsString::from_str("a").is_interned());
     /// ```
     pub fn is_interned(&self) -> bool {
@@ -209,10 +210,11 @@ impl Trace for JsString {
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{Heap, Symbol, Value};
+/// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
 ///
-/// let mut heap = Heap::new();
-/// let s = heap.alloc(Symbol::default());
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// let s = cx.evaluate("Symbol();", &origin).unwrap().as_symbol().unwrap();
 /// assert!(Value::symbol(s).is_symbol());
 /// assert!(s.description.is_none());
 /// ```
@@ -234,64 +236,27 @@ impl Trace for Symbol {
 ///
 /// Entries do not keep their strings alive: after marking, call
 /// [`Interner::trace_weak`] (see [`Heap::collect_with`]) to drop the entries
-/// whose strings were not marked.
-///
-/// # Examples
-///
-/// ```
-/// use spacey_spidermonkey::machine::{Heap, Interner};
-///
-/// let (mut heap, mut interner) = (Heap::new(), Interner::new());
-/// let a = interner.intern(&mut heap, "name");
-/// let b = interner.intern(&mut heap, "name");
-/// assert!(a == b);
-/// ```
+/// whose strings were not marked. Crate-private: the context owns the one
+/// table and collects it with the heap.
 #[derive(Debug, Default)]
-pub struct Interner {
+pub(crate) struct Interner {
     table: FxHashMap<u64, Vec<Gc<JsString>>>,
 }
 
 impl Interner {
     /// Creates an empty table.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Interner;
-    ///
-    /// assert_eq!(Interner::new().live_count(), 0);
-    /// ```
-    pub fn new() -> Interner {
+    pub(crate) fn new() -> Interner {
         Interner::default()
     }
 
     /// Interns a Rust string.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Interner};
-    ///
-    /// let (mut heap, mut interner) = (Heap::new(), Interner::new());
-    /// assert_eq!(interner.intern(&mut heap, "x").code_units(), &[120]);
-    /// ```
-    pub fn intern(&mut self, heap: &mut Heap, s: &str) -> Gc<JsString> {
+    pub(crate) fn intern(&mut self, heap: &mut Heap, s: &str) -> Gc<JsString> {
         let units: Vec<u16> = s.encode_utf16().collect();
         self.intern_units(heap, &units)
     }
 
     /// Interns UTF-16 code units; equal content always yields the same handle.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Interner};
-    ///
-    /// let (mut heap, mut interner) = (Heap::new(), Interner::new());
-    /// let a = interner.intern_units(&mut heap, &[0xD800]);
-    /// assert!(a == interner.intern_units(&mut heap, &[0xD800]));
-    /// ```
-    pub fn intern_units(&mut self, heap: &mut Heap, units: &[u16]) -> Gc<JsString> {
+    pub(crate) fn intern_units(&mut self, heap: &mut Heap, units: &[u16]) -> Gc<JsString> {
         let bucket = self.table.entry(hash_units(units)).or_default();
         if let Some(&found) = bucket.iter().find(|s| s.code_units() == units) {
             return found;
@@ -305,18 +270,7 @@ impl Interner {
 
     /// Drops every entry whose string `is_marked` reports dead. Call after
     /// marking and before the sweep.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Interner};
-    ///
-    /// let (mut heap, mut interner) = (Heap::new(), Interner::new());
-    /// interner.intern(&mut heap, "gone");
-    /// heap.collect_with(&mut |_| {}, &mut |m| interner.trace_weak(&|s| m.is_marked(s)));
-    /// assert_eq!(interner.live_count(), 0);
-    /// ```
-    pub fn trace_weak(&mut self, is_marked: &dyn Fn(Gc<JsString>) -> bool) {
+    pub(crate) fn trace_weak(&mut self, is_marked: &dyn Fn(Gc<JsString>) -> bool) {
         self.table.retain(|_, bucket| {
             bucket.retain(|&s| is_marked(s));
             !bucket.is_empty()
@@ -324,17 +278,8 @@ impl Interner {
     }
 
     /// The number of interned strings currently in the table.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Heap, Interner};
-    ///
-    /// let (mut heap, mut interner) = (Heap::new(), Interner::new());
-    /// interner.intern(&mut heap, "a");
-    /// assert_eq!(interner.live_count(), 1);
-    /// ```
-    pub fn live_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn live_count(&self) -> usize {
         self.table.values().map(Vec::len).sum()
     }
 }

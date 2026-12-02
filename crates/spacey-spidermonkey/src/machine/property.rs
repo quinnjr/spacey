@@ -17,12 +17,11 @@ use crate::machine::{Gc, JsString, Symbol, Value};
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{Heap, Interner, PropertyKey};
+/// use spacey_spidermonkey::machine::{Context, PropertyKey};
 ///
-/// let mut heap = Heap::new();
-/// let mut interner = Interner::new();
-/// let a = PropertyKey::String(interner.intern(&mut heap, "a"));
-/// let b = PropertyKey::String(interner.intern(&mut heap, "a"));
+/// let mut cx = Context::new();
+/// let a = PropertyKey::String(cx.intern("a"));
+/// let b = PropertyKey::String(cx.intern("a"));
 /// assert_eq!(a, b);
 /// assert_ne!(a, PropertyKey::Index(0));
 /// ```
