@@ -1520,6 +1520,8 @@ mod tests {
         let o = ctx.new_object();
         let child = ctx.new_object();
         assert!(child.set_prototype(Some(o)));
+        // The accessors run script, which may collect.
+        ctx.root(Value::object(child));
         let x = ctx.key("x");
         let f = function_object(&mut ctx);
         let acc = PropertyDescriptor::accessor(f, f, true, true);

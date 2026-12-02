@@ -413,6 +413,15 @@ mod tests {
         eval_at(cx, realm, src).unwrap_or_else(|e| panic!("{src:?} threw {e}"))
     }
 
+    /// Two new realms, kept alive (through their global objects) for the
+    /// context's life, as a test that holds them across script must.
+    fn two_realms(cx: &mut Context) -> (Gc<Realm>, Gc<Realm>) {
+        let (a, b) = (cx.create_realm(), cx.create_realm());
+        cx.persist(Value::object(a.global()));
+        cx.persist(Value::object(b.global()));
+        (a, b)
+    }
+
     /// Defines global `name` of `realm` as `value`.
     fn set_global(cx: &mut Context, realm: Gc<Realm>, name: &str, value: Value) {
         let key = cx.key(name);
@@ -427,7 +436,7 @@ mod tests {
     #[test]
     fn test_realms_have_separate_globals() {
         let mut cx = Context::new();
-        let (a, b) = (cx.create_realm(), cx.create_realm());
+        let (a, b) = two_realms(&mut cx);
         assert_eq!(ok_at(&mut cx, a, "var x = 1; x;"), "1");
         assert_eq!(ok_at(&mut cx, b, "typeof x;"), "undefined");
         assert_eq!(ok_at(&mut cx, a, "typeof x;"), "number");
@@ -439,7 +448,7 @@ mod tests {
     #[test]
     fn test_realms_have_separate_builtins() {
         let mut cx = Context::new();
-        let (a, b) = (cx.create_realm(), cx.create_realm());
+        let (a, b) = two_realms(&mut cx);
         let array = cx
             .enter_realm(a, |cx| cx.evaluate("[1, 2];", &ORIGIN))
             .unwrap();
@@ -483,7 +492,7 @@ mod tests {
     #[test]
     fn test_object_shared_across_realms() {
         let mut cx = Context::new();
-        let (a, b) = (cx.create_realm(), cx.create_realm());
+        let (a, b) = two_realms(&mut cx);
         let o = cx
             .enter_realm(a, |cx| cx.evaluate("var shared = {n: 1}; shared;", &ORIGIN))
             .unwrap();
@@ -500,7 +509,7 @@ mod tests {
     fn test_function_runs_in_its_own_realm() {
         let mut cx = Context::new();
         let first = cx.current_realm();
-        let (a, b) = (cx.create_realm(), cx.create_realm());
+        let (a, b) = two_realms(&mut cx);
         let f = cx
             .enter_realm(a, |cx| {
                 cx.evaluate(
@@ -535,7 +544,7 @@ mod tests {
     #[test]
     fn test_function_constructor_and_eval_use_their_realm() {
         let mut cx = Context::new();
-        let (a, b) = (cx.create_realm(), cx.create_realm());
+        let (a, b) = two_realms(&mut cx);
         for realm in [a, b] {
             let this = cx
                 .enter_realm(realm, |cx| {
@@ -561,7 +570,7 @@ mod tests {
     #[test]
     fn test_engine_error_comes_from_the_throwing_functions_realm() {
         let mut cx = Context::new();
-        let (a, b) = (cx.create_realm(), cx.create_realm());
+        let (a, b) = two_realms(&mut cx);
         let f = cx
             .enter_realm(a, |cx| {
                 cx.evaluate("var AT = TypeError; (function () { null.x; });", &ORIGIN)
@@ -619,7 +628,7 @@ mod tests {
     #[test]
     fn test_native_runs_in_the_realm_it_was_made_in() {
         let mut cx = Context::new();
-        let (a, b) = (cx.create_realm(), cx.create_realm());
+        let (a, b) = two_realms(&mut cx);
         let n = cx.enter_realm(a, |cx| {
             cx.new_native_function("where", 0, global_of_current_realm, &[])
         });
@@ -659,7 +668,7 @@ mod tests {
     fn test_realm_restored_after_throw_and_termination() {
         let mut cx = Context::new();
         let first = cx.current_realm();
-        let (a, b) = (cx.create_realm(), cx.create_realm());
+        let (a, b) = two_realms(&mut cx);
         let f = cx
             .enter_realm(a, |cx| cx.evaluate("(function () { throw 1; });", &ORIGIN))
             .unwrap();
@@ -700,7 +709,7 @@ mod tests {
     fn test_enter_realm_nests_and_restores_on_unwind() {
         let mut cx = Context::new();
         let first = cx.current_realm();
-        let (a, b) = (cx.create_realm(), cx.create_realm());
+        let (a, b) = two_realms(&mut cx);
         let r = cx.enter_realm(a, |cx| {
             let inner = cx.enter_realm(b, |cx| cx.current_realm());
             (inner, cx.current_realm())
@@ -832,7 +841,7 @@ mod tests {
             construct: None,
         };
         let mut cx = Context::new();
-        let (a, b) = (cx.create_realm(), cx.create_realm());
+        let (a, b) = two_realms(&mut cx);
         let h = cx.enter_realm(a, |cx| {
             cx.new_host_object(&CALLABLE, None, std::ptr::null_mut())
         });
