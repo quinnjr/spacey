@@ -491,10 +491,7 @@ impl Context {
     /// ```
     /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
     ///
-    /// static ONE: Class = Class {
-    ///     name: "One", parent: None, slot_count: 2, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
+    /// static ONE: Class = Class { slot_count: 2, ..Class::new("One") };
     /// struct One;
     /// impl HostObject for One {
     ///     const CLASS: &'static Class = &ONE;
@@ -527,10 +524,7 @@ impl Context {
     /// ```
     /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
     ///
-    /// static ONE: Class = Class {
-    ///     name: "One", parent: None, slot_count: 2, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
+    /// static ONE: Class = Class { slot_count: 2, ..Class::new("One") };
     /// struct One;
     /// impl HostObject for One {
     ///     const CLASS: &'static Class = &ONE;

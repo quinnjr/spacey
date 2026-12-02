@@ -194,10 +194,7 @@ impl<'s> Scope<'s> {
     /// ```
     /// use spacey_spidermonkey::machine::{Class, Context, HostObject, ScriptOrigin};
     ///
-    /// static WINDOW: Class = Class {
-    ///     name: "Window", parent: None, slot_count: 0, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
+    /// static WINDOW: Class = Class::new("Window");
     ///
     /// struct Window {
     ///     url: String,
@@ -724,16 +721,8 @@ mod tests {
     }
 
     static WINDOW: Class = Class {
-        name: "Window",
-        parent: None,
-        slot_count: 0,
         get: Some(window_get),
-        set: None,
-        has: None,
-        delete: None,
-        own_keys: None,
-        call: None,
-        construct: None,
+        ..Class::new("Window")
     };
 
     /// A browser-like global: answers `document` and `shadowed` by name.
@@ -779,11 +768,7 @@ mod tests {
         })
     }
 
-    static PLAIN: Class = Class {
-        get: None,
-        name: "Plain",
-        ..WINDOW
-    };
+    static PLAIN: Class = Class::new("Plain");
     struct Plain;
     impl HostObject for Plain {
         const CLASS: &'static Class = &PLAIN;

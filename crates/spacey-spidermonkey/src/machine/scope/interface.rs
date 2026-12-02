@@ -329,10 +329,7 @@ impl<'s> Scope<'s> {
     /// ```
     /// use spacey_spidermonkey::machine::{Class, Context, RegistrySlot};
     ///
-    /// static CLASS: Class = Class {
-    ///     name: "Thing", parent: None, slot_count: 0, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
+    /// static CLASS: Class = Class::new("Thing");
     ///
     /// let mut cx = Context::new();
     /// cx.scope(|s| {
@@ -359,10 +356,7 @@ impl<'s> Scope<'s> {
     /// ```
     /// use spacey_spidermonkey::machine::{Class, Context, RegistrySlot};
     ///
-    /// static CLASS: Class = Class {
-    ///     name: "Thing", parent: None, slot_count: 0, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
+    /// static CLASS: Class = Class::new("Thing");
     ///
     /// let mut cx = Context::new();
     /// cx.scope(|s| {
@@ -392,18 +386,7 @@ mod tests {
         line: 1,
     };
 
-    static CLASS: Class = Class {
-        name: "Thing",
-        parent: None,
-        slot_count: 0,
-        get: None,
-        set: None,
-        has: None,
-        delete: None,
-        own_keys: None,
-        call: None,
-        construct: None,
-    };
+    static CLASS: Class = Class::new("Thing");
 
     fn double<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
         let n = s.to_number(args.get(0))?;

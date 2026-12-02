@@ -74,16 +74,8 @@ struct Labelled {
 }
 
 static LABELLED: Class = Class {
-    name: "Labelled",
-    parent: None,
-    slot_count: 0,
     get: Some(labelled_get),
-    set: None,
-    has: None,
-    delete: None,
-    own_keys: None,
-    call: None,
-    construct: None,
+    ..Class::new("Labelled")
 };
 
 impl HostObject for Labelled {

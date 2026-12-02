@@ -37,10 +37,7 @@
 //!     n: Cell<u32>,
 //! }
 //!
-//! static COUNTER: Class = Class {
-//!     name: "Counter", parent: None, slot_count: 0, get: None, set: None,
-//!     has: None, delete: None, own_keys: None, call: None, construct: None,
-//! };
+//! static COUNTER: Class = Class::new("Counter");
 //!
 //! impl HostObject for Counter {
 //!     const CLASS: &'static Class = &COUNTER;
@@ -132,10 +129,7 @@ type OwnKeysHook = for<'s> fn(&mut Scope<'s>, Local<'s, Obj>, &mut Vec<Key<'s>>)
 ///     Ok(Some(s.number(len as f64)))
 /// }
 ///
-/// static LENGTHS: Class = Class {
-///     name: "Lengths", parent: None, slot_count: 0, get: Some(get), set: None,
-///     has: None, delete: None, own_keys: None, call: None, construct: None,
-/// };
+/// static LENGTHS: Class = Class { get: Some(get), ..Class::new("Lengths") };
 ///
 /// struct Lengths;
 /// impl HostObject for Lengths {
@@ -185,6 +179,53 @@ pub struct Class {
     pub construct: Option<HostFn>,
 }
 
+impl Class {
+    /// A root class named `name` with no hooks and no slots: the base to
+    /// fill in with struct update syntax, `Class { get: Some(f),
+    /// ..Class::new("X") }`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
+    ///
+    /// static NODE: Class = Class::new("Node");
+    /// static ELEMENT: Class = Class {
+    ///     parent: Some(&NODE),
+    ///     slot_count: 1,
+    ///     ..Class::new("Element")
+    /// };
+    ///
+    /// struct Element;
+    /// impl HostObject for Element {
+    ///     const CLASS: &'static Class = &ELEMENT;
+    /// }
+    ///
+    /// assert_eq!(NODE.name, "Node");
+    /// assert!(NODE.parent.is_none() && NODE.get.is_none() && NODE.call.is_none());
+    /// assert_eq!(NODE.slot_count, 0);
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let e = s.new_host_object(None, Box::new(Element));
+    ///     assert!(s.is_instance(e, &NODE));
+    /// });
+    /// ```
+    pub const fn new(name: &'static str) -> Class {
+        Class {
+            name,
+            parent: None,
+            slot_count: 0,
+            get: None,
+            set: None,
+            has: None,
+            delete: None,
+            own_keys: None,
+            call: None,
+            construct: None,
+        }
+    }
+}
+
 impl fmt::Debug for Class {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Class")
@@ -217,10 +258,7 @@ impl fmt::Debug for Class {
 /// ```
 /// use spacey_spidermonkey::machine::{Class, Context, HostObject, Tracer, WeakHandle};
 ///
-/// static OWNER: Class = Class {
-///     name: "Owner", parent: None, slot_count: 0, get: None, set: None,
-///     has: None, delete: None, own_keys: None, call: None, construct: None,
-/// };
+/// static OWNER: Class = Class::new("Owner");
 ///
 /// struct Owner {
 ///     child: WeakHandle,
@@ -263,10 +301,7 @@ pub trait HostObject: 'static {
     /// ```
     /// use spacey_spidermonkey::machine::{Class, HostObject};
     ///
-    /// static PLAIN: Class = Class {
-    ///     name: "Plain", parent: None, slot_count: 0, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
+    /// static PLAIN: Class = Class::new("Plain");
     ///
     /// struct Plain;
     /// impl HostObject for Plain {
@@ -559,10 +594,7 @@ impl<'s> Scope<'s> {
     ///
     /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
     ///
-    /// static TOKEN: Class = Class {
-    ///     name: "Token", parent: None, slot_count: 0, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
+    /// static TOKEN: Class = Class::new("Token");
     ///
     /// struct Token(Rc<Cell<bool>>);
     /// impl HostObject for Token {
@@ -610,10 +642,7 @@ impl<'s> Scope<'s> {
     ///
     /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
     ///
-    /// static PLAIN: Class = Class {
-    ///     name: "Plain", parent: None, slot_count: 0, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
+    /// static PLAIN: Class = Class::new("Plain");
     /// struct Plain;
     /// impl HostObject for Plain {
     ///     const CLASS: &'static Class = &PLAIN;
@@ -640,11 +669,8 @@ impl<'s> Scope<'s> {
     /// ```
     /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
     ///
-    /// static NODE: Class = Class {
-    ///     name: "Node", parent: None, slot_count: 0, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
-    /// static ELEMENT: Class = Class { name: "Element", parent: Some(&NODE), ..NODE };
+    /// static NODE: Class = Class::new("Node");
+    /// static ELEMENT: Class = Class { parent: Some(&NODE), ..Class::new("Element") };
     ///
     /// struct Element;
     /// impl HostObject for Element {
@@ -672,10 +698,7 @@ impl<'s> Scope<'s> {
     /// ```
     /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
     ///
-    /// static POINT: Class = Class {
-    ///     name: "Point", parent: None, slot_count: 0, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
+    /// static POINT: Class = Class::new("Point");
     /// struct Point {
     ///     x: f64,
     /// }
@@ -697,10 +720,7 @@ impl<'s> Scope<'s> {
     /// ```compile_fail
     /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
     ///
-    /// static POINT: Class = Class {
-    ///     name: "Point", parent: None, slot_count: 0, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
+    /// static POINT: Class = Class::new("Point");
     /// struct Point {
     ///     x: f64,
     /// }
@@ -741,10 +761,7 @@ impl<'s> Scope<'s> {
     /// ```
     /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
     ///
-    /// static POINT: Class = Class {
-    ///     name: "Point", parent: None, slot_count: 0, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
+    /// static POINT: Class = Class::new("Point");
     /// struct Point {
     ///     x: f64,
     /// }
@@ -801,11 +818,8 @@ impl<'s> Scope<'s> {
     /// ```
     /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
     ///
-    /// static NODE: Class = Class {
-    ///     name: "Node", parent: None, slot_count: 0, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
-    /// static ELEMENT: Class = Class { name: "Element", parent: Some(&NODE), ..NODE };
+    /// static NODE: Class = Class::new("Node");
+    /// static ELEMENT: Class = Class { parent: Some(&NODE), ..Class::new("Element") };
     ///
     /// #[repr(C)]
     /// struct Node {
@@ -851,10 +865,7 @@ impl<'s> Scope<'s> {
     /// ```
     /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
     ///
-    /// static BOX: Class = Class {
-    ///     name: "Box", parent: None, slot_count: 1, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
+    /// static BOX: Class = Class { slot_count: 1, ..Class::new("Box") };
     /// struct Holder;
     /// impl HostObject for Holder {
     ///     const CLASS: &'static Class = &BOX;
@@ -886,10 +897,7 @@ impl<'s> Scope<'s> {
     /// ```
     /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
     ///
-    /// static BOX: Class = Class {
-    ///     name: "Box", parent: None, slot_count: 1, get: None, set: None,
-    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
-    /// };
+    /// static BOX: Class = Class { slot_count: 1, ..Class::new("Box") };
     /// struct Holder;
     /// impl HostObject for Holder {
     ///     const CLASS: &'static Class = &BOX;
@@ -930,16 +938,9 @@ mod tests {
     /// A class without hooks, for the given name, parent and slots.
     const fn plain(name: &'static str, parent: Option<&'static Class>, slot_count: u8) -> Class {
         Class {
-            name,
             parent,
             slot_count,
-            get: None,
-            set: None,
-            has: None,
-            delete: None,
-            own_keys: None,
-            call: None,
-            construct: None,
+            ..Class::new(name)
         }
     }
 
