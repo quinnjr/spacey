@@ -1061,10 +1061,9 @@ impl Context {
             OpCode::DeclareGlobalVar => {
                 let key = self.key(property_name(template, instruction));
                 let global = self.global();
-                // TODO(host-global): this reads the global object's ordinary
-                // properties directly; a host-object global needs its hooks
-                // consulted here.
-                if global.get_own_property(key).is_none() {
+                // A name a host global's `get` hook answers is an own
+                // property already, and the declaration leaves it alone.
+                if !self.has_own_property(global, key)? {
                     let desc = PropertyDescriptor::data(Value::UNDEFINED, true, true, false);
                     self.define_property(global, key, desc)?;
                 }

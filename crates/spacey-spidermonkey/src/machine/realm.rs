@@ -21,7 +21,7 @@ use std::rc::Rc;
 use crate::machine::Context;
 use crate::machine::function::{FunctionImpl, NativeCode, NativeFn};
 use crate::machine::regex::Regex;
-use crate::machine::scope::RegistrySlot;
+use crate::machine::scope::{EMBEDDER_DATA_SLOTS, RegistrySlot};
 use crate::machine::{
     ErrorData, ErrorKind, FunctionData, Gc, Heap, JsString, Object, ObjectKind, RegExpData, Trace,
     Tracer, Value,
@@ -212,6 +212,21 @@ pub struct Realm {
     /// The embedder's per-class objects, keyed by the address of the
     /// class and the slot (see `Scope::registry_set`). Traced with the realm.
     registry: RefCell<HashMap<(usize, RegistrySlot), Gc<Object>>>,
+    /// The embedder's data slots (see `Scope::set_realm_data`), dropped
+    /// with the realm. Not traced: they hold no engine values.
+    embedder_data: RefCell<EmbedderData>,
+}
+
+/// The embedder data slots of a context or a realm.
+pub(crate) type EmbedderData = [Option<Box<dyn std::any::Any>>; EMBEDDER_DATA_SLOTS];
+
+/// Panics unless `slot` is an embedder data slot.
+pub(crate) fn check_data_slot(slot: usize) -> usize {
+    assert!(
+        slot < EMBEDDER_DATA_SLOTS,
+        "embedder data slot {slot} is out of range: there are {EMBEDDER_DATA_SLOTS}"
+    );
+    slot
 }
 
 impl Realm {
@@ -223,6 +238,41 @@ impl Realm {
     /// Records `obj` as the registry entry for the class at `class` and `slot`.
     pub(crate) fn registry_set(&self, class: usize, slot: RegistrySlot, obj: Gc<Object>) {
         self.registry.borrow_mut().insert((class, slot), obj);
+    }
+
+    /// Stores `data` in the embedder data slot `slot` and returns what it
+    /// held, for the caller to drop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is out of range.
+    pub(crate) fn replace_embedder_data(
+        &self,
+        slot: usize,
+        data: Option<Box<dyn std::any::Any>>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        let slot = check_data_slot(slot);
+        std::mem::replace(&mut self.embedder_data.borrow_mut()[slot], data)
+    }
+
+    /// The value in the embedder data slot `slot`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is out of range.
+    ///
+    /// # Safety
+    ///
+    /// The slot must not be replaced (with
+    /// [`Realm::replace_embedder_data`]) while the result is alive.
+    pub(crate) unsafe fn embedder_data(&self, slot: usize) -> Option<&dyn std::any::Any> {
+        let slot = check_data_slot(slot);
+        // SAFETY: the only mutable borrow is in `replace_embedder_data`,
+        // which the caller does not call while the result lives; that
+        // borrow never escapes it, so none is active now.
+        let slots = unsafe { self.embedder_data.try_borrow_unguarded() }
+            .expect("embedder data is not borrowed mutably outside replace_embedder_data");
+        slots[slot].as_deref()
     }
 
     /// Allocates a fresh realm on `heap`, with the global object and every
@@ -237,6 +287,7 @@ impl Realm {
             global,
             intrinsics: std::array::from_fn(|_| Cell::new(None)),
             registry: RefCell::new(HashMap::new()),
+            embedder_data: RefCell::new(Default::default()),
         });
         *global.kind_mut() = ObjectKind::Global(realm);
         let call: NativeFn = function_prototype_call;

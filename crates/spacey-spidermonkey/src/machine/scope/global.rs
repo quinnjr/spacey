@@ -130,6 +130,36 @@ pub struct Global<K: Kind = Any> {
     marker: PhantomData<K>,
 }
 
+impl<K: Kind> Global<K> {
+    /// Another root of the same value. A copy of a handle whose context
+    /// is gone is inert too.
+    pub(super) fn duplicate(&self) -> Global<K> {
+        let slot = match self.slot.table() {
+            Some(table) => {
+                let value = table
+                    .get(self.slot.slot)
+                    .expect("a global's slot holds its root");
+                table.insert_strong(value)
+            }
+            None => self.slot.slot,
+        };
+        Global {
+            slot: TableSlot {
+                table: self.slot.table.clone(),
+                context: self.slot.context,
+                slot,
+                _not_send: PhantomData,
+            },
+            marker: PhantomData,
+        }
+    }
+
+    /// The context that made the handle.
+    pub(super) fn context(&self) -> ContextId {
+        self.slot.context
+    }
+}
+
 impl<K: Kind> fmt::Debug for Global<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Global").field("slot", &self.slot).finish()
@@ -328,6 +358,28 @@ impl<'s> Scope<'s> {
         self.cx().handles().get(slot.slot)
     }
 
+    /// A handle rooting `value`, which must be live and of kind `K`.
+    pub(super) fn global_from_raw<K: Kind>(&mut self, value: Value) -> Global<K> {
+        Global {
+            slot: self.table_slot(|t| t.insert_strong(value)),
+            marker: PhantomData,
+        }
+    }
+
+    /// The value `g` roots, without rooting it again.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `g` was made by another context; `what` names the handle
+    /// type in the message.
+    pub(super) fn global_value<K: Kind>(&self, g: &Global<K>, what: &str) -> Value {
+        g.slot.check_context(self.cx.id(), what);
+        self.cx
+            .handles()
+            .get(g.slot.slot)
+            .expect("a global's slot holds its root")
+    }
+
     /// A handle that roots `v`'s value until it is dropped.
     ///
     /// # Examples
@@ -349,10 +401,7 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn global<K: Kind>(&mut self, v: Local<'_, K>) -> Global<K> {
         let value = self.raw(v);
-        Global {
-            slot: self.table_slot(|t| t.insert_strong(value)),
-            marker: PhantomData,
-        }
+        self.global_from_raw(value)
     }
 
     /// A local of this scope holding `g`'s value.

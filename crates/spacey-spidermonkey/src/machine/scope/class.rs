@@ -416,6 +416,24 @@ fn lower(class: &'static Class) -> &'static HostClass {
         })
 }
 
+/// What a host object of `T::CLASS` owning `data` is made of: the lowered
+/// class, the private pointer and the typed value.
+///
+/// The parts are fit for `Context::alloc_host_object` and `HostData::new`:
+/// the class is leaked, so `'static`; it has no `trace` or `finalize`, and
+/// its hooks are trampolines that never read the private pointer: they
+/// reach the value through the `TypedHost`, which the object owns and
+/// drops with itself. The pointer is the address of that same value,
+/// valid as long as the object.
+pub(crate) fn typed_parts<T: HostObject>(
+    data: Box<T>,
+) -> (&'static HostClass, *mut c_void, TypedHost) {
+    let class = lower(T::CLASS);
+    let typed = TypedHost::new(data);
+    let private = typed.data_ptr().as_ptr();
+    (class, private, typed)
+}
+
 // The trampolines. The engine roots the holder, key, value and receiver
 // while a hook runs (see `Context::run_hook`); each trampoline roots them
 // again as locals of a fresh scope, whose `Drop` releases every local the
@@ -567,14 +585,8 @@ impl<'s> Scope<'s> {
         data: Box<T>,
     ) -> Local<'s, Obj> {
         let proto = proto.map(|p| self.host_target(p));
-        let class = lower(T::CLASS);
-        let typed = TypedHost::new(data);
-        let private = typed.data_ptr().as_ptr();
-        // SAFETY: `class` is leaked, so `'static`; it has no `trace` or
-        // `finalize`, and its hooks are trampolines that never read
-        // `private`: they reach the value through `typed`, which the
-        // object owns and drops with itself. `private` is the address of
-        // that same value, valid as long as the object.
+        let (class, private, typed) = typed_parts(data);
+        // SAFETY: see `typed_parts`.
         let obj = unsafe {
             self.cx()
                 .alloc_host_object(class, proto, private, Some(typed))

@@ -49,6 +49,7 @@ use crate::machine::{
 };
 
 mod class;
+mod embedder;
 mod function;
 mod global;
 mod interface;
@@ -56,6 +57,7 @@ mod object;
 
 pub(crate) use class::TypedHost;
 pub use class::{Class, HostObject};
+pub use embedder::{EMBEDDER_DATA_SLOTS, RealmHandle};
 pub(crate) use function::call_host;
 pub use function::{Args, HostFn};
 pub use global::{Global, PinnedKey, Weak};

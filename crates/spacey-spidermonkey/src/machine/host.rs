@@ -398,6 +398,30 @@ pub struct HostData {
 }
 
 impl HostData {
+    /// The data of a host object of `class` created in `realm`, with
+    /// `undefined` slots.
+    ///
+    /// # Safety
+    ///
+    /// As [`Context::new_host_object`] for `class` and `private`.
+    pub(crate) unsafe fn new(
+        class: &'static HostClass,
+        private: *mut c_void,
+        realm: Gc<Realm>,
+        typed: Option<TypedHost>,
+    ) -> HostData {
+        let slots = (0..class.slot_count)
+            .map(|_| Cell::new(Value::UNDEFINED))
+            .collect();
+        HostData {
+            class,
+            private,
+            slots,
+            realm,
+            typed,
+        }
+    }
+
     /// The heap memory the slots hold (the embedder's private data is not
     /// counted).
     pub(crate) fn heap_size(&self) -> usize {
@@ -465,6 +489,14 @@ impl fmt::Debug for HostData {
             .field("private", &self.private)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether `obj` is a host object that is its realm's global object (see
+/// `Scope::create_realm_with_global`). Its ordinary own properties come
+/// before its hooks: script globals shadow the names its `get` hook
+/// answers, as a browser's `Window` does.
+pub(crate) fn is_host_global(obj: Gc<Object>) -> bool {
+    matches!(&*obj.kind(), ObjectKind::Host(data) if data.realm.global() == obj)
 }
 
 /// The class of `obj` if it is a host object, copied out of the object so
@@ -572,16 +604,9 @@ impl Context {
         private: *mut c_void,
         typed: Option<TypedHost>,
     ) -> Gc<Object> {
-        let slots = (0..class.slot_count)
-            .map(|_| Cell::new(Value::UNDEFINED))
-            .collect();
-        let data = HostData {
-            class,
-            private,
-            slots,
-            realm: self.realm,
-            typed,
-        };
+        // SAFETY: the caller upholds this function's contract, which is
+        // `HostData::new`'s.
+        let data = unsafe { HostData::new(class, private, self.realm, typed) };
         self.heap.alloc(Object::new(proto, ObjectKind::Host(data)))
     }
 

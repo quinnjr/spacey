@@ -20,15 +20,15 @@ use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 
-#[cfg(doc)]
 use crate::machine::HostClass;
 use crate::machine::builtins::console::ConsoleSink;
 use crate::machine::builtins::regexp::LiteralTable;
 use crate::machine::exception::{ErrorKind, JsResult, Thrown};
 use crate::machine::function::FunctionImpl;
+use crate::machine::host::is_host_global;
 use crate::machine::interp::VmState;
 use crate::machine::interrupt::InterruptState;
-use crate::machine::realm::{Intrinsic, Realm};
+use crate::machine::realm::{EmbedderData, Intrinsic, Realm};
 use crate::machine::roots::{
     ContextId, Handle, HandleTable, Persistent, PersistentRoots, RootStack,
 };
@@ -243,6 +243,9 @@ pub struct Context {
     /// The most code units a string built from script-controlled sizes may
     /// have: `MAX_STRING_LENGTH`, lowered only by tests.
     pub(crate) max_string_length: usize,
+    /// The embedder's data slots (see `Scope::set_context_data`). Not
+    /// traced: they hold no engine values.
+    pub(crate) embedder_data: EmbedderData,
 }
 
 impl Context {
@@ -292,6 +295,7 @@ impl Context {
             regexp_literals: LiteralTable::default(),
             interrupt: InterruptState::default(),
             max_string_length: crate::machine::string::MAX_STRING_LENGTH,
+            embedder_data: Default::default(),
         };
         cx.define_global_values();
         crate::machine::builtins::install(&mut cx);
@@ -370,11 +374,41 @@ impl Context {
     /// ```
     pub fn create_realm(&mut self) -> Gc<Realm> {
         let realm = Realm::new(&mut self.heap);
+        self.install_realm(realm);
+        realm
+    }
+
+    /// Creates a realm as [`Context::create_realm`] does, but whose global
+    /// object is a host object of `class`, owning `typed` if given and
+    /// recording the new realm as its realm. Its prototype is the realm's
+    /// `Object.prototype`. Its ordinary own properties come before its
+    /// hooks (see `Scope::create_realm_with_global`).
+    ///
+    /// # Safety
+    ///
+    /// As [`Context::new_host_object`] for `class` and `private`.
+    pub(crate) unsafe fn create_realm_with_host_global(
+        &mut self,
+        class: &'static HostClass,
+        private: *mut std::ffi::c_void,
+        typed: Option<crate::machine::scope::TypedHost>,
+    ) -> Gc<Realm> {
+        let realm = Realm::new(&mut self.heap);
+        // SAFETY: the caller upholds this function's contract.
+        let data = unsafe { crate::machine::HostData::new(class, private, realm, typed) };
+        // The fresh global has no properties yet; only its kind changes.
+        *realm.global().kind_mut() = ObjectKind::Host(data);
+        self.install_realm(realm);
+        realm
+    }
+
+    /// Gives the fresh `realm`'s global object its value properties and
+    /// the built-ins.
+    fn install_realm(&mut self, realm: Gc<Realm>) {
         self.enter_realm(realm, |cx| {
             cx.define_global_values();
             crate::machine::builtins::install(cx);
         });
-        realm
     }
 
     /// The current realm: the realm of the running function, or the realm
@@ -604,7 +638,9 @@ impl Context {
     ) -> JsResult<Value> {
         let mut cursor = Some(start);
         while let Some(o) = cursor {
-            if let Some(v) = self.host_get(o, key, receiver)? {
+            // A host global's own properties come before its hook.
+            let own_first = is_host_global(o);
+            if !own_first && let Some(v) = self.host_get(o, key, receiver)? {
                 return Ok(v);
             }
             if let Some(desc) = self.ordinary_own_property(o, key) {
@@ -616,6 +652,9 @@ impl Context {
                     return Ok(Value::UNDEFINED);
                 }
                 return self.call(getter, receiver, &[]);
+            }
+            if own_first && let Some(v) = self.host_get(o, key, receiver)? {
+                return Ok(v);
             }
             cursor = o.prototype();
         }
@@ -650,6 +689,11 @@ impl Context {
         obj: Gc<Object>,
         key: PropertyKey,
     ) -> JsResult<Option<PropertyDescriptor>> {
+        if is_host_global(obj)
+            && let Some(desc) = self.ordinary_own_property(obj, key)
+        {
+            return Ok(Some(desc));
+        }
         if let Some(desc) = self.host_own_property(obj, key, None)? {
             return Ok(Some(desc));
         }
@@ -665,6 +709,11 @@ impl Context {
         key: PropertyKey,
         listed: &HashSet<PropertyKey>,
     ) -> JsResult<Option<PropertyDescriptor>> {
+        if is_host_global(obj)
+            && let Some(desc) = self.ordinary_own_property(obj, key)
+        {
+            return Ok(Some(desc));
+        }
         if let Some(desc) = self.host_own_property(obj, key, Some(listed))? {
             return Ok(Some(desc));
         }
@@ -744,6 +793,13 @@ impl Context {
                 // A `String` wrapper's index is read-only.
                 return Ok(false);
             }
+            // A host global's own properties come before its hook.
+            if is_host_global(o)
+                && let Some(desc) = o.get_own_property(key)
+            {
+                found = Some((o, desc));
+                break;
+            }
             if let Some(stored) = self.host_set(o, key, value, receiver)? {
                 return Ok(stored);
             }
@@ -801,6 +857,10 @@ impl Context {
     pub fn has(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
         let mut cursor = Some(obj);
         while let Some(o) = cursor {
+            // A host global's own properties come before its hooks.
+            if is_host_global(o) && o.get_own_property(key).is_some() {
+                return Ok(true);
+            }
             if let Some(found) = self.host_has(o, key)? {
                 return Ok(found);
             }
@@ -836,7 +896,9 @@ impl Context {
     /// assert!(!ctx.has(o, x).unwrap());
     /// ```
     pub fn delete(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
-        if let Some(deleted) = self.host_delete(obj, key)? {
+        // A host global's own properties come before its hook.
+        let own_first = is_host_global(obj) && obj.get_own_property(key).is_some();
+        if !own_first && let Some(deleted) = self.host_delete(obj, key)? {
             return Ok(deleted);
         }
         Ok(obj.delete_own(key))
@@ -1315,6 +1377,8 @@ impl Context {
             // Holds no GC values.
             interrupt: _,
             max_string_length: _,
+            // Embedder data holds no GC values.
+            embedder_data: _,
         } = self;
         heap.collect_with(
             &mut |t| {
