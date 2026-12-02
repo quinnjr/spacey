@@ -360,8 +360,29 @@ collection and read a freed cell.
   slots
 - [x] Uncaught-error hook, heap limit with an out-of-memory callback
 - [x] Boundary collection points (entry into host functions and hooks, return
-  to the embedder) under `SPACEY_GC_ZEAL`; scope and heap tests under Miri
+  to the embedder) under `SPACEY_GC_ZEAL`, tested in CI in a release and a
+  debug (quarantine and poison) build
+- [x] Miri with Tree Borrows in CI, one parallel job per group, covering the
+  lib tests of `machine::heap`, `machine::roots`, `machine::string`,
+  `machine::host` and every scoped-API module (`machine::scope` itself and
+  its `object`, `global`, `class`, `embedder`, `function` and `interface`
+  submodules). The interpreter, compiler, built-ins, `machine::interrupt`
+  and the integration tests do not run under Miri, nor do the three embedder
+  heap-limit tests that depend on a 10 s wall-clock safety net
 - [x] Criterion benchmarks (`cargo bench -p spacey-spidermonkey --bench engine`)
+
+Known limits of stage B:
+
+- The heap limit is enforced only at collection points (interpreter
+  safepoints and calls from Rust): allocation never collects nor checks it,
+  so one large allocation, or straight-line code between two collection
+  points, can take the heap past the limit before the check terminates the
+  script.
+- Values are NaN-boxed: a heap pointer is stored as an integer and rebuilt
+  with exposed provenance (`Gc::from_addr`). Miri warns about that
+  integer-to-pointer cast (`machine/heap.rs:290`), and Tree Borrows checks
+  accesses through such pointers only loosely, so Miri can miss aliasing
+  bugs on that path.
 
 ---
 

@@ -1,6 +1,10 @@
 # Spacey as Servo's only JavaScript engine: direct port
 
-Status: stage B done (safe handle API and embedding features); stages C onward not started
+Status: stage B (safe handle API and embedding features) implemented and
+its review findings fixed; the forced-collection runs (release and debug) and
+Miri on the modules `TODO.md` lists pass, with the known limits recorded there.
+Coverage and the stopgap's `./mach check` were not re-run after the final
+fixes. Stages C onward not started.
 Date: 2026-12-02
 Supersedes: `2026-12-01-engine-neutral-servo-design.md` for everything after
 stage A. Stage A of that document (the embedding core) is finished and merged.
