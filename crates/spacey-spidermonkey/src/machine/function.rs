@@ -201,6 +201,11 @@ impl CallArgs<'_> {
 /// (see [`Context::throw`]). A value it keeps in a Rust local across
 /// [`Context::call`], [`Context::construct`] or [`Context::evaluate`] must be
 /// rooted with [`Context::root`] (its arguments and `this` already are).
+/// The engine drops the roots a call pushed when the call returns or
+/// throws, so a native (or a host `call`/`construct` hook) may root
+/// without a [`Context::root_scope`] of its own; a value it wants to keep
+/// beyond the call must be returned, stored in an object, or made
+/// persistent with [`Context::persist`].
 ///
 /// # Examples
 ///
@@ -761,7 +766,7 @@ impl Context {
                         callee,
                         new_target: construct.then_some(callee),
                     };
-                    let mut result = self.in_realm(realm, |cx| f(cx, &call_args))?;
+                    let mut result = self.run_native(realm, f, &call_args)?;
                     if self.interrupt.terminating {
                         // The native ignored a callback's termination.
                         return Err(Thrown);
@@ -782,7 +787,7 @@ impl Context {
                         callee,
                         new_target: construct.then_some(callee),
                     };
-                    let result = self.in_realm(realm, |cx| f(cx, &call_args))?;
+                    let result = self.run_native(realm, f, &call_args)?;
                     if self.interrupt.terminating {
                         return Err(Thrown);
                     }
@@ -803,6 +808,24 @@ impl Context {
                 }
             }
         }
+    }
+
+    /// Runs a native function or a host `call`/`construct` hook in `realm`,
+    /// then drops every scoped root it pushed with [`Context::root`] and
+    /// left behind, whether it returned or threw. (An unwind is cleaned up
+    /// by the enclosing `evaluate` or `call`.) The result needs no root:
+    /// the caller stores it on the operand stack or returns it to Rust
+    /// before anything can collect.
+    fn run_native(
+        &mut self,
+        realm: Gc<Realm>,
+        f: NativeFn,
+        args: &CallArgs<'_>,
+    ) -> JsResult<Value> {
+        let depth = self.root_depth();
+        let result = self.in_realm(realm, |cx| f(cx, args));
+        self.truncate_roots(depth);
+        result
     }
 
     /// A short description of a value that is not callable, for messages.
@@ -1865,5 +1888,78 @@ mod tests {
         let e = eval("function f() { \"use strict\"; nope = 1; } f();").unwrap_err();
         assert!(e.starts_with("ReferenceError"), "{e}");
         assert_eq!(ok("function f() { made = 1; } f(); made;"), "1");
+    }
+
+    /// Roots a fresh object without a `root_scope` and returns it, or
+    /// throws when its argument is truthy.
+    fn native_root_leak(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+        let o = Value::object(cx.new_object());
+        cx.root(o);
+        if args.get(0) == Value::TRUE {
+            return Err(cx.throw_error(crate::machine::ErrorKind::Type, "thrown"));
+        }
+        Ok(o)
+    }
+
+    #[test]
+    fn test_native_roots_are_dropped_when_it_returns_or_throws() {
+        let mut cx = Context::new();
+        define_native(&mut cx, "leak", native_root_leak, &[]);
+        // The globals' names are interned once, before counting.
+        eval_in(&mut cx, "var i, j;").unwrap();
+        cx.collect_garbage();
+        let base = cx.heap_live_count();
+        let depth = cx.root_depth();
+        let src = "for (var i = 0; i < 100000; i++) { leak(); } \
+                   for (var j = 0; j < 1000; j++) { try { leak(true); } catch (e) {} } 0;";
+        assert_eq!(eval_in(&mut cx, src), Ok("0".to_string()));
+        assert_eq!(cx.root_depth(), depth);
+        cx.collect_garbage();
+        assert_eq!(cx.heap_live_count(), base);
+    }
+
+    #[test]
+    fn test_native_result_survives_root_truncation_until_stored() {
+        let mut cx = Context::new();
+        define_native(&mut cx, "leak", native_root_leak, &[]);
+        define_native(&mut cx, "gc", native_collect, &[]);
+        // The result goes from the native onto the operand stack and into
+        // a variable with no collection in between; `gc()` then collects.
+        let src = "var kept = leak(); gc(); kept.x = 1; gc(); kept.x;";
+        assert_eq!(eval_in(&mut cx, src), Ok("1".to_string()));
+        let leak = cx.new_native_function("leak", 0, native_root_leak, &[]);
+        let r = cx.call(Value::object(leak), Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(cx.root_depth(), 0);
+        assert!(r.is_object());
+    }
+
+    #[test]
+    fn test_host_call_hook_roots_are_dropped_when_it_returns() {
+        static LEAKY: crate::machine::HostClass = crate::machine::HostClass {
+            name: "Leaky",
+            slot_count: 0,
+            finalize: None,
+            trace: None,
+            get: None,
+            set: None,
+            delete: None,
+            has: None,
+            own_keys: None,
+            call: Some(native_root_leak),
+            construct: Some(native_root_leak),
+        };
+        let mut cx = Context::new();
+        let host = cx.new_host_object(&LEAKY, None, std::ptr::null_mut());
+        let key = cx.key("leaky");
+        let global = cx.global();
+        cx.set(global, key, Value::object(host)).unwrap();
+        eval_in(&mut cx, "var i;").unwrap();
+        cx.collect_garbage();
+        let base = cx.heap_live_count();
+        let src = "for (var i = 0; i < 1000; i++) { leaky(); new leaky(); } 0;";
+        assert_eq!(eval_in(&mut cx, src), Ok("0".to_string()));
+        assert_eq!(cx.root_depth(), 0);
+        cx.collect_garbage();
+        assert_eq!(cx.heap_live_count(), base);
     }
 }
