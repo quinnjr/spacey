@@ -81,6 +81,19 @@ impl Drop for StackScope {
 
 /// The stack used below the outermost active [`StackScope`]; 0 when none
 /// is active.
+///
+/// Always 0 under Miri: Miri gives every local its own allocation at an
+/// unrelated address, so the distance between two locals says nothing
+/// about stack depth (it reads as megabytes and fails every budget), and
+/// the interpreted program has no fixed native stack to overflow.
+#[cfg(miri)]
+pub(crate) fn stack_used() -> usize {
+    0
+}
+
+/// The stack used below the outermost active [`StackScope`]; 0 when none
+/// is active.
+#[cfg(not(miri))]
 pub(crate) fn stack_used() -> usize {
     let base = BASE.with(Cell::get);
     if base == 0 {
@@ -156,6 +169,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot measure the stack (see stack_used)")]
     fn test_stack_used_grows_with_recursion_inside_scope() {
         assert_eq!(stack_used(), 0, "no scope is active");
         let scope = StackScope::enter();
