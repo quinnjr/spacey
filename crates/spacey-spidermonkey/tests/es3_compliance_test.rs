@@ -378,7 +378,7 @@ fn test_parse_string_method() {
 }
 
 #[test]
-fn test_parse_assertEqual() {
+fn test_parse_assert_equal() {
     use spacey_spidermonkey::parser::Parser;
 
     let code = r#"

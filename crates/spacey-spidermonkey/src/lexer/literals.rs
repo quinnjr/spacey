@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn test_float() {
-        assert!(matches!(scan_single("3.14"), TokenKind::Number(n) if (n - 3.14).abs() < 0.001));
+        assert!(matches!(scan_single("2.75"), TokenKind::Number(n) if (n - 2.75).abs() < 0.001));
     }
 
     #[test]
@@ -302,7 +302,7 @@ mod tests {
     fn test_regex_literal_pattern() {
         // Test that a regex pattern can be scanned when we know it's a regex
         let src = "/test/g";
-        let mut scanner = Scanner::new(src);
+        let _scanner = Scanner::new(src);
         // First try to call scan_regex_literal directly
         // This may panic if the scanner isn't set up for regex context
         // So we just verify the source is valid JavaScript regex syntax

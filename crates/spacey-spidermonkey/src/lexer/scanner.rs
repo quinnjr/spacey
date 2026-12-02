@@ -967,9 +967,9 @@ mod tests {
 
     #[test]
     fn test_numbers() {
-        let mut scanner = Scanner::new("42 3.14 0xff 0b1010");
+        let mut scanner = Scanner::new("42 2.75 0xff 0b1010");
         assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 42.0));
-        assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 3.14));
+        assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 2.75));
         assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 255.0));
         assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 10.0));
     }
