@@ -339,6 +339,30 @@ Found while reviewing the embedding core; not yet scheduled in a phase.
   `SyntaxError`
 - [ ] Direct `eval` runs in the global scope instead of the caller's
 
+## Embedding API (Stage B, done)
+
+Stage B of `docs/specs/2026-12-02-spacey-only-servo-design.md` made the public
+embedding API memory-safe. Safe code can no longer hold a value across a
+collection and read a freed cell.
+
+- [x] `Engine::scope` / `Context::scope` hand out a `Scope`; values are `Local`
+  handles tied to the scope's lifetime, backed by the root stack
+- [x] `Global` (rooting), `Weak` (cleared on death, optional callback, traced by
+  an owning host object) and `PinnedKey` handles; a stale or foreign handle
+  panics with a message instead of reading memory
+- [x] Raw `Value`, `Gc<T>` and `PropertyKey` are crate-private; `Engine::eval`
+  returns an `OwnedValue`
+- [x] Scoped host functions and typed host objects (`Class`, `HostObject`,
+  checked downcast along the class's parent chain, hooks receive the receiver)
+- [x] Interface tables (methods, accessors, constants) and a per-realm
+  interface registry
+- [x] Host objects as realm globals, per-context and per-realm embedder data
+  slots
+- [x] Uncaught-error hook, heap limit with an out-of-memory callback
+- [x] Boundary collection points (entry into host functions and hooks, return
+  to the embedder) under `SPACEY_GC_ZEAL`; scope and heap tests under Miri
+- [x] Criterion benchmarks (`cargo bench -p spacey-spidermonkey --bench engine`)
+
 ---
 
 ## Notes

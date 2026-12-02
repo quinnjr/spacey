@@ -1,6 +1,6 @@
 # Spacey as Servo's only JavaScript engine: direct port
 
-Status: draft for approval
+Status: stage B done (safe handle API and embedding features); stages C onward not started
 Date: 2026-12-02
 Supersedes: `2026-12-01-engine-neutral-servo-design.md` for everything after
 stage A. Stage A of that document (the embedding core) is finished and merged.

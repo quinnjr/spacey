@@ -134,6 +134,32 @@ fn main() {
 }
 ```
 
+To keep a value between scopes, turn the `Local` into a `Global`. A `Global`
+roots its value until it is dropped, and `Scope::local` turns it back into a
+`Local` in a later scope:
+
+```rust
+use spacey_spidermonkey::{Engine, Global, Obj};
+
+fn main() {
+    let mut engine = Engine::new();
+    let config: Global<Obj> = engine.scope(|s| {
+        let o = s.new_object();
+        let debug = s.boolean(true);
+        s.set(o, "debug", debug).unwrap();
+        s.global(o)
+    });
+
+    engine.scope(|s| s.collect_garbage()); // `config` survives collection
+
+    engine.scope(|s| {
+        let o = s.local(&config);
+        let debug = s.get(o, "debug").unwrap();
+        assert_eq!(s.as_boolean(debug), Some(true));
+    });
+}
+```
+
 ## Servo Integration
 
 Spacey is being developed with Servo integration as a primary goal. A Servo checkout placed next to this repository links its JavaScript engine through the `spacey-servo-js` crate, and runs classic scripts in Spacey when the `js_spacey_enabled` preference is set; see the [spacey-servo README](./crates/spacey-servo/README.md). The DOM still lives in SpiderMonkey. The planned integration points include:
