@@ -214,10 +214,14 @@ impl Bytecode {
     /// assert_eq!(code.add_constant(Constant::Number(1.0)), 0);
     /// assert_eq!(code.add_constant(Constant::String("x".into())), 1);
     /// ```
-    pub fn add_constant(&mut self, constant: Constant) -> u16 {
-        let index = self.constants.len();
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pool already holds `u32::MAX` constants.
+    pub fn add_constant(&mut self, constant: Constant) -> u32 {
+        let index = u32::try_from(self.constants.len()).expect("constant pool overflow");
         self.constants.push(constant);
-        index as u16
+        index
     }
 }
 
@@ -352,15 +356,16 @@ impl Instruction {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
     /// Constant pool index
-    Constant(u16),
+    Constant(u32),
     /// Local variable slot
     Local(u16),
     /// Absolute instruction index to jump to
     Jump(i32),
-    /// Number of arguments
-    ArgCount(u8),
+    /// Number of arguments (`Call`, `CallMethod`, `New`) or elements
+    /// (`NewArray`)
+    ArgCount(u32),
     /// Index of a [`Constant::String`] naming a property or global
-    Property(u16),
+    Property(u32),
     /// Index into the current function's [`FunctionTemplate::captures`]
     Capture(u16),
     /// Target of [`OpCode::Leave`]: the instruction to continue at and the
@@ -374,7 +379,7 @@ pub enum Operand {
     /// Operand of [`OpCode::WithBase`].
     With {
         /// Index of a [`Constant::String`] naming the identifier.
-        name: u16,
+        name: u32,
         /// How many `with` objects to search, innermost first (at least 1).
         count: u16,
     },
@@ -600,7 +605,7 @@ pub enum OpCode {
     // Object operations
     /// Create a new object
     NewObject,
-    /// Create a new array
+    /// Create a new array: `ArgCount(n)`, `[e1..en] -> [array]`.
     NewArray,
     /// `typeof` of the value on the stack: `[value] -> [type string]`.
     TypeOf,

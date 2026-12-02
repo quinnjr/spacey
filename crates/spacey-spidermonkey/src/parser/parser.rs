@@ -3,64 +3,53 @@
 use crate::Error;
 use crate::ast::*;
 use crate::lexer::{Scanner, Token, TokenKind};
+use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, StackScope};
 
-/// The deepest nesting of `(`, `[` and `{` that [`Parser::parse_script`]
-/// accepts.
+/// The tallest expression chain the parser builds without recursing, such
+/// as `a + b + c` or `a.b.c` (each operator adds one level).
+///
+/// Such chains are built in loops, so the stack budget does not see them,
+/// but compiling and dropping the tree recurse once per level.
 ///
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::parser::MAX_NESTING_DEPTH;
+/// use spacey_spidermonkey::parser::{MAX_CHAIN_HEIGHT, Parser};
 ///
-/// assert_eq!(MAX_NESTING_DEPTH, 2_000);
+/// let long = vec!["1"; MAX_CHAIN_HEIGHT + 2].join("+") + ";";
+/// assert!(Parser::new(&long).parse_program().is_err());
 /// ```
-pub const MAX_NESTING_DEPTH: usize = 2_000;
+pub const MAX_CHAIN_HEIGHT: usize = 4_096;
 
-/// The deepest nesting of `(`, `[` and `{` in `source`, scanning tokens
-/// without parsing. A `/` that cannot end an operand starts a regular
-/// expression, as in the parser. Scanning stops at the first invalid token;
-/// the parser reports it.
-fn nesting_depth(source: &str) -> usize {
-    let mut scanner = Scanner::new(source);
-    let mut depth = 0usize;
-    let mut deepest = 0usize;
-    // Whether the previous token ends an operand, so that `/` divides.
-    let mut after_operand = false;
-    loop {
-        let mut token = scanner.next_token();
-        if matches!(token.kind, TokenKind::Slash | TokenKind::SlashEqual) && !after_operand {
-            token = scanner.rescan_as_regex(token.span.start);
-        }
-        match token.kind {
-            TokenKind::Eof | TokenKind::Invalid => return deepest,
-            TokenKind::LeftParen | TokenKind::LeftBracket | TokenKind::LeftBrace => {
-                depth += 1;
-                deepest = deepest.max(depth);
-            }
-            TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace => {
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-        after_operand = matches!(
-            token.kind,
-            TokenKind::Number(_)
-                | TokenKind::BigInt(_)
-                | TokenKind::String(_)
-                | TokenKind::Template(_)
-                | TokenKind::RegExp { .. }
-                | TokenKind::True
-                | TokenKind::False
-                | TokenKind::Null
-                | TokenKind::This
-                | TokenKind::Identifier(_)
-                | TokenKind::RightParen
-                | TokenKind::RightBracket
-                | TokenKind::RightBrace
-                | TokenKind::PlusPlus
-                | TokenKind::MinusMinus
-        );
-    }
+/// The binary operator a token denotes and its precedence, from `||` (1) to
+/// the multiplicative operators (10).
+fn binary_operator(kind: &TokenKind) -> Option<(BinaryOperator, u8)> {
+    Some(match kind {
+        TokenKind::PipePipe => (BinaryOperator::LogicalOr, 1),
+        TokenKind::AmpersandAmpersand => (BinaryOperator::LogicalAnd, 2),
+        TokenKind::Pipe => (BinaryOperator::BitwiseOr, 3),
+        TokenKind::Caret => (BinaryOperator::BitwiseXor, 4),
+        TokenKind::Ampersand => (BinaryOperator::BitwiseAnd, 5),
+        TokenKind::EqualEqual => (BinaryOperator::Equal, 6),
+        TokenKind::NotEqual => (BinaryOperator::NotEqual, 6),
+        TokenKind::StrictEqual => (BinaryOperator::StrictEqual, 6),
+        TokenKind::StrictNotEqual => (BinaryOperator::StrictNotEqual, 6),
+        TokenKind::LessThan => (BinaryOperator::LessThan, 7),
+        TokenKind::LessThanEqual => (BinaryOperator::LessThanEqual, 7),
+        TokenKind::GreaterThan => (BinaryOperator::GreaterThan, 7),
+        TokenKind::GreaterThanEqual => (BinaryOperator::GreaterThanEqual, 7),
+        TokenKind::In => (BinaryOperator::In, 7),
+        TokenKind::Instanceof => (BinaryOperator::InstanceOf, 7),
+        TokenKind::LeftShift => (BinaryOperator::LeftShift, 8),
+        TokenKind::RightShift => (BinaryOperator::RightShift, 8),
+        TokenKind::UnsignedRightShift => (BinaryOperator::UnsignedRightShift, 8),
+        TokenKind::Plus => (BinaryOperator::Add, 9),
+        TokenKind::Minus => (BinaryOperator::Subtract, 9),
+        TokenKind::Star => (BinaryOperator::Multiply, 10),
+        TokenKind::Slash => (BinaryOperator::Divide, 10),
+        TokenKind::Percent => (BinaryOperator::Modulo, 10),
+        _ => return None,
+    })
 }
 
 /// A recursive descent parser for JavaScript.
@@ -68,6 +57,11 @@ pub struct Parser<'a> {
     scanner: Scanner<'a>,
     current: Token,
     previous: Token,
+    /// Stack bytes the parser may use (see [`crate::stack_budget`]).
+    stack_budget: usize,
+    /// The height of the chains built by the innermost chain loops so far
+    /// (see [`MAX_CHAIN_HEIGHT`]).
+    chain_height: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -79,6 +73,8 @@ impl<'a> Parser<'a> {
             scanner,
             current,
             previous: Token::new(TokenKind::Eof, crate::lexer::Span::new(0, 0)),
+            stack_budget: DEFAULT_STACK_BUDGET,
+            chain_height: 0,
         }
     }
 
@@ -90,41 +86,61 @@ impl<'a> Parser<'a> {
             scanner,
             current,
             previous: Token::new(TokenKind::Eof, crate::lexer::Span::new(0, 0)),
+            stack_budget: DEFAULT_STACK_BUDGET,
+            chain_height: 0,
         }
     }
 
-    /// Parses `source` as a script, first refusing bracket nesting deeper
-    /// than [`MAX_NESTING_DEPTH`].
-    ///
-    /// The parser and the compiler recurse once per nesting level, so very
-    /// deep sources would overflow the Rust stack. The nesting is measured
-    /// by a flat scan of the tokens before any recursive parsing starts.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::RangeError`] when `(`, `[` and `{` nest more than
-    /// [`MAX_NESTING_DEPTH`] levels deep, otherwise any error of
-    /// [`Parser::parse_program`].
+    /// Sets how many bytes of Rust stack the parser may use, measured from
+    /// the outermost engine entry on this thread (see
+    /// [`crate::stack_budget`]). Nesting that needs more is a `SyntaxError`.
+    /// The default is [`DEFAULT_STACK_BUDGET`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::Error;
     /// use spacey_spidermonkey::parser::Parser;
     ///
-    /// assert_eq!(Parser::parse_script("[[1]];").unwrap().body.len(), 1);
-    /// let deep = format!("{}{};", "[".repeat(5000), "]".repeat(5000));
-    /// assert!(matches!(Parser::parse_script(&deep), Err(Error::RangeError(_))));
+    /// let src = format!("{}1{};", "(".repeat(40), ")".repeat(40));
+    /// let mut parser = Parser::new(&src);
+    /// parser.set_stack_budget(1024);
+    /// assert!(parser.parse_program().is_err());
     /// ```
-    pub fn parse_script(source: &str) -> Result<Program, Error> {
-        if nesting_depth(source) > MAX_NESTING_DEPTH {
-            return Err(Error::RangeError("Maximum call stack size exceeded".into()));
+    pub fn set_stack_budget(&mut self, bytes: usize) {
+        self.stack_budget = bytes;
+    }
+
+    /// Fails with a `SyntaxError` once the stack budget is spent; called at
+    /// every recursive entry point.
+    fn guard_stack(&self) -> Result<(), Error> {
+        if stack_budget::exceeds(self.stack_budget) {
+            return Err(Error::SyntaxError("nesting too deep".into()));
         }
-        Parser::new(source).parse_program()
+        Ok(())
+    }
+
+    /// Starts a loop that builds a chain; returns the height to restore.
+    fn chain_start(&mut self) -> usize {
+        std::mem::take(&mut self.chain_height)
+    }
+
+    /// Counts one more link of the chain being built.
+    fn chain_link(&mut self) -> Result<(), Error> {
+        self.chain_height += 1;
+        if self.chain_height > MAX_CHAIN_HEIGHT {
+            return Err(Error::SyntaxError("expression chain too long".into()));
+        }
+        Ok(())
+    }
+
+    /// Ends a chain loop started with [`Parser::chain_start`].
+    fn chain_end(&mut self, saved: usize) {
+        self.chain_height = self.chain_height.max(saved);
     }
 
     /// Parses the source code into a Program AST node.
     pub fn parse_program(&mut self) -> Result<Program, Error> {
+        let _scope = StackScope::enter();
         let mut body = Vec::new();
 
         while !self.is_at_end() {
@@ -136,6 +152,7 @@ impl<'a> Parser<'a> {
 
     /// Parses a single statement.
     pub fn parse_statement(&mut self) -> Result<Statement, Error> {
+        self.guard_stack()?;
         // Handle TypeScript-only declarations (skip them entirely)
         if self.is_typescript_mode() {
             match &self.current.kind {
@@ -764,6 +781,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assignment(&mut self) -> Result<Expression, Error> {
+        self.guard_stack()?;
         let expr = self.parse_conditional()?;
 
         if self.check(&TokenKind::Equal) {
@@ -781,7 +799,7 @@ impl<'a> Parser<'a> {
 
     /// Parse conditional (ternary) expression: test ? consequent : alternate
     fn parse_conditional(&mut self) -> Result<Expression, Error> {
-        let test = self.parse_logical_or()?;
+        let test = self.parse_binary(1)?;
 
         if self.check(&TokenKind::Question) {
             self.advance(); // consume '?'
@@ -799,200 +817,32 @@ impl<'a> Parser<'a> {
         Ok(test)
     }
 
-    fn parse_logical_or(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_logical_and()?;
-
-        while self.check(&TokenKind::PipePipe) {
-            self.advance();
-            let right = self.parse_logical_and()?;
-            left = Expression::Binary(BinaryExpression {
-                operator: BinaryOperator::LogicalOr,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_logical_and(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_bitwise_or()?;
-
-        while self.check(&TokenKind::AmpersandAmpersand) {
-            self.advance();
-            let right = self.parse_bitwise_or()?;
-            left = Expression::Binary(BinaryExpression {
-                operator: BinaryOperator::LogicalAnd,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_bitwise_or(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_bitwise_xor()?;
-
-        while self.check(&TokenKind::Pipe) {
-            self.advance();
-            let right = self.parse_bitwise_xor()?;
-            left = Expression::Binary(BinaryExpression {
-                operator: BinaryOperator::BitwiseOr,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_bitwise_xor(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_bitwise_and()?;
-
-        while self.check(&TokenKind::Caret) {
-            self.advance();
-            let right = self.parse_bitwise_and()?;
-            left = Expression::Binary(BinaryExpression {
-                operator: BinaryOperator::BitwiseXor,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_bitwise_and(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_equality()?;
-
-        while self.check(&TokenKind::Ampersand) {
-            self.advance();
-            let right = self.parse_equality()?;
-            left = Expression::Binary(BinaryExpression {
-                operator: BinaryOperator::BitwiseAnd,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_equality(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_comparison()?;
-
-        loop {
-            let operator = match &self.current.kind {
-                TokenKind::EqualEqual => BinaryOperator::Equal,
-                TokenKind::NotEqual => BinaryOperator::NotEqual,
-                TokenKind::StrictEqual => BinaryOperator::StrictEqual,
-                TokenKind::StrictNotEqual => BinaryOperator::StrictNotEqual,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_comparison()?;
-            left = Expression::Binary(BinaryExpression {
-                operator,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_comparison(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_shift()?;
-
-        loop {
-            let operator = match &self.current.kind {
-                TokenKind::LessThan => BinaryOperator::LessThan,
-                TokenKind::LessThanEqual => BinaryOperator::LessThanEqual,
-                TokenKind::GreaterThan => BinaryOperator::GreaterThan,
-                TokenKind::GreaterThanEqual => BinaryOperator::GreaterThanEqual,
-                TokenKind::In => BinaryOperator::In,
-                TokenKind::Instanceof => BinaryOperator::InstanceOf,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_shift()?;
-            left = Expression::Binary(BinaryExpression {
-                operator,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_shift(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_additive()?;
-
-        loop {
-            let operator = match &self.current.kind {
-                TokenKind::LeftShift => BinaryOperator::LeftShift,
-                TokenKind::RightShift => BinaryOperator::RightShift,
-                TokenKind::UnsignedRightShift => BinaryOperator::UnsignedRightShift,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_additive()?;
-            left = Expression::Binary(BinaryExpression {
-                operator,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_additive(&mut self) -> Result<Expression, Error> {
-        let mut left = self.parse_multiplicative()?;
-
-        loop {
-            let operator = match &self.current.kind {
-                TokenKind::Plus => BinaryOperator::Add,
-                TokenKind::Minus => BinaryOperator::Subtract,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_multiplicative()?;
-            left = Expression::Binary(BinaryExpression {
-                operator,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-
-        Ok(left)
-    }
-
-    fn parse_multiplicative(&mut self) -> Result<Expression, Error> {
+    /// Parses a binary expression whose operators bind at least as tightly
+    /// as `min_precedence` (precedence climbing). One frame handles a whole
+    /// run of operators, and a run of equal precedence is a left-leaning
+    /// chain built in a loop, so nesting costs little stack.
+    fn parse_binary(&mut self, min_precedence: u8) -> Result<Expression, Error> {
+        let saved = self.chain_start();
         let mut left = self.parse_unary()?;
-
-        loop {
-            let operator = match &self.current.kind {
-                TokenKind::Star => BinaryOperator::Multiply,
-                TokenKind::Slash => BinaryOperator::Divide,
-                TokenKind::Percent => BinaryOperator::Modulo,
-                _ => break,
-            };
+        while let Some((operator, precedence)) = binary_operator(&self.current.kind) {
+            if precedence < min_precedence {
+                break;
+            }
             self.advance();
-            let right = self.parse_unary()?;
+            let right = self.parse_binary(precedence + 1)?;
+            self.chain_link()?;
             left = Expression::Binary(BinaryExpression {
                 operator,
                 left: Box::new(left),
                 right: Box::new(right),
             });
         }
-
+        self.chain_end(saved);
         Ok(left)
     }
 
     fn parse_unary(&mut self) -> Result<Expression, Error> {
+        self.guard_stack()?;
         // Check for prefix increment/decrement
         if self.check(&TokenKind::PlusPlus) {
             self.advance();
@@ -1038,6 +888,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_call(&mut self) -> Result<Expression, Error> {
+        let saved = self.chain_start();
         let mut expr = self.parse_primary()?;
 
         loop {
@@ -1045,6 +896,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let arguments = self.parse_arguments()?;
                 self.expect(&TokenKind::RightParen)?;
+                self.chain_link()?;
                 expr = Expression::Call(CallExpression {
                     callee: Box::new(expr),
                     arguments,
@@ -1052,6 +904,7 @@ impl<'a> Parser<'a> {
             } else if self.check(&TokenKind::Dot) {
                 self.advance();
                 let property = self.expect_identifier()?;
+                self.chain_link()?;
                 expr = Expression::Member(MemberExpression {
                     object: Box::new(expr),
                     property: MemberProperty::Identifier(property),
@@ -1061,6 +914,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let property = self.parse_expression()?;
                 self.expect(&TokenKind::RightBracket)?;
+                self.chain_link()?;
                 expr = Expression::Member(MemberExpression {
                     object: Box::new(expr),
                     property: MemberProperty::Expression(Box::new(property)),
@@ -1069,6 +923,7 @@ impl<'a> Parser<'a> {
             } else if self.check(&TokenKind::PlusPlus) {
                 // Postfix increment: x++
                 self.advance();
+                self.chain_link()?;
                 expr = Expression::Update(UpdateExpression {
                     operator: UpdateOperator::Increment,
                     argument: Box::new(expr),
@@ -1077,6 +932,7 @@ impl<'a> Parser<'a> {
             } else if self.check(&TokenKind::MinusMinus) {
                 // Postfix decrement: x--
                 self.advance();
+                self.chain_link()?;
                 expr = Expression::Update(UpdateExpression {
                     operator: UpdateOperator::Decrement,
                     argument: Box::new(expr),
@@ -1096,6 +952,7 @@ impl<'a> Parser<'a> {
             }
         }
 
+        self.chain_end(saved);
         Ok(expr)
     }
 
@@ -1116,6 +973,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<Expression, Error> {
+        self.guard_stack()?;
         match &self.current.kind {
             TokenKind::Number(n) => {
                 let value = *n;
@@ -1338,6 +1196,7 @@ impl<'a> Parser<'a> {
             if self.check(&TokenKind::Dot) {
                 self.advance();
                 let name = self.expect_identifier()?;
+                self.chain_link()?;
                 result = Expression::Member(MemberExpression {
                     object: Box::new(result),
                     property: MemberProperty::Identifier(name),
@@ -1347,6 +1206,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let prop = self.parse_expression()?;
                 self.expect(&TokenKind::RightBracket)?;
+                self.chain_link()?;
                 result = Expression::Member(MemberExpression {
                     object: Box::new(result),
                     property: MemberProperty::Expression(Box::new(prop)),
@@ -1355,6 +1215,7 @@ impl<'a> Parser<'a> {
             } else if self.check(&TokenKind::LeftParen) {
                 self.advance();
                 let args = self.parse_arguments()?;
+                self.chain_link()?;
                 result = Expression::Call(CallExpression {
                     callee: Box::new(result),
                     arguments: args,
@@ -1396,6 +1257,7 @@ impl<'a> Parser<'a> {
             if let Some(operator) = op {
                 self.advance();
                 let right = self.parse_unary()?;
+                self.chain_link()?;
                 result = Expression::Binary(BinaryExpression {
                     operator,
                     left: Box::new(result),
@@ -1439,6 +1301,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_new_expression(&mut self) -> Result<Expression, Error> {
+        self.guard_stack()?;
         self.advance(); // consume 'new'
 
         // Parse the callee - this should be a member expression without call
@@ -1465,6 +1328,7 @@ impl<'a> Parser<'a> {
             return self.parse_new_expression();
         }
 
+        let saved = self.chain_start();
         let mut expr = self.parse_primary()?;
 
         // Allow member access but not function calls
@@ -1472,6 +1336,7 @@ impl<'a> Parser<'a> {
             if self.check(&TokenKind::Dot) {
                 self.advance();
                 let property = self.expect_identifier()?;
+                self.chain_link()?;
                 expr = Expression::Member(MemberExpression {
                     object: Box::new(expr),
                     property: MemberProperty::Identifier(property),
@@ -1481,6 +1346,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let property = self.parse_expression()?;
                 self.expect(&TokenKind::RightBracket)?;
+                self.chain_link()?;
                 expr = Expression::Member(MemberExpression {
                     object: Box::new(expr),
                     property: MemberProperty::Expression(Box::new(property)),
@@ -1491,6 +1357,7 @@ impl<'a> Parser<'a> {
             }
         }
 
+        self.chain_end(saved);
         Ok(expr)
     }
 

@@ -57,6 +57,7 @@ pub mod lexer;
 pub mod machine;
 pub mod parser;
 pub mod runtime;
+pub mod stack_budget;
 pub mod vm;
 
 // Async and parallel modules

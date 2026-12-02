@@ -51,6 +51,7 @@ use crate::machine::{
     Thrown, Trace, Tracer, Value,
 };
 use crate::parser::Parser;
+use crate::stack_budget::{DEFAULT_STACK_BUDGET, StackScope};
 
 /// The heap size below which a safepoint never collects.
 const MIN_GC_THRESHOLD: usize = 1 << 20;
@@ -144,6 +145,9 @@ pub(crate) struct VmState {
     gc_threshold: usize,
     /// The most frames that may be active.
     pub(crate) max_frames: usize,
+    /// Stack bytes that calls from Rust may use (see
+    /// [`crate::stack_budget`]); also given to the parser and compiler.
+    pub(crate) stack_budget: usize,
     /// How many calls from Rust into script are active.
     pub(crate) rust_depth: usize,
 }
@@ -156,6 +160,7 @@ impl VmState {
             locals: Vec::new(),
             gc_threshold: MIN_GC_THRESHOLD,
             max_frames: DEFAULT_STACK_LIMIT,
+            stack_budget: DEFAULT_STACK_BUDGET,
             rust_depth: 0,
         }
     }
@@ -229,7 +234,10 @@ fn operand(instruction: &Instruction) -> &Operand {
 /// The index operand of a `Constant`, `Local` or `Property` instruction.
 fn index_operand(instruction: &Instruction) -> usize {
     match *operand(instruction) {
-        Operand::Constant(i) | Operand::Local(i) | Operand::Property(i) => usize::from(i),
+        Operand::Local(i) => usize::from(i),
+        Operand::Constant(i) | Operand::Property(i) => {
+            usize::try_from(i).expect("indices fit in usize")
+        }
         ref other => panic!("{:?} has operand {other:?}", instruction.opcode),
     }
 }
@@ -250,7 +258,7 @@ fn capture_operand(instruction: &Instruction) -> usize {
 
 fn count_operand(instruction: &Instruction) -> usize {
     match *operand(instruction) {
-        Operand::ArgCount(n) => usize::from(n),
+        Operand::ArgCount(n) => usize::try_from(n).expect("counts fit in usize"),
         ref other => panic!("{:?} has operand {other:?}", instruction.opcode),
     }
 }
@@ -319,16 +327,23 @@ impl Context {
     pub fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
         // TODO(task 8): record the origin for error reports.
         let _ = origin;
-        let compiled = Parser::parse_script(source)
-            .and_then(|program| Compiler::new().compile_script(&program));
+        let _scope = StackScope::enter();
+        self.enter_rust_call()?;
+        let budget = self.vm.stack_budget;
+        let mut parser = Parser::new(source);
+        parser.set_stack_budget(budget);
+        let compiled = parser.parse_program().and_then(|program| {
+            let mut compiler = Compiler::new();
+            compiler.set_stack_budget(budget);
+            compiler.compile_script(&program)
+        });
         let template = match compiled {
             Ok(template) => Arc::new(template),
-            Err(Error::RangeError(_)) => return Err(self.throw_stack_overflow()),
             Err(e) => {
+                self.leave_rust_call();
                 return Err(self.throw_error(ErrorKind::Syntax, compile_error_message(&e)));
             }
         };
-        self.enter_rust_call()?;
         let entry = self.vm.frames.len();
         self.push_frame(template);
         let result = self.run(entry);
@@ -1075,6 +1090,11 @@ pub(crate) mod tests {
         assert_eq!(ok("!\"a\";"), "false");
         assert_eq!(ok("void 1;"), "undefined");
         assert_eq!(ok("(1, 2);"), "2");
+        // Precedence and associativity across every binary level.
+        assert_eq!(ok("1 + 2 * 3 - 8 / 4 == 5 && 6 | 1;"), "7");
+        assert_eq!(ok("10 - 4 - 3;"), "3");
+        assert_eq!(ok("1 << 2 + 1 < 9 == true ^ 1;"), "0");
+        assert_eq!(ok("0 || 0 && 1 || 5;"), "5");
     }
 
     #[test]

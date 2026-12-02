@@ -322,12 +322,12 @@ fn compile_script_ok(src: &str) -> FunctionTemplate {
         .expect("should compile")
 }
 
-fn string_index(bytecode: &Bytecode, s: &str) -> u16 {
+fn string_index(bytecode: &Bytecode, s: &str) -> u32 {
     bytecode
         .constants
         .iter()
         .position(|c| *c == Constant::String(s.to_string()))
-        .expect("string constant present") as u16
+        .expect("string constant present") as u32
 }
 
 #[test]

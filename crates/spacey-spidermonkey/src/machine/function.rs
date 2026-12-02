@@ -61,9 +61,10 @@ use std::sync::Arc;
 use crate::compiler::FunctionTemplate;
 use crate::machine::interp::{Frame, LocalSlot, VarCell};
 use crate::machine::{
-    Context, ErrorKind, Gc, JsResult, Object, ObjectKind, PropertyDescriptor, PropertyKey, Thrown,
-    Tracer, Value,
+    Context, ErrorKind, Gc, JsResult, Object, ObjectKind, PropertyDescriptor, PropertyKey, Tracer,
+    Value,
 };
+use crate::stack_budget::{self, StackScope};
 
 /// The default limit on interpreter frames; see [`Context::set_stack_limit`].
 ///
@@ -493,6 +494,30 @@ impl Context {
         self.vm.max_frames = max_frames;
     }
 
+    /// Sets how many bytes of Rust stack the engine may use below its
+    /// outermost entry on this thread (see [`crate::stack_budget`]). Calls
+    /// from Rust into script (including accessors and `valueOf`/`toString`)
+    /// that would exceed it throw `RangeError: Maximum call stack size
+    /// exceeded`; source nesting that would exceed it while parsing or
+    /// compiling is a `SyntaxError`. The default is
+    /// [`DEFAULT_STACK_BUDGET`](crate::stack_budget::DEFAULT_STACK_BUDGET),
+    /// which suits a 2 MiB thread stack; raise it on bigger stacks.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// cx.set_stack_budget(256);
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// assert!(cx.evaluate("[[[[[[[[1]]]]]]]];", &origin).is_err());
+    /// cx.take_exception();
+    /// ```
+    pub fn set_stack_budget(&mut self, bytes: usize) {
+        self.vm.stack_budget = bytes;
+    }
+
     /// Calls `callee` with `this` and `args` (ES5 13.2.1 [[Call]]).
     ///
     /// # Errors
@@ -548,6 +573,7 @@ impl Context {
         args: &[Value],
         construct: bool,
     ) -> JsResult<Value> {
+        let _scope = StackScope::enter();
         self.enter_rust_call()?;
         let base = self.vm.stack.len();
         self.vm.stack.push(this);
@@ -565,10 +591,10 @@ impl Context {
     }
 
     /// Counts a call from Rust into script, throwing the `RangeError` when
-    /// [`MAX_RUST_DEPTH`] such calls are already active. Pair with
-    /// [`Context::leave_rust_call`].
+    /// [`MAX_RUST_DEPTH`] such calls are already active or the stack budget
+    /// is spent. Pair with [`Context::leave_rust_call`].
     pub(crate) fn enter_rust_call(&mut self) -> JsResult<()> {
-        if self.vm.rust_depth >= MAX_RUST_DEPTH {
+        if self.vm.rust_depth >= MAX_RUST_DEPTH || stack_budget::exceeds(self.vm.stack_budget) {
             return Err(self.throw_error(ErrorKind::Range, STACK_OVERFLOW));
         }
         self.vm.rust_depth += 1;
@@ -843,11 +869,6 @@ impl Context {
     pub(crate) fn upvalue(&self, index: usize) -> Gc<VarCell> {
         closure_capture(self.vm.frames.last().expect("a running frame"), index)
     }
-
-    /// Throws the `RangeError` for a too-deep call stack.
-    pub(crate) fn throw_stack_overflow(&mut self) -> Thrown {
-        self.throw_error(ErrorKind::Range, STACK_OVERFLOW)
-    }
 }
 
 /// The cell of capture `index` of the closure running in `frame`.
@@ -867,7 +888,7 @@ fn closure_capture(frame: &Frame, index: usize) -> Gc<VarCell> {
 mod tests {
     use super::*;
     use crate::machine::interp::tests::{eval, eval_in, ok};
-    use crate::machine::{CallArgs, Context, ScriptOrigin};
+    use crate::machine::{CallArgs, Context, ScriptOrigin, Thrown};
 
     const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
         name: "test.js",
@@ -1341,43 +1362,165 @@ mod tests {
     }
 
     fn native_recurse(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-        // Calls itself through Rust until the depth limit throws.
+        // Calls itself through Rust until a depth limit throws.
         cx.call(Value::object(args.callee), Value::UNDEFINED, &[])
+    }
+
+    /// Runs `f` on a fresh thread with a 2 MiB stack, the smallest the
+    /// default stack budget is meant for.
+    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(f)
+            .expect("a thread")
+            .join()
+            .expect("no panic")
     }
 
     #[test]
     fn test_nested_rust_calls_throw_range_error() {
-        // Each level re-enters the interpreter from Rust, about 4 KiB of
-        // Rust stack per level in a debug build; give the 512 levels room.
-        let result = std::thread::Builder::new()
-            .stack_size(32 << 20)
-            .spawn(|| {
-                let mut cx = Context::new();
-                define_native(&mut cx, "recurse", native_recurse, &[]);
-                let e = eval_err(&mut cx, "recurse();");
-                assert!(cx.vm.stack.is_empty());
-                assert_eq!(cx.vm.rust_depth, 0);
-                e
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-        assert!(result.starts_with("RangeError"), "{result}");
+        // Whichever fires first, the 512-call cap or the stack budget, it
+        // is a RangeError, and the context is clean afterwards.
+        let (e, clean) = on_small_stack(|| {
+            let mut cx = Context::new();
+            define_native(&mut cx, "recurse", native_recurse, &[]);
+            let e = eval_err(&mut cx, "recurse();");
+            let clean = cx.vm.stack.is_empty() && cx.vm.rust_depth == 0;
+            (e, clean)
+        });
+        assert!(
+            e.starts_with("RangeError: Maximum call stack size exceeded"),
+            "{e}"
+        );
+        assert!(clean);
     }
 
     #[test]
-    fn test_deeply_nested_literal_throws_range_error() {
+    fn test_hostile_nesting_fails_cleanly_on_small_stack() {
+        let deep = 100_000;
+        let sources = [
+            // A `/` the parser reads as a regex, hiding nothing from it.
+            format!("{{}} /\"/; {}{}; \"\";", "[".repeat(3000), "]".repeat(3000)),
+            format!("{}x;", "!".repeat(deep)),
+            format!("{}1;", "1+".repeat(deep)),
+            format!("{}1;", "if (1) ".repeat(deep)),
+            format!("var a; {}1;", "a=".repeat(deep)),
+            format!("{}{};", "[".repeat(deep), "]".repeat(deep)),
+            format!("{}{};", "[".repeat(1500), "]".repeat(1500)),
+            format!("{}1{};", "(".repeat(deep), ")".repeat(deep)),
+            format!("{}1{};", "{".repeat(deep), "}".repeat(deep)),
+            format!("{}X;", "new ".repeat(deep)),
+            format!("a{};", ".b".repeat(deep)),
+            format!("f{};", "()".repeat(deep)),
+            format!("{}1;", "-".repeat(deep)),
+            format!("{}0{};", "1?".repeat(deep), ":0".repeat(deep)),
+            format!("{}{};", "function f(){".repeat(deep), "}".repeat(deep)),
+        ];
+        let results = on_small_stack(move || {
+            let mut cx = Context::new();
+            let results: Vec<_> = sources.iter().map(|src| eval_in(&mut cx, src)).collect();
+            let after = eval_in(&mut cx, "1 + 1;");
+            let clean = cx.vm.frames.is_empty() && cx.vm.stack.is_empty();
+            (results, after, clean)
+        });
+        let (results, after, clean) = results;
+        for (i, r) in results.iter().enumerate() {
+            let e = r.as_ref().expect_err("hostile source is rejected");
+            assert!(e.starts_with("SyntaxError"), "source {i}: {e}");
+        }
+        assert_eq!(after, Ok("2".to_owned()));
+        assert!(clean);
+    }
+
+    #[test]
+    fn test_runaway_conversions_and_getters_throw_range_error() {
+        let (to_primitive, getter, after) = on_small_stack(|| {
+            let mut cx = Context::new();
+            let to_primitive = eval_in(
+                &mut cx,
+                "var o = {valueOf: function () { return o * 1; }}; o * 1;",
+            );
+            let g = cx
+                .evaluate("(function () { return this.x; });", &ORIGIN)
+                .unwrap();
+            let o = cx.new_object();
+            let x = cx.key("x");
+            let desc = PropertyDescriptor::accessor(g, Value::UNDEFINED, true, true);
+            cx.define_property(o, x, desc).unwrap();
+            let key = cx.key("p");
+            cx.set(cx.global(), key, Value::object(o)).unwrap();
+            let getter = eval_in(&mut cx, "p.x;");
+            (to_primitive, getter, eval_in(&mut cx, "2 * 3;"))
+        });
+        for e in [to_primitive, getter] {
+            let e = e.expect_err("runaway recursion throws");
+            assert!(
+                e.starts_with("RangeError: Maximum call stack size exceeded"),
+                "{e}"
+            );
+        }
+        assert_eq!(after, Ok("6".to_owned()));
+    }
+
+    #[test]
+    fn test_ordinary_nesting_works_on_small_stack() {
+        let r = on_small_stack(|| {
+            let src = format!(
+                "var f = function () {{ return {}1{}; }}; f()[0][0].length;",
+                "[".repeat(50),
+                "]".repeat(50)
+            );
+            eval(&src)
+        });
+        assert_eq!(r, Ok("1".to_owned()));
+    }
+
+    #[test]
+    fn test_deeply_nested_literal_throws_syntax_error() {
         let src = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
-        let e = eval(&src).unwrap_err();
+        let e = on_small_stack(move || eval(&src)).unwrap_err();
+        assert_eq!(e, "SyntaxError: nesting too deep");
+    }
+
+    #[test]
+    fn test_stack_budget_is_configurable() {
+        let mut cx = Context::new();
+        cx.set_stack_budget(0);
+        let e = eval_err(&mut cx, "1;");
         assert!(e.starts_with("RangeError"), "{e}");
-        // Brackets in strings, comments and regular expressions do not count.
-        let quoted = format!(
-            "\"{}\"; // {}\n/[(]{}/.x;",
-            "[".repeat(3000),
-            "(".repeat(3000),
-            "\\[".repeat(3000)
+        cx.set_stack_budget(crate::stack_budget::DEFAULT_STACK_BUDGET);
+        assert_eq!(eval_in(&mut cx, "[[1]][0][0];"), Ok("1".to_owned()));
+    }
+
+    #[test]
+    fn test_many_arguments_and_elements() {
+        let args: Vec<String> = (0..300).map(|i| i.to_string()).collect();
+        let args = args.join(", ");
+        assert_eq!(
+            ok(&format!(
+                "function f() {{ return arguments.length + arguments[299]; }} f({args});"
+            )),
+            "599"
         );
-        assert!(crate::parser::Parser::parse_script(&quoted).is_ok());
+        assert_eq!(
+            ok(&format!(
+                "var o = {{m: function (a) {{ return arguments.length + a; }}}}; o.m({args});"
+            )),
+            "300"
+        );
+        assert_eq!(
+            ok(&format!(
+                "function C() {{ this.n = arguments.length; this.last = arguments[299]; }}
+                 var c = new C({args}); c.n + c.last;"
+            )),
+            "599"
+        );
+        let elements: Vec<String> = (0..70_000).map(|i| i.to_string()).collect();
+        let src = format!(
+            "var a = [{}]; a.length + \":\" + a[69999];",
+            elements.join(",")
+        );
+        assert_eq!(ok(&src), "70000:69999");
     }
 
     #[test]

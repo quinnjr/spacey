@@ -52,6 +52,7 @@ use crate::ast::*;
 use crate::compiler::bytecode::{
     Bytecode, Capture, Constant, FunctionTemplate, Handler, Instruction, OpCode, Operand,
 };
+use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, StackScope};
 
 /// What a `break`/`continue` context belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +99,7 @@ struct FunctionState {
     /// Local slots captured by inner functions
     captured_locals: BTreeSet<u16>,
     /// Constant-pool indices of string constants, for deduplication
-    strings: HashMap<String, u16>,
+    strings: HashMap<String, u32>,
     /// Operand-stack slots held by enclosing statements
     held: u16,
     /// Open try/catch regions (with a `finally`) and `with` bodies
@@ -152,6 +153,8 @@ pub struct Compiler {
     state: FunctionState,
     /// Functions enclosing the current one, outermost (the script) first
     enclosing: Vec<EnclosingFrame>,
+    /// Stack bytes the compiler may use (see [`crate::stack_budget`]).
+    stack_budget: usize,
 }
 
 impl Compiler {
@@ -171,7 +174,37 @@ impl Compiler {
             scope: Scope::new(),
             state: FunctionState::default(),
             enclosing: Vec::new(),
+            stack_budget: DEFAULT_STACK_BUDGET,
         }
+    }
+
+    /// Sets how many bytes of Rust stack the compiler may use, measured
+    /// from the outermost engine entry on this thread (see
+    /// [`crate::stack_budget`]). Nesting that needs more is a `SyntaxError`.
+    /// The default is [`DEFAULT_STACK_BUDGET`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::compiler::Compiler;
+    /// use spacey_spidermonkey::parser::Parser;
+    ///
+    /// let program = Parser::new("[[[[[[[[1]]]]]]]];").parse_program().unwrap();
+    /// let mut compiler = Compiler::new();
+    /// compiler.set_stack_budget(64);
+    /// assert!(compiler.compile_script(&program).is_err());
+    /// ```
+    pub fn set_stack_budget(&mut self, bytes: usize) {
+        self.stack_budget = bytes;
+    }
+
+    /// Fails with a `SyntaxError` once the stack budget is spent; called at
+    /// every recursive entry point.
+    fn guard_stack(&self) -> Result<(), Error> {
+        if stack_budget::exceeds(self.stack_budget) {
+            return Err(Error::SyntaxError("nesting too deep".into()));
+        }
+        Ok(())
     }
 
     // ========================================================================
@@ -495,6 +528,7 @@ impl Compiler {
     /// assert!(Compiler::new().compile_script(&program).is_err());
     /// ```
     pub fn compile_script(&mut self, program: &Program) -> Result<FunctionTemplate, Error> {
+        let _scope = StackScope::enter();
         self.state.strict = has_use_strict(&program.body);
         self.hoist_declarations(&program.body)?;
 
@@ -631,7 +665,7 @@ impl Compiler {
     // ========================================================================
 
     /// Returns the index of a string constant, adding it once per function.
-    fn string_constant(&mut self, s: &str) -> u16 {
+    fn string_constant(&mut self, s: &str) -> u32 {
         if let Some(&idx) = self.state.strings.get(s) {
             return idx;
         }
@@ -856,6 +890,7 @@ impl Compiler {
     // ========================================================================
 
     fn compile_statement(&mut self, stmt: &Statement, keep_value: bool) -> Result<(), Error> {
+        self.guard_stack()?;
         match stmt {
             Statement::Expression(expr) => {
                 self.compile_expression(&expr.expression)?;
@@ -1403,6 +1438,7 @@ impl Compiler {
     // ========================================================================
 
     fn compile_expression(&mut self, expr: &Expression) -> Result<(), Error> {
+        self.guard_stack()?;
         match expr {
             Expression::Literal(lit) => self.compile_literal(lit),
             Expression::Binary(bin) => self.compile_binary(bin),
@@ -1468,7 +1504,7 @@ impl Compiler {
         for arg in arguments {
             self.compile_expression(arg)?;
         }
-        Ok(Operand::ArgCount(arguments.len() as u8))
+        Ok(Operand::ArgCount(count_operand(arguments.len())?))
     }
 
     fn compile_call(&mut self, call: &CallExpression) -> Result<(), Error> {
@@ -1528,7 +1564,7 @@ impl Compiler {
 
         self.emit(Instruction::with_operand(
             OpCode::NewArray,
-            Operand::ArgCount(arr.elements.len() as u8),
+            Operand::ArgCount(count_operand(arr.elements.len())?),
         ));
 
         Ok(())
@@ -1858,6 +1894,11 @@ fn has_use_strict(body: &[Statement]) -> bool {
         }
     }
     false
+}
+
+/// The `ArgCount` operand for `len` arguments or elements.
+fn count_operand(len: usize) -> Result<u32, Error> {
+    u32::try_from(len).map_err(|_| Error::SyntaxError("too many arguments or elements".into()))
 }
 
 impl Default for Compiler {

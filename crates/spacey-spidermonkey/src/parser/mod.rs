@@ -41,4 +41,4 @@ pub mod expressions;
 pub mod statements;
 pub mod typescript;
 
-pub use parser::{MAX_NESTING_DEPTH, Parser};
+pub use parser::{MAX_CHAIN_HEIGHT, Parser};
