@@ -2354,20 +2354,20 @@ fn with_count(n: usize) -> u16 {
 /// functions: `WithBase` counts are `u16` operands.
 const MAX_WITH_NESTING: usize = u16::MAX as usize;
 
-/// Whether a body starts with a `"use strict"` directive.
+/// Whether a body's directive prologue (ES5 14.1) holds a Use Strict
+/// Directive: the prologue is the leading statements that are lone string
+/// literals, and the directive is one written exactly `"use strict"` or
+/// `'use strict'`, with no escape sequence or line continuation.
 fn has_use_strict(body: &[Statement]) -> bool {
-    for stmt in body {
-        let Statement::Expression(expr) = stmt else {
-            return false;
-        };
-        let Expression::Literal(Literal::String(s)) = &expr.expression else {
-            return false;
-        };
-        if s == "use strict" {
-            return true;
-        }
-    }
-    false
+    body.iter()
+        .map_while(|stmt| match stmt {
+            Statement::Expression(ExpressionStatement {
+                directive: Some(raw),
+                ..
+            }) => Some(raw),
+            _ => None,
+        })
+        .any(|raw| raw == "use strict")
 }
 
 /// The `ArgCount` operand for `len` arguments or elements.

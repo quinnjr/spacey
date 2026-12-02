@@ -71,6 +71,32 @@ fn assignment_operator(kind: &TokenKind) -> Option<AssignmentOperator> {
     })
 }
 
+/// Whether the source text of a string literal holds an octal escape:
+/// `\1` to `\7`, or `\0` followed by a decimal digit (ES5 7.8.4 allows
+/// only a lone `\0`; the rest are Annex B.1.2 and not allowed in strict
+/// code).
+fn has_octal_escape(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            continue;
+        }
+        match chars.next() {
+            Some('1'..='7') => return true,
+            Some('0') if chars.clone().next().is_some_and(|d| d.is_ascii_digit()) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The error for an octal escape in strict code.
+fn octal_escape_error() -> Error {
+    Error::SyntaxError("Octal escape sequences are not allowed in strict mode".into())
+}
+
 /// A recursive descent parser for JavaScript.
 pub struct Parser<'a> {
     scanner: Scanner<'a>,
@@ -89,6 +115,9 @@ pub struct Parser<'a> {
     /// of a `for` initialiser (ES3's *ExpressionNoIn*), true again inside
     /// brackets, arguments and functions.
     in_allowed: bool,
+    /// Whether the code being parsed is strict (ES5 10.1.1), as far as the
+    /// parser needs to know: strict code may not use octal escapes.
+    strict: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -105,6 +134,7 @@ impl<'a> Parser<'a> {
             stack_budget: DEFAULT_STACK_BUDGET,
             chain_height: 0,
             in_allowed: true,
+            strict: false,
         }
     }
 
@@ -121,6 +151,7 @@ impl<'a> Parser<'a> {
             stack_budget: DEFAULT_STACK_BUDGET,
             chain_height: 0,
             in_allowed: true,
+            strict: false,
         }
     }
 
@@ -187,13 +218,76 @@ impl<'a> Parser<'a> {
     /// Parses the source code into a Program AST node.
     pub fn parse_program(&mut self) -> Result<Program, Error> {
         let _scope = StackScope::enter();
-        let mut body = Vec::new();
-
-        while !self.is_at_end() {
-            body.push(self.parse_statement()?);
+        let body = self.parse_body()?;
+        if !self.is_at_end() {
+            // `parse_body` stops at a `}` that closes nothing.
+            return Err(Error::SyntaxError(format!(
+                "Unexpected token {:?}",
+                self.current.kind
+            )));
         }
-
         Ok(Program { body })
+    }
+
+    /// Parses the statements of a program or function body, up to a `}`
+    /// or the end: a directive prologue (ES5 14.1), whose Use Strict
+    /// Directive makes the rest of the body strict, then the rest.
+    fn parse_body(&mut self) -> Result<Vec<Statement>, Error> {
+        let outer_strict = self.strict;
+        let result = self.parse_body_statements();
+        self.strict = outer_strict;
+        result
+    }
+
+    fn parse_body_statements(&mut self) -> Result<Vec<Statement>, Error> {
+        let mut body = Vec::new();
+        let mut in_prologue = true;
+        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
+            let statement = self.parse_statement()?;
+            if in_prologue {
+                match &statement {
+                    Statement::Expression(ExpressionStatement {
+                        directive: Some(raw),
+                        ..
+                    }) => {
+                        if raw == "use strict" && !self.strict {
+                            self.strict = true;
+                            // The directives before it are strict code too.
+                            let octal = body.iter().any(|s| {
+                                matches!(s, Statement::Expression(ExpressionStatement {
+                                    directive: Some(raw),
+                                    ..
+                                }) if has_octal_escape(raw))
+                            });
+                            if octal {
+                                return Err(octal_escape_error());
+                            }
+                        }
+                    }
+                    _ => in_prologue = false,
+                }
+            }
+            body.push(statement);
+        }
+        Ok(body)
+    }
+
+    /// Consumes the current string token, which in strict code must not
+    /// hold an octal escape (ES5 7.8.4, Annex B.1.2, C).
+    fn advance_string(&mut self) -> Result<(), Error> {
+        if self.strict && has_octal_escape(self.token_text(&self.current)) {
+            return Err(octal_escape_error());
+        }
+        self.advance();
+        Ok(())
+    }
+
+    /// The source text of a string token between its quotes.
+    fn token_text(&self, token: &Token) -> &'a str {
+        let source: &'a str = self.source;
+        source
+            .get(token.span.start + 1..token.span.end.saturating_sub(1))
+            .unwrap_or("")
     }
 
     /// The 1-based line on which byte `offset` of the source lies. Line
@@ -492,13 +586,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function_body(&mut self) -> Result<Vec<Statement>, Error> {
-        let mut body = Vec::new();
-
-        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
-            body.push(self.parse_statement()?);
-        }
-
-        Ok(body)
+        self.parse_body()
     }
 
     fn parse_if_statement(&mut self) -> Result<Statement, Error> {
@@ -877,11 +965,26 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let first = matches!(
+            self.current.kind,
+            TokenKind::String(_) | TokenKind::StringUnits(_)
+        )
+        .then(|| self.token_text(&self.current).to_owned());
         let expression = self.parse_expression()?;
         self.consume_semicolon()?;
+        // A string literal that is the whole expression: an expression
+        // beginning with a string token parses to a string literal only
+        // when nothing follows the token.
+        let directive = first.filter(|_| {
+            matches!(
+                expression,
+                Expression::Literal(Literal::String(_) | Literal::StringUnits(_))
+            )
+        });
         Ok(Statement::Expression(ExpressionStatement {
             line: 0,
             expression,
+            directive,
         }))
     }
 
@@ -1106,12 +1209,12 @@ impl<'a> Parser<'a> {
             }
             TokenKind::String(s) => {
                 let value = s.clone();
-                self.advance();
+                self.advance_string()?;
                 Ok(Expression::Literal(Literal::String(value)))
             }
             TokenKind::StringUnits(units) => {
                 let value = units.clone();
-                self.advance();
+                self.advance_string()?;
                 Ok(Expression::Literal(Literal::StringUnits(value)))
             }
             TokenKind::True => {
@@ -1384,12 +1487,12 @@ impl<'a> Parser<'a> {
             let key = match &self.current.kind {
                 TokenKind::String(s) => {
                     let key = PropertyKey::Literal(Literal::String(s.clone()));
-                    self.advance();
+                    self.advance_string()?;
                     key
                 }
                 TokenKind::StringUnits(units) => {
                     let key = PropertyKey::Literal(Literal::StringUnits(units.clone()));
-                    self.advance();
+                    self.advance_string()?;
                     key
                 }
                 TokenKind::Number(n) => {
@@ -1980,6 +2083,7 @@ impl<'a> Parser<'a> {
                     // String enum - no reverse mapping
                     let assign_stmt = Statement::Expression(ExpressionStatement {
                         line: 0,
+                        directive: None,
                         expression: Expression::Assignment(AssignmentExpression {
                             operator: AssignmentOperator::Assign,
                             left: Box::new(Expression::Member(MemberExpression {
@@ -2010,6 +2114,7 @@ impl<'a> Parser<'a> {
             // EnumName["MemberName"] = value
             let forward_assign = Statement::Expression(ExpressionStatement {
                 line: 0,
+                directive: None,
                 expression: Expression::Assignment(AssignmentExpression {
                     operator: AssignmentOperator::Assign,
                     left: Box::new(Expression::Member(MemberExpression {
@@ -2028,6 +2133,7 @@ impl<'a> Parser<'a> {
             if let Expression::Literal(Literal::Number(_)) = value_expr {
                 let reverse_assign = Statement::Expression(ExpressionStatement {
                     line: 0,
+                    directive: None,
                     expression: Expression::Assignment(AssignmentExpression {
                         operator: AssignmentOperator::Assign,
                         left: Box::new(Expression::Member(MemberExpression {
@@ -2050,6 +2156,61 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn directives(src: &str) -> Vec<Option<String>> {
+        let program = Parser::new(src).parse_program().unwrap();
+        program
+            .body
+            .iter()
+            .map(|s| match s {
+                Statement::Expression(e) => e.directive.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_directive_is_raw_text_of_lone_string_statement() {
+        assert_eq!(
+            directives("'use\\x20strict'; \"a\" + 1; (\"b\"); \"c\"\n\"\\ud800\"; 1;"),
+            vec![
+                Some("use\\x20strict".into()),
+                None,
+                None,
+                Some("c".into()),
+                Some("\\ud800".into()),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_has_octal_escape_finds_legacy_octal_only() {
+        for raw in ["\\1", "a\\7b", "\\00", "\\08", "\\101"] {
+            assert!(has_octal_escape(raw), "{raw}");
+        }
+        for raw in ["", "\\0", "\\0a", "\\\\1", "\\x41", "\\8", "1"] {
+            assert!(!has_octal_escape(raw), "{raw}");
+        }
+    }
+
+    #[test]
+    fn test_octal_escape_is_syntax_error_only_in_strict_code() {
+        assert!(Parser::new("'\\1';").parse_program().is_ok());
+        assert!(Parser::new("'use strict'; '\\1';").parse_program().is_err());
+        assert!(Parser::new("'\\1'; 'use strict';").parse_program().is_err());
+        assert!(
+            Parser::new("function f() { 'use strict'; } '\\1';")
+                .parse_program()
+                .is_ok()
+        );
+        assert!(
+            Parser::new("'use\\x20strict'; '\\1';")
+                .parse_program()
+                .is_ok()
+        );
+        assert!(Parser::new("}").parse_program().is_err());
+    }
 
     // Helper to parse and get first statement
     fn parse_stmt(src: &str) -> Statement {

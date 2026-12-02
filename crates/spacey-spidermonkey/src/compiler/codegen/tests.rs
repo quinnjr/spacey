@@ -734,6 +734,7 @@ fn expression_statement(expression: Expression) -> Statement {
     Statement::Expression(ExpressionStatement {
         line: 0,
         expression,
+        directive: None,
     })
 }
 

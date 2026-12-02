@@ -1753,6 +1753,105 @@ pub(crate) mod tests {
         assert_eq!(ok("\"\\x41\\u0042\\103\";"), "ABC");
     }
 
+    fn thrown_name(src: &str) -> String {
+        let e = eval(src).expect_err(src);
+        e.split(':').next().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn test_use_strict_directive_must_be_escape_free() {
+        let strict_this = "return this === undefined; })();";
+        assert_eq!(
+            ok(&format!("(function () {{ \"use strict\"; {strict_this}")),
+            "true"
+        );
+        assert_eq!(
+            ok(&format!("(function () {{ 'use strict'; {strict_this}")),
+            "true"
+        );
+        // ES5 14.1: a Use Strict Directive has no EscapeSequence or
+        // LineContinuation.
+        assert_eq!(
+            ok(&format!(
+                "(function () {{ \"use\\x20strict\"; {strict_this}"
+            )),
+            "false"
+        );
+        assert_eq!(
+            ok(&format!(
+                "(function () {{ \"use \\u0073trict\"; {strict_this}"
+            )),
+            "false"
+        );
+        assert_eq!(
+            ok(&format!(
+                "(function () {{ \"use \\\nstrict\"; {strict_this}"
+            )),
+            "false"
+        );
+        assert_eq!(
+            ok(
+                "(function () { \"use\\x20strict\"; undeclared_q = 1; return typeof undeclared_q; })();"
+            ),
+            "number"
+        );
+        // Only a lone string literal is a directive.
+        assert_eq!(
+            ok(&format!("(function () {{ (\"use strict\"); {strict_this}")),
+            "false"
+        );
+        assert_eq!(
+            ok(&format!(
+                "(function () {{ \"use strict\" + 1; {strict_this}"
+            )),
+            "false"
+        );
+        // Other directives, even with escapes or lone surrogates, keep the
+        // prologue going.
+        assert_eq!(
+            ok(&format!(
+                "(function () {{ \"\\ud800\"; \"use strict\"; {strict_this}"
+            )),
+            "true"
+        );
+        assert_eq!(
+            ok(&format!(
+                "(function () {{ \"a\\x41\"; \"use strict\"; {strict_this}"
+            )),
+            "true"
+        );
+        assert_eq!(
+            ok(&format!("(function () {{ 1; \"use strict\"; {strict_this}")),
+            "false"
+        );
+    }
+
+    #[test]
+    fn test_octal_escape_in_strict_code_is_syntax_error() {
+        for src in [
+            "\"use strict\"; \"\\101\";",
+            "\"use strict\"; \"\\08\";",
+            "\"use strict\"; \"\\1\";",
+            "\"\\01\"; \"use strict\";",
+            "function f() { \"use strict\"; return \"\\7\"; }",
+            "\"use strict\"; function f() { return \"\\7\"; }",
+            "\"use strict\"; ({\"\\1\": 1});",
+        ] {
+            assert_eq!(thrown_name(src), "SyntaxError", "{src}");
+        }
+        assert_eq!(ok("\"use strict\"; \"\\0\".length;"), "1");
+        assert_eq!(ok("\"use strict\"; \"\\\\101\";"), "\\101");
+        assert_eq!(ok("\"\\101\";"), "A");
+        assert_eq!(ok("function f() { \"use strict\"; } \"\\101\";"), "A");
+    }
+
+    #[test]
+    fn test_raw_line_terminator_in_string_is_syntax_error() {
+        assert_eq!(thrown_name("\"a\nb\";"), "SyntaxError");
+        assert_eq!(thrown_name("'a\rb';"), "SyntaxError");
+        assert_eq!(ok("\"a\\\nb\";"), "ab");
+    }
+
     #[test]
     fn test_array_literal_holes_are_absent() {
         assert_eq!(

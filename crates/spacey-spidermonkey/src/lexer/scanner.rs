@@ -505,6 +505,9 @@ impl<'a> Scanner<'a> {
             match self.advance() {
                 None => return TokenKind::Invalid, // Unterminated string
                 Some((_, ch)) if ch == quote => break,
+                // A raw CR or LF ends the line, not the string (ES5 7.8.4);
+                // U+2028 and U+2029 may appear raw, as ES2019 and JSON allow.
+                Some((_, '\n' | '\r')) => return TokenKind::Invalid,
                 Some((_, '\\')) => {
                     let Some((_, escaped)) = self.advance() else {
                         return TokenKind::Invalid;
@@ -1063,6 +1066,18 @@ mod tests {
                 "{src:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_scan_string_raw_line_terminator_is_invalid() {
+        for src in ["\"a\nb\"", "'a\rb'", "\"a\r\nb\""] {
+            assert_eq!(scan_string_token(src), TokenKind::Invalid, "{src:?}");
+        }
+        // ES2019 lets U+2028 and U+2029 appear raw, as JSON does.
+        assert_eq!(
+            scan_string_token("\"a\u{2028}b\""),
+            TokenKind::String("a\u{2028}b".into())
+        );
     }
 
     #[test]

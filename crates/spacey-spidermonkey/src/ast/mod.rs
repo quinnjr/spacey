@@ -187,6 +187,11 @@ pub struct ExpressionStatement {
     /// The 1-based line, relative to the start of the source, on which
     /// the statement starts; 0 when unknown (built outside the parser).
     pub line: u32,
+    /// When the statement is a lone string literal, and so may be a
+    /// directive (ES5 14.1), the literal's source text between the quotes.
+    /// Only an exact `use strict` here is a Use Strict Directive: one
+    /// written with an escape sequence or line continuation is not.
+    pub directive: Option<String>,
 }
 
 /// A block statement.
