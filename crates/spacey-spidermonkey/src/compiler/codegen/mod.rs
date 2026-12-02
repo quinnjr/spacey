@@ -504,16 +504,18 @@ impl Compiler {
 
         // The body's top-level `let`/`const` bindings are declared before
         // the hoisted functions are compiled, so those functions capture
-        // them instead of resolving the names to globals.
-        let lexical = statements.iter().filter(|_| !func_decls.is_empty());
-        for stmt in lexical {
-            if let Statement::VariableDeclaration(decl) = stmt
-                && decl.kind != VariableKind::Var
-            {
-                for declarator in &decl.declarations {
-                    let mutable = decl.kind != VariableKind::Const;
-                    let slot = self.scope.declare(declarator.id.name.clone(), mutable)?;
-                    self.state.predeclared.push(slot);
+        // them instead of resolving the names to globals. Only bodies with
+        // hoisted functions need it.
+        if !func_decls.is_empty() {
+            for stmt in statements {
+                if let Statement::VariableDeclaration(decl) = stmt
+                    && decl.kind != VariableKind::Var
+                {
+                    for declarator in &decl.declarations {
+                        let mutable = decl.kind != VariableKind::Const;
+                        let slot = self.scope.declare(declarator.id.name.clone(), mutable)?;
+                        self.state.predeclared.push(slot);
+                    }
                 }
             }
         }
@@ -1032,9 +1034,9 @@ impl Compiler {
             Statement::ForIn(for_in) => {
                 self.compile_for_in_like(&for_in.left, &for_in.right, &for_in.body, for_in.line)?
             }
-            Statement::ForOf(for_of) => {
-                // ES6 for-of is approximated with for-in iteration.
-                self.compile_for_in_like(&for_of.left, &for_of.right, &for_of.body, 0)?
+            Statement::ForOf(_) => {
+                // Compiling it as for-in would silently iterate keys.
+                return Err(Error::SyntaxError("for-of is not supported".into()));
             }
             Statement::DoWhile(do_while) => self.compile_do_while_statement(do_while)?,
             Statement::Switch(switch_stmt) => self.compile_switch_statement(switch_stmt)?,
@@ -1342,6 +1344,18 @@ impl Compiler {
         body: &Statement,
         line: u32,
     ) -> Result<(), Error> {
+        if let ForInLeft::Declaration(decl) = left {
+            if decl.declarations.len() != 1 {
+                return Err(Error::SyntaxError(
+                    "Invalid left-hand side in for-in: expected one declaration".into(),
+                ));
+            }
+            if decl.kind != VariableKind::Var && decl.declarations[0].init.is_some() {
+                return Err(Error::SyntaxError(
+                    "for-in let/const declaration may not have an initializer".into(),
+                ));
+            }
+        }
         // `for (var k = init in o)` (ES3 12.6.4) runs the initialiser first.
         if let ForInLeft::Declaration(decl) = left
             && decl.kind == VariableKind::Var

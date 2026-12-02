@@ -569,6 +569,11 @@ pub enum OpCode {
     GetProperty,
     /// Set a property. `Property(name)`: `[obj, value] -> [value]`; no
     /// operand: `[obj, value, key] -> [value]`.
+    ///
+    /// For `o[k] = v` the key is converted to a property key here, after `v`
+    /// is evaluated (ES3 11.2.1 converts it before; observable only through
+    /// a key whose `toString` has effects). Compound assignment and `++`/`--`
+    /// convert it first, with `ToPropertyKey`, before reading the property.
     SetProperty,
     /// Delete a property. `Property(name)`: `[obj] -> [bool]`; no operand:
     /// `[obj, key] -> [bool]`. Throws `TypeError` if `obj` is `undefined` or
@@ -713,6 +718,11 @@ pub enum OpCode {
     /// guard and the call yields 3; in `with ({x: 5}) { try { throw 1; }
     /// catch (x) { x; } }` the catch parameter is declared inside the `with`,
     /// so `x` is 1.
+    ///
+    /// A function declaration inside a `with` body is hoisted to the top of
+    /// its function (or script) and instantiated there, outside the `with`:
+    /// it does not see the `with` object (as built; ES3 has no function
+    /// declarations in blocks). A function expression there does.
     WithBase,
 
     // Iteration

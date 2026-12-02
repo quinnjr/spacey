@@ -1064,8 +1064,31 @@ fn test_for_in_let_declares_local() {
 }
 
 #[test]
-fn test_for_of_break_is_supported() {
-    compile_ok("for (var v of a) { break; }");
+fn test_for_of_is_a_syntax_error_until_implemented() {
+    // It used to be compiled as for-in, silently iterating keys.
+    for src in ["for (var v of a) { break; }", "for (x of [5, 6]) {}"] {
+        let err = compile_source(src).unwrap_err();
+        assert!(
+            matches!(&err, Error::SyntaxError(m) if m == "for-of is not supported"),
+            "{src}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn test_for_in_declaration_rules() {
+    for src in [
+        "for (var j, k in o) {}",
+        "for (let k = 5 in o) {}",
+        "for (const k = 5 in o) {}",
+    ] {
+        assert!(
+            matches!(compile_source(src), Err(Error::SyntaxError(_))),
+            "{src}"
+        );
+    }
+    compile_ok("for (var k = 5 in o) {}");
+    compile_ok("for (let k in o) {}");
 }
 
 #[test]
