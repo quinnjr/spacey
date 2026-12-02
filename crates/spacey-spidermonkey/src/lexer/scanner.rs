@@ -141,7 +141,10 @@ impl<'a> Scanner<'a> {
     fn skip_whitespace_and_comments(&mut self) {
         loop {
             match self.peek() {
-                Some(' ' | '\t' | '\n' | '\r') => {
+                // WhiteSpace and LineTerminator (ES5 7.2, 7.3): Unicode
+                // White_Space is exactly those, Zs included, plus U+0085,
+                // which JavaScript does not count; the BOM is added.
+                Some(c) if c == '\u{FEFF}' || (c.is_whitespace() && c != '\u{85}') => {
                     self.advance();
                 }
                 Some('/') => {
@@ -151,7 +154,7 @@ impl<'a> Scanner<'a> {
                             self.advance(); // consume first '/'
                             self.advance(); // consume second '/'
                             while let Some(ch) = self.peek() {
-                                if ch == '\n' || ch == '\r' {
+                                if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
                                     break;
                                 }
                                 self.advance();
@@ -831,6 +834,20 @@ mod tests {
         assert!(matches!(scanner.next_token().kind, TokenKind::RightBrace));
         assert!(matches!(scanner.next_token().kind, TokenKind::LeftParen));
         assert!(matches!(scanner.next_token().kind, TokenKind::RightParen));
+    }
+
+    #[test]
+    fn test_unicode_whitespace_and_line_terminators_are_skipped() {
+        let src = "\u{A0}\u{FEFF}\u{B}\u{C}\u{3000}a\u{2029}// c\u{2028}b";
+        let mut scanner = Scanner::new(src);
+        assert_eq!(scanner.next_token().kind, TokenKind::Identifier("a".into()));
+        assert_eq!(scanner.next_token().kind, TokenKind::Identifier("b".into()));
+        assert_eq!(scanner.next_token().kind, TokenKind::Eof);
+        // U+0085 is not JavaScript whitespace.
+        assert!(!matches!(
+            Scanner::new("\u{85}").next_token().kind,
+            TokenKind::Eof
+        ));
     }
 
     #[test]

@@ -252,7 +252,7 @@ impl<'a> Parser<'a> {
             TokenKind::With => self.parse_with_statement(),
             TokenKind::Debugger => {
                 self.advance();
-                self.expect(&TokenKind::Semicolon)?;
+                self.consume_semicolon()?;
                 Ok(Statement::Debugger)
             }
             TokenKind::LeftBrace => self.parse_block_statement(),
@@ -306,18 +306,17 @@ impl<'a> Parser<'a> {
     fn parse_break_statement(&mut self) -> Result<Statement, Error> {
         self.advance(); // consume 'break'
 
-        // Check for label (no line terminator before label)
-        if !self.check(&TokenKind::Semicolon)
-            && !self.is_at_end()
+        // A label must be on the same line (ES3 7.9.1 restricted production).
+        if !self.newline_before()
             && let TokenKind::Identifier(label) = &self.current.kind
         {
             let label = label.clone();
             self.advance();
-            self.expect(&TokenKind::Semicolon)?;
+            self.consume_semicolon()?;
             return Ok(Statement::BreakLabel(label));
         }
 
-        self.expect(&TokenKind::Semicolon)?;
+        self.consume_semicolon()?;
         Ok(Statement::Break)
     }
 
@@ -325,18 +324,17 @@ impl<'a> Parser<'a> {
     fn parse_continue_statement(&mut self) -> Result<Statement, Error> {
         self.advance(); // consume 'continue'
 
-        // Check for label (no line terminator before label)
-        if !self.check(&TokenKind::Semicolon)
-            && !self.is_at_end()
+        // A label must be on the same line (ES3 7.9.1 restricted production).
+        if !self.newline_before()
             && let TokenKind::Identifier(label) = &self.current.kind
         {
             let label = label.clone();
             self.advance();
-            self.expect(&TokenKind::Semicolon)?;
+            self.consume_semicolon()?;
             return Ok(Statement::ContinueLabel(label));
         }
 
-        self.expect(&TokenKind::Semicolon)?;
+        self.consume_semicolon()?;
         Ok(Statement::Continue)
     }
 
@@ -386,7 +384,7 @@ impl<'a> Parser<'a> {
             self.advance();
         }
 
-        self.expect(&TokenKind::Semicolon)?;
+        self.consume_semicolon()?;
 
         Ok(Statement::VariableDeclaration(VariableDeclaration {
             line: 0,
@@ -563,7 +561,11 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LeftParen)?;
         let test = self.parse_expression()?;
         self.expect(&TokenKind::RightParen)?;
-        self.expect(&TokenKind::Semicolon)?;
+        // As in ES2015 and every browser, a `;` is inserted after the `)`
+        // of a do-while even without a line terminator.
+        if self.check(&TokenKind::Semicolon) {
+            self.advance();
+        }
 
         Ok(Statement::DoWhile(DoWhileStatement {
             line: 0,
@@ -698,8 +700,11 @@ impl<'a> Parser<'a> {
 
     fn parse_throw_statement(&mut self) -> Result<Statement, Error> {
         self.advance(); // consume 'throw'
+        if self.newline_before() {
+            return Err(Error::SyntaxError("Illegal newline after throw".into()));
+        }
         let argument = self.parse_expression()?;
-        self.expect(&TokenKind::Semicolon)?;
+        self.consume_semicolon()?;
         Ok(Statement::Throw(ThrowStatement { line: 0, argument }))
     }
 
@@ -800,12 +805,17 @@ impl<'a> Parser<'a> {
 
     fn parse_return_statement(&mut self) -> Result<Statement, Error> {
         self.advance(); // consume 'return'
-        let argument = if self.check(&TokenKind::Semicolon) {
+        // The expression must start on the same line (ES3 7.9.1).
+        let argument = if self.check(&TokenKind::Semicolon)
+            || self.check(&TokenKind::RightBrace)
+            || self.is_at_end()
+            || self.newline_before()
+        {
             None
         } else {
             Some(self.parse_expression()?)
         };
-        self.expect(&TokenKind::Semicolon)?;
+        self.consume_semicolon()?;
 
         Ok(Statement::Return(ReturnStatement { line: 0, argument }))
     }
@@ -842,7 +852,7 @@ impl<'a> Parser<'a> {
         }
 
         let expression = self.parse_expression()?;
-        self.expect(&TokenKind::Semicolon)?;
+        self.consume_semicolon()?;
         Ok(Statement::Expression(ExpressionStatement {
             line: 0,
             expression,
@@ -994,8 +1004,8 @@ impl<'a> Parser<'a> {
                     property: MemberProperty::Expression(Box::new(property)),
                     computed: true,
                 });
-            } else if self.check(&TokenKind::PlusPlus) {
-                // Postfix increment: x++
+            } else if self.check(&TokenKind::PlusPlus) && !self.newline_before() {
+                // Postfix increment: x++ (not across a line terminator)
                 self.advance();
                 self.chain_link()?;
                 expr = Expression::Update(UpdateExpression {
@@ -1003,8 +1013,8 @@ impl<'a> Parser<'a> {
                     argument: Box::new(expr),
                     prefix: false,
                 });
-            } else if self.check(&TokenKind::MinusMinus) {
-                // Postfix decrement: x--
+            } else if self.check(&TokenKind::MinusMinus) && !self.newline_before() {
+                // Postfix decrement: x-- (not across a line terminator)
                 self.advance();
                 self.chain_link()?;
                 expr = Expression::Update(UpdateExpression {
@@ -1102,9 +1112,11 @@ impl<'a> Parser<'a> {
                 // This could be a regex literal - rescan as regex
                 let start = self.current.span.start;
                 let regex_token = self.scanner.rescan_as_regex(start);
+                let span = regex_token.span;
                 match regex_token.kind {
                     TokenKind::RegExp { pattern, flags } => {
                         // Update current token to be after the regex
+                        self.previous = Token::new(TokenKind::Slash, span);
                         self.current = self.scanner.next_token();
                         Ok(Expression::Literal(Literal::RegExp { pattern, flags }))
                     }
@@ -1531,6 +1543,34 @@ impl<'a> Parser<'a> {
 
     fn is_at_end(&self) -> bool {
         matches!(self.current.kind, TokenKind::Eof)
+    }
+
+    /// Whether a line terminator (possibly inside a comment) separates the
+    /// previous token from the current one.
+    fn newline_before(&self) -> bool {
+        let (start, end) = (self.previous.span.end, self.current.span.start);
+        start <= end
+            && self
+                .source
+                .get(start..end)
+                .is_some_and(|gap| gap.contains(['\n', '\r', '\u{2028}', '\u{2029}']))
+    }
+
+    /// Consumes the `;` ending a statement, or inserts it automatically
+    /// (ES3 7.9.1) before `}`, at the end of the input or after a line
+    /// terminator.
+    fn consume_semicolon(&mut self) -> Result<(), Error> {
+        if self.check(&TokenKind::Semicolon) {
+            self.advance();
+            return Ok(());
+        }
+        if self.check(&TokenKind::RightBrace) || self.is_at_end() || self.newline_before() {
+            return Ok(());
+        }
+        Err(Error::SyntaxError(format!(
+            "Expected Semicolon, found {:?}",
+            self.current.kind
+        )))
     }
 
     // ==================== TypeScript Support ====================

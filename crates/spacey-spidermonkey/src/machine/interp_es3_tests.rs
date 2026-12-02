@@ -506,3 +506,60 @@ fn test_object_literal_string_and_number_keys() {
         "12ba"
     );
 }
+
+#[test]
+fn test_semicolon_inserted_at_end_of_input_and_before_brace() {
+    assert_eq!(ok("var x = 1"), "undefined");
+    assert_eq!(ok("1 + 2"), "3");
+    assert_eq!(ok("var x = 4; x"), "4");
+    assert_eq!(ok("function f() { return 1 } f()"), "1");
+    assert_eq!(ok("var n = 0; do n++; while (n < 3) n"), "3");
+    assert_eq!(ok("var r; { r = 'b' } r"), "b");
+    // A comment does not need a semicolon before it.
+    assert_eq!(ok("5 // done"), "5");
+}
+
+#[test]
+fn test_semicolon_inserted_at_line_terminator() {
+    assert_eq!(ok("var a = 1\nvar b = 2\na + b"), "3");
+    // The next line continues the statement when it can.
+    assert_eq!(ok("var a = 1\n+ 2\na"), "3");
+    assert_eq!(
+        ok("var f = function (v) { return v }\nvar r = f\n(7)\nr"),
+        "7"
+    );
+    // A line terminator inside a comment counts.
+    assert_eq!(ok("1 /* a\n b */ 2"), "2");
+    assert_eq!(ok("var x = 1\r\nx\u{2028}x"), "1");
+    // Without a line terminator, `}` or the end, a missing `;` is an error.
+    for src in ["var a = 1 var b = 2", "1 2", "var x = 1; x x"] {
+        let e = err(src);
+        assert!(e.starts_with("SyntaxError"), "{src}: {e}");
+    }
+    // Never inside a `for` header.
+    let e = err("for (var i = 0\n i < 1; i++) {}");
+    assert!(e.starts_with("SyntaxError"), "{e}");
+}
+
+#[test]
+fn test_restricted_productions_end_at_line_terminator() {
+    assert_eq!(ok("function f() { return\n 1; } typeof f()"), "undefined");
+    assert_eq!(ok("function f() { return 1\n} f()"), "1");
+    // `break` and `continue` do not take a label from the next line.
+    let src = "var c = 0;
+               l: for (var i = 0; i < 2; i++) { for (var j = 0; j < 2; j++) { c++; break
+               l } }
+               c";
+    assert_eq!(ok(src), "2");
+    let src = "var c = 0;
+               l: for (var i = 0; i < 2; i++) { for (var j = 0; j < 2; j++) { c++; continue
+               l } }
+               c";
+    assert_eq!(ok(src), "4");
+    // `throw` must have its expression on the same line.
+    let e = err("throw\n1;");
+    assert!(e.starts_with("SyntaxError"), "{e}");
+    // Postfix `++` does not attach across a line terminator.
+    assert_eq!(ok("var a = 1, b = 1\na\n++b\na + ',' + b"), "1,2");
+    assert_eq!(ok("var a = 1, b = 1\na\n--\nb\na + ',' + b"), "1,0");
+}
