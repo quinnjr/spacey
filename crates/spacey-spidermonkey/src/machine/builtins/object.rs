@@ -194,7 +194,7 @@ fn define_properties_from(cx: &mut Context, o: Gc<Object>, properties: Value) ->
     cx.root_scope(|cx| {
         let props = cx.to_object(properties)?;
         cx.root(Value::object(props));
-        let keys = cx.own_keys(props)?;
+        let (keys, listed) = cx.own_keys_listed(props)?;
         // A getter may delete a property and so drop its key's last holder.
         for &key in &keys {
             root_key(cx, key);
@@ -202,7 +202,7 @@ fn define_properties_from(cx: &mut Context, o: Gc<Object>, properties: Value) ->
         let mut descriptors = Vec::new();
         for key in keys {
             let enumerable = cx
-                .get_own_property(props, key)?
+                .own_property_listed(props, key, &listed)?
                 .is_some_and(|desc| desc.enumerable == Some(true));
             if !enumerable {
                 continue;
@@ -225,15 +225,17 @@ fn own_names(cx: &mut Context, o: Gc<Object>, only_enumerable: bool) -> JsResult
     // are rooted until the array holds them.
     cx.root_scope(|cx| {
         cx.root(Value::object(o));
-        let keys = cx.own_keys(o)?;
+        let (keys, listed) = cx.own_keys_listed(o)?;
         for &key in &keys {
             root_key(cx, key);
         }
         let mut names = Vec::with_capacity(keys.len());
+        // TODO(task-15): a host object's hooks run per key here (and may
+        // run script): check for interrupts in this loop.
         for key in keys {
             if only_enumerable
                 && cx
-                    .get_own_property(o, key)?
+                    .own_property_listed(o, key, &listed)?
                     .is_none_or(|desc| desc.enumerable != Some(true))
             {
                 continue;
@@ -465,9 +467,14 @@ fn own_property_of_this(cx: &mut Context, args: &CallArgs) -> JsResult<Option<Pr
     cx.get_own_property(o, key)
 }
 
-/// `Object.prototype.hasOwnProperty(V)` (ES5 15.2.4.5).
+/// `Object.prototype.hasOwnProperty(V)` (ES5 15.2.4.5). Asks only whether
+/// the property exists, so a host object's `own_keys` hook is not called.
 fn has_own_property(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    Ok(Value::boolean(own_property_of_this(cx, args)?.is_some()))
+    let key = to_property_key(cx, args.get(0))?;
+    // ToObject never collects, and the host hooks keep the key and the
+    // object rooted while they run.
+    let o = cx.to_object(args.this)?;
+    Ok(Value::boolean(cx.has_own_property(o, key)?))
 }
 
 /// `Object.prototype.isPrototypeOf(V)` (ES5 15.2.4.6).

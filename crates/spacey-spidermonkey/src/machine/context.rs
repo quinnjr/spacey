@@ -453,10 +453,35 @@ impl Context {
         obj: Gc<Object>,
         key: PropertyKey,
     ) -> JsResult<Option<PropertyDescriptor>> {
-        if let Some(desc) = self.host_own_property(obj, key)? {
+        if let Some(desc) = self.host_own_property(obj, key, None)? {
             return Ok(Some(desc));
         }
         Ok(self.ordinary_own_property(obj, key))
+    }
+
+    /// [`Context::get_own_property`] during an enumeration: `listed` holds
+    /// the keys `obj`'s `own_keys` hook reported (from
+    /// [`Context::own_keys_listed`]), so the hook is not called again.
+    pub(crate) fn own_property_listed(
+        &mut self,
+        obj: Gc<Object>,
+        key: PropertyKey,
+        listed: &HashSet<PropertyKey>,
+    ) -> JsResult<Option<PropertyDescriptor>> {
+        if let Some(desc) = self.host_own_property(obj, key, Some(listed))? {
+            return Ok(Some(desc));
+        }
+        Ok(self.ordinary_own_property(obj, key))
+    }
+
+    /// Whether `obj` has the own property `key` (`hasOwnProperty`): an
+    /// ordinary one, or one its `get` hook answers. Never calls an
+    /// `own_keys` hook.
+    pub(crate) fn has_own_property(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
+        if self.ordinary_own_property(obj, key).is_some() {
+            return Ok(true);
+        }
+        Ok(self.host_get(obj, key, Value::object(obj))?.is_some())
     }
 
     /// [`Context::get_own_property`] without the properties host hooks
@@ -558,7 +583,7 @@ impl Context {
 
     /// `[[HasProperty]]`: whether `key` is on `obj` or its prototype chain.
     /// A host object on the way is asked through its `has` hook first, then
-    /// for the own properties its hooks provide (see [`HostClass`]).
+    /// whether its `get` hook answers `key` (see [`HostClass`]).
     ///
     /// # Errors
     ///
@@ -584,7 +609,7 @@ impl Context {
             }
             if o.string_unit(key).is_some()
                 || o.get_own_property(key).is_some()
-                || self.host_own_property(o, key)?.is_some()
+                || self.host_get(o, key, Value::object(o))?.is_some()
             {
                 return Ok(true);
             }
@@ -716,14 +741,25 @@ impl Context {
     /// assert_eq!(ctx.own_keys(arr).unwrap(), vec![PropertyKey::Index(0), length]);
     /// ```
     pub fn own_keys(&mut self, obj: Gc<Object>) -> JsResult<Vec<PropertyKey>> {
+        Ok(self.own_keys_listed(obj)?.0)
+    }
+
+    /// [`Context::own_keys`], and the keys among them that `obj`'s
+    /// `own_keys` hook reported (empty without a hook). An enumeration
+    /// passes the second to [`Context::own_property_listed`], so the hook
+    /// runs once per object enumerated. The keys are not rooted.
+    pub(crate) fn own_keys_listed(
+        &mut self,
+        obj: Gc<Object>,
+    ) -> JsResult<(Vec<PropertyKey>, HashSet<PropertyKey>)> {
         let Some(mut keys) = self.host_own_keys(obj)? else {
-            return Ok(self.ordinary_own_keys(obj));
+            return Ok((self.ordinary_own_keys(obj), HashSet::new()));
         };
         // Allocation never collects: the hook's keys need no rooting here.
         let ordinary = self.ordinary_own_keys(obj);
         let listed: HashSet<PropertyKey> = keys.iter().copied().collect();
         keys.extend(ordinary.into_iter().filter(|k| !listed.contains(k)));
-        Ok(keys)
+        Ok((keys, listed))
     }
 
     /// [`Context::own_keys`] without the keys host hooks report; runs no

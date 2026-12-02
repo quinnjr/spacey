@@ -431,20 +431,14 @@ impl Object {
 
     /// Mutably borrows the object's kind, for updating internal payloads.
     ///
+    /// Crate-internal: replacing a host object's kind would finalize it
+    /// while it is alive and leave its private pointer dangling, so code
+    /// outside the machine cannot do it.
+    ///
     /// # Panics
     ///
     /// Panics if the kind is currently borrowed.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Object, ObjectKind};
-    ///
-    /// let o = Object::new(None, ObjectKind::Date(0.0));
-    /// *o.kind_mut() = ObjectKind::Date(5.0);
-    /// assert!(matches!(*o.kind(), ObjectKind::Date(t) if t == 5.0));
-    /// ```
-    pub fn kind_mut(&self) -> RefMut<'_, ObjectKind> {
+    pub(crate) fn kind_mut(&self) -> RefMut<'_, ObjectKind> {
         self.kind.borrow_mut()
     }
 

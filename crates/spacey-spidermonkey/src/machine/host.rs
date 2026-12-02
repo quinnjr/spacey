@@ -46,9 +46,12 @@
 //!   through the [`Tracer`] `trace` is given: they cannot allocate, run
 //!   script or resurrect objects, and `finalize` must not dereference
 //!   [`Gc`] handles, whose cells may be freed in the same sweep;
-//! - `finalize` does not unwind. (If it does, the panic leaves the
-//!   collection; the object is already unlinked from the heap and is never
-//!   finalized again.)
+//! - `finalize` does not unwind. (If it does during a collection, the panic
+//!   leaves the collection; the object is already unlinked from the heap
+//!   and is never finalized again. If it does while the context is being
+//!   dropped, the remaining cells leak unfinalized, and the process aborts
+//!   if it was already unwinding. Use [`std::panic::catch_unwind`] inside a
+//!   finalizer that might panic.)
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -130,8 +133,9 @@ pub type HostOwnKeysFn = fn(&mut Context, Gc<Object>, &mut Vec<PropertyKey>) -> 
 
 /// The hooks and layout shared by the host objects of one kind.
 ///
-/// Make each class a `static`: a class is identified by its address (see
-/// [`Context::host_private`]). Every hook is optional; a missing hook, or
+/// Make each class a `static`, not a `const`: a class is identified by its
+/// address (see [`Context::host_private`]), and each use of a `const` may
+/// have a different address. Every hook is optional; a missing hook, or
 /// one returning `Ok(None)`, falls through to the ordinary behaviour.
 ///
 /// # Property hooks
@@ -148,30 +152,74 @@ pub type HostOwnKeysFn = fn(&mut Context, Gc<Object>, &mut Vec<PropertyKey>) -> 
 /// - [`set`](HostClass::set) overrides `[[Set]]`/`[[Put]]` at this object:
 ///   `Some(true)` means stored, `Some(false)` refused (a `TypeError` in
 ///   strict code), `None` continues the ordinary assignment (which may
-///   create an ordinary own property on the receiver).
+///   create an ordinary own property on the receiver). When the host
+///   object is a prototype of the receiver, `Some(true)` stores nothing on
+///   the receiver: the hook has handled the assignment.
 /// - [`has`](HostClass::has) overrides `[[HasProperty]]` at this object:
 ///   `Some(b)` answers, `None` continues with the object's own properties
-///   (those the hooks provide, then ordinary ones) and its prototype.
+///   (those the `get` hook answers, then ordinary ones) and its prototype.
+///   Without a `has` hook every `in` test, `with` lookup and array-method
+///   index probe that reaches the object calls `get`; supply `has` when
+///   that is expensive.
 /// - [`delete`](HostClass::delete) overrides `[[Delete]]`: `Some(b)` is the
 ///   result, `None` deletes an ordinary own property.
 /// - [`own_keys`](HostClass::own_keys) appends extra own keys, which are
 ///   reported before the ordinary own keys; duplicates (among the extra
 ///   keys, or of ordinary keys) are reported once.
 ///
-/// A key the `own_keys` hook lists and the `get` hook answers is an own
-/// property for reflection too: `[[GetOwnProperty]]` (behind
-/// `Object.getOwnPropertyDescriptor`, `hasOwnProperty`,
-/// `propertyIsEnumerable`, `Object.keys` and `for`-`in`) reports it as a
-/// data property that is writable, enumerable and configurable, with the
-/// value from `get`. So `hasOwnProperty`, `Object.keys` and `for`-`in`
-/// agree with `in` for such keys. `Object.defineProperty` on a host object
-/// defines an ordinary own property without consulting any hook, and
-/// `Object.freeze`, `Object.seal` and their tests look at the ordinary own
-/// properties only.
+/// # Hook-provided own properties
 ///
-/// The `own_keys` hook's keys are not rooted until it returns: a hook that
-/// collects (or runs script) must do so before appending keys that nothing
-/// else keeps alive.
+/// Whether a key is an own property the hooks provide is decided by the
+/// `get` hook alone: it is one exactly when `get` answers `Ok(Some(v))`
+/// for it. `[[GetOwnProperty]]` (behind `Object.getOwnPropertyDescriptor`,
+/// `hasOwnProperty` and `propertyIsEnumerable`) reports it as a data
+/// property with value `v` that is writable and configurable, and
+/// enumerable when the `own_keys` hook lists the key. A key `get` answers
+/// but `own_keys` does not list is an own, non-enumerable property (like
+/// the DOM's named properties): `in` and `hasOwnProperty` see it,
+/// `for`-`in` and `Object.keys` skip it. A key `own_keys` lists but `get`
+/// does not answer is skipped by enumeration (and reported by
+/// `Object.getOwnPropertyNames` only if it is also an ordinary property).
+///
+/// Single-key tests (`in`, `hasOwnProperty`, a `[[HasProperty]]` that
+/// falls through the `has` hook) never call `own_keys`. An enumeration
+/// (`for`-`in`, `Object.keys`, `Object.getOwnPropertyNames`, the
+/// properties argument of `Object.defineProperties`/`Object.create`)
+/// calls it once per object enumerated; `Object.getOwnPropertyDescriptor`
+/// and `propertyIsEnumerable` call it once to tell whether the one key is
+/// enumerable.
+///
+/// Since hook-provided properties are reported writable and configurable,
+/// a class that provides keys through `get` should also supply `set` and
+/// `delete`: without them an assignment creates an ordinary expando that
+/// `get` keeps shadowing, and `delete` returns true while the key stays.
+/// `Object.defineProperty` on a host object defines an ordinary own
+/// property without consulting any hook, and `Object.freeze`,
+/// `Object.seal` and their tests look at the ordinary own properties only.
+///
+/// The keys an `own_keys` hook appends are not rooted until it returns: a
+/// hook that collects (or runs script) must do so before appending keys
+/// that nothing else keeps alive. The safe pattern is to do anything that
+/// may collect first, then intern and append:
+///
+/// ```
+/// use spacey_spidermonkey::machine::{Context, Gc, JsResult, Object, PropertyKey};
+///
+/// fn own_keys(cx: &mut Context, _obj: Gc<Object>, keys: &mut Vec<PropertyKey>) -> JsResult<()> {
+///     // Script, allocation and collection go here, before any key is appended.
+///     let names = ["id", "class"];
+///     // Interning only allocates, which never collects.
+///     for name in names {
+///         keys.push(cx.key(name));
+///     }
+///     Ok(())
+/// }
+/// # let mut cx = Context::new();
+/// # let o = cx.new_object();
+/// # let mut keys = Vec::new();
+/// # own_keys(&mut cx, o, &mut keys).unwrap();
+/// # assert_eq!(keys.len(), 2);
+/// ```
 ///
 /// # Calls
 ///
@@ -191,7 +239,10 @@ pub type HostOwnKeysFn = fn(&mut Context, Gc<Object>, &mut Vec<PropertyKey>) -> 
 /// # Tracing and finalisation
 ///
 /// See the [module documentation](self) for the contract `trace` and
-/// `finalize` rely on.
+/// `finalize` rely on. A `finalize` that panics while the context is being
+/// dropped stops the heap's teardown: the remaining cells leak without
+/// being finalized (and the process aborts if it was already unwinding).
+/// Wrap fallible work in a finalizer in [`std::panic::catch_unwind`].
 ///
 /// # Examples
 ///
@@ -363,10 +414,12 @@ impl Context {
     /// a `null` prototype) and the embedder's `private` pointer, which may
     /// be null. Its [`HostClass::slot_count`] slots start `undefined`.
     ///
-    /// The result is not rooted. The embedder must keep `private` valid for
-    /// the class's `trace` and `finalize` hooks until `finalize` has run,
-    /// and those hooks must not touch the context (see the
-    /// [module documentation](self)).
+    /// The result is not rooted. `class` must be a `static` (its address is
+    /// its identity). The embedder must keep `private` valid for the class's
+    /// `trace` and `finalize` hooks until `finalize` has run, those hooks
+    /// must not touch the context, and `finalize` should not panic: one that
+    /// panics while the context is dropped leaks the remaining cells
+    /// unfinalized (see the [module documentation](self)).
     ///
     /// # Examples
     ///
@@ -628,30 +681,30 @@ impl Context {
     }
 
     /// The own property `key` of `obj` that its hooks provide: a writable,
-    /// enumerable, configurable data property when the `own_keys` hook
-    /// lists `key` and the `get` hook answers it; `None` otherwise.
+    /// configurable data property when the `get` hook answers `key`, or
+    /// `None`. It is enumerable when the `own_keys` hook lists `key`: in
+    /// `listed` if given (the hook's keys from an enumeration in progress),
+    /// otherwise by calling the hook once, and only when `get` answered.
     pub(crate) fn host_own_property(
         &mut self,
         obj: Gc<Object>,
         key: PropertyKey,
+        listed: Option<&HashSet<PropertyKey>>,
     ) -> JsResult<Option<PropertyDescriptor>> {
-        match host_class_of(obj) {
-            Some(class) if class.own_keys.is_some() && class.get.is_some() => {}
-            _ => return Ok(None),
-        }
-        // The key stays rooted while the hook runs; the listed keys are only
-        // compared with it, never dereferenced.
-        let listed = self.run_hook(&[], Some(key), |cx| {
-            Ok(cx
-                .host_own_keys(obj)?
-                .is_some_and(|keys| keys.contains(&key)))
-        })?;
-        if !listed {
+        let Some(v) = self.host_get(obj, key, Value::object(obj))? else {
             return Ok(None);
-        }
-        Ok(self
-            .host_get(obj, key, Value::object(obj))?
-            .map(|v| PropertyDescriptor::data(v, true, true, true)))
+        };
+        let enumerable = match listed {
+            Some(listed) => listed.contains(&key),
+            // The value and key stay rooted while the hook runs; the keys
+            // it lists are only compared with the key, never dereferenced.
+            None => self.run_hook(&[v, Value::object(obj)], Some(key), |cx| {
+                Ok(cx
+                    .host_own_keys(obj)?
+                    .is_some_and(|keys| keys.contains(&key)))
+            })?,
+        };
+        Ok(Some(PropertyDescriptor::data(v, true, enumerable, true)))
     }
 }
 
@@ -699,6 +752,8 @@ mod tests {
         static ON_GET: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Makes the `get` hook unwind.
         static PANIC: Cell<bool> = const { Cell::new(false) };
+        /// How many times the `own_keys` hook ran.
+        static OWN_KEYS_CALLS: Cell<u32> = const { Cell::new(0) };
     }
 
     unsafe fn finalize_node(private: *mut c_void) {
@@ -840,6 +895,8 @@ mod tests {
         };
         check_key(cx, key, &name);
         let value = node(cx, obj).unwrap().attrs.borrow().get(&name).cloned();
+        // `hidden` is a named property `own_keys` does not list.
+        let value = value.or_else(|| (name == "hidden").then(|| "secret".to_owned()));
         Ok(value.map(|v| cx.new_string(&v)))
     }
 
@@ -896,6 +953,7 @@ mod tests {
         obj: Gc<Object>,
         keys: &mut Vec<PropertyKey>,
     ) -> JsResult<()> {
+        OWN_KEYS_CALLS.set(OWN_KEYS_CALLS.get() + 1);
         // Collect before appending: the keys are not rooted until we return.
         stress(cx);
         let mut names: Vec<String> = node(cx, obj)
@@ -1379,6 +1437,58 @@ mod tests {
         assert_eq!(
             run(&mut cx, src),
             "2,4;10;12;14;8;NaN;true;function Callable() { [native code] }"
+        );
+    }
+
+    #[test]
+    fn test_host_enumeration_calls_own_keys_once_and_lookups_never() {
+        let finalized = Rc::new(Cell::new(0));
+        let (mut cx, n) = element_context(&finalized);
+        for i in 0..50 {
+            let attrs = &node(&cx, n).unwrap().attrs;
+            attrs.borrow_mut().insert(format!("a{i}"), i.to_string());
+        }
+        run(&mut cx, "var c = Object.create(n);");
+        let mut counted = |src: &str| {
+            OWN_KEYS_CALLS.set(0);
+            let result = run(&mut cx, src);
+            (result, OWN_KEYS_CALLS.get())
+        };
+        let once = |r: &str| (r.to_owned(), 1);
+        assert_eq!(counted("var k = 0; for (var p in n) k++; k;"), once("51"));
+        assert_eq!(counted("Object.keys(n).length;"), once("51"));
+        assert_eq!(counted("Object.getOwnPropertyNames(n).length;"), once("51"));
+        assert_eq!(counted("var k = 0; for (var p in c) k++; k;"), once("51"));
+        assert_eq!(
+            counted(
+                "['zzz' in c, 'a3' in c, 'zzz' in n, n.hasOwnProperty('a3'),
+                  n.hasOwnProperty('zzz'), c.zzz, c.a3].join();"
+            ),
+            ("false,true,false,true,false,,3".to_owned(), 0)
+        );
+        assert_eq!(
+            counted("Object.getOwnPropertyDescriptor(n, 'a3').enumerable;"),
+            once("true")
+        );
+        assert_eq!(counted("n.propertyIsEnumerable('a3');"), once("true"));
+    }
+
+    #[test]
+    fn test_host_get_only_key_is_own_and_non_enumerable() {
+        let finalized = Rc::new(Cell::new(0));
+        let (mut cx, _) = element_context(&finalized);
+        let src = "
+            var ks = [];
+            for (var k in n) ks.push(k);
+            var d = Object.getOwnPropertyDescriptor(n, 'hidden');
+            ['hidden' in n, n.hasOwnProperty('hidden'), n.hidden, ks.join(),
+             Object.keys(n).join(), n.propertyIsEnumerable('hidden'), d.value,
+             d.enumerable, d.writable, d.configurable,
+             'hidden' in Object.create(n)].join(';');
+        ";
+        assert_eq!(
+            run(&mut cx, src),
+            "true;true;secret;id;id;false;secret;false;true;true;true"
         );
     }
 

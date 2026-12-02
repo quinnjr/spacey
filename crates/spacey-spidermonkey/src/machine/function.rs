@@ -125,7 +125,9 @@ const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
 /// assert_eq!(r.unwrap(), Value::FALSE);
 /// ```
 pub struct CallArgs<'a> {
-    /// The `this` value, as the caller passed it (a fresh object for `new`).
+    /// The `this` value, as the caller passed it: a fresh object for `new`
+    /// on a native function, `undefined` for `new` on a host object's
+    /// `construct` hook (which returns the object itself).
     pub this: Value,
     /// The arguments.
     pub args: &'a [Value],

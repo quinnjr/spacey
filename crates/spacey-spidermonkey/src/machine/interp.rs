@@ -929,6 +929,9 @@ impl Context {
             OpCode::DeclareGlobalVar => {
                 let key = self.key(property_name(template, instruction));
                 let global = self.global();
+                // TODO(host-global): this reads the global object's ordinary
+                // properties directly; a host-object global needs its hooks
+                // consulted here.
                 if global.get_own_property(key).is_none() {
                     let desc = PropertyDescriptor::data(Value::UNDEFINED, true, true, false);
                     self.define_property(global, key, desc)?;
@@ -1574,16 +1577,18 @@ impl Context {
             let mut names = vec![Value::object(object)];
             let mut cursor = Some(object);
             while let Some(o) = cursor {
-                let keys = cx.own_keys(o)?;
+                let (keys, listed) = cx.own_keys_listed(o)?;
                 for &key in &keys {
                     crate::machine::builtins::root_key(cx, key);
                 }
+                // TODO(task-15): a host object's hooks run per key here (and
+                // may run script): check for interrupts in this loop.
                 for key in keys {
                     if matches!(key, PropertyKey::Symbol(_)) || !seen.insert(key) {
                         continue;
                     }
                     let enumerable = cx
-                        .get_own_property(o, key)?
+                        .own_property_listed(o, key, &listed)?
                         .is_some_and(|desc| desc.enumerable == Some(true));
                     if enumerable {
                         let name = match key {

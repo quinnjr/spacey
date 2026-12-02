@@ -190,6 +190,8 @@ fn next_present(cx: &mut Context, o: Gc<Object>, from: u64, end: u64) -> JsResul
         return Ok(None);
     };
     if has_hooked_host(o) {
+        // TODO(task-15): one `[[HasProperty]]` (host hooks, maybe script)
+        // per index: check for interrupts in this loop.
         for k in u64::from(from)..end {
             let k = u32::try_from(k).expect("array indices are below 2^32 - 1");
             if cx.has(o, PropertyKey::Index(k))? {
@@ -217,6 +219,8 @@ fn next_present(cx: &mut Context, o: Gc<Object>, from: u64, end: u64) -> JsResul
 fn prev_present(cx: &mut Context, o: Gc<Object>, to: u64, start: u64) -> JsResult<Option<u32>> {
     let to = u32::try_from(to).unwrap_or(u32::MAX - 1);
     if has_hooked_host(o) {
+        // TODO(task-15): one `[[HasProperty]]` (host hooks, maybe script)
+        // per index: check for interrupts in this loop.
         for k in (start..=u64::from(to)).rev() {
             let k = u32::try_from(k).expect("array indices are below 2^32 - 1");
             if cx.has(o, PropertyKey::Index(k))? {
