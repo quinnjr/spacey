@@ -25,7 +25,7 @@ fn hash_units(units: &[u16]) -> u64 {
 }
 
 /// A JavaScript string: an immutable sequence of UTF-16 code units with a
-/// cached hash.
+/// hash computed on first use and cached.
 ///
 /// # Examples
 ///
@@ -39,7 +39,8 @@ fn hash_units(units: &[u16]) -> u64 {
 #[derive(Debug)]
 pub struct JsString {
     units: Box<[u16]>,
-    hash: u64,
+    /// The content hash, once computed.
+    hash: Cell<Option<u64>>,
     interned: Cell<bool>,
 }
 
@@ -56,7 +57,7 @@ impl JsString {
     pub fn from_units(units: &[u16]) -> JsString {
         JsString {
             units: units.into(),
-            hash: hash_units(units),
+            hash: Cell::new(None),
             interned: Cell::new(false),
         }
     }
@@ -74,10 +75,9 @@ impl JsString {
     /// assert_eq!(s.code_units(), &[0x61, 0xD800]);
     /// ```
     pub fn from_vec(units: Vec<u16>) -> JsString {
-        let hash = hash_units(&units);
         JsString {
             units: units.into_boxed_slice(),
-            hash,
+            hash: Cell::new(None),
             interned: Cell::new(false),
         }
     }
@@ -150,7 +150,7 @@ impl JsString {
         String::from_utf16_lossy(&self.units)
     }
 
-    /// The cached content hash.
+    /// The content hash, computed on first use and cached.
     ///
     /// # Examples
     ///
@@ -160,7 +160,12 @@ impl JsString {
     /// assert_eq!(JsString::from_str("a").hash(), JsString::from_str("a").hash());
     /// ```
     pub fn hash(&self) -> u64 {
-        self.hash
+        if let Some(h) = self.hash.get() {
+            return h;
+        }
+        let h = hash_units(&self.units);
+        self.hash.set(Some(h));
+        h
     }
 
     /// Whether this string is the canonical copy held by an [`Interner`].
@@ -187,6 +192,10 @@ impl Default for JsString {
 
 impl Trace for JsString {
     fn trace(&self, _tracer: &mut Tracer) {}
+
+    fn external_bytes(&self) -> usize {
+        std::mem::size_of_val::<[u16]>(&self.units)
+    }
 }
 
 /// A JavaScript symbol with an optional description.

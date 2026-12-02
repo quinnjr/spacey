@@ -366,6 +366,12 @@ pub struct HostData {
 }
 
 impl HostData {
+    /// The heap memory the slots hold (the embedder's private data is not
+    /// counted).
+    pub(crate) fn heap_size(&self) -> usize {
+        std::mem::size_of_val::<[Cell<Value>]>(&self.slots)
+    }
+
     /// The object's class.
     pub(crate) fn class(&self) -> &'static HostClass {
         self.class

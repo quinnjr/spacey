@@ -434,6 +434,17 @@ fn invalid_flags(flags: &[u16]) -> PatternError {
 }
 
 impl Regex {
+    /// The heap memory the compiled program holds, roughly.
+    pub(crate) fn heap_size(&self) -> usize {
+        std::mem::size_of_val::<[Inst]>(&self.insts)
+            + self
+                .classes
+                .iter()
+                .map(|r| std::mem::size_of::<Ranges>() + r.0.capacity() * 4)
+                .sum::<usize>()
+            + self.source.capacity() * 2
+    }
+
     /// Compiles `pattern` with `flags`, without a step hook (for patterns
     /// known to be small).
     ///

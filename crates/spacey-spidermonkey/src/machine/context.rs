@@ -1307,7 +1307,28 @@ impl Context {
             },
             &mut |marks| interner.trace_weak(&|s| marks.is_marked(s)),
         );
-        vm.collected(heap.bytes_allocated());
+        vm.collected(heap.total_bytes());
+    }
+
+    /// The bytes of memory the heap accounts for: its cells and the
+    /// buffers they own (string contents, property tables, array
+    /// elements). The collector's trigger compares this with a threshold
+    /// twice what the last collection left, and at least 1 MiB.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut ctx = Context::new();
+    /// let before = ctx.heap_bytes();
+    /// ctx.new_string(&"x".repeat(1000));
+    /// assert!(ctx.heap_bytes() >= before + 2000);
+    /// ctx.collect_garbage();
+    /// assert!(ctx.heap_bytes() < before + 2000);
+    /// ```
+    pub fn heap_bytes(&self) -> usize {
+        self.heap.total_bytes()
     }
 
     /// The number of cells on the heap.

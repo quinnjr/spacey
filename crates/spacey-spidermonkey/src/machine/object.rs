@@ -31,6 +31,7 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
+use crate::machine::heap::report_external_growth;
 use crate::machine::regex::Regex;
 use crate::machine::{
     ArgumentsData, ErrorData, FunctionData, Gc, HostData, JsString, PropertyDescriptor,
@@ -314,6 +315,20 @@ struct Props {
     map: PropertyMap,
 }
 
+impl Props {
+    /// The heap memory the storage holds, roughly: the vectors' capacity,
+    /// the hash table's buckets and the index set's entries.
+    fn heap_size(&self) -> usize {
+        use std::mem::size_of;
+        let map = &self.map;
+        self.elements.capacity() * size_of::<Value>()
+            + map.entries.capacity() * size_of::<Option<(PropertyKey, Property)>>()
+            + map.positions.capacity() * (size_of::<(PropertyKey, usize)>() + 1)
+            // A B-tree node holds up to 11 keys; count each at twice its size.
+            + map.indices.len() * 2 * size_of::<u32>()
+    }
+}
+
 /// A JavaScript object.
 ///
 /// # Examples
@@ -582,9 +597,19 @@ impl Object {
         }
     }
 
-    /// Stores `prop` under `key`, choosing dense or map storage.
+    /// Stores `prop` under `key`, choosing dense or map storage, and
+    /// reports any growth of the storage to the collector.
     fn store(&self, key: PropertyKey, prop: Property) {
         let mut props = self.props.borrow_mut();
+        let before = props.heap_size();
+        self.store_in(&mut props, key, prop);
+        let after = props.heap_size();
+        if after > before {
+            report_external_growth(after - before);
+        }
+    }
+
+    fn store_in(&self, props: &mut Props, key: PropertyKey, prop: Property) {
         if let (true, PropertyKey::Index(i)) = (self.is_array(), key) {
             let i = i as usize;
             let dense = prop.dense_value();
@@ -592,7 +617,7 @@ impl Object {
                 match dense {
                     Some(v) => props.elements[i] = v,
                     None => {
-                        Self::spill_from(&mut props, i);
+                        Self::spill_from(props, i);
                         props.map.insert(key, prop);
                     }
                 }
@@ -799,7 +824,12 @@ impl Object {
                 if let (true, PropertyKey::Index(i)) = (self.is_array(), key) {
                     let i = i as usize;
                     if i < props.elements.len() {
+                        let before = props.heap_size();
                         Self::spill_from(&mut props, i + 1);
+                        let after = props.heap_size();
+                        if after > before {
+                            report_external_growth(after - before);
+                        }
                         props.elements.pop();
                         return true;
                     }
@@ -937,6 +967,21 @@ impl Object {
 }
 
 impl Trace for Object {
+    fn external_bytes(&self) -> usize {
+        // A collection never runs while the object is borrowed mutably;
+        // count nothing rather than panic if it somehow did.
+        let props = self.props.try_borrow().map_or(0, |p| p.heap_size());
+        let kind = match self.kind.try_borrow().as_deref() {
+            Ok(ObjectKind::Function(f)) => f.heap_size(),
+            Ok(ObjectKind::Arguments(a)) => a.heap_size(),
+            Ok(ObjectKind::Error(e)) => e.origin.capacity() + e.stack.capacity(),
+            Ok(ObjectKind::Host(h)) => h.heap_size(),
+            Ok(ObjectKind::RegExp(r)) => r.regex.heap_size() / std::rc::Rc::strong_count(&r.regex),
+            _ => 0,
+        };
+        props + kind
+    }
+
     fn trace(&self, tracer: &mut Tracer) {
         if let Some(p) = self.proto.get() {
             tracer.mark(p);

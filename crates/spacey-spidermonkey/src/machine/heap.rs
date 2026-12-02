@@ -110,6 +110,45 @@ pub trait Trace {
     /// assert_eq!(heap.live_count(), 1);
     /// ```
     fn trace(&self, tracer: &mut Tracer);
+
+    /// The bytes of heap memory this value owns outside its cell (string
+    /// buffers, property tables, element vectors), so that the
+    /// collector's trigger sees them. The heap asks once when the value is
+    /// allocated and again for every survivor of each collection; growth
+    /// in between is reported with `report_external_growth`. Defaults to
+    /// none.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{JsString, Trace};
+    ///
+    /// assert_eq!(JsString::from_str("abc").external_bytes(), 6);
+    /// ```
+    fn external_bytes(&self) -> usize {
+        0
+    }
+}
+
+thread_local! {
+    /// External bytes reported since the last collection on this thread
+    /// (see [`report_external_growth`]).
+    static EXTERNAL_GROWTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Reports that a heap value grew `bytes` of memory outside its cell after
+/// it was allocated (an object's property table or element vector, say),
+/// so that the next safepoint counts it.
+///
+/// A value has no way to reach its heap, so the growth goes to a
+/// per-thread counter that every heap on the thread adds to its total and
+/// that a collection resets after recounting its survivors exactly. With
+/// several contexts on one thread, growth in one can therefore bring a
+/// collection in another forward, or be forgotten by another's
+/// collection until the owner's next one recounts it; either way the
+/// error is bounded by one collection cycle.
+pub(crate) fn report_external_growth(bytes: usize) {
+    EXTERNAL_GROWTH.with(|g| g.set(g.get().saturating_add(bytes)));
 }
 
 /// Type-erased header at the start of every heap cell.
@@ -137,6 +176,8 @@ impl GcHeader {
 struct GcVTable {
     /// Traces the cell's value; the header pointer must head a `GcBox<T>`.
     trace: unsafe fn(NonNull<GcHeader>, &mut Tracer),
+    /// The external bytes of the cell's value (see [`Trace::external_bytes`]).
+    external: unsafe fn(NonNull<GcHeader>) -> usize,
     /// Drops and frees the cell.
     free: unsafe fn(NonNull<GcHeader>),
     /// Drops the cell's value in place, leaving its memory allocated.
@@ -160,6 +201,7 @@ struct GcBox<T> {
 impl<T: Trace> GcBox<T> {
     const VTABLE: GcVTable = GcVTable {
         trace: Self::trace_erased,
+        external: Self::external_erased,
         free: Self::free_erased,
         #[cfg(debug_assertions)]
         drop_value: Self::drop_value_erased,
@@ -176,6 +218,15 @@ impl<T: Trace> GcBox<T> {
         // the header sits at offset zero of the `repr(C)` box.
         let cell = unsafe { header.cast::<GcBox<T>>().as_ref() };
         cell.value.trace(tracer);
+    }
+
+    /// # Safety
+    ///
+    /// `header` must point at the header of a live `GcBox<T>`.
+    unsafe fn external_erased(header: NonNull<GcHeader>) -> usize {
+        // SAFETY: as `trace_erased`.
+        let cell = unsafe { header.cast::<GcBox<T>>().as_ref() };
+        cell.value.external_bytes()
     }
 
     /// # Safety
@@ -467,6 +518,10 @@ pub struct Heap {
     head: Option<NonNull<GcHeader>>,
     live: usize,
     bytes: usize,
+    /// The external bytes of the cells on the heap: recounted for the
+    /// survivors of the last collection, plus those of every cell
+    /// allocated since (growth since is in `EXTERNAL_GROWTH`).
+    external: usize,
     /// The epoch of the latest collection; 0 before the first.
     epoch: u64,
     /// Swept cells whose values were dropped but whose memory is kept,
@@ -494,6 +549,7 @@ impl Heap {
             head: None,
             live: 0,
             bytes: 0,
+            external: 0,
             epoch: 0,
             #[cfg(debug_assertions)]
             quarantine: VecDeque::new(),
@@ -515,6 +571,7 @@ impl Heap {
     /// assert!(s == s.clone());
     /// ```
     pub fn alloc<T: Trace + 'static>(&mut self, value: T) -> Gc<T> {
+        let external = value.external_bytes();
         let cell = Box::new(GcBox {
             header: GcHeader {
                 next: self.head,
@@ -534,6 +591,7 @@ impl Heap {
         self.head = Some(gc.header());
         self.live += 1;
         self.bytes += std::mem::size_of::<GcBox<T>>();
+        self.external = self.external.saturating_add(external);
         gc
     }
 
@@ -607,6 +665,8 @@ impl Heap {
     /// panicking `Drop` leaves the list and the counters consistent.
     fn sweep(&mut self) {
         let epoch = self.epoch;
+        // The survivors' external bytes, recounted from scratch.
+        let mut external = 0usize;
         let mut link: *mut Option<NonNull<GcHeader>> = &mut self.head;
         // SAFETY: `link` always points at either `self.head` or the `next`
         // field of a live, linked cell; freed cells are unlinked before they
@@ -615,6 +675,7 @@ impl Heap {
             while let Some(mut header) = *link {
                 let cell = header.as_mut();
                 if cell.mark_epoch.get() == epoch {
+                    external = external.saturating_add((cell.vtable.external)(header));
                     link = &mut cell.next;
                 } else {
                     *link = cell.next;
@@ -627,6 +688,8 @@ impl Heap {
                 }
             }
         }
+        self.external = external;
+        EXTERNAL_GROWTH.with(|g| g.set(0));
     }
 
     /// Frees a cell the sweep has unlinked and counted out.
@@ -685,6 +748,20 @@ impl Heap {
     /// ```
     pub fn live_count(&self) -> usize {
         self.live
+    }
+
+    /// The bytes of memory the cells on the heap own outside their cells,
+    /// as far as the heap has been told (see [`Trace::external_bytes`]).
+    pub(crate) fn external_bytes(&self) -> usize {
+        self.external
+            .saturating_add(EXTERNAL_GROWTH.with(Cell::get))
+    }
+
+    /// The memory the heap accounts for: the cells' bytes and their
+    /// external bytes. This is what the collector's trigger compares with
+    /// its threshold.
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.bytes.saturating_add(self.external_bytes())
     }
 
     /// How many collections have run on this heap.
@@ -994,6 +1071,53 @@ mod tests {
         assert_eq!(heap.live_count(), 3);
         heap.collect(&mut |_| {});
         assert_eq!(heap.live_count(), 0);
+    }
+
+    #[test]
+    fn test_heap_counts_external_bytes_at_alloc_and_recounts_survivors() {
+        let mut heap = Heap::new();
+        let kept = heap.alloc(JsString::from_str("abcd"));
+        heap.alloc(JsString::from_str(&"x".repeat(1000)));
+        let base = heap.external_bytes();
+        assert!(base >= 2008, "{base}");
+        assert_eq!(heap.total_bytes(), heap.bytes_allocated() + base);
+        report_external_growth(100);
+        assert_eq!(heap.external_bytes(), base + 100);
+        heap.collect(&mut |t| t.mark(kept));
+        assert_eq!(heap.external_bytes(), 8, "recounted: only the survivor");
+    }
+
+    #[test]
+    fn test_object_property_growth_is_reported_to_the_heap() {
+        let mut heap = Heap::new();
+        let mut interner = crate::machine::Interner::new();
+        let o = heap.alloc(Object::default());
+        heap.collect(&mut |t| t.mark(o));
+        let keys: Vec<_> = (0..100)
+            .map(|i| {
+                crate::machine::PropertyKey::String(interner.intern(&mut heap, &format!("k{i}")))
+            })
+            .collect();
+        let before = heap.external_bytes();
+        for &k in &keys {
+            o.define_own_property(
+                k,
+                crate::machine::PropertyDescriptor::data(Value::NULL, true, true, true),
+            );
+        }
+        let grown = heap.external_bytes() - before;
+        assert!(grown >= 100 * 8, "growth reported: {grown}");
+        let strings = keys.len() * 2 * 3;
+        heap.collect(&mut |t| {
+            t.mark(o);
+            for k in &keys {
+                if let crate::machine::PropertyKey::String(s) = k {
+                    t.mark(*s);
+                }
+            }
+        });
+        assert!(heap.external_bytes() >= o.external_bytes() + strings / 2);
+        assert!(heap.external_bytes() <= o.external_bytes() + strings);
     }
 
     #[test]

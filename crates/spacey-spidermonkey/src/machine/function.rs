@@ -268,6 +268,21 @@ pub struct FunctionData {
 }
 
 impl FunctionData {
+    /// The heap memory the function's own boxes hold (its compiled code is
+    /// shared with other closures and not counted).
+    pub(crate) fn heap_size(&self) -> usize {
+        match &self.imp {
+            FunctionImpl::Script {
+                captures, withs, ..
+            } => {
+                std::mem::size_of_val::<[Gc<VarCell>]>(captures)
+                    + std::mem::size_of_val::<[Gc<Object>]>(withs)
+            }
+            FunctionImpl::Native { slots, .. } => std::mem::size_of_val::<[Value]>(slots),
+            FunctionImpl::Bound { args, .. } => std::mem::size_of_val::<[Value]>(args),
+        }
+    }
+
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
         tracer.mark(self.realm);
         match &self.imp {
@@ -330,6 +345,11 @@ pub struct ArgumentsData {
 }
 
 impl ArgumentsData {
+    /// The heap memory the mapping holds.
+    pub(crate) fn heap_size(&self) -> usize {
+        self.mapped.capacity() * std::mem::size_of::<Option<Gc<VarCell>>>()
+    }
+
     /// The cell index `key` is mapped to, if any.
     pub(crate) fn cell(&self, key: PropertyKey) -> Option<Gc<VarCell>> {
         match key {

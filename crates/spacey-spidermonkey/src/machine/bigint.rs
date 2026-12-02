@@ -56,4 +56,11 @@ impl BigInt {
 
 impl Trace for BigInt {
     fn trace(&self, _tracer: &mut Tracer) {}
+
+    fn external_bytes(&self) -> usize {
+        // The magnitude is a vector of 64-bit digits.
+        usize::try_from(self.value.bits().div_ceil(64))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(8)
+    }
 }

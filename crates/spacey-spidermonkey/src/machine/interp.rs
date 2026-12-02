@@ -28,8 +28,9 @@
 //! Operands stay on the stack while an instruction converts them, because a
 //! conversion may run script and collect; a converted operand replaces the
 //! original in its slot. Collection happens only at safepoints: backward
-//! jumps and entries into script functions, when the heap has doubled since
-//! the last collection, and never below 1 MiB. The same safepoints poll for
+//! jumps and entries into script functions, when the heap (its cells and
+//! the buffers they own: string contents, property tables, elements) has
+//! doubled since the last collection, and never below 1 MiB. The same safepoints poll for
 //! interrupts (see [`crate::machine::interrupt`]).
 //!
 //! # Realms
@@ -343,11 +344,9 @@ impl VmState {
     }
 
     /// Sets the next safepoint threshold after a collection that left
-    /// `live_bytes` on the heap.
-    ///
-    /// `live_bytes` counts only cell sizes, not the buffers cells own (an
-    /// object's property storage, a string's code units), so the heap is in
-    /// fact larger than the threshold suggests.
+    /// `live_bytes` on the heap, counting the buffers cells own (an
+    /// object's property storage, a string's code units) as well as the
+    /// cells.
     pub(crate) fn collected(&mut self, live_bytes: usize) {
         self.gc_threshold = live_bytes.saturating_mul(2).max(MIN_GC_THRESHOLD);
     }
@@ -846,13 +845,14 @@ impl Context {
         data
     }
 
-    /// Collects if the heap has doubled since the last collection. Called
+    /// Collects if the heap (its cells and the buffers they own) has
+    /// doubled since the last collection. Called
     /// only where every live value is on the stack or in a local.
     fn safepoint(&mut self) {
         if self.zeal_point() {
             return;
         }
-        if self.heap.bytes_allocated() >= self.vm.gc_threshold {
+        if self.heap.total_bytes() >= self.vm.gc_threshold {
             self.collect_garbage();
         }
     }
@@ -1316,7 +1316,7 @@ impl Context {
             let a = self.to_string(a)?;
             let b = self.to_string(b)?;
             let units = [a.code_units(), b.code_units()].concat();
-            Value::string(self.heap.alloc(JsString::from_units(&units)))
+            Value::string(self.heap.alloc(JsString::from_vec(units)))
         } else {
             Value::number(self.to_number(a)? + self.to_number(b)?)
         };
@@ -1825,6 +1825,62 @@ pub(crate) mod tests {
         let global = cx.global();
         crate::machine::builtins::define_method(&mut cx, global, "gc", 0, force_gc);
         eval_in(&mut cx, src).unwrap_or_else(|e| panic!("{src:?} threw {e}"))
+    }
+
+    /// Runs `src` in a fresh context and returns its result, the heap's
+    /// bytes afterwards, and how many collections ran meanwhile.
+    fn run_counting_collections(src: &str) -> (String, usize, u64) {
+        let mut cx = Context::new();
+        cx.set_gc_zeal(0);
+        let before = cx.heap.collections();
+        let result = eval_in(&mut cx, src).unwrap_or_else(|e| panic!("{src:?} threw {e}"));
+        (result, cx.heap_bytes(), cx.heap.collections() - before)
+    }
+
+    #[test]
+    fn test_string_building_loop_collects_and_stays_bounded() {
+        let src = "var s = ''; \
+                   for (var i = 0; i < 20000; i++) \
+                       s += '<tr><td>some table row content here</td></tr>'; \
+                   s.length;";
+        let (length, bytes, collections) = run_counting_collections(src);
+        assert_eq!(length, "900000");
+        assert!(collections >= 1, "the loop never collected");
+        // The live string is 1.8 MB; the threshold is twice what lives.
+        assert!(bytes < 16 << 20, "heap holds {bytes} bytes");
+    }
+
+    #[test]
+    fn test_fresh_array_loop_collects_and_stays_bounded() {
+        let src = "var big = []; for (var i = 0; i < 10000; i++) big.push(i); \
+                   var last; \
+                   for (var k = 0; k < 600; k++) last = big.slice(); \
+                   last.length;";
+        let (length, bytes, collections) = run_counting_collections(src);
+        assert_eq!(length, "10000");
+        assert!(collections >= 1, "the loop never collected");
+        // Two 10k-element arrays live; all 600 would hold 48 MB or more.
+        // (The review's 3000-array loop is the same, and slow in a debug
+        // build.)
+        assert!(bytes < 16 << 20, "heap holds {bytes} bytes");
+    }
+
+    #[test]
+    fn test_property_churn_loop_collects_and_stays_bounded() {
+        // The keys are made once, so each object is one small cell with a
+        // large property table: only the tables' growth adds up.
+        let src = "var keys = []; for (var j = 0; j < 500; j++) keys.push('p' + j); \
+                   var o; \
+                   for (var k = 0; k < 600; k++) { \
+                       o = {}; \
+                       for (var j = 0; j < 500; j++) o[keys[j]] = j; \
+                   } \
+                   o.p499;";
+        let (value, bytes, collections) = run_counting_collections(src);
+        assert_eq!(value, "499");
+        assert!(collections >= 1, "the loop never collected");
+        // All 600 tables would hold about 20 MB.
+        assert!(bytes < 8 << 20, "heap holds {bytes} bytes");
     }
 
     #[test]
