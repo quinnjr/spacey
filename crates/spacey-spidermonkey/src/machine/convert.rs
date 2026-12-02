@@ -175,6 +175,66 @@ fn is_decimal_literal(s: &str) -> bool {
     i == b.len()
 }
 
+/// The value of `digits`, a non-empty or empty run of radix-`radix` digits
+/// (`radix` in 2..=36), as ES5 15.1.2.2 step 13 asks: correctly rounded for
+/// radix 10 and for the power-of-two radices (rounded once, to nearest,
+/// ties to even); for any other radix an approximation. ToNumber's hex
+/// literals and `parseInt` share it.
+///
+/// # Panics
+///
+/// Panics if `digits` holds a character that is not a radix-`radix` digit.
+pub(crate) fn digits_to_f64(digits: &str, radix: u32) -> f64 {
+    if radix == 10 {
+        // Rust's float parsing is correctly rounded however many digits.
+        return digits.parse::<f64>().unwrap_or(0.0);
+    }
+    let digit = |c: char| c.to_digit(radix).expect("a digit of the radix");
+    if !radix.is_power_of_two() {
+        return digits
+            .chars()
+            .fold(0.0, |acc, c| acc * f64::from(radix) + f64::from(digit(c)));
+    }
+    let bits_per_digit = radix.trailing_zeros();
+    // The first 64 significant bits, then how many more bits there are and
+    // whether any of them is set.
+    let mut top: u64 = 0;
+    let mut top_bits: u32 = 0;
+    let mut extra_bits: u64 = 0;
+    let mut sticky = false;
+    for c in digits.chars() {
+        let d = u64::from(digit(c));
+        for i in (0..bits_per_digit).rev() {
+            let bit = (d >> i) & 1;
+            if top_bits == 0 && bit == 0 {
+                continue;
+            }
+            if top_bits < 64 {
+                top = top << 1 | bit;
+                top_bits += 1;
+            } else {
+                extra_bits += 1;
+                sticky |= bit == 1;
+            }
+        }
+    }
+    if top_bits <= 53 {
+        return top as f64;
+    }
+    // Keep 53 bits; the next is the round bit, the rest are sticky.
+    let drop = top_bits - 53;
+    let mut mantissa = top >> drop;
+    let round = (top >> (drop - 1)) & 1 == 1;
+    sticky |= top & ((1u64 << (drop - 1)) - 1) != 0;
+    if round && (sticky || mantissa & 1 == 1) {
+        // At most 2^53, still exact as an f64.
+        mantissa += 1;
+    }
+    let exponent = u64::from(drop) + extra_bits;
+    let exponent = i32::try_from(exponent).unwrap_or(i32::MAX).min(2048);
+    mantissa as f64 * 2f64.powi(exponent)
+}
+
 /// ToNumber of a string (ES5 9.3.1): surrounding white space is ignored, an
 /// empty string is 0, `0x` introduces hex digits, and anything that is not a
 /// StringNumericLiteral is NaN.
@@ -188,9 +248,7 @@ pub(crate) fn string_to_number(units: &[u16]) -> f64 {
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return f64::NAN;
         }
-        return hex.chars().fold(0.0, |acc, c| {
-            acc * 16.0 + f64::from(c.to_digit(16).expect("checked hex digit"))
-        });
+        return digits_to_f64(hex, 16);
     }
     let (sign, unsigned) = match s.as_bytes()[0] {
         b'+' => (1.0, &s[1..]),
@@ -585,6 +643,41 @@ mod tests {
         let name = cx.key("name");
         let name = cx.get(e, name).unwrap();
         name.as_string().unwrap().to_rust_string_lossy()
+    }
+
+    #[test]
+    fn test_string_to_number_hex_rounds_exactly() {
+        assert_eq!(
+            string_to_number(&units("0x6dfbdb0ae0755281220")),
+            3.246149144187069e22
+        );
+        assert_eq!(
+            string_to_number(&units("0x20000000000003")),
+            9007199254740996.0
+        );
+        assert_eq!(
+            crate::machine::interp::tests::ok("+\"0x6dfbdb0ae0755281220\";"),
+            "3.246149144187069e+22"
+        );
+    }
+
+    #[test]
+    fn test_digits_to_f64_rounds_once() {
+        assert_eq!(digits_to_f64("ff", 16), 255.0);
+        assert_eq!(digits_to_f64("10", 3), 3.0);
+        assert_eq!(digits_to_f64("1000", 10), 1000.0);
+        assert_eq!(digits_to_f64("", 2), 0.0);
+        assert_eq!(digits_to_f64("000", 2), 0.0);
+        // 2^53 + 1, exactly halfway: ties to even.
+        let halfway = format!("1{}1", "0".repeat(52));
+        assert_eq!(digits_to_f64(&halfway, 2), 9007199254740992.0);
+        // The same with a sticky bit further on: rounds up.
+        let above = format!("1{}1{}1", "0".repeat(52), "0".repeat(5));
+        assert_eq!(digits_to_f64(&above, 2), 9007199254740994.0 * 64.0);
+        // Rounding up can carry into a new power of two.
+        let carry = "1".repeat(54);
+        assert_eq!(digits_to_f64(&carry, 2), 2f64.powi(54));
+        assert_eq!(digits_to_f64(&"f".repeat(300), 16), f64::INFINITY);
     }
 
     #[test]

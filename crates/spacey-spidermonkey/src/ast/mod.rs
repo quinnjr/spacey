@@ -174,8 +174,8 @@ pub struct FunctionDeclaration {
     pub is_async: bool,
     /// Whether this is a generator function
     pub is_generator: bool,
-    /// The byte range of the function's source text, from `function` (or
-    /// an arrow function's first parameter token) to its last token.
+    /// The byte range of the function's source text, from the `function`
+    /// keyword to the closing `}`.
     pub span: Span,
 }
 
@@ -632,8 +632,8 @@ pub struct FunctionExpression {
     pub is_async: bool,
     /// Whether generator
     pub is_generator: bool,
-    /// The byte range of the function's source text, from `function` (or
-    /// an arrow function's first parameter token) to its last token.
+    /// The byte range of the function's source text, from the `function`
+    /// keyword to the closing `}`.
     pub span: Span,
 }
 
@@ -646,8 +646,8 @@ pub struct ArrowFunctionExpression {
     pub body: ArrowBody,
     /// Whether async
     pub is_async: bool,
-    /// The byte range of the function's source text, from `function` (or
-    /// an arrow function's first parameter token) to its last token.
+    /// The byte range of the function's source text, from its first token
+    /// (`(` or the lone parameter) to the last token of its body.
     pub span: Span,
 }
 

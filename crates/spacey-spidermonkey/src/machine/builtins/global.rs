@@ -10,7 +10,7 @@
 //! `Context::new`.
 
 use crate::machine::builtins::define_method;
-use crate::machine::convert::is_str_whitespace;
+use crate::machine::convert::{digits_to_f64, is_str_whitespace};
 use crate::machine::{CallArgs, Context, ErrorKind, JsResult, JsString, NativeFn, Value};
 
 /// `uriReserved` (ES5 15.1.3).
@@ -54,7 +54,9 @@ pub(crate) fn caller_origin(cx: &Context) -> (String, u32) {
 ///
 /// Direct eval, which would see the caller's local scope, is not supported
 /// yet: `eval("x")` inside a function reads the global `x`, and declarations
-/// in the evaluated code become globals.
+/// in the evaluated code become globals. Those globals are created like a
+/// script's, non-configurable (`eval("var q = 1"); delete q` is false),
+/// where ES5 10.5 makes eval-declared bindings deletable.
 fn eval(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let x = args.get(0);
     let Some(source) = x.as_string() else {
@@ -98,14 +100,7 @@ fn parse_int_str(input: &str, radix: i32) -> f64 {
     if digits.is_empty() {
         return f64::NAN;
     }
-    let value = if radix == 10 {
-        // Correctly rounded, however many digits.
-        digits.parse::<f64>().unwrap_or(f64::NAN)
-    } else {
-        digits.chars().fold(0.0, |acc, c| {
-            acc * f64::from(radix) + f64::from(c.to_digit(radix).expect("checked digit"))
-        })
-    };
+    let value = digits_to_f64(digits, radix);
     sign * value
 }
 
@@ -348,6 +343,30 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_int_rounds_power_of_two_radices_exactly() {
+        assert_eq!(
+            ok("parseInt(\"6dfbdb0ae0755281220\", 16);"),
+            "3.246149144187069e+22"
+        );
+        assert_eq!(
+            ok("parseInt(\"0x6dfbdb0ae0755281220\");"),
+            "3.246149144187069e+22"
+        );
+        // 2^53 + 1 rounds to even (down); 2^53 + 3 rounds to even (up).
+        assert_eq!(ok("parseInt(\"20000000000001\", 16);"), "9007199254740992");
+        assert_eq!(ok("parseInt(\"20000000000003\", 16);"), "9007199254740996");
+        assert_eq!(ok("parseInt(\"0000000ff\", 16);"), "255");
+        assert_eq!(ok("parseInt(\"vv\", 32);"), "1023");
+        assert_eq!(ok("parseInt(\"777\", 8) + parseInt(\"33\", 4);"), "526");
+        assert_eq!(
+            ok("parseInt(\"12345678901234567890123\");"),
+            "1.2345678901234568e+22"
+        );
+        let huge = format!("parseInt(\"{}\", 16);", "f".repeat(300));
+        assert_eq!(ok(&huge), "Infinity");
+    }
+
+    #[test]
     fn test_parse_float() {
         assert_eq!(ok("parseFloat(\"3.14\");"), "3.14");
         assert_eq!(ok("parseFloat(\"1e10\");"), "10000000000");
@@ -529,6 +548,9 @@ mod tests {
         assert_eq!(ok("eval(\"var made = 4;\"); made;"), "4");
         assert_eq!(ok("eval(\"function g() { return 7; }\"); g();"), "7");
         assert_eq!(ok("eval.length;"), "1");
+        // Eval-declared vars are not deletable yet (ES5 10.5 says they are).
+        assert_eq!(ok("eval(\"var q = 1\"); delete q;"), "false");
+        assert_eq!(ok("var c = true; c?.5:1;"), "0.5");
         // Called by that name inside a function, eval still sees only the
         // global scope (direct eval is not supported yet).
         assert_eq!(
