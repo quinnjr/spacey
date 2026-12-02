@@ -56,14 +56,22 @@ struct TableSlot {
     _not_send: PhantomData<*const ()>,
 }
 
+/// The one context check of every handle type: panics unless a handle
+/// made by the context `owner` is used with that context. `used_with` is
+/// the context at hand (`None` when there is none); `what` names the
+/// handle type in the message.
+fn check_context(owner: ContextId, used_with: Option<ContextId>, what: &str) {
+    assert!(
+        used_with == Some(owner),
+        "{what} used with a different context"
+    );
+}
+
 impl TableSlot {
-    /// Panics unless the slot belongs to the context `context`; `what`
-    /// names the handle type in the message.
-    fn check_context(&self, context: ContextId, what: &str) {
-        assert!(
-            self.context == context,
-            "{what} used with a different context"
-        );
+    /// Panics unless the slot belongs to the context `used_with` (see the
+    /// module's `check_context`).
+    fn check_context(&self, used_with: Option<ContextId>, what: &str) {
+        check_context(self.context, used_with, what);
     }
 
     /// The table, while its context is alive.
@@ -278,11 +286,7 @@ enum Pinned {
 
 impl Sealed for &PinnedKey {
     fn resolve(self, scope: &mut Scope<'_>) -> PropertyKey {
-        let context = scope.cx().id();
-        assert!(
-            self.context == context,
-            "PinnedKey used with a different context"
-        );
+        check_context(self.context, Some(scope.cx().id()), "PinnedKey");
         match &self.repr {
             Pinned::Index(i) => PropertyKey::Index(*i),
             Pinned::Cell(slot) => {
@@ -329,11 +333,7 @@ impl Tracer {
     /// assert!(!w.is_cleared());
     /// ```
     pub fn mark_weak<K: Kind>(&mut self, w: &WeakHandle<K>) {
-        let context = self.context();
-        assert!(
-            context == Some(w.slot.context),
-            "WeakHandle used with a different context"
-        );
+        w.slot.check_context(self.context(), "WeakHandle");
         let table = w
             .slot
             .table()
@@ -358,7 +358,7 @@ impl<'s> Scope<'s> {
 
     /// The value in `slot`, which must belong to this scope's context.
     fn table_value(&mut self, slot: &TableSlot, what: &str) -> Option<Value> {
-        slot.check_context(self.cx().id(), what);
+        slot.check_context(Some(self.cx().id()), what);
         self.cx().handles().get(slot.slot)
     }
 
@@ -377,7 +377,7 @@ impl<'s> Scope<'s> {
     /// Panics if `g` was made by another context; `what` names the handle
     /// type in the message.
     pub(super) fn global_value<K: Kind>(&self, g: &GlobalHandle<K>, what: &str) -> Value {
-        g.slot.check_context(self.cx.id(), what);
+        g.slot.check_context(Some(self.cx.id()), what);
         self.cx
             .handles()
             .get(g.slot.slot)
@@ -713,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "different context")]
+    #[should_panic(expected = "GlobalHandle used with a different context")]
     fn test_global_from_other_context_panics() {
         let mut a = Context::new();
         let mut b = Context::new();
@@ -727,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "different context")]
+    #[should_panic(expected = "WeakHandle used with a different context")]
     fn test_weak_from_other_context_panics() {
         let mut a = Context::new();
         let mut b = Context::new();
@@ -741,11 +741,24 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "different context")]
+    #[should_panic(expected = "PinnedKey used with a different context")]
     fn test_pinned_key_from_other_context_panics() {
         let mut a = Context::new();
         let mut b = Context::new();
         let key = a.scope(|s| s.pin_key("k"));
+        b.scope(|s| {
+            let o = s.new_object();
+            let _ = s.has(o, &key);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "PinnedKey used with a different context")]
+    fn test_pinned_index_key_from_other_context_panics() {
+        let mut a = Context::new();
+        let mut b = Context::new();
+        // An index key holds no cell, so no table slot: the same check.
+        let key = a.scope(|s| s.pin_key(3u32));
         b.scope(|s| {
             let o = s.new_object();
             let _ = s.has(o, &key);
@@ -764,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "different context")]
+    #[should_panic(expected = "WeakHandle used with a different context")]
     fn test_mark_weak_from_other_context_panics() {
         let mut a = Context::new();
         let mut b = Context::new();
