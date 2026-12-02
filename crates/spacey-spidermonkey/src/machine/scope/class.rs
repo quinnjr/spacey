@@ -102,8 +102,7 @@ type OwnKeysHook = for<'s> fn(&mut Scope<'s>, Local<'s, Obj>, &mut Vec<Key<'s>>)
 /// address ([`Scope::class_of`] and [`Scope::is_instance`] compare
 /// addresses), and each use of a `const` may have another. Every hook is
 /// optional; a missing hook, or one answering `Ok(None)`, falls through to
-/// the ordinary behaviour. The hooks mean what they mean for the raw
-/// [`HostClass`] (see its documentation): in particular a key is an own
+/// the ordinary behaviour. In particular a key is an own
 /// property the hooks provide exactly when `get` answers `Some` for it,
 /// and `own_keys` only says which of those are enumerable (it runs once per
 /// enumeration, never for a single-key test). A class's hooks are its own:
@@ -242,7 +241,7 @@ impl fmt::Debug for Class {
 ///     let owner = s.new_host_object(None, Box::new(Owner { child }));
 ///     s.global(owner)
 /// });
-/// cx.collect_garbage();
+/// cx.scope(|s| s.collect_garbage());
 /// cx.scope(|s| {
 ///     let owner = s.local(&owner);
 ///     let child = &s.downcast::<Owner>(owner).unwrap().child;
@@ -576,7 +575,7 @@ impl<'s> Scope<'s> {
     ///     let proto = s.new_object();
     ///     s.new_host_object(Some(proto), Box::new(Token(Rc::clone(&dropped))));
     /// });
-    /// cx.collect_garbage();
+    /// cx.scope(|s| s.collect_garbage());
     /// assert!(dropped.get());
     /// ```
     pub fn new_host_object<T: HostObject>(

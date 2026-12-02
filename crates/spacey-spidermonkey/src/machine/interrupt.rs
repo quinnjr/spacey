@@ -14,9 +14,11 @@
 //!
 //! The engine looks at the flag at its safepoints: every backward jump and
 //! every entry into a script function in the interpreter, every call from
-//! Rust into script ([`Context::call`], accessors, conversions, callbacks of
-//! built-ins), while parsing and compiling the source given to
-//! [`Context::evaluate`], `eval` and `Function`, and inside the built-in
+//! Rust into script ([`Scope::call`](crate::machine::Scope::call),
+//! accessors, conversions, callbacks of built-ins), while parsing and
+//! compiling the source given to
+//! [`Scope::evaluate`](crate::machine::Scope::evaluate), `eval` and
+//! `Function`, and inside the built-in
 //! loops whose length script controls without calling back into script (the regular-expression compiler and
 //! matcher, the array methods' element walks, `for`-`in` and the own-keys
 //! loops of `Object`, `Function.prototype.apply`, bound-function chains).
@@ -28,20 +30,22 @@
 //! context. It may run script and allocate. At an interpreter safepoint or
 //! a call it may also collect; while it runs on behalf of a built-in paused
 //! inside one of its loops, collection is deferred (see
-//! [`Context::collect_garbage`]). Requests made while the handler runs are
+//! [`Scope::collect_garbage`](crate::machine::Scope::collect_garbage)). Requests made while the handler runs are
 //! deferred until it returns, so script the handler runs cannot be
 //! interrupted. An exception the handler leaves pending is discarded. The handler returns `true` to let the script continue and
 //! `false` to terminate it; without a handler the script is terminated.
 //!
 //! Termination unwinds every frame without running `catch` or `finally`
 //! blocks, through every native function and nested call, out of the
-//! outermost [`Context::evaluate`] or [`Context::call`], which returns
+//! outermost call from Rust into script (such as `Scope::evaluate` or
+//! `Scope::call`), which returns
 //! `Err(Thrown)` with no exception pending. [`Context::was_terminated`] then
 //! answers `true` once. A native function that ignores the error of a
 //! callback cannot stop the termination: the engine checks again when it
 //! returns.
 //!
-//! Running out of memory (see `Scope::set_heap_limit`) terminates the
+//! Running out of memory (see
+//! [`Scope::set_heap_limit`](crate::machine::Scope::set_heap_limit)) terminates the
 //! script the same way, except that the outermost call then leaves
 //! `RangeError: Out of memory` pending: after `Err(Thrown)` and
 //! [`Context::was_terminated`], a pending exception means the heap limit
@@ -60,7 +64,7 @@ use crate::machine::{Context, ErrorKind, Gc, JsResult, Realm, Thrown};
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::interrupt::InterruptHandler;
+/// use spacey_spidermonkey::machine::InterruptHandler;
 ///
 /// let h: InterruptHandler = Box::new(|_cx| true);
 /// # drop(h);
@@ -79,9 +83,11 @@ pub type InterruptHandler = Box<dyn FnMut(&mut Context) -> bool>;
 /// let thread = std::thread::spawn(move || handle.request());
 /// thread.join().unwrap();
 /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-/// // The pending request terminates the loop at its first back edge.
-/// assert!(cx.evaluate("while (true) {}", &origin).is_err());
-/// assert!(cx.take_exception().is_none());
+/// cx.scope(|s| {
+///     // The pending request terminates the loop at its first back edge.
+///     assert!(s.evaluate("while (true) {}", &origin).is_err());
+///     assert!(s.take_exception().is_none());
+/// });
 /// assert!(cx.was_terminated());
 /// ```
 #[derive(Clone, Debug)]
@@ -89,7 +95,8 @@ pub struct InterruptHandle(Arc<AtomicBool>);
 
 impl InterruptHandle {
     /// Asks the context to interrupt its running script at its next
-    /// safepoint (see the [module documentation](self)). One atomic store.
+    /// safepoint (see the [module documentation](crate::machine::interrupt)).
+    /// One atomic store.
     ///
     /// # Examples
     ///
@@ -167,7 +174,8 @@ impl Context {
     /// until the handler returns), so bounding it is the embedder's
     /// responsibility. When the handler runs from inside a built-in's loop,
     /// collection is deferred until it returns (see
-    /// [`Context::collect_garbage`]): keep handlers cheap. A panic in the
+    /// [`Scope::collect_garbage`](crate::machine::Scope::collect_garbage)):
+    /// keep handlers cheap. A panic in the
     /// handler unwinds out of `evaluate` or `call`, which first restore the
     /// VM to its state at entry.
     ///
@@ -177,7 +185,7 @@ impl Context {
     /// use std::cell::Cell;
     /// use std::rc::Rc;
     ///
-    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
     /// let handle = cx.interrupt_handle();
@@ -189,8 +197,11 @@ impl Context {
     /// })));
     /// handle.request();
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// let v = cx.evaluate("var n = 0; while (n < 3) n++; n;", &origin).unwrap();
-    /// assert_eq!(v, Value::number(3.0));
+    /// let v = cx.scope(|s| {
+    ///     let v = s.evaluate("var n = 0; while (n < 3) n++; n;", &origin).unwrap();
+    ///     s.as_number(v)
+    /// });
+    /// assert_eq!(v, Some(3.0));
     /// assert_eq!(calls.get(), 1);
     /// ```
     pub fn set_interrupt_handler(&mut self, f: Option<InterruptHandler>) {
@@ -198,8 +209,8 @@ impl Context {
         self.interrupt.generation = self.interrupt.generation.wrapping_add(1);
     }
 
-    /// Whether the last outermost [`Context::evaluate`] or
-    /// [`Context::call`] was terminated: `true` once after a termination,
+    /// Whether the last outermost call from Rust into script (such as
+    /// [`Scope::evaluate`](crate::machine::Scope::evaluate)) was terminated: `true` once after a termination,
     /// then `false`. The next outermost call also resets it.
     ///
     /// # Examples
@@ -225,7 +236,7 @@ impl Context {
     /// cx.interrupt_handle().request();
     /// cx.clear_interrupt();
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// assert!(cx.evaluate("for (var i = 0; i < 3; i++) {}", &origin).is_ok());
+    /// assert!(cx.scope(|s| s.evaluate("for (var i = 0; i < 3; i++) {}", &origin).is_ok()));
     /// ```
     pub fn clear_interrupt(&mut self) {
         self.interrupt.requested.store(false, Ordering::Relaxed);

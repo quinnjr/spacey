@@ -95,12 +95,11 @@ pub mod stack_budget;
 pub mod async_engine;
 
 pub use machine::{
-    AccessorSpec, Any, Args, CallArgs, Class, ConsoleLevel, ConstantSpec, ConstantValue, Context,
-    Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, ErrorReport, Gc, Global, Handle, Hint, HostClass,
-    HostFn, HostObject, InterruptHandle, IntoKey, JsResult, JsString, Key, Kind, Local, MethodSpec,
-    NativeFn, Obj, Object, Persistent, PinnedKey, PropertyDescriptor, PropertyKey, Realm,
-    RealmHandle, RegistrySlot, Scope, ScriptOrigin, Str, Sym, Symbol, Thrown, Tracer, Value,
-    ValueType, Weak, WellKnown,
+    AccessorSpec, Any, Args, Class, ConsoleLevel, ConsoleSink, ConstantSpec, ConstantValue,
+    Context, Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, ErrorReport, Global, HostFn, HostObject,
+    InterruptHandle, InterruptHandler, IntoKey, JsResult, Key, Kind, Local, MethodSpec, Obj,
+    PinnedKey, RealmHandle, RegistrySlot, Scope, ScriptOrigin, Str, Sym, Thrown, Tracer, ValueType,
+    Weak, WellKnown,
 };
 
 #[cfg(feature = "async")]
@@ -514,6 +513,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::machine::Value;
 
     #[test]
     fn test_engine_creation() {

@@ -42,10 +42,10 @@
 //!
 //! # Visibility
 //!
-//! The heap itself, its allocator and its collector are crate-private: an
-//! embedder allocates through [`Context`](crate::machine::Context) and
-//! keeps values alive with roots or an embedder tracer, so no safe public
-//! API can free a cell that a live `Gc` still points at.
+//! This whole module is crate-private, as are `Gc` and `Value`: an
+//! embedder reaches values only through a
+//! [`Scope`](crate::machine::Scope), whose handles keep them rooted, so no
+//! safe public API can free a cell that a live `Gc` still points at.
 //!
 //! ```compile_fail
 //! use spacey_spidermonkey::machine::Heap;
@@ -89,54 +89,14 @@ const USE_AFTER_COLLECT: &str = "use of a garbage-collected value after it was c
 ///
 /// # Examples
 ///
-/// ```
-/// use std::cell::RefCell;
-/// use std::rc::Rc;
-///
-/// use spacey_spidermonkey::machine::{Context, Gc, Object, Trace, Tracer};
-///
-/// /// The embedder's table of objects it keeps alive.
-/// struct Kept(Vec<Gc<Object>>);
-///
-/// impl Trace for Kept {
-///     fn trace(&self, tracer: &mut Tracer) {
-///         for &o in &self.0 {
-///             tracer.mark(o);
-///         }
-///     }
-/// }
-///
-/// let mut cx = Context::new();
-/// let kept = Rc::new(RefCell::new(Kept(vec![cx.new_object()])));
-/// let traced = Rc::clone(&kept);
-/// cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| traced.borrow().trace(t))));
-/// cx.collect_garbage();
-/// assert!(kept.borrow().0[0].is_extensible());
-/// ```
-pub trait Trace {
+/// The example is the unit test `tests::doc_trace`.
+pub(crate) trait Trace {
     /// Marks every [`Gc`] handle (and heap-referencing [`Value`]) this value
     /// holds, by passing each to `tracer`.
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Trace, Tracer, Value};
-    ///
-    /// struct Slot(Value);
-    ///
-    /// impl Trace for Slot {
-    ///     fn trace(&self, tracer: &mut Tracer) {
-    ///         tracer.mark_value(self.0);
-    ///     }
-    /// }
-    ///
-    /// let mut cx = Context::new();
-    /// let slot = Slot(cx.new_string("kept"));
-    /// let value = slot.0;
-    /// cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| slot.trace(t))));
-    /// cx.collect_garbage();
-    /// assert_eq!(cx.to_rust_string(value).unwrap(), "kept");
-    /// ```
+    /// The example is the unit test `tests::doc_trace_trace`.
     fn trace(&self, tracer: &mut Tracer);
 
     /// The bytes of heap memory this value owns outside its cell (string
@@ -148,11 +108,7 @@ pub trait Trace {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{JsString, Trace};
-    ///
-    /// assert_eq!(JsString::from_str("abc").external_bytes(), 6);
-    /// ```
+    /// The example is the unit test `tests::doc_trace_external_bytes`.
     fn external_bytes(&self) -> usize {
         0
     }
@@ -311,26 +267,11 @@ impl<T: Trace> GcBox<T> {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::Context;
+/// The example is the unit test `tests::doc_gc`.
 ///
-/// let mut cx = Context::new();
-/// let a = cx.new_object();
-/// let b = cx.new_object();
-/// let a2 = a;
-/// assert!(a.is_extensible());
-/// assert!(a == a2 && a != b);
-/// ```
-///
-/// `Gc` cannot cross threads:
-///
-/// ```compile_fail
-/// use spacey_spidermonkey::machine::{Gc, Object};
-///
-/// fn assert_send<T: Send>() {}
-/// assert_send::<Gc<Object>>();
-/// ```
-pub struct Gc<T> {
+/// `Gc` cannot cross threads; the unit test `tests::test_gc_is_not_send`
+/// checks this at compile time.
+pub(crate) struct Gc<T> {
     ptr: NonNull<GcBox<T>>,
 }
 
@@ -413,21 +354,31 @@ impl<T> fmt::Debug for Gc<T> {
 
 /// Collects the cells reachable from the roots during a collection.
 ///
-/// Marking is iterative: [`Tracer::mark`] pushes newly reached cells onto a
+/// Marking is iterative: marking pushes newly reached cells onto a
 /// worklist that the heap drains, so arbitrarily deep object graphs never
 /// overflow the stack.
 ///
 /// Embedders meet it in the tracer they give
-/// [`Context::set_embedder_tracer`](crate::machine::Context::set_embedder_tracer):
+/// [`Scope::set_embedder_tracer`](crate::machine::Scope::set_embedder_tracer)
+/// and in [`HostObject::trace`](crate::machine::HostObject::trace), where
+/// all it offers is [`Tracer::mark_weak`]:
 ///
 /// ```
+/// use std::rc::Rc;
+///
 /// use spacey_spidermonkey::{Context, Tracer};
 ///
 /// let mut cx = Context::new();
-/// let kept = cx.new_object();
-/// cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| t.mark(kept))));
-/// cx.collect_garbage();
-/// assert!(kept.prototype().is_some());
+/// cx.scope(|s| {
+///     let w = Rc::new(s.nested(|n| {
+///         let o = n.new_object();
+///         n.weak(o)
+///     }));
+///     let owner = Rc::clone(&w);
+///     s.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| t.mark_weak(&*owner))));
+///     s.collect_garbage();
+///     assert!(!w.is_cleared());
+/// });
 /// ```
 pub struct Tracer {
     worklist: Vec<NonNull<GcHeader>>,
@@ -452,19 +403,8 @@ impl Tracer {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Tracer};
-    ///
-    /// let mut cx = Context::new();
-    /// cx.collect_garbage();
-    /// let before = cx.heap_live_count();
-    /// let kept = cx.new_object();
-    /// cx.new_object();
-    /// cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| t.mark(kept))));
-    /// cx.collect_garbage();
-    /// assert_eq!(cx.heap_live_count(), before + 1);
-    /// ```
-    pub fn mark<T: Trace>(&mut self, gc: Gc<T>) {
+    /// The example is the unit test `tests::doc_tracer_mark`.
+    pub(crate) fn mark<T: Trace>(&mut self, gc: Gc<T>) {
         #[cfg(debug_assertions)]
         gc.assert_live();
         let header = gc.header();
@@ -486,21 +426,8 @@ impl Tracer {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Tracer, Value};
-    ///
-    /// let mut cx = Context::new();
-    /// cx.collect_garbage();
-    /// let before = cx.heap_live_count();
-    /// let v = Value::object(cx.new_object());
-    /// cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| {
-    ///     t.mark_value(v);
-    ///     t.mark_value(Value::number(1.0));
-    /// })));
-    /// cx.collect_garbage();
-    /// assert_eq!(cx.heap_live_count(), before + 1);
-    /// ```
-    pub fn mark_value(&mut self, v: Value) {
+    /// The example is the unit test `tests::doc_tracer_mark_value`.
+    pub(crate) fn mark_value(&mut self, v: Value) {
         if let Some(o) = v.as_object() {
             self.mark(o);
         } else if let Some(s) = v.as_string() {
@@ -766,6 +693,7 @@ impl Heap {
     }
 
     /// The number of cells currently on the heap.
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
     pub(crate) fn live_count(&self) -> usize {
         self.live
     }
@@ -1255,5 +1183,121 @@ mod tests {
         );
         assert_eq!(heap.live_count(), 1);
         assert_eq!(kept.0, 3);
+    }
+
+    /// Moved from the doc example of `Trace`.
+    #[test]
+    fn doc_trace() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use crate::machine::{Context, Gc, Object, Trace, Tracer};
+
+        /// The embedder's table of objects it keeps alive.
+        struct Kept(Vec<Gc<Object>>);
+
+        impl Trace for Kept {
+            fn trace(&self, tracer: &mut Tracer) {
+                for &o in &self.0 {
+                    tracer.mark(o);
+                }
+            }
+        }
+
+        let mut cx = Context::new();
+        let kept = Rc::new(RefCell::new(Kept(vec![cx.new_object()])));
+        let traced = Rc::clone(&kept);
+        cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| {
+            traced.borrow().trace(t)
+        })));
+        cx.collect_garbage();
+        assert!(kept.borrow().0[0].is_extensible());
+    }
+
+    /// Moved from the doc example of `Trace::trace`.
+    #[test]
+    fn doc_trace_trace() {
+        use crate::machine::{Context, Trace, Tracer, Value};
+
+        struct Slot(Value);
+
+        impl Trace for Slot {
+            fn trace(&self, tracer: &mut Tracer) {
+                tracer.mark_value(self.0);
+            }
+        }
+
+        let mut cx = Context::new();
+        let slot = Slot(cx.new_string("kept"));
+        let value = slot.0;
+        cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| slot.trace(t))));
+        cx.collect_garbage();
+        assert_eq!(cx.to_rust_string(value).unwrap(), "kept");
+    }
+
+    /// Moved from the doc example of `Trace::external_bytes`.
+    #[test]
+    fn doc_trace_external_bytes() {
+        use crate::machine::{JsString, Trace};
+
+        assert_eq!(JsString::from_str("abc").external_bytes(), 6);
+    }
+
+    /// Moved from the doc example of `Gc`.
+    #[test]
+    fn doc_gc() {
+        use crate::machine::Context;
+
+        let mut cx = Context::new();
+        let a = cx.new_object();
+        let b = cx.new_object();
+        let a2 = a;
+        assert!(a.is_extensible());
+        assert!(a == a2 && a != b);
+    }
+
+    /// Moved from the doc example of `Tracer::mark`.
+    #[test]
+    fn doc_tracer_mark() {
+        use crate::machine::{Context, Tracer};
+
+        let mut cx = Context::new();
+        cx.collect_garbage();
+        let before = cx.heap_live_count();
+        let kept = cx.new_object();
+        cx.new_object();
+        cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| t.mark(kept))));
+        cx.collect_garbage();
+        assert_eq!(cx.heap_live_count(), before + 1);
+    }
+
+    /// Moved from the doc example of `Tracer::mark_value`.
+    #[test]
+    fn doc_tracer_mark_value() {
+        use crate::machine::{Context, Tracer, Value};
+
+        let mut cx = Context::new();
+        cx.collect_garbage();
+        let before = cx.heap_live_count();
+        let v = Value::object(cx.new_object());
+        cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| {
+            t.mark_value(v);
+            t.mark_value(Value::number(1.0));
+        })));
+        cx.collect_garbage();
+        assert_eq!(cx.heap_live_count(), before + 1);
+    }
+
+    /// Fails to compile if `T` is `Send`: both impls then apply, and the
+    /// `_` in the call below is ambiguous.
+    trait AmbiguousIfSend<A> {
+        fn some_item() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+
+    #[test]
+    fn test_gc_is_not_send() {
+        let _ = <Gc<crate::machine::Object> as AmbiguousIfSend<_>>::some_item;
     }
 }

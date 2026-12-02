@@ -69,7 +69,9 @@ mod sealed {
     use crate::machine::Value;
 
     /// Keeps [`Kind`](super::Kind) closed to the markers of this module.
-    pub trait Sealed {
+    /// Crate-private, so code outside the crate can neither implement it
+    /// nor call `admits`, which takes a raw value.
+    pub(crate) trait Sealed {
         /// Whether `v` is a value of this kind.
         fn admits(v: Value) -> bool;
     }
@@ -92,6 +94,7 @@ mod sealed {
 ///     units(st.value());
 /// });
 /// ```
+#[allow(private_bounds)] // sealed: the bound is crate-private on purpose
 pub trait Kind: sealed::Sealed {}
 
 /// The [`Kind`] of a [`Local`] that may hold any value.
@@ -547,9 +550,8 @@ impl<'s> Scope<'s> {
         self.root_local(Value::number(n))
     }
 
-    /// A new string with the contents of `s`. Like
-    /// [`Context::new_string`], it does not check the engine's string
-    /// length limit: `s` already exists in memory.
+    /// A new string with the contents of `s`. It does not check the
+    /// engine's string length limit: `s` already exists in memory.
     ///
     /// # Examples
     ///
@@ -780,7 +782,8 @@ impl<'s> Scope<'s> {
     ///
     /// # Errors
     ///
-    /// As [`Context::to_number`].
+    /// Propagates an exception thrown by a `valueOf` or `toString`
+    /// method; a symbol throws a `TypeError`.
     ///
     /// # Examples
     ///
@@ -802,7 +805,8 @@ impl<'s> Scope<'s> {
     ///
     /// # Errors
     ///
-    /// As [`Context::to_number`].
+    /// Propagates an exception thrown by a `valueOf` or `toString`
+    /// method; a symbol throws a `TypeError`.
     ///
     /// # Examples
     ///
@@ -824,7 +828,8 @@ impl<'s> Scope<'s> {
     ///
     /// # Errors
     ///
-    /// As [`Context::to_number`].
+    /// Propagates an exception thrown by a `valueOf` or `toString`
+    /// method; a symbol throws a `TypeError`.
     ///
     /// # Examples
     ///
@@ -846,7 +851,8 @@ impl<'s> Scope<'s> {
     ///
     /// # Errors
     ///
-    /// As [`Context::to_string`]; a symbol throws a `TypeError`.
+    /// Propagates an exception thrown by a `toString` or `valueOf`
+    /// method; a symbol throws a `TypeError`.
     ///
     /// # Examples
     ///
@@ -907,8 +913,8 @@ impl<'s> Scope<'s> {
     ///     assert!(s.to_object(t).is_ok());
     ///     let n = s.null();
     ///     assert!(s.to_object(n).is_err());
+    ///     s.take_exception();
     /// });
-    /// # cx.take_exception();
     /// ```
     pub fn to_object(&mut self, v: Local<'_>) -> JsResult<Local<'s, Obj>> {
         let raw = self.raw(v);
@@ -980,7 +986,8 @@ impl<'s> Scope<'s> {
     ///
     /// # Errors
     ///
-    /// As [`Context::evaluate`]: the exception is left pending.
+    /// A syntax error or an uncaught exception: the exception is left
+    /// pending.
     ///
     /// # Examples
     ///
@@ -993,8 +1000,8 @@ impl<'s> Scope<'s> {
     ///     let v = s.evaluate("1 + 1;", &origin).unwrap();
     ///     assert_eq!(s.as_number(v), Some(2.0));
     ///     assert!(s.evaluate("throw 1;", &origin).is_err());
+    ///     s.take_exception();
     /// });
-    /// # cx.take_exception();
     /// ```
     pub fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Local<'s>> {
         let v = self.cx.evaluate(source, origin)?;

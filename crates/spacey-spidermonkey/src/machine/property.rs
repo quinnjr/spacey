@@ -20,17 +20,9 @@ use crate::machine::{Gc, JsString, Symbol, Value};
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, PropertyKey};
-///
-/// let mut cx = Context::new();
-/// let a = PropertyKey::String(cx.intern("a"));
-/// let b = PropertyKey::String(cx.intern("a"));
-/// assert_eq!(a, b);
-/// assert_ne!(a, PropertyKey::Index(0));
-/// ```
+/// The example is the unit test `tests::doc_propertykey`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PropertyKey {
+pub(crate) enum PropertyKey {
     /// An interned string key (see the type's documentation).
     String(Gc<JsString>),
     /// A symbol key.
@@ -61,16 +53,9 @@ impl PropertyKey {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{PropertyDescriptor, Value};
-///
-/// let d = PropertyDescriptor::data(Value::number(1.0), true, false, true);
-/// assert!(d.is_data_descriptor());
-/// assert!(!d.is_accessor_descriptor());
-/// assert!(PropertyDescriptor::default().is_generic_descriptor());
-/// ```
+/// The example is the unit test `tests::doc_propertydescriptor`.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct PropertyDescriptor {
+pub(crate) struct PropertyDescriptor {
     /// The value of a data property.
     pub value: Option<Value>,
     /// The getter of an accessor property.
@@ -90,13 +75,7 @@ impl PropertyDescriptor {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{PropertyDescriptor, Value};
-    ///
-    /// let d = PropertyDescriptor::data(Value::TRUE, true, true, true);
-    /// assert_eq!(d.writable, Some(true));
-    /// assert!(d.get.is_none());
-    /// ```
+    /// The example is the unit test `tests::doc_propertydescriptor_data`.
     pub fn data(
         value: Value,
         writable: bool,
@@ -116,13 +95,7 @@ impl PropertyDescriptor {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{PropertyDescriptor, Value};
-    ///
-    /// let d = PropertyDescriptor::accessor(Value::UNDEFINED, Value::UNDEFINED, false, true);
-    /// assert!(d.is_accessor_descriptor());
-    /// assert_eq!(d.configurable, Some(true));
-    /// ```
+    /// The example is the unit test `tests::doc_propertydescriptor_accessor`.
     pub fn accessor(
         get: Value,
         set: Value,
@@ -142,12 +115,7 @@ impl PropertyDescriptor {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{PropertyDescriptor, Value};
-    ///
-    /// let d = PropertyDescriptor { get: Some(Value::UNDEFINED), ..Default::default() };
-    /// assert!(d.is_accessor_descriptor());
-    /// ```
+    /// The example is the unit test `tests::doc_propertydescriptor_is_accessor_descriptor`.
     pub fn is_accessor_descriptor(&self) -> bool {
         self.get.is_some() || self.set.is_some()
     }
@@ -156,12 +124,7 @@ impl PropertyDescriptor {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::PropertyDescriptor;
-    ///
-    /// let d = PropertyDescriptor { writable: Some(false), ..Default::default() };
-    /// assert!(d.is_data_descriptor());
-    /// ```
+    /// The example is the unit test `tests::doc_propertydescriptor_is_data_descriptor`.
     pub fn is_data_descriptor(&self) -> bool {
         self.value.is_some() || self.writable.is_some()
     }
@@ -170,12 +133,8 @@ impl PropertyDescriptor {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::PropertyDescriptor;
-    ///
-    /// let d = PropertyDescriptor { enumerable: Some(true), ..Default::default() };
-    /// assert!(d.is_generic_descriptor());
-    /// ```
+    /// The example is the unit test `tests::doc_propertydescriptor_is_generic_descriptor`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
     pub fn is_generic_descriptor(&self) -> bool {
         !self.is_accessor_descriptor() && !self.is_data_descriptor()
     }
@@ -220,5 +179,84 @@ mod tests {
         assert!(acc.is_accessor_descriptor() && !acc.is_data_descriptor());
         assert!(generic.is_generic_descriptor());
         assert!(!data.is_generic_descriptor() && !acc.is_generic_descriptor());
+    }
+
+    /// Moved from the doc example of `PropertyKey`.
+    #[test]
+    fn doc_propertykey() {
+        use crate::machine::{Context, PropertyKey};
+
+        let mut cx = Context::new();
+        let a = PropertyKey::String(cx.intern("a"));
+        let b = PropertyKey::String(cx.intern("a"));
+        assert_eq!(a, b);
+        assert_ne!(a, PropertyKey::Index(0));
+    }
+
+    /// Moved from the doc example of `PropertyDescriptor`.
+    #[test]
+    fn doc_propertydescriptor() {
+        use crate::machine::{PropertyDescriptor, Value};
+
+        let d = PropertyDescriptor::data(Value::number(1.0), true, false, true);
+        assert!(d.is_data_descriptor());
+        assert!(!d.is_accessor_descriptor());
+        assert!(PropertyDescriptor::default().is_generic_descriptor());
+    }
+
+    /// Moved from the doc example of `PropertyDescriptor::data`.
+    #[test]
+    fn doc_propertydescriptor_data() {
+        use crate::machine::{PropertyDescriptor, Value};
+
+        let d = PropertyDescriptor::data(Value::TRUE, true, true, true);
+        assert_eq!(d.writable, Some(true));
+        assert!(d.get.is_none());
+    }
+
+    /// Moved from the doc example of `PropertyDescriptor::accessor`.
+    #[test]
+    fn doc_propertydescriptor_accessor() {
+        use crate::machine::{PropertyDescriptor, Value};
+
+        let d = PropertyDescriptor::accessor(Value::UNDEFINED, Value::UNDEFINED, false, true);
+        assert!(d.is_accessor_descriptor());
+        assert_eq!(d.configurable, Some(true));
+    }
+
+    /// Moved from the doc example of `PropertyDescriptor::is_accessor_descriptor`.
+    #[test]
+    fn doc_propertydescriptor_is_accessor_descriptor() {
+        use crate::machine::{PropertyDescriptor, Value};
+
+        let d = PropertyDescriptor {
+            get: Some(Value::UNDEFINED),
+            ..Default::default()
+        };
+        assert!(d.is_accessor_descriptor());
+    }
+
+    /// Moved from the doc example of `PropertyDescriptor::is_data_descriptor`.
+    #[test]
+    fn doc_propertydescriptor_is_data_descriptor() {
+        use crate::machine::PropertyDescriptor;
+
+        let d = PropertyDescriptor {
+            writable: Some(false),
+            ..Default::default()
+        };
+        assert!(d.is_data_descriptor());
+    }
+
+    /// Moved from the doc example of `PropertyDescriptor::is_generic_descriptor`.
+    #[test]
+    fn doc_propertydescriptor_is_generic_descriptor() {
+        use crate::machine::PropertyDescriptor;
+
+        let d = PropertyDescriptor {
+            enumerable: Some(true),
+            ..Default::default()
+        };
+        assert!(d.is_generic_descriptor());
     }
 }

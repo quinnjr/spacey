@@ -138,8 +138,10 @@ impl Context {
     /// cx.set_regexp_step_limit(10_000);
     /// let origin = ScriptOrigin { name: "re.js", line: 1 };
     /// let script = "/(a+)+b/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');";
-    /// assert!(cx.evaluate(script, &origin).is_err());
-    /// assert!(cx.take_exception().is_some());
+    /// cx.scope(|s| {
+    ///     assert!(s.evaluate(script, &origin).is_err());
+    ///     assert!(s.take_exception().is_some());
+    /// });
     /// ```
     pub fn set_regexp_step_limit(&mut self, steps: u64) {
         self.regexp_step_limit = steps;
@@ -155,19 +157,25 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
     /// cx.set_regexp_backtrack_limit(0); // raised to 64 KiB
     /// let origin = ScriptOrigin { name: "re.js", line: 1 };
     /// let small = "/(a|b)(c)/.test('bc');";
-    /// assert_eq!(cx.evaluate(small, &origin).unwrap(), Value::boolean(true));
     /// let script = "/^(?:ab)*$/.test(new Array(10001).join('ab'));";
-    /// assert!(cx.evaluate(script, &origin).is_err());
-    /// assert!(cx.take_exception().is_some());
+    /// cx.scope(|s| {
+    ///     let v = s.evaluate(small, &origin).unwrap();
+    ///     assert_eq!(s.as_boolean(v), Some(true));
+    ///     assert!(s.evaluate(script, &origin).is_err());
+    ///     assert!(s.take_exception().is_some());
+    /// });
     ///
     /// cx.set_regexp_backtrack_limit(1 << 20);
-    /// assert_eq!(cx.evaluate(script, &origin).unwrap(), Value::boolean(true));
+    /// cx.scope(|s| {
+    ///     let v = s.evaluate(script, &origin).unwrap();
+    ///     assert_eq!(s.as_boolean(v), Some(true));
+    /// });
     /// ```
     pub fn set_regexp_backtrack_limit(&mut self, bytes: usize) {
         self.regexp_backtrack_limit = bytes.max(MIN_BACKTRACK_BYTES);

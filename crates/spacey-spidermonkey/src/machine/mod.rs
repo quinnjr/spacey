@@ -4,50 +4,103 @@
 //
 // Copyright (c) 2025 Joseph R. Quinn
 
-//! The rebuilt VM core: NaN-boxed values and a tracing garbage-collected heap.
+//! The VM core: a tracing garbage-collected heap, the interpreter and
+//! the built-ins, owned by a [`Context`], and the scoped handle API
+//! ([`Scope`], [`Local`], [`Global`], [`Weak`]) through which embedders
+//! reach JavaScript values.
 //!
-//! Everything in this module tree belongs to a single runtime on a single
-//! thread, so [`Value`] and [`Gc`] are deliberately `!Send`.
+//! The raw value representation (NaN-boxed values, heap pointers and
+//! property keys) is private to the crate: a raw value is valid only while
+//! something roots it, and nothing in safe code outside the crate could
+//! tell when that stops. Everything public works through a scope instead.
+//!
+//! # Examples
+//!
+//! ```
+//! use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+//!
+//! let mut cx = Context::new();
+//! let origin = ScriptOrigin { name: "a.js", line: 1 };
+//! let text = cx.scope(|s| {
+//!     let v = s.evaluate("[1, 2].join('+');", &origin).unwrap();
+//!     s.to_rust_string(v).unwrap()
+//! });
+//! assert_eq!(text, "1+2");
+//! ```
+//!
+//! The raw types cannot be named outside the crate:
+//!
+//! ```compile_fail,E0603
+//! use spacey_spidermonkey::machine::Value;
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use spacey_spidermonkey::machine::Gc;
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use spacey_spidermonkey::machine::PropertyKey;
+//! ```
+//!
+//! nor reached through the context's own methods, which hand out raw
+//! values:
+//!
+//! ```compile_fail,E0624
+//! use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+//!
+//! let mut cx = Context::new();
+//! let origin = ScriptOrigin { name: "a.js", line: 1 };
+//! let _ = cx.evaluate("({});", &origin);
+//! ```
+//!
+//! ```compile_fail,E0624
+//! use spacey_spidermonkey::machine::Context;
+//!
+//! let mut cx = Context::new();
+//! let _ = cx.new_object();
+//! ```
 
-pub mod bigint;
+pub(crate) mod bigint;
 pub(crate) mod builtins;
-pub mod context;
-pub mod convert;
-pub mod exception;
-pub mod function;
-pub mod heap;
-pub mod host;
-pub mod interp;
+pub(crate) mod context;
+pub(crate) mod convert;
+pub(crate) mod exception;
+pub(crate) mod function;
+pub(crate) mod heap;
+pub(crate) mod host;
+pub(crate) mod interp;
 pub mod interrupt;
-pub mod object;
-pub mod property;
+pub(crate) mod object;
+pub(crate) mod property;
 mod realm;
 mod regex;
-pub mod roots;
+pub(crate) mod roots;
 pub mod scope;
-pub mod string;
-pub mod value;
+pub(crate) mod string;
+pub(crate) mod value;
 
-pub use bigint::BigInt;
+pub(crate) use bigint::BigInt;
 pub use builtins::console::{ConsoleLevel, ConsoleSink};
-pub use context::{Context, EmbedderTracer, WellKnown};
-pub use convert::Hint;
-pub use exception::{ErrorData, ErrorKind, ErrorReport, JsResult, Thrown};
-pub use function::{ArgumentsData, CallArgs, FunctionData, NativeFn};
+pub use context::{Context, WellKnown};
+pub(crate) use convert::Hint;
+pub(crate) use exception::ErrorData;
+pub use exception::{ErrorKind, ErrorReport, JsResult, Thrown};
+pub(crate) use function::{ArgumentsData, CallArgs, FunctionData, NativeFn};
 pub(crate) use heap::Heap;
-pub use heap::{Gc, Trace, Tracer};
-pub use host::{HostClass, HostData, HostGetFn, HostOwnKeysFn, HostQueryFn, HostSetFn};
+pub use heap::Tracer;
+pub(crate) use heap::{Gc, Trace};
+pub(crate) use host::{HostClass, HostData, HostGetFn, HostOwnKeysFn, HostQueryFn, HostSetFn};
 pub use interp::ScriptOrigin;
-pub use interrupt::InterruptHandle;
-pub use object::{Object, ObjectKind, RegExpData};
-pub use property::{PropertyDescriptor, PropertyKey};
-pub use realm::Realm;
-pub use roots::{Handle, Persistent};
+pub use interrupt::{InterruptHandle, InterruptHandler};
+pub(crate) use object::{Object, ObjectKind, RegExpData};
+pub(crate) use property::{PropertyDescriptor, PropertyKey};
+pub(crate) use realm::Realm;
+pub(crate) use roots::Handle;
 pub use scope::{
     AccessorSpec, Any, Args, Class, ConstantSpec, ConstantValue, Descriptor, EMBEDDER_DATA_SLOTS,
     Global, HostFn, HostObject, IntoKey, Key, Kind, Local, MethodSpec, Obj, PinnedKey, RealmHandle,
     RegistrySlot, Scope, Str, Sym, ValueType, Weak,
 };
 pub(crate) use string::Interner;
-pub use string::{JsString, Symbol};
-pub use value::{Value, same_value};
+pub(crate) use string::{JsString, Symbol};
+pub(crate) use value::{Value, same_value};

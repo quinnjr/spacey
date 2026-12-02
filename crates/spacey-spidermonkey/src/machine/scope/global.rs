@@ -31,7 +31,7 @@
 //!     let o = s.new_object();
 //!     s.global(o)
 //! });
-//! cx.collect_garbage();
+//! cx.scope(|s| s.collect_garbage());
 //! cx.scope(|s| {
 //!     let o = s.local(&kept);
 //!     assert!(s.has(o, "toString").unwrap());
@@ -108,7 +108,7 @@ impl fmt::Debug for TableSlot {
 ///     s.set(o, "x", one).unwrap();
 ///     s.global(o)
 /// });
-/// cx.collect_garbage();
+/// cx.scope(|s| s.collect_garbage());
 /// let x = cx.scope(|s| {
 ///     let o = s.local(&g);
 ///     let x = s.get(o, "x").unwrap();
@@ -186,7 +186,7 @@ impl<K: Kind> fmt::Debug for Global<K> {
 ///     let o = s.new_object();
 ///     s.weak(o)
 /// });
-/// cx.collect_garbage();
+/// cx.scope(|s| s.collect_garbage());
 /// assert!(w.is_cleared());
 /// assert!(cx.scope(|s| s.upgrade(&w).is_none()));
 /// ```
@@ -225,10 +225,10 @@ impl<K: Kind> Weak<K> {
     ///     let o = s.new_object();
     ///     (s.weak(o), s.global(o))
     /// });
-    /// cx.collect_garbage();
+    /// cx.scope(|s| s.collect_garbage());
     /// assert!(!w.is_cleared());
     /// drop(g);
-    /// cx.collect_garbage();
+    /// cx.scope(|s| s.collect_garbage());
     /// assert!(w.is_cleared());
     /// ```
     pub fn is_cleared(&self) -> bool {
@@ -249,7 +249,7 @@ impl<K: Kind> Weak<K> {
 ///
 /// let mut cx = Context::new();
 /// let name = cx.scope(|s| s.pin_key("name"));
-/// cx.collect_garbage();
+/// cx.scope(|s| s.collect_garbage());
 /// cx.scope(|s| {
 ///     let o = s.new_object();
 ///     let v = s.string("spacey");
@@ -320,8 +320,8 @@ impl Tracer {
     ///     s.weak(o)
     /// }));
     /// let owner = Rc::clone(&w);
-    /// cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| t.mark_weak(&*owner))));
-    /// cx.collect_garbage();
+    /// cx.scope(|s| s.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| t.mark_weak(&*owner)))));
+    /// cx.scope(|s| s.collect_garbage());
     /// assert!(!w.is_cleared());
     /// ```
     pub fn mark_weak<K: Kind>(&mut self, w: &Weak<K>) {
@@ -392,7 +392,7 @@ impl<'s> Scope<'s> {
     ///     let st = s.string("kept");
     ///     s.global(st)
     /// });
-    /// cx.collect_garbage();
+    /// cx.scope(|s| s.collect_garbage());
     /// let text = cx.scope(|s| {
     ///     let st = s.local(&g);
     ///     s.to_rust_string(st.value()).unwrap()
@@ -478,7 +478,7 @@ impl<'s> Scope<'s> {
     ///     let o = s.new_object();
     ///     s.weak_with_callback(o, Box::new(move || flag.set(true)))
     /// });
-    /// cx.collect_garbage();
+    /// cx.scope(|s| s.collect_garbage());
     /// assert!(collected.get());
     /// ```
     pub fn weak_with_callback<K: Kind>(

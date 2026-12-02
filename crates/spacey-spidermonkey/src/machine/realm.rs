@@ -185,26 +185,8 @@ fn function_prototype_call(
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
-///
-/// let mut cx = Context::new();
-/// let realm = cx.create_realm();
-/// let origin = ScriptOrigin { name: "a.js", line: 1 };
-/// let v = cx.enter_realm(realm, |cx| cx.evaluate("var x = 1; x;", &origin));
-/// assert_eq!(v.unwrap(), Value::number(1.0));
-/// assert_ne!(realm.global(), cx.global());
-///
-/// // Keep it across collections through its global object.
-/// let kept = cx.persist(Value::object(realm.global()));
-/// cx.collect_garbage();
-/// let global = cx.persisted(kept).as_object().unwrap();
-/// let realm = cx.realm_of(global);
-/// let v = cx.enter_realm(realm, |cx| cx.evaluate("x + 1;", &origin));
-/// assert_eq!(v.unwrap(), Value::number(2.0));
-/// cx.unpersist(kept);
-/// ```
-pub struct Realm {
+/// The example is the unit test `tests::doc_realm`.
+pub(crate) struct Realm {
     /// The global object, whose prototype is `Object.prototype`.
     global: Gc<Object>,
     /// The intrinsics, indexed by [`Intrinsic`]; `None` until installed.
@@ -348,13 +330,7 @@ impl Realm {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Context;
-    ///
-    /// let mut cx = Context::new();
-    /// let realm = cx.current_realm();
-    /// assert_eq!(realm.global(), cx.global());
-    /// ```
+    /// The example is the unit test `tests::doc_realm_global`.
     pub fn global(&self) -> Gc<Object> {
         self.global
     }
@@ -985,5 +961,40 @@ mod tests {
         assert_eq!(cx.realm_of(realm.global()), realm);
         let first = cx.current_realm();
         assert_eq!(cx.realm_of(cx.global()), first);
+    }
+
+    /// Moved from the doc example of `Realm`.
+    #[test]
+    fn doc_realm() {
+        use crate::machine::{Context, ScriptOrigin, Value};
+
+        let mut cx = Context::new();
+        let realm = cx.create_realm();
+        let origin = ScriptOrigin {
+            name: "a.js",
+            line: 1,
+        };
+        let v = cx.enter_realm(realm, |cx| cx.evaluate("var x = 1; x;", &origin));
+        assert_eq!(v.unwrap(), Value::number(1.0));
+        assert_ne!(realm.global(), cx.global());
+
+        // Keep it across collections through its global object.
+        let kept = cx.persist(Value::object(realm.global()));
+        cx.collect_garbage();
+        let global = cx.persisted(kept).as_object().unwrap();
+        let realm = cx.realm_of(global);
+        let v = cx.enter_realm(realm, |cx| cx.evaluate("x + 1;", &origin));
+        assert_eq!(v.unwrap(), Value::number(2.0));
+        cx.unpersist(kept);
+    }
+
+    /// Moved from the doc example of `Realm::global`.
+    #[test]
+    fn doc_realm_global() {
+        use crate::machine::Context;
+
+        let cx = Context::new();
+        let realm = cx.current_realm();
+        assert_eq!(realm.global(), cx.global());
     }
 }

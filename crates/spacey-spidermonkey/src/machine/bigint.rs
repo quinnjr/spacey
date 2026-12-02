@@ -12,19 +12,9 @@ use crate::machine::{Trace, Tracer};
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{BigInt, Gc, Value};
-///
-/// let b = BigInt::new(42.into());
-/// assert_eq!(b.get(), &num_bigint::BigInt::from(42));
-///
-/// // On the heap, a BigInt is held by a `Gc` handle the engine hands out.
-/// fn wrap(b: Gc<BigInt>) -> Value {
-///     Value::bigint(b)
-/// }
-/// ```
+/// The example is the unit test `tests::doc_bigint`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct BigInt {
+pub(crate) struct BigInt {
     value: num_bigint::BigInt,
 }
 
@@ -33,12 +23,7 @@ impl BigInt {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::BigInt;
-    ///
-    /// let b = BigInt::new((-3).into());
-    /// assert_eq!(b.get(), &num_bigint::BigInt::from(-3));
-    /// ```
+    /// The example is the unit test `tests::doc_bigint_new`.
     pub fn new(value: num_bigint::BigInt) -> BigInt {
         BigInt { value }
     }
@@ -47,11 +32,7 @@ impl BigInt {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::BigInt;
-    ///
-    /// assert_eq!(BigInt::new(0.into()).get(), &num_bigint::BigInt::from(0));
-    /// ```
+    /// The example is the unit test `tests::doc_bigint_get`.
     pub fn get(&self) -> &num_bigint::BigInt {
         &self.value
     }
@@ -65,5 +46,34 @@ impl Trace for BigInt {
         usize::try_from(self.value.bits().div_ceil(64))
             .unwrap_or(usize::MAX)
             .saturating_mul(8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Moved from the doc example of `BigInt`.
+    #[test]
+    fn doc_bigint() {
+        use crate::machine::BigInt;
+
+        let b = BigInt::new(42.into());
+        assert_eq!(b.get(), &num_bigint::BigInt::from(42));
+    }
+
+    /// Moved from the doc example of `BigInt::new`.
+    #[test]
+    fn doc_bigint_new() {
+        use crate::machine::BigInt;
+
+        let b = BigInt::new((-3).into());
+        assert_eq!(b.get(), &num_bigint::BigInt::from(-3));
+    }
+
+    /// Moved from the doc example of `BigInt::get`.
+    #[test]
+    fn doc_bigint_get() {
+        use crate::machine::BigInt;
+
+        assert_eq!(BigInt::new(0.into()).get(), &num_bigint::BigInt::from(0));
     }
 }

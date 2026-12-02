@@ -35,17 +35,12 @@ fn hash_units(units: &[u16]) -> u64 {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::JsString;
-///
-/// let s = JsString::from_str("a\u{1F600}");
-/// assert_eq!(s.len(), 3);
-/// assert_eq!(s.to_rust_string_lossy(), "a\u{1F600}");
-/// ```
+/// The example is the unit test `tests::doc_jsstring`.
 #[derive(Debug)]
-pub struct JsString {
+pub(crate) struct JsString {
     units: Box<[u16]>,
     /// The content hash, once computed.
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
     hash: Cell<Option<u64>>,
     interned: Cell<bool>,
 }
@@ -55,11 +50,7 @@ impl JsString {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::JsString;
-    ///
-    /// assert_eq!(JsString::from_units(&[0xD800]).code_units(), &[0xD800]);
-    /// ```
+    /// The example is the unit test `tests::doc_jsstring_from_units`.
     pub fn from_units(units: &[u16]) -> JsString {
         JsString {
             units: units.into(),
@@ -74,12 +65,7 @@ impl JsString {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::JsString;
-    ///
-    /// let s = JsString::from_vec(vec![0x61, 0xD800]);
-    /// assert_eq!(s.code_units(), &[0x61, 0xD800]);
-    /// ```
+    /// The example is the unit test `tests::doc_jsstring_from_vec`.
     pub fn from_vec(units: Vec<u16>) -> JsString {
         JsString {
             units: units.into_boxed_slice(),
@@ -92,11 +78,7 @@ impl JsString {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::JsString;
-    ///
-    /// assert_eq!(JsString::from_str("hi").code_units(), &[104, 105]);
-    /// ```
+    /// The example is the unit test `tests::doc_jsstring_from_str`.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> JsString {
         let units: Vec<u16> = s.encode_utf16().collect();
@@ -107,11 +89,7 @@ impl JsString {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::JsString;
-    ///
-    /// assert_eq!(JsString::from_str("a").code_units(), &[97]);
-    /// ```
+    /// The example is the unit test `tests::doc_jsstring_code_units`.
     pub fn code_units(&self) -> &[u16] {
         &self.units
     }
@@ -120,11 +98,7 @@ impl JsString {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::JsString;
-    ///
-    /// assert_eq!(JsString::from_str("a\u{1F600}").len(), 3);
-    /// ```
+    /// The example is the unit test `tests::doc_jsstring_len`.
     pub fn len(&self) -> usize {
         self.units.len()
     }
@@ -133,12 +107,7 @@ impl JsString {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::JsString;
-    ///
-    /// assert!(JsString::from_str("").is_empty());
-    /// assert!(!JsString::from_str("a").is_empty());
-    /// ```
+    /// The example is the unit test `tests::doc_jsstring_is_empty`.
     pub fn is_empty(&self) -> bool {
         self.units.is_empty()
     }
@@ -147,11 +116,7 @@ impl JsString {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::JsString;
-    ///
-    /// assert_eq!(JsString::from_units(&[0xD800]).to_rust_string_lossy(), "\u{FFFD}");
-    /// ```
+    /// The example is the unit test `tests::doc_jsstring_to_rust_string_lossy`.
     pub fn to_rust_string_lossy(&self) -> String {
         String::from_utf16_lossy(&self.units)
     }
@@ -160,11 +125,8 @@ impl JsString {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::JsString;
-    ///
-    /// assert_eq!(JsString::from_str("a").hash(), JsString::from_str("a").hash());
-    /// ```
+    /// The example is the unit test `tests::doc_jsstring_hash`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
     pub fn hash(&self) -> u64 {
         if let Some(h) = self.hash.get() {
             return h;
@@ -179,13 +141,7 @@ impl JsString {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, JsString};
-    ///
-    /// let mut cx = Context::new();
-    /// assert!(cx.intern("a").is_interned());
-    /// assert!(!JsString::from_str("a").is_interned());
-    /// ```
+    /// The example is the unit test `tests::doc_jsstring_is_interned`.
     pub fn is_interned(&self) -> bool {
         self.interned.get()
     }
@@ -209,17 +165,9 @@ impl Trace for JsString {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
-///
-/// let mut cx = Context::new();
-/// let origin = ScriptOrigin { name: "a.js", line: 1 };
-/// let s = cx.evaluate("Symbol();", &origin).unwrap().as_symbol().unwrap();
-/// assert!(Value::symbol(s).is_symbol());
-/// assert!(s.description.is_none());
-/// ```
+/// The example is the unit test `tests::doc_symbol`.
 #[derive(Debug, Default)]
-pub struct Symbol {
+pub(crate) struct Symbol {
     /// The description given at creation, if any.
     pub description: Option<Gc<JsString>>,
 }
@@ -375,5 +323,116 @@ mod tests {
         assert_eq!(heap.live_count(), 2);
         assert_eq!(interner.live_count(), 1);
         assert_eq!(sym.description.unwrap().to_rust_string_lossy(), "desc");
+    }
+
+    /// Moved from the doc example of `JsString`.
+    #[test]
+    fn doc_jsstring() {
+        use crate::machine::JsString;
+
+        let s = JsString::from_str("a\u{1F600}");
+        assert_eq!(s.len(), 3);
+        assert_eq!(s.to_rust_string_lossy(), "a\u{1F600}");
+    }
+
+    /// Moved from the doc example of `JsString::from_units`.
+    #[test]
+    fn doc_jsstring_from_units() {
+        use crate::machine::JsString;
+
+        assert_eq!(JsString::from_units(&[0xD800]).code_units(), &[0xD800]);
+    }
+
+    /// Moved from the doc example of `JsString::from_vec`.
+    #[test]
+    fn doc_jsstring_from_vec() {
+        use crate::machine::JsString;
+
+        let s = JsString::from_vec(vec![0x61, 0xD800]);
+        assert_eq!(s.code_units(), &[0x61, 0xD800]);
+    }
+
+    /// Moved from the doc example of `JsString::from_str`.
+    #[test]
+    fn doc_jsstring_from_str() {
+        use crate::machine::JsString;
+
+        assert_eq!(JsString::from_str("hi").code_units(), &[104, 105]);
+    }
+
+    /// Moved from the doc example of `JsString::code_units`.
+    #[test]
+    fn doc_jsstring_code_units() {
+        use crate::machine::JsString;
+
+        assert_eq!(JsString::from_str("a").code_units(), &[97]);
+    }
+
+    /// Moved from the doc example of `JsString::len`.
+    #[test]
+    fn doc_jsstring_len() {
+        use crate::machine::JsString;
+
+        assert_eq!(JsString::from_str("a\u{1F600}").len(), 3);
+    }
+
+    /// Moved from the doc example of `JsString::is_empty`.
+    #[test]
+    fn doc_jsstring_is_empty() {
+        use crate::machine::JsString;
+
+        assert!(JsString::from_str("").is_empty());
+        assert!(!JsString::from_str("a").is_empty());
+    }
+
+    /// Moved from the doc example of `JsString::to_rust_string_lossy`.
+    #[test]
+    fn doc_jsstring_to_rust_string_lossy() {
+        use crate::machine::JsString;
+
+        assert_eq!(
+            JsString::from_units(&[0xD800]).to_rust_string_lossy(),
+            "\u{FFFD}"
+        );
+    }
+
+    /// Moved from the doc example of `JsString::hash`.
+    #[test]
+    fn doc_jsstring_hash() {
+        use crate::machine::JsString;
+
+        assert_eq!(
+            JsString::from_str("a").hash(),
+            JsString::from_str("a").hash()
+        );
+    }
+
+    /// Moved from the doc example of `JsString::is_interned`.
+    #[test]
+    fn doc_jsstring_is_interned() {
+        use crate::machine::{Context, JsString};
+
+        let mut cx = Context::new();
+        assert!(cx.intern("a").is_interned());
+        assert!(!JsString::from_str("a").is_interned());
+    }
+
+    /// Moved from the doc example of `Symbol`.
+    #[test]
+    fn doc_symbol() {
+        use crate::machine::{Context, ScriptOrigin, Value};
+
+        let mut cx = Context::new();
+        let origin = ScriptOrigin {
+            name: "a.js",
+            line: 1,
+        };
+        let s = cx
+            .evaluate("Symbol();", &origin)
+            .unwrap()
+            .as_symbol()
+            .unwrap();
+        assert!(Value::symbol(s).is_symbol());
+        assert!(s.description.is_none());
     }
 }

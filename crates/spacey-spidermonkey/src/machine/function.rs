@@ -94,24 +94,16 @@ fn bound_target(function: Gc<Object>) -> Option<Gc<Object>> {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::function::DEFAULT_STACK_LIMIT;
-///
-/// assert_eq!(DEFAULT_STACK_LIMIT, 10_000);
-/// ```
-pub const DEFAULT_STACK_LIMIT: usize = 10_000;
+/// The example is the unit test `tests::doc_default_stack_limit`.
+pub(crate) const DEFAULT_STACK_LIMIT: usize = 10_000;
 
 /// The most calls from Rust into script ([`Context::call`],
 /// [`Context::construct`], [`Context::evaluate`]) that may be nested.
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::function::MAX_RUST_DEPTH;
-///
-/// assert_eq!(MAX_RUST_DEPTH, 512);
-/// ```
-pub const MAX_RUST_DEPTH: usize = 512;
+/// The example is the unit test `tests::doc_max_rust_depth`.
+pub(crate) const MAX_RUST_DEPTH: usize = 512;
 
 const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
 
@@ -122,19 +114,8 @@ const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{CallArgs, Context, JsResult, Value};
-///
-/// fn second(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-///     Ok(args.get(1))
-/// }
-///
-/// let mut cx = Context::new();
-/// let f = cx.new_native_function("second", 2, second, &[]);
-/// let r = cx.call(Value::object(f), Value::UNDEFINED, &[Value::TRUE, Value::FALSE]);
-/// assert_eq!(r.unwrap(), Value::FALSE);
-/// ```
-pub struct CallArgs<'a> {
+/// The example is the unit test `tests::doc_callargs`.
+pub(crate) struct CallArgs<'a> {
     /// The `this` value, as the caller passed it: a fresh object for `new`
     /// on a native function, `undefined` for `new` on a host object's
     /// `construct` hook (which returns the object itself).
@@ -152,17 +133,7 @@ impl CallArgs<'_> {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{CallArgs, Context, JsResult, Value};
-    ///
-    /// fn third(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    ///     Ok(args.get(2))
-    /// }
-    ///
-    /// let mut cx = Context::new();
-    /// let f = Value::object(cx.new_native_function("third", 0, third, &[]));
-    /// assert_eq!(cx.call(f, Value::UNDEFINED, &[]).unwrap(), Value::UNDEFINED);
-    /// ```
+    /// The example is the unit test `tests::doc_callargs_get`.
     pub fn get(&self, i: usize) -> Value {
         self.args.get(i).copied().unwrap_or(Value::UNDEFINED)
     }
@@ -173,18 +144,7 @@ impl CallArgs<'_> {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{CallArgs, Context, JsResult, Value};
-    ///
-    /// fn constant(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    ///     Ok(args.slot(0))
-    /// }
-    ///
-    /// let mut cx = Context::new();
-    /// let f = cx.new_native_function("constant", 0, constant, &[Value::number(7.0)]);
-    /// let r = cx.call(Value::object(f), Value::UNDEFINED, &[]).unwrap();
-    /// assert_eq!(r, Value::number(7.0));
-    /// ```
+    /// The example is the unit test `tests::doc_callargs_slot`.
     pub fn slot(&self, i: usize) -> Value {
         match &*self.callee.kind() {
             ObjectKind::Function(FunctionData {
@@ -221,18 +181,8 @@ impl CallArgs<'_> {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{CallArgs, Context, JsResult, NativeFn, Value};
-///
-/// fn nothing(_cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
-///     Ok(Value::UNDEFINED)
-/// }
-///
-/// let f: NativeFn = nothing;
-/// let mut cx = Context::new();
-/// cx.new_native_function("nothing", 0, f, &[]);
-/// ```
-pub type NativeFn = fn(&mut Context, &CallArgs) -> JsResult<Value>;
+/// The example is the unit test `tests::doc_nativefn`.
+pub(crate) type NativeFn = fn(&mut Context, &CallArgs) -> JsResult<Value>;
 
 /// The Rust code of a native function: a raw [`NativeFn`], or a [`HostFn`]
 /// written against the scoped API (see [`Scope::new_function`]).
@@ -273,18 +223,8 @@ pub(crate) enum FunctionImpl {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{CallArgs, Context, JsResult, ObjectKind, Value};
-///
-/// fn nothing(_cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
-///     Ok(Value::UNDEFINED)
-/// }
-///
-/// let mut cx = Context::new();
-/// let f = cx.new_native_function("nothing", 0, nothing, &[]);
-/// assert!(matches!(*f.kind(), ObjectKind::Function(_)));
-/// ```
-pub struct FunctionData {
+/// The example is the unit test `tests::doc_functiondata`.
+pub(crate) struct FunctionData {
     pub(crate) imp: FunctionImpl,
     /// The realm the function was created in, which a call runs in (see
     /// [`Context::realm_of`]).
@@ -354,16 +294,9 @@ impl fmt::Debug for FunctionData {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, ObjectKind, ScriptOrigin};
-///
-/// let mut cx = Context::new();
-/// let origin = ScriptOrigin { name: "a.js", line: 1 };
-/// let a = cx.evaluate("(function () { return arguments; })(1);", &origin).unwrap();
-/// assert!(matches!(*a.as_object().unwrap().kind(), ObjectKind::Arguments(_)));
-/// ```
+/// The example is the unit test `tests::doc_argumentsdata`.
 #[derive(Debug, Default)]
-pub struct ArgumentsData {
+pub(crate) struct ArgumentsData {
     /// Index `i` is mapped to cell `mapped[i]` while that is `Some`.
     mapped: Vec<Option<Gc<VarCell>>>,
 }
@@ -427,23 +360,8 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{CallArgs, Context, JsResult, ScriptOrigin, Value};
-    ///
-    /// fn add(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    ///     let a = cx.to_number(args.get(0))?;
-    ///     let b = cx.to_number(args.get(1))?;
-    ///     Ok(Value::number(a + b))
-    /// }
-    ///
-    /// let mut cx = Context::new();
-    /// let f = cx.new_native_function("add", 2, add, &[]);
-    /// let key = cx.key("add");
-    /// cx.set(cx.global(), key, Value::object(f)).unwrap();
-    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// assert_eq!(cx.evaluate("add(2, 3);", &origin).unwrap(), Value::number(5.0));
-    /// ```
-    pub fn new_native_function(
+    /// The example is the unit test `tests::doc_context_new_native_function`.
+    pub(crate) fn new_native_function(
         &mut self,
         name: &str,
         arity: u32,
@@ -584,22 +502,24 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// let f = cx.evaluate("(function () {});", &origin).unwrap();
-    /// assert!(cx.is_callable(f));
-    /// let o = Value::object(cx.new_object());
-    /// assert!(!cx.is_callable(o));
+    /// cx.scope(|s| {
+    ///     let f = s.evaluate("(function () {});", &origin).unwrap();
+    ///     assert!(s.is_callable(f));
+    ///     let o = s.new_object();
+    ///     assert!(!s.is_callable(o));
+    /// });
     /// ```
-    pub fn is_callable(&self, v: Value) -> bool {
+    pub(crate) fn is_callable(&self, v: Value) -> bool {
         crate::machine::context::is_callable(v)
     }
 
     /// Sets the most interpreter frames that may be active at once; a call
     /// that would exceed it throws `RangeError: Maximum call stack size
-    /// exceeded`. The default is [`DEFAULT_STACK_LIMIT`].
+    /// exceeded`. The default is 10 000.
     ///
     /// # Examples
     ///
@@ -610,8 +530,10 @@ impl Context {
     /// cx.set_stack_limit(10);
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
     /// let src = "function d(n) { return n ? d(n - 1) : 0; } d(20);";
-    /// assert!(cx.evaluate(src, &origin).is_err());
-    /// cx.take_exception();
+    /// cx.scope(|s| {
+    ///     assert!(s.evaluate(src, &origin).is_err());
+    ///     s.take_exception();
+    /// });
     /// ```
     pub fn set_stack_limit(&mut self, max_frames: usize) {
         self.vm.max_frames = max_frames;
@@ -634,8 +556,10 @@ impl Context {
     /// let mut cx = Context::new();
     /// cx.set_stack_budget(256);
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// assert!(cx.evaluate("[[[[[[[[1]]]]]]]];", &origin).is_err());
-    /// cx.take_exception();
+    /// cx.scope(|s| {
+    ///     assert!(s.evaluate("[[[[[[[[1]]]]]]]];", &origin).is_err());
+    ///     s.take_exception();
+    /// });
     /// ```
     pub fn set_stack_budget(&mut self, bytes: usize) {
         self.vm.stack_budget = bytes;
@@ -652,18 +576,22 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// let f = cx.evaluate("(function (a, b) { return a * b; });", &origin).unwrap();
-    /// let r = cx.call(f, Value::UNDEFINED, &[Value::number(6.0), Value::number(7.0)]);
-    /// assert_eq!(r.unwrap(), Value::number(42.0));
+    /// cx.scope(|s| {
+    ///     let f = s.evaluate("(function (a, b) { return a * b; });", &origin).unwrap();
+    ///     let (this, six, seven) = (s.undefined(), s.number(6.0), s.number(7.0));
+    ///     let r = s.call(f, this, &[six, seven]).unwrap();
+    ///     assert_eq!(s.as_number(r), Some(42.0));
     ///
-    /// assert!(cx.call(Value::NULL, Value::UNDEFINED, &[]).is_err());
-    /// cx.take_exception();
+    ///     let null = s.null();
+    ///     assert!(s.call(null, this, &[]).is_err());
+    ///     s.take_exception();
+    /// });
     /// ```
-    pub fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> JsResult<Value> {
+    pub(crate) fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> JsResult<Value> {
         self.call_from_rust(callee, this, args, false)
     }
 
@@ -676,16 +604,20 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// let p = cx.evaluate("(function P(x) { this.x = x; });", &origin).unwrap();
-    /// let o = cx.construct(p, &[Value::number(3.0)]).unwrap().as_object().unwrap();
-    /// let x = cx.key("x");
-    /// assert_eq!(cx.get(o, x).unwrap(), Value::number(3.0));
+    /// cx.scope(|s| {
+    ///     let p = s.evaluate("(function P(x) { this.x = x; });", &origin).unwrap();
+    ///     let three = s.number(3.0);
+    ///     let o = s.construct(p, &[three]).unwrap();
+    ///     let o = s.to_object_local(o).unwrap();
+    ///     let x = s.get(o, "x").unwrap();
+    ///     assert_eq!(s.as_number(x), Some(3.0));
+    /// });
     /// ```
-    pub fn construct(&mut self, callee: Value, args: &[Value]) -> JsResult<Value> {
+    pub(crate) fn construct(&mut self, callee: Value, args: &[Value]) -> JsResult<Value> {
         self.call_from_rust(callee, Value::UNDEFINED, args, true)
     }
 
@@ -2033,5 +1965,141 @@ mod tests {
         assert_eq!(cx.root_depth(), 0);
         cx.collect_garbage();
         assert_eq!(cx.heap_live_count(), base);
+    }
+
+    /// Moved from the doc example of `DEFAULT_STACK_LIMIT`.
+    #[test]
+    fn doc_default_stack_limit() {
+        use crate::machine::function::DEFAULT_STACK_LIMIT;
+
+        assert_eq!(DEFAULT_STACK_LIMIT, 10_000);
+    }
+
+    /// Moved from the doc example of `MAX_RUST_DEPTH`.
+    #[test]
+    fn doc_max_rust_depth() {
+        use crate::machine::function::MAX_RUST_DEPTH;
+
+        assert_eq!(MAX_RUST_DEPTH, 512);
+    }
+
+    /// Moved from the doc example of `CallArgs`.
+    #[test]
+    fn doc_callargs() {
+        use crate::machine::{CallArgs, Context, JsResult, Value};
+
+        fn second(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+            Ok(args.get(1))
+        }
+
+        let mut cx = Context::new();
+        let f = cx.new_native_function("second", 2, second, &[]);
+        let r = cx.call(
+            Value::object(f),
+            Value::UNDEFINED,
+            &[Value::TRUE, Value::FALSE],
+        );
+        assert_eq!(r.unwrap(), Value::FALSE);
+    }
+
+    /// Moved from the doc example of `CallArgs<'_>::get`.
+    #[test]
+    fn doc_callargs_get() {
+        use crate::machine::{CallArgs, Context, JsResult, Value};
+
+        fn third(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+            Ok(args.get(2))
+        }
+
+        let mut cx = Context::new();
+        let f = Value::object(cx.new_native_function("third", 0, third, &[]));
+        assert_eq!(cx.call(f, Value::UNDEFINED, &[]).unwrap(), Value::UNDEFINED);
+    }
+
+    /// Moved from the doc example of `CallArgs<'_>::slot`.
+    #[test]
+    fn doc_callargs_slot() {
+        use crate::machine::{CallArgs, Context, JsResult, Value};
+
+        fn constant(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+            Ok(args.slot(0))
+        }
+
+        let mut cx = Context::new();
+        let f = cx.new_native_function("constant", 0, constant, &[Value::number(7.0)]);
+        let r = cx.call(Value::object(f), Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(r, Value::number(7.0));
+    }
+
+    /// Moved from the doc example of `NativeFn`.
+    #[test]
+    fn doc_nativefn() {
+        use crate::machine::{CallArgs, Context, JsResult, NativeFn, Value};
+
+        fn nothing(_cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+            Ok(Value::UNDEFINED)
+        }
+
+        let f: NativeFn = nothing;
+        let mut cx = Context::new();
+        cx.new_native_function("nothing", 0, f, &[]);
+    }
+
+    /// Moved from the doc example of `FunctionData`.
+    #[test]
+    fn doc_functiondata() {
+        use crate::machine::{CallArgs, Context, JsResult, ObjectKind, Value};
+
+        fn nothing(_cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+            Ok(Value::UNDEFINED)
+        }
+
+        let mut cx = Context::new();
+        let f = cx.new_native_function("nothing", 0, nothing, &[]);
+        assert!(matches!(*f.kind(), ObjectKind::Function(_)));
+    }
+
+    /// Moved from the doc example of `ArgumentsData`.
+    #[test]
+    fn doc_argumentsdata() {
+        use crate::machine::{Context, ObjectKind, ScriptOrigin};
+
+        let mut cx = Context::new();
+        let origin = ScriptOrigin {
+            name: "a.js",
+            line: 1,
+        };
+        let a = cx
+            .evaluate("(function () { return arguments; })(1);", &origin)
+            .unwrap();
+        assert!(matches!(
+            *a.as_object().unwrap().kind(),
+            ObjectKind::Arguments(_)
+        ));
+    }
+
+    /// Moved from the doc example of `Context::new_native_function`.
+    #[test]
+    fn doc_context_new_native_function() {
+        use crate::machine::{CallArgs, Context, JsResult, ScriptOrigin, Value};
+
+        fn add(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+            let a = cx.to_number(args.get(0))?;
+            let b = cx.to_number(args.get(1))?;
+            Ok(Value::number(a + b))
+        }
+
+        let mut cx = Context::new();
+        let f = cx.new_native_function("add", 2, add, &[]);
+        let key = cx.key("add");
+        cx.set(cx.global(), key, Value::object(f)).unwrap();
+        let origin = ScriptOrigin {
+            name: "a.js",
+            line: 1,
+        };
+        assert_eq!(
+            cx.evaluate("add(2, 3);", &origin).unwrap(),
+            Value::number(5.0)
+        );
     }
 }

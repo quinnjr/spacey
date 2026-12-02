@@ -128,15 +128,8 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, ErrorKind, Value};
-    ///
-    /// let mut cx = Context::new();
-    /// let e = cx.new_error(ErrorKind::Range, "too big");
-    /// let report = cx.error_report(Value::object(e));
-    /// assert_eq!((report.name.as_str(), report.message.as_str()), ("RangeError", "too big"));
-    /// ```
-    pub fn new_error(&mut self, kind: ErrorKind, message: &str) -> Gc<Object> {
+    /// The example is the unit test `tests::doc_context_new_error`.
+    pub(crate) fn new_error(&mut self, kind: ErrorKind, message: &str) -> Gc<Object> {
         let message = self.heap.alloc(JsString::from_str(message));
         self.make_error(kind, Some(message))
     }
@@ -168,21 +161,24 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
     /// let origin = ScriptOrigin { name: "main.js", line: 1 };
-    /// assert!(cx.evaluate("var a = 1;\nthrow new TypeError('bad');", &origin).is_err());
-    /// let e = cx.take_exception().unwrap();
-    /// let report = cx.error_report(e);
-    /// assert_eq!(report.name, "TypeError");
-    /// assert_eq!(report.message, "bad");
-    /// assert_eq!((report.origin.as_str(), report.line), ("main.js", 2));
+    /// cx.scope(|s| {
+    ///     assert!(s.evaluate("var a = 1;\nthrow new TypeError('bad');", &origin).is_err());
+    ///     let e = s.take_exception().unwrap();
+    ///     let report = s.error_report(e);
+    ///     assert_eq!(report.name, "TypeError");
+    ///     assert_eq!(report.message, "bad");
+    ///     assert_eq!((report.origin.as_str(), report.line), ("main.js", 2));
     ///
-    /// let report = cx.error_report(Value::number(5.0));
-    /// assert_eq!((report.name.as_str(), report.message.as_str()), ("", "5"));
+    ///     let five = s.number(5.0);
+    ///     let report = s.error_report(five);
+    ///     assert_eq!((report.name.as_str(), report.message.as_str()), ("", "5"));
+    /// });
     /// ```
-    pub fn error_report(&mut self, exception: Value) -> ErrorReport {
+    pub(crate) fn error_report(&mut self, exception: Value) -> ErrorReport {
         self.root_scope(|cx| {
             cx.root(exception);
             let pending = cx.take_exception();
@@ -385,6 +381,20 @@ mod tests {
         assert_eq!(
             report.stack.lines().count(),
             crate::machine::interp::MAX_STACK_FRAMES
+        );
+    }
+
+    /// Moved from the doc example of `Context::new_error`.
+    #[test]
+    fn doc_context_new_error() {
+        use crate::machine::{Context, ErrorKind, Value};
+
+        let mut cx = Context::new();
+        let e = cx.new_error(ErrorKind::Range, "too big");
+        let report = cx.error_report(Value::object(e));
+        assert_eq!(
+            (report.name.as_str(), report.message.as_str()),
+            ("RangeError", "too big")
         );
     }
 }

@@ -14,9 +14,8 @@
 //!
 //! Embedder data is Rust data the embedder keeps on the context or on a
 //! realm, in [`EMBEDDER_DATA_SLOTS`] slots each, and gets back with its
-//! type. It is not traced, so it must not hold raw engine values
-//! ([`Value`](crate::machine::Value), [`Gc`](crate::machine::Gc)); it may
-//! hold a [`Global`] or a [`Weak`](crate::machine::Weak). A `Global` in a
+//! type. It is not traced; the engine references it may hold are a
+//! [`Global`] and a [`Weak`](crate::machine::Weak). A `Global` in a
 //! realm's data that reaches the realm keeps it alive for good.
 //!
 //! # Examples
@@ -44,7 +43,7 @@ use std::ptr;
 use crate::machine::realm::check_data_slot;
 use crate::machine::scope::class::typed_parts;
 use crate::machine::scope::{Global, HostObject, Local, Obj, Scope};
-use crate::machine::{ErrorReport, Gc, Realm, Value};
+use crate::machine::{ErrorReport, Gc, Realm, Tracer, Value};
 
 /// The number of embedder data slots of the context and of each realm.
 ///
@@ -77,7 +76,7 @@ pub const EMBEDDER_DATA_SLOTS: usize = 4;
 ///
 /// let mut cx = Context::new();
 /// let realm = cx.scope(|s| s.create_realm());
-/// cx.collect_garbage();
+/// cx.scope(|s| s.collect_garbage());
 /// cx.scope(|s| {
 ///     let global = s.realm_global(&realm);
 ///     assert!(s.has(global, "Array").unwrap());
@@ -346,8 +345,9 @@ impl<'s> Scope<'s> {
 
     /// Stores `data` in the context's embedder data slot `slot`, dropping
     /// what was there; `None` empties the slot. The data lives until it is
-    /// replaced or the context is dropped. It is not traced: see the
-    /// [module documentation](self) for what it may hold.
+    /// replaced or the context is dropped. It is not traced: the engine
+    /// references it may hold are [`Global`]s, which keep their values
+    /// alive, and [`Weak`](crate::machine::Weak)s.
     ///
     /// # Panics
     ///
@@ -395,8 +395,10 @@ impl<'s> Scope<'s> {
 
     /// Stores `data` in `realm`'s embedder data slot `slot`, dropping what
     /// was there; `None` empties the slot. The data lives until it is
-    /// replaced or the realm is collected. It is not traced: see the
-    /// [module documentation](self) for what it may hold.
+    /// replaced or the realm is collected. It is not traced: the engine
+    /// references it may hold are [`Global`]s, which keep their values
+    /// alive (one that reaches the realm keeps it alive for good), and
+    /// [`Weak`](crate::machine::Weak)s.
     ///
     /// # Panics
     ///
@@ -548,9 +550,13 @@ impl<'s> Scope<'s> {
     /// answering `true`; an interrupt's termination leaves no exception
     /// pending. The context stays usable.
     ///
-    /// Allocation never collects nor checks the limit: one allocation may
-    /// take the heap past it, and is caught at the next collection point.
-    /// Straight-line code with no collection point is not stopped.
+    /// The limit is checked only at collection points, never when memory
+    /// is allocated. One allocation may take the heap past it, and so may
+    /// a single built-in call, which allocates as much as it needs before
+    /// script reaches its next collection point: `new Array(n).fill(x)`
+    /// or `String.prototype.repeat` can take the heap past the limit by a
+    /// large factor before the script is stopped. Straight-line code with
+    /// no collection point is not stopped either.
     ///
     /// # Examples
     ///
@@ -647,6 +653,46 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn collect_garbage(&mut self) {
         self.cx.collect_garbage();
+    }
+
+    /// Installs (or with `None`, removes) a tracer that runs during every
+    /// collection, for the embedder's own owners of
+    /// [`Weak`](crate::machine::Weak)s: what it
+    /// marks with [`Tracer::mark_weak`] stays alive for that collection,
+    /// as if an object the collector reached held it. It gets no scope, so
+    /// it cannot run script or reach the context.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::rc::Rc;
+    ///
+    /// use spacey_spidermonkey::machine::{Context, Tracer};
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let kept = Rc::new(s.nested(|n| {
+    ///         let o = n.new_object();
+    ///         n.weak(o)
+    ///     }));
+    ///     let lost = s.nested(|n| {
+    ///         let o = n.new_object();
+    ///         n.weak(o)
+    ///     });
+    ///     let owner = Rc::clone(&kept);
+    ///     s.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| t.mark_weak(&*owner))));
+    ///     s.collect_garbage();
+    ///     assert!(!kept.is_cleared());
+    ///     assert!(lost.is_cleared());
+    ///     s.set_embedder_tracer(None);
+    /// });
+    /// ```
+    #[allow(
+        clippy::type_complexity,
+        reason = "spelled out so the docs show the tracer's type"
+    )]
+    pub fn set_embedder_tracer(&mut self, tracer: Option<Box<dyn FnMut(&mut Tracer)>>) {
+        self.cx.set_embedder_tracer(tracer);
     }
 }
 

@@ -31,12 +31,13 @@ impl Context {
     /// use spacey_spidermonkey::machine::Context;
     ///
     /// let mut cx = Context::new();
-    /// let a = cx.new_symbol(Some("a"));
-    /// assert!(a.is_symbol());
-    /// let b = cx.new_symbol(Some("a"));
-    /// assert!(!cx.strict_equals(a, b));
+    /// cx.scope(|s| {
+    ///     let a = s.symbol(Some("a"));
+    ///     let b = s.symbol(Some("a"));
+    ///     assert!(!s.strict_equals(a.value(), b.value()));
+    /// });
     /// ```
-    pub fn new_symbol(&mut self, description: Option<&str>) -> Value {
+    pub(crate) fn new_symbol(&mut self, description: Option<&str>) -> Value {
         let description = description.map(|d| self.new_string(d).as_string().expect("a string"));
         Value::symbol(self.heap.alloc(Symbol { description }))
     }
@@ -49,10 +50,13 @@ impl Context {
     /// ```
     /// use spacey_spidermonkey::machine::{Context, WellKnown};
     ///
-    /// let cx = Context::new();
-    /// assert!(cx.well_known(WellKnown::ToPrimitive) == cx.well_known(WellKnown::ToPrimitive));
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let (a, b) = (s.well_known(WellKnown::ToPrimitive), s.well_known(WellKnown::ToPrimitive));
+    ///     assert!(s.strict_equals(a.value(), b.value()));
+    /// });
     /// ```
-    pub fn well_known(&self, which: WellKnown) -> Gc<Symbol> {
+    pub(crate) fn well_known(&self, which: WellKnown) -> Gc<Symbol> {
         self.well_known[which as usize]
     }
 }

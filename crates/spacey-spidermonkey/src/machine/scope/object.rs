@@ -41,7 +41,9 @@ pub(in crate::machine::scope) mod sealed {
     use crate::machine::scope::Scope;
 
     /// Keeps [`IntoKey`](super::IntoKey) closed to this crate's key types.
-    pub trait Sealed {
+    /// Crate-private, so code outside the crate can neither implement it
+    /// nor call `resolve`, which hands out a raw key.
+    pub(crate) trait Sealed {
         /// The interned property key this names. The caller roots the
         /// key's cell for as long as it uses the key.
         fn resolve(self, scope: &mut Scope<'_>) -> PropertyKey;
@@ -93,6 +95,7 @@ pub enum Key<'s> {
 /// assert!(has(&mut cx, "toString"));
 /// assert!(!has(&mut cx, 0u32));
 /// ```
+#[allow(private_bounds)] // sealed: the bound is crate-private on purpose
 pub trait IntoKey: Sealed {}
 
 /// The raw key for the index `i`: an index up to `u32::MAX - 1`, and the
@@ -152,8 +155,8 @@ impl Sealed for Key<'_> {
 }
 impl IntoKey for Key<'_> {}
 
-/// A (possibly partial) property descriptor whose values are locals; the
-/// scoped form of [`PropertyDescriptor`]. Absent fields are `None`.
+/// A (possibly partial) property descriptor (ES5 8.10) whose values are
+/// locals. Absent fields are `None`.
 ///
 /// # Examples
 ///

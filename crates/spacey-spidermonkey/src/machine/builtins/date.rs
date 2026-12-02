@@ -80,13 +80,16 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
     /// cx.set_clock(Some(Box::new(|| 86_400_000.0)));
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// let v = cx.evaluate("Date.now() + new Date().getTime();", &origin).unwrap();
-    /// assert_eq!(v, Value::number(172_800_000.0));
+    /// let v = cx.scope(|s| {
+    ///     let v = s.evaluate("Date.now() + new Date().getTime();", &origin).unwrap();
+    ///     s.as_number(v)
+    /// });
+    /// assert_eq!(v, Some(172_800_000.0));
     /// ```
     pub fn set_clock(&mut self, clock: Option<Box<dyn FnMut() -> f64>>) {
         self.clock = clock;
@@ -102,14 +105,17 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
     /// cx.set_local_offset(Some(Box::new(|_t| 60.0)));
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// let v = cx.evaluate("new Date(0).getHours() * 1000 + new Date(0).getTimezoneOffset();",
-    ///                     &origin).unwrap();
-    /// assert_eq!(v, Value::number(1000.0 - 60.0));
+    /// let src = "new Date(0).getHours() * 1000 + new Date(0).getTimezoneOffset();";
+    /// let v = cx.scope(|s| {
+    ///     let v = s.evaluate(src, &origin).unwrap();
+    ///     s.as_number(v)
+    /// });
+    /// assert_eq!(v, Some(1000.0 - 60.0));
     /// ```
     pub fn set_local_offset(&mut self, offset: Option<Box<dyn Fn(f64) -> f64>>) {
         self.local_offset = offset;

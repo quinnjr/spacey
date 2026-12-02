@@ -67,18 +67,9 @@ const FOREIGN_HANDLE: &str = "handle used with a different context";
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, Value};
-///
-/// let mut ctx = Context::new();
-/// let n = ctx.root_scope(|ctx| {
-///     let h = ctx.root(Value::number(2.0));
-///     ctx.rooted(h)
-/// });
-/// assert_eq!(n, Value::number(2.0));
-/// ```
+/// The example is the unit test `tests::doc_handle`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Handle {
+pub(crate) struct Handle {
     index: u32,
     stamp: u32,
     context: ContextId,
@@ -95,16 +86,10 @@ pub struct Handle {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, Value};
-///
-/// let mut ctx = Context::new();
-/// let p = ctx.persist(Value::TRUE);
-/// assert_eq!(ctx.persisted(p), Value::TRUE);
-/// ctx.unpersist(p);
-/// ```
+/// The example is the unit test `tests::doc_persistent`.
+#[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Persistent {
+pub(crate) struct Persistent {
     index: u32,
     generation: u32,
 }
@@ -116,6 +101,7 @@ const STALE_HANDLE: &str = "handle used after its root scope exited";
 const STALE_SLOT: &str = "handle table slot used after release";
 
 /// The message of the panic on using a released persistent root.
+#[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
 const STALE_PERSISTENT: &str = "persistent root used after unpersist";
 
 /// The stack of scoped roots.
@@ -208,6 +194,7 @@ impl RootStack {
 }
 
 /// One slot of the persistent table.
+#[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
 struct PersistentSlot {
     /// The rooted value; `None` while the slot is free.
     value: Option<Value>,
@@ -216,12 +203,14 @@ struct PersistentSlot {
 }
 
 /// The table of persistent roots, reusing released slots.
+#[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
 #[derive(Default)]
 pub(crate) struct PersistentRoots {
     slots: Vec<PersistentSlot>,
     free: Vec<u32>,
 }
 
+#[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
 impl PersistentRoots {
     /// Roots `value` until [`PersistentRoots::remove`].
     pub(crate) fn insert(&mut self, value: Value) -> Persistent {
@@ -661,5 +650,29 @@ mod tests {
         roots.remove(p);
         let q = roots.insert(Value::TRUE);
         assert_ne!(q.index, p.index, "the exhausted slot is not reused");
+    }
+
+    /// Moved from the doc example of `Handle`.
+    #[test]
+    fn doc_handle() {
+        use crate::machine::{Context, Value};
+
+        let mut ctx = Context::new();
+        let n = ctx.root_scope(|ctx| {
+            let h = ctx.root(Value::number(2.0));
+            ctx.rooted(h)
+        });
+        assert_eq!(n, Value::number(2.0));
+    }
+
+    /// Moved from the doc example of `Persistent`.
+    #[test]
+    fn doc_persistent() {
+        use crate::machine::{Context, Value};
+
+        let mut ctx = Context::new();
+        let p = ctx.persist(Value::TRUE);
+        assert_eq!(ctx.persisted(p), Value::TRUE);
+        ctx.unpersist(p);
     }
 }

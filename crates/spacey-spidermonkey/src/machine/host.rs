@@ -79,22 +79,8 @@ use crate::machine::{
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, Gc, HostGetFn, JsResult, Object, PropertyKey, Value};
-///
-/// fn nothing(
-///     _cx: &mut Context,
-///     _holder: Gc<Object>,
-///     _key: PropertyKey,
-///     _receiver: Value,
-/// ) -> JsResult<Option<Value>> {
-///     Ok(None)
-/// }
-///
-/// let hook: HostGetFn = nothing;
-/// # let _ = hook;
-/// ```
-pub type HostGetFn =
+/// The example is the unit test `tests::doc_hostgetfn`.
+pub(crate) type HostGetFn =
     fn(&mut Context, Gc<Object>, PropertyKey, receiver: Value) -> JsResult<Option<Value>>;
 
 /// A [`HostClass::set`] hook: whether a property was stored, or `None` to
@@ -103,23 +89,8 @@ pub type HostGetFn =
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, Gc, HostSetFn, JsResult, Object, PropertyKey, Value};
-///
-/// fn refuse(
-///     _cx: &mut Context,
-///     _holder: Gc<Object>,
-///     _key: PropertyKey,
-///     _value: Value,
-///     _receiver: Value,
-/// ) -> JsResult<Option<bool>> {
-///     Ok(Some(false))
-/// }
-///
-/// let hook: HostSetFn = refuse;
-/// # let _ = hook;
-/// ```
-pub type HostSetFn =
+/// The example is the unit test `tests::doc_hostsetfn`.
+pub(crate) type HostSetFn =
     fn(&mut Context, Gc<Object>, PropertyKey, Value, receiver: Value) -> JsResult<Option<bool>>;
 
 /// A [`HostClass::has`] or [`HostClass::delete`] hook: the answer, or
@@ -127,17 +98,8 @@ pub type HostSetFn =
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, Gc, HostQueryFn, JsResult, Object, PropertyKey};
-///
-/// fn never(_cx: &mut Context, _obj: Gc<Object>, _key: PropertyKey) -> JsResult<Option<bool>> {
-///     Ok(Some(false))
-/// }
-///
-/// let hook: HostQueryFn = never;
-/// # let _ = hook;
-/// ```
-pub type HostQueryFn = fn(&mut Context, Gc<Object>, PropertyKey) -> JsResult<Option<bool>>;
+/// The example is the unit test `tests::doc_hostqueryfn`.
+pub(crate) type HostQueryFn = fn(&mut Context, Gc<Object>, PropertyKey) -> JsResult<Option<bool>>;
 
 /// A [`HostClass::own_keys`] hook: appends the object's extra own keys.
 ///
@@ -148,17 +110,8 @@ pub type HostQueryFn = fn(&mut Context, Gc<Object>, PropertyKey) -> JsResult<Opt
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, Gc, HostOwnKeysFn, JsResult, Object, PropertyKey};
-///
-/// fn none(_cx: &mut Context, _obj: Gc<Object>, _keys: &mut Vec<PropertyKey>) -> JsResult<()> {
-///     Ok(())
-/// }
-///
-/// let hook: HostOwnKeysFn = none;
-/// # let _ = hook;
-/// ```
-pub type HostOwnKeysFn = fn(&mut Context, Gc<Object>, &mut Vec<PropertyKey>) -> JsResult<()>;
+/// The example is the unit test `tests::doc_hostownkeysfn`.
+pub(crate) type HostOwnKeysFn = fn(&mut Context, Gc<Object>, &mut Vec<PropertyKey>) -> JsResult<()>;
 
 /// The hooks and layout shared by the host objects of one kind.
 ///
@@ -235,24 +188,7 @@ pub type HostOwnKeysFn = fn(&mut Context, Gc<Object>, &mut Vec<PropertyKey>) -> 
 /// that nothing else keeps alive. The safe pattern is to do anything that
 /// may collect first, then intern and append:
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, Gc, JsResult, Object, PropertyKey};
-///
-/// fn own_keys(cx: &mut Context, _obj: Gc<Object>, keys: &mut Vec<PropertyKey>) -> JsResult<()> {
-///     // Script, allocation and collection go here, before any key is appended.
-///     let names = ["id", "class"];
-///     // Interning only allocates, which never collects.
-///     for name in names {
-///         keys.push(cx.key(name));
-///     }
-///     Ok(())
-/// }
-/// # let mut cx = Context::new();
-/// # let o = cx.new_object();
-/// # let mut keys = Vec::new();
-/// # own_keys(&mut cx, o, &mut keys).unwrap();
-/// # assert_eq!(keys.len(), 2);
-/// ```
+/// The example is the unit test `tests::doc_hostclass_2`.
 ///
 /// # Calls
 ///
@@ -281,48 +217,8 @@ pub type HostOwnKeysFn = fn(&mut Context, Gc<Object>, &mut Vec<PropertyKey>) -> 
 ///
 /// A class whose private is a boxed Rust value, freed by the finalizer:
 ///
-/// ```
-/// use std::ffi::c_void;
-///
-/// use spacey_spidermonkey::machine::{Context, HostClass};
-///
-/// struct Point {
-///     x: f64,
-/// }
-///
-/// unsafe fn finalize_point(private: *mut c_void) {
-///     // SAFETY: the private is the `Box<Point>` leaked below, and the
-///     // engine finalizes each object once.
-///     drop(unsafe { Box::from_raw(private.cast::<Point>()) });
-/// }
-///
-/// static POINT: HostClass = HostClass {
-///     name: "Point",
-///     slot_count: 1,
-///     finalize: Some(finalize_point),
-///     trace: None,
-///     get: None,
-///     set: None,
-///     delete: None,
-///     has: None,
-///     own_keys: None,
-///     call: None,
-///     construct: None,
-/// };
-///
-/// let mut cx = Context::new();
-/// let private = Box::into_raw(Box::new(Point { x: 2.0 })).cast::<c_void>();
-/// let proto = cx.new_object();
-/// // SAFETY: `POINT` is a static; the private is a leaked `Box<Point>`
-/// // that only `finalize_point` frees, once, and no hook touches the
-/// // context.
-/// let p = unsafe { cx.new_host_object(&POINT, Some(proto), private) };
-/// let raw = cx.host_private(p, &POINT).unwrap();
-/// // SAFETY: the object is alive, so its private has not been finalized.
-/// assert_eq!(unsafe { (*raw.cast::<Point>()).x }, 2.0);
-/// assert_eq!(cx.host_class(p).unwrap().name, "Point");
-/// ```
-pub struct HostClass {
+/// The example is the unit test `tests::doc_hostclass`.
+pub(crate) struct HostClass {
     /// The class name: `Object.prototype.toString` reports
     /// `[object <name>]`, and a callable object's source text uses it.
     pub name: &'static str,
@@ -367,23 +263,8 @@ impl fmt::Debug for HostClass {
 ///
 /// # Examples
 ///
-/// ```
-/// use std::ptr;
-///
-/// use spacey_spidermonkey::machine::{Context, HostClass, ObjectKind};
-///
-/// static PLAIN: HostClass = HostClass {
-///     name: "Plain", slot_count: 0, finalize: None, trace: None, get: None,
-///     set: None, delete: None, has: None, own_keys: None, call: None,
-///     construct: None,
-/// };
-///
-/// let mut cx = Context::new();
-/// // SAFETY: a static class whose hooks never read the (null) private.
-/// let o = unsafe { cx.new_host_object(&PLAIN, None, ptr::null_mut()) };
-/// assert!(matches!(*o.kind(), ObjectKind::Host(_)));
-/// ```
-pub struct HostData {
+/// The example is the unit test `tests::doc_hostdata`.
+pub(crate) struct HostData {
     class: &'static HostClass,
     private: *mut c_void,
     slots: Box<[Cell<Value>]>,
@@ -536,51 +417,11 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use std::cell::Cell;
-    /// use std::ffi::c_void;
-    /// use std::rc::Rc;
+    /// The example is the unit test `tests::doc_context_new_host_object`.
     ///
-    /// use spacey_spidermonkey::machine::{Context, HostClass};
-    ///
-    /// unsafe fn finalize(private: *mut c_void) {
-    ///     // SAFETY: the private is the leaked `Box<Rc<Cell<u32>>>` below,
-    ///     // finalized once.
-    ///     let count = unsafe { Box::from_raw(private.cast::<Rc<Cell<u32>>>()) };
-    ///     count.set(count.get() + 1);
-    /// }
-    ///
-    /// static COUNTED: HostClass = HostClass {
-    ///     name: "Counted", slot_count: 0, finalize: Some(finalize), trace: None,
-    ///     get: None, set: None, delete: None, has: None, own_keys: None,
-    ///     call: None, construct: None,
-    /// };
-    ///
-    /// let finalized = Rc::new(Cell::new(0));
-    /// let mut cx = Context::new();
-    /// let private = Box::into_raw(Box::new(finalized.clone())).cast::<c_void>();
-    /// // SAFETY: `COUNTED` is a static; the private is a leaked box that
-    /// // only `finalize` frees, once, and it does not touch the context.
-    /// unsafe { cx.new_host_object(&COUNTED, None, private) };
-    /// cx.collect_garbage();
-    /// assert_eq!(finalized.get(), 1);
-    /// ```
-    ///
-    /// Calling it outside an `unsafe` block does not compile:
-    ///
-    /// ```compile_fail
-    /// use spacey_spidermonkey::machine::{Context, HostClass};
-    ///
-    /// static PLAIN: HostClass = HostClass {
-    ///     name: "Plain", slot_count: 0, finalize: None, trace: None, get: None,
-    ///     set: None, delete: None, has: None, own_keys: None, call: None,
-    ///     construct: None,
-    /// };
-    ///
-    /// let mut cx = Context::new();
-    /// cx.new_host_object(&PLAIN, None, std::ptr::null_mut());
-    /// ```
-    pub unsafe fn new_host_object(
+    /// Being an `unsafe fn`, it cannot be called outside an `unsafe` block.
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
+    pub(crate) unsafe fn new_host_object(
         &mut self,
         class: &'static HostClass,
         proto: Option<Gc<Object>>,
@@ -614,25 +455,9 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use std::ptr;
-    ///
-    /// use spacey_spidermonkey::machine::{Context, HostClass};
-    ///
-    /// static PLAIN: HostClass = HostClass {
-    ///     name: "Plain", slot_count: 0, finalize: None, trace: None, get: None,
-    ///     set: None, delete: None, has: None, own_keys: None, call: None,
-    ///     construct: None,
-    /// };
-    ///
-    /// let mut cx = Context::new();
-    /// // SAFETY: a static class whose hooks never read the (null) private.
-    /// let h = unsafe { cx.new_host_object(&PLAIN, None, ptr::null_mut()) };
-    /// assert!(ptr::eq(cx.host_class(h).unwrap(), &PLAIN));
-    /// let o = cx.new_object();
-    /// assert!(cx.host_class(o).is_none());
-    /// ```
-    pub fn host_class(&self, obj: Gc<Object>) -> Option<&'static HostClass> {
+    /// The example is the unit test `tests::doc_context_host_class`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
+    pub(crate) fn host_class(&self, obj: Gc<Object>) -> Option<&'static HostClass> {
         host_class_of(obj)
     }
 
@@ -641,33 +466,13 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use std::ffi::c_void;
-    /// use std::ptr;
-    ///
-    /// use spacey_spidermonkey::machine::{Context, HostClass};
-    ///
-    /// static A: HostClass = HostClass {
-    ///     name: "A", slot_count: 0, finalize: None, trace: None, get: None,
-    ///     set: None, delete: None, has: None, own_keys: None, call: None,
-    ///     construct: None,
-    /// };
-    /// static B: HostClass = HostClass {
-    ///     name: "B", slot_count: 0, finalize: None, trace: None, get: None,
-    ///     set: None, delete: None, has: None, own_keys: None, call: None,
-    ///     construct: None,
-    /// };
-    ///
-    /// let mut cx = Context::new();
-    /// let mut datum = 7u32;
-    /// let private = ptr::addr_of_mut!(datum).cast::<c_void>();
-    /// // SAFETY: `A` is a static with no hooks, so the engine never reads
-    /// // the private pointer (to `datum`, which outlives `cx`).
-    /// let a = unsafe { cx.new_host_object(&A, None, private) };
-    /// assert_eq!(cx.host_private(a, &A), Some(private));
-    /// assert_eq!(cx.host_private(a, &B), None);
-    /// ```
-    pub fn host_private(&self, obj: Gc<Object>, class: &'static HostClass) -> Option<*mut c_void> {
+    /// The example is the unit test `tests::doc_context_host_private`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
+    pub(crate) fn host_private(
+        &self,
+        obj: Gc<Object>,
+        class: &'static HostClass,
+    ) -> Option<*mut c_void> {
         match &*obj.kind() {
             ObjectKind::Host(data) if std::ptr::eq(data.class, class) => Some(data.private),
             _ => None,
@@ -684,24 +489,29 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use std::ptr;
+    /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
     ///
-    /// use spacey_spidermonkey::machine::{Context, HostClass, Value};
-    ///
-    /// static TWO: HostClass = HostClass {
-    ///     name: "Two", slot_count: 2, finalize: None, trace: None, get: None,
-    ///     set: None, delete: None, has: None, own_keys: None, call: None,
-    ///     construct: None,
+    /// static ONE: Class = Class {
+    ///     name: "One", parent: None, slot_count: 2, get: None, set: None,
+    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
     /// };
+    /// struct One;
+    /// impl HostObject for One {
+    ///     const CLASS: &'static Class = &ONE;
+    /// }
     ///
     /// let mut cx = Context::new();
-    /// // SAFETY: a static class whose hooks never read the (null) private.
-    /// let h = unsafe { cx.new_host_object(&TWO, None, ptr::null_mut()) };
-    /// assert_eq!(cx.host_slot(h, 1), Value::UNDEFINED);
-    /// cx.set_host_slot(h, 1, Value::number(3.0));
-    /// assert_eq!(cx.host_slot(h, 1), Value::number(3.0));
+    /// cx.scope(|s| {
+    ///     let h = s.new_host_object(None, Box::new(One));
+    ///     let v = s.host_slot(h, 1);
+    ///     assert!(s.type_of(v) == spacey_spidermonkey::machine::ValueType::Undefined);
+    ///     let three = s.number(3.0);
+    ///     s.set_host_slot(h, 1, three);
+    ///     let v = s.host_slot(h, 1);
+    ///     assert_eq!(s.as_number(v), Some(3.0));
+    /// });
     /// ```
-    pub fn host_slot(&self, obj: Gc<Object>, i: u8) -> Value {
+    pub(crate) fn host_slot(&self, obj: Gc<Object>, i: u8) -> Value {
         with_slot(obj, i, Cell::get)
     }
 
@@ -715,23 +525,27 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use std::ptr;
+    /// use spacey_spidermonkey::machine::{Class, Context, HostObject};
     ///
-    /// use spacey_spidermonkey::machine::{Context, HostClass, Value};
-    ///
-    /// static ONE: HostClass = HostClass {
-    ///     name: "One", slot_count: 1, finalize: None, trace: None, get: None,
-    ///     set: None, delete: None, has: None, own_keys: None, call: None,
-    ///     construct: None,
+    /// static ONE: Class = Class {
+    ///     name: "One", parent: None, slot_count: 2, get: None, set: None,
+    ///     has: None, delete: None, own_keys: None, call: None, construct: None,
     /// };
+    /// struct One;
+    /// impl HostObject for One {
+    ///     const CLASS: &'static Class = &ONE;
+    /// }
     ///
     /// let mut cx = Context::new();
-    /// // SAFETY: a static class whose hooks never read the (null) private.
-    /// let h = unsafe { cx.new_host_object(&ONE, None, ptr::null_mut()) };
-    /// cx.set_host_slot(h, 0, Value::TRUE);
-    /// assert_eq!(cx.host_slot(h, 0), Value::TRUE);
+    /// cx.scope(|s| {
+    ///     let h = s.new_host_object(None, Box::new(One));
+    ///     let t = s.boolean(true);
+    ///     s.set_host_slot(h, 0, t);
+    ///     let v = s.host_slot(h, 0);
+    ///     assert_eq!(s.as_boolean(v), Some(true));
+    /// });
     /// ```
-    pub fn set_host_slot(&mut self, obj: Gc<Object>, i: u8, v: Value) {
+    pub(crate) fn set_host_slot(&mut self, obj: Gc<Object>, i: u8, v: Value) {
         with_slot(obj, i, |slot| slot.set(v));
     }
 
@@ -1746,5 +1560,278 @@ mod tests {
         assert_eq!(run(&mut cx, "n.id;"), "main");
         drop(cx);
         assert_eq!(finalized.get(), 1);
+    }
+
+    /// Moved from the doc example of `HostGetFn`.
+    #[test]
+    fn doc_hostgetfn() {
+        use crate::machine::{Context, Gc, HostGetFn, JsResult, Object, PropertyKey, Value};
+
+        fn nothing(
+            _cx: &mut Context,
+            _holder: Gc<Object>,
+            _key: PropertyKey,
+            _receiver: Value,
+        ) -> JsResult<Option<Value>> {
+            Ok(None)
+        }
+
+        let hook: HostGetFn = nothing;
+        let _ = hook;
+    }
+
+    /// Moved from the doc example of `HostSetFn`.
+    #[test]
+    fn doc_hostsetfn() {
+        use crate::machine::{Context, Gc, HostSetFn, JsResult, Object, PropertyKey, Value};
+
+        fn refuse(
+            _cx: &mut Context,
+            _holder: Gc<Object>,
+            _key: PropertyKey,
+            _value: Value,
+            _receiver: Value,
+        ) -> JsResult<Option<bool>> {
+            Ok(Some(false))
+        }
+
+        let hook: HostSetFn = refuse;
+        let _ = hook;
+    }
+
+    /// Moved from the doc example of `HostQueryFn`.
+    #[test]
+    fn doc_hostqueryfn() {
+        use crate::machine::{Context, Gc, HostQueryFn, JsResult, Object, PropertyKey};
+
+        fn never(_cx: &mut Context, _obj: Gc<Object>, _key: PropertyKey) -> JsResult<Option<bool>> {
+            Ok(Some(false))
+        }
+
+        let hook: HostQueryFn = never;
+        let _ = hook;
+    }
+
+    /// Moved from the doc example of `HostOwnKeysFn`.
+    #[test]
+    fn doc_hostownkeysfn() {
+        use crate::machine::{Context, Gc, HostOwnKeysFn, JsResult, Object, PropertyKey};
+
+        fn none(_cx: &mut Context, _obj: Gc<Object>, _keys: &mut Vec<PropertyKey>) -> JsResult<()> {
+            Ok(())
+        }
+
+        let hook: HostOwnKeysFn = none;
+        let _ = hook;
+    }
+
+    /// Moved from the doc example of `HostClass`.
+    #[test]
+    fn doc_hostclass_2() {
+        use crate::machine::{Context, Gc, JsResult, Object, PropertyKey};
+
+        fn own_keys(
+            cx: &mut Context,
+            _obj: Gc<Object>,
+            keys: &mut Vec<PropertyKey>,
+        ) -> JsResult<()> {
+            // Script, allocation and collection go here, before any key is appended.
+            let names = ["id", "class"];
+            // Interning only allocates, which never collects.
+            for name in names {
+                keys.push(cx.key(name));
+            }
+            Ok(())
+        }
+        let mut cx = Context::new();
+        let o = cx.new_object();
+        let mut keys = Vec::new();
+        own_keys(&mut cx, o, &mut keys).unwrap();
+        assert_eq!(keys.len(), 2);
+    }
+
+    /// Moved from the doc example of `HostClass`.
+    #[test]
+    fn doc_hostclass() {
+        use std::ffi::c_void;
+
+        use crate::machine::{Context, HostClass};
+
+        struct Point {
+            x: f64,
+        }
+
+        unsafe fn finalize_point(private: *mut c_void) {
+            // SAFETY: the private is the `Box<Point>` leaked below, and the
+            // engine finalizes each object once.
+            drop(unsafe { Box::from_raw(private.cast::<Point>()) });
+        }
+
+        static POINT: HostClass = HostClass {
+            name: "Point",
+            slot_count: 1,
+            finalize: Some(finalize_point),
+            trace: None,
+            get: None,
+            set: None,
+            delete: None,
+            has: None,
+            own_keys: None,
+            call: None,
+            construct: None,
+        };
+
+        let mut cx = Context::new();
+        let private = Box::into_raw(Box::new(Point { x: 2.0 })).cast::<c_void>();
+        let proto = cx.new_object();
+        // SAFETY: `POINT` is a static; the private is a leaked `Box<Point>`
+        // that only `finalize_point` frees, once, and no hook touches the
+        // context.
+        let p = unsafe { cx.new_host_object(&POINT, Some(proto), private) };
+        let raw = cx.host_private(p, &POINT).unwrap();
+        // SAFETY: the object is alive, so its private has not been finalized.
+        assert_eq!(unsafe { (*raw.cast::<Point>()).x }, 2.0);
+        assert_eq!(cx.host_class(p).unwrap().name, "Point");
+    }
+
+    /// Moved from the doc example of `HostData`.
+    #[test]
+    fn doc_hostdata() {
+        use std::ptr;
+
+        use crate::machine::{Context, HostClass, ObjectKind};
+
+        static PLAIN: HostClass = HostClass {
+            name: "Plain",
+            slot_count: 0,
+            finalize: None,
+            trace: None,
+            get: None,
+            set: None,
+            delete: None,
+            has: None,
+            own_keys: None,
+            call: None,
+            construct: None,
+        };
+
+        let mut cx = Context::new();
+        // SAFETY: a static class whose hooks never read the (null) private.
+        let o = unsafe { cx.new_host_object(&PLAIN, None, ptr::null_mut()) };
+        assert!(matches!(*o.kind(), ObjectKind::Host(_)));
+    }
+
+    /// Moved from the doc example of `Context::new_host_object`.
+    #[test]
+    fn doc_context_new_host_object() {
+        use std::cell::Cell;
+        use std::ffi::c_void;
+        use std::rc::Rc;
+
+        use crate::machine::{Context, HostClass};
+
+        unsafe fn finalize(private: *mut c_void) {
+            // SAFETY: the private is the leaked `Box<Rc<Cell<u32>>>` below,
+            // finalized once.
+            let count = unsafe { Box::from_raw(private.cast::<Rc<Cell<u32>>>()) };
+            count.set(count.get() + 1);
+        }
+
+        static COUNTED: HostClass = HostClass {
+            name: "Counted",
+            slot_count: 0,
+            finalize: Some(finalize),
+            trace: None,
+            get: None,
+            set: None,
+            delete: None,
+            has: None,
+            own_keys: None,
+            call: None,
+            construct: None,
+        };
+
+        let finalized = Rc::new(Cell::new(0));
+        let mut cx = Context::new();
+        let private = Box::into_raw(Box::new(finalized.clone())).cast::<c_void>();
+        // SAFETY: `COUNTED` is a static; the private is a leaked box that
+        // only `finalize` frees, once, and it does not touch the context.
+        unsafe { cx.new_host_object(&COUNTED, None, private) };
+        cx.collect_garbage();
+        assert_eq!(finalized.get(), 1);
+    }
+
+    /// Moved from the doc example of `Context::host_class`.
+    #[test]
+    fn doc_context_host_class() {
+        use std::ptr;
+
+        use crate::machine::{Context, HostClass};
+
+        static PLAIN: HostClass = HostClass {
+            name: "Plain",
+            slot_count: 0,
+            finalize: None,
+            trace: None,
+            get: None,
+            set: None,
+            delete: None,
+            has: None,
+            own_keys: None,
+            call: None,
+            construct: None,
+        };
+
+        let mut cx = Context::new();
+        // SAFETY: a static class whose hooks never read the (null) private.
+        let h = unsafe { cx.new_host_object(&PLAIN, None, ptr::null_mut()) };
+        assert!(ptr::eq(cx.host_class(h).unwrap(), &PLAIN));
+        let o = cx.new_object();
+        assert!(cx.host_class(o).is_none());
+    }
+
+    /// Moved from the doc example of `Context::host_private`.
+    #[test]
+    fn doc_context_host_private() {
+        use std::ffi::c_void;
+        use std::ptr;
+
+        use crate::machine::{Context, HostClass};
+
+        static A: HostClass = HostClass {
+            name: "A",
+            slot_count: 0,
+            finalize: None,
+            trace: None,
+            get: None,
+            set: None,
+            delete: None,
+            has: None,
+            own_keys: None,
+            call: None,
+            construct: None,
+        };
+        static B: HostClass = HostClass {
+            name: "B",
+            slot_count: 0,
+            finalize: None,
+            trace: None,
+            get: None,
+            set: None,
+            delete: None,
+            has: None,
+            own_keys: None,
+            call: None,
+            construct: None,
+        };
+
+        let mut cx = Context::new();
+        let mut datum = 7u32;
+        let private = ptr::addr_of_mut!(datum).cast::<c_void>();
+        // SAFETY: `A` is a static with no hooks, so the engine never reads
+        // the private pointer (to `datum`, which outlives `cx`).
+        let a = unsafe { cx.new_host_object(&A, None, private) };
+        assert_eq!(cx.host_private(a, &A), Some(private));
+        assert_eq!(cx.host_private(a, &B), None);
     }
 }
