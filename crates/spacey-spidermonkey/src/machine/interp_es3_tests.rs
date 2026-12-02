@@ -615,3 +615,58 @@ fn test_for_initialiser_does_not_take_in_operator() {
         "2"
     );
 }
+
+#[test]
+fn test_parenthesised_expression_starting_with_identifier_uses_precedence() {
+    assert_eq!(ok("var x = 1; (x + 1 * 2);"), "3");
+    assert_eq!(ok("var x = 2; (x * 3 + 1);"), "7");
+    assert_eq!(ok("var x = 2; (x - 1 - 1);"), "0");
+    assert_eq!(ok("var x = 2; (x < 3 && x > 1);"), "true");
+    assert_eq!(ok("var x = 2; (x ? 'y' : 'n');"), "y");
+    assert_eq!(ok("var x = 2; (x = 5) + x;"), "10");
+    assert_eq!(ok("var x = 2; (x += 1);"), "3");
+    assert_eq!(ok("var k = 'a'; (k in {a: 1});"), "true");
+    assert_eq!(ok("var o = {y: 4}; (o.y);"), "4");
+    assert_eq!(ok("var x = 2; (x, 4);"), "4");
+    assert_eq!(ok("var x = 2; (x | 1 << 2);"), "6");
+    assert_eq!(ok("var n = 0; void (n = 5); n;"), "5");
+    assert_eq!(
+        ok("var log = ''; (log = log + 'a', log = log + 'b'); log;"),
+        "ab"
+    );
+    assert_eq!(ok("var x = 1; x += (x = 10); x;"), "11");
+}
+
+#[test]
+fn test_arrow_parameters_from_parenthesised_list() {
+    assert_eq!(ok("var f = (a, b) => a + b; f(1, 2);"), "3");
+    assert_eq!(ok("var g = (a) => a * 2; g(4);"), "8");
+    assert_eq!(ok("var h = () => 7; h();"), "7");
+    assert_eq!(ok("var i = a => a + 1; i(1);"), "2");
+    assert_eq!(ok("((a, b) => a)(1);"), "1");
+    for src in ["(1, 2) => 3;", "(a + b) => 1;", "(a.b) => 1;"] {
+        let e = err(src);
+        assert!(e.starts_with("SyntaxError"), "{src}: {e}");
+    }
+}
+
+#[test]
+fn test_comma_operator_in_statements_and_for_clauses() {
+    assert_eq!(ok("var a, b; a = 1, b = 2; a + b;"), "3");
+    assert_eq!(ok("1, 2, 3;"), "3");
+    assert_eq!(
+        ok("for (var i = 0, j = 10; i < j; i++, j--) {} i + ',' + j;"),
+        "5,5"
+    );
+    assert_eq!(
+        ok("var i, j; for (i = 0, j = 3; i < j; i++, j--) ; i + ',' + j;"),
+        "2,1"
+    );
+    // Commas still separate arguments, elements, properties and
+    // declarators.
+    assert_eq!(ok("function f(a, b) { return b; } f(1, 2);"), "2");
+    assert_eq!(ok("[1, 2].length;"), "2");
+    assert_eq!(ok("var o = {a: 1, b: 2}; o.b;"), "2");
+    assert_eq!(ok("var p = 1, q = 2; q;"), "2");
+    assert_eq!(ok("var r = (1, 2); r;"), "2");
+}

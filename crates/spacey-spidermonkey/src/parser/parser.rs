@@ -390,7 +390,7 @@ impl<'a> Parser<'a> {
 
             let init = if self.check(&TokenKind::Equal) {
                 self.advance();
-                Some(self.parse_expression()?)
+                Some(self.parse_assignment()?)
             } else {
                 None
             };
@@ -469,7 +469,7 @@ impl<'a> Parser<'a> {
                 if self.check(&TokenKind::Equal) {
                     self.advance();
                     // Parse the default value expression
-                    let _default = self.parse_expression()?;
+                    let _default = self.parse_assignment()?;
                     // Note: We're discarding the default value for now
                     // In a full implementation, we'd store it in the AST
                 }
@@ -802,7 +802,7 @@ impl<'a> Parser<'a> {
 
             let init = if self.check(&TokenKind::Equal) {
                 self.advance();
-                Some(self.parse_expression()?)
+                Some(self.parse_assignment()?)
             } else {
                 None
             };
@@ -878,9 +878,19 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parses an expression.
+    /// Parses an expression: assignment expressions separated by the comma
+    /// operator (ES3 11.14).
     pub fn parse_expression(&mut self) -> Result<Expression, Error> {
-        self.parse_assignment()
+        let first = self.parse_assignment()?;
+        if !self.check(&TokenKind::Comma) {
+            return Ok(first);
+        }
+        let mut expressions = vec![first];
+        while self.check(&TokenKind::Comma) {
+            self.advance();
+            expressions.push(self.parse_assignment()?);
+        }
+        Ok(Expression::Sequence(SequenceExpression { expressions }))
     }
 
     fn parse_assignment(&mut self) -> Result<Expression, Error> {
@@ -1068,7 +1078,7 @@ impl<'a> Parser<'a> {
 
         if !self.check(&TokenKind::RightParen) {
             loop {
-                args.push(self.parse_expression()?);
+                args.push(self.parse_assignment()?);
                 if !self.check(&TokenKind::Comma) {
                     break;
                 }
@@ -1192,6 +1202,10 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    /// Parses `( Expression )`, or the parameter list of an arrow function:
+    /// the parenthesised expression is parsed first and, when `=>` follows,
+    /// reinterpreted as parameters (an identifier or a comma-separated list
+    /// of identifiers).
     fn parse_parenthesized_or_arrow(&mut self) -> Result<Expression, Error> {
         self.advance(); // consume '('
 
@@ -1204,181 +1218,30 @@ impl<'a> Parser<'a> {
             return self.parse_arrow_function_body(vec![], false);
         }
 
-        // Try to parse as parameter list for arrow function
-        // If we see identifier followed by comma or ), it's likely an arrow function
-        let mut params = Vec::new();
-        let mut is_arrow = false;
-        let mut consumed_identifier: Option<Identifier> = None;
-
-        // First element - check if it's a simple identifier that could be an arrow param
-        if let TokenKind::Identifier(name) = &self.current.kind {
-            let id = Identifier { name: name.clone() };
-            self.advance();
-
-            // Only treat as potential arrow params if followed by , or )
-            if self.check(&TokenKind::Comma) || self.check(&TokenKind::RightParen) {
-                params.push(id);
-
-                // Collect more parameters
-                while self.check(&TokenKind::Comma) {
-                    self.advance();
-                    if let TokenKind::Identifier(name) = &self.current.kind {
-                        params.push(Identifier { name: name.clone() });
-                        self.advance();
-                    } else {
-                        // Not a simple parameter list, fall back to expression
-                        break;
-                    }
-                }
-
-                if self.check(&TokenKind::RightParen) {
-                    self.advance();
-                    if self.check(&TokenKind::Arrow) {
-                        is_arrow = true;
-                    }
-                }
-            } else {
-                // Not followed by , or ), so it's an expression starting with identifier
-                consumed_identifier = Some(id);
-            }
-        }
-
-        if is_arrow {
-            return self.parse_arrow_function_body(params, false);
-        }
-
-        // Not an arrow function
-        if !params.is_empty() {
-            // We consumed identifiers as params but no arrow - treat as grouping/sequence
-            let first = Expression::Identifier(params[0].clone());
-
-            if params.len() > 1 {
-                let mut exprs = vec![first];
-                for p in params.into_iter().skip(1) {
-                    exprs.push(Expression::Identifier(p));
-                }
-                // Already consumed RightParen above when checking for arrow
-                return Ok(Expression::Sequence(SequenceExpression {
-                    expressions: exprs,
-                }));
-            }
-
-            // Already consumed RightParen above when checking for arrow
-            return Ok(first);
-        }
-
-        // Parse as regular parenthesized expression
-        // If we consumed an identifier, we need to continue parsing from there
-        let expr = if let Some(id) = consumed_identifier {
-            // Start with the identifier we already consumed and parse the rest of the expression
-            let first = Expression::Identifier(id);
-            self.parse_expression_continue(first)?
-        } else {
-            self.parse_assignment()?
-        };
-
-        // Check for comma operator (sequence expression)
-        if self.check(&TokenKind::Comma) {
-            let mut exprs = vec![expr];
-            while self.check(&TokenKind::Comma) {
-                self.advance(); // consume ','
-                exprs.push(self.parse_assignment()?);
-            }
-            self.expect(&TokenKind::RightParen)?;
-            return Ok(Expression::Sequence(SequenceExpression {
-                expressions: exprs,
-            }));
-        }
-
+        let expr = self.parse_expression()?;
         self.expect(&TokenKind::RightParen)?;
-
-        Ok(expr)
-    }
-
-    /// Continue parsing an expression that started with a given left-hand side
-    fn parse_expression_continue(&mut self, left: Expression) -> Result<Expression, Error> {
-        // This handles continuing after we've already parsed an identifier
-        // and need to handle binary operators, member access, calls, etc.
-        let mut result = left;
-
-        // Handle member access and calls first (highest precedence)
-        loop {
-            if self.check(&TokenKind::Dot) {
-                self.advance();
-                let name = self.expect_identifier()?;
-                self.chain_link()?;
-                result = Expression::Member(MemberExpression {
-                    object: Box::new(result),
-                    property: MemberProperty::Identifier(name),
-                    computed: false,
-                });
-            } else if self.check(&TokenKind::LeftBracket) {
-                self.advance();
-                let prop = self.parse_expression()?;
-                self.expect(&TokenKind::RightBracket)?;
-                self.chain_link()?;
-                result = Expression::Member(MemberExpression {
-                    object: Box::new(result),
-                    property: MemberProperty::Expression(Box::new(prop)),
-                    computed: true,
-                });
-            } else if self.check(&TokenKind::LeftParen) {
-                self.advance();
-                let args = self.parse_arguments()?;
-                self.chain_link()?;
-                result = Expression::Call(CallExpression {
-                    callee: Box::new(result),
-                    arguments: args,
-                });
-            } else {
-                break;
-            }
+        if !self.check(&TokenKind::Arrow) {
+            return Ok(expr);
         }
-
-        // Now handle binary operators
-        self.parse_binary_with_left(result)
-    }
-
-    /// Parse binary expression starting with given left operand
-    fn parse_binary_with_left(&mut self, left: Expression) -> Result<Expression, Error> {
-        // Simple binary operator handling at the additive level
-        let mut result = left;
-
-        loop {
-            let op = match &self.current.kind {
-                TokenKind::Plus => Some(BinaryOperator::Add),
-                TokenKind::Minus => Some(BinaryOperator::Subtract),
-                TokenKind::Star => Some(BinaryOperator::Multiply),
-                TokenKind::Slash => Some(BinaryOperator::Divide),
-                TokenKind::Percent => Some(BinaryOperator::Modulo),
-                TokenKind::LessThan => Some(BinaryOperator::LessThan),
-                TokenKind::LessThanEqual => Some(BinaryOperator::LessThanEqual),
-                TokenKind::GreaterThan => Some(BinaryOperator::GreaterThan),
-                TokenKind::GreaterThanEqual => Some(BinaryOperator::GreaterThanEqual),
-                TokenKind::EqualEqual => Some(BinaryOperator::Equal),
-                TokenKind::NotEqual => Some(BinaryOperator::NotEqual),
-                TokenKind::StrictEqual => Some(BinaryOperator::StrictEqual),
-                TokenKind::StrictNotEqual => Some(BinaryOperator::StrictNotEqual),
-                TokenKind::AmpersandAmpersand => Some(BinaryOperator::LogicalAnd),
-                TokenKind::PipePipe => Some(BinaryOperator::LogicalOr),
-                _ => None,
-            };
-
-            if let Some(operator) = op {
-                self.advance();
-                let right = self.parse_unary()?;
-                self.chain_link()?;
-                result = Expression::Binary(BinaryExpression {
-                    operator,
-                    left: Box::new(result),
-                    right: Box::new(right),
-                });
-            } else {
-                break;
+        let params = match expr {
+            Expression::Identifier(id) => vec![id],
+            Expression::Sequence(seq) => seq
+                .expressions
+                .into_iter()
+                .map(|e| match e {
+                    Expression::Identifier(id) => Ok(id),
+                    _ => Err(Error::SyntaxError(
+                        "Invalid arrow function parameter".into(),
+                    )),
+                })
+                .collect::<Result<_, _>>()?,
+            _ => {
+                return Err(Error::SyntaxError(
+                    "Invalid arrow function parameters".into(),
+                ));
             }
-        }
-
-        Ok(result)
+        };
+        self.parse_arrow_function_body(params, false)
     }
 
     fn parse_arrow_function_body(
@@ -1479,7 +1342,7 @@ impl<'a> Parser<'a> {
             if self.check(&TokenKind::Comma) {
                 elements.push(None); // Hole in array
             } else {
-                elements.push(Some(self.parse_expression()?));
+                elements.push(Some(self.parse_assignment()?));
             }
 
             if !self.check(&TokenKind::RightBracket) {
@@ -1512,7 +1375,7 @@ impl<'a> Parser<'a> {
                 _ => PropertyKey::Identifier(self.expect_identifier()?),
             };
             self.expect(&TokenKind::Colon)?;
-            let value = self.parse_expression()?;
+            let value = self.parse_assignment()?;
 
             properties.push(Property {
                 key,
@@ -2052,7 +1915,7 @@ impl<'a> Parser<'a> {
             // Check for explicit value
             let value = if self.check(&TokenKind::Equal) {
                 self.advance();
-                Some(self.parse_expression()?)
+                Some(self.parse_assignment()?)
             } else {
                 None
             };
@@ -2258,7 +2121,7 @@ mod tests {
         assert!(matches!(for_in.left, ForInLeft::Declaration(_)));
         // `in` inside parentheses stays an operator.
         assert!(matches!(
-            parse_stmt("for (var t = ('a' in b); ;) ;"),
+            parse_stmt("for (var t = (a in b); ;) ;"),
             Statement::For(_)
         ));
         assert!(matches!(
