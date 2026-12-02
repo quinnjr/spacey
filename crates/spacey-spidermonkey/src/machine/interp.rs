@@ -468,12 +468,18 @@ impl Context {
             compiler.compile_script(&program)
         });
         // Invalid regular-expression literals are early errors (ES5 7.8.5).
-        let compiled = compiled
-            .map_err(|e| compile_error_message(&e).to_owned())
-            .and_then(|template| {
-                crate::machine::builtins::regexp::check_literals(self, &template)?;
-                Ok(template)
-            });
+        let compiled = match compiled {
+            Ok(template) => match crate::machine::builtins::regexp::check_literals(self, &template)
+            {
+                Ok(Ok(())) => Ok(template),
+                Ok(Err(message)) => Err(message),
+                Err(thrown) => {
+                    self.leave_rust_call();
+                    return Err(thrown);
+                }
+            },
+            Err(e) => Err(compile_error_message(&e).to_owned()),
+        };
         let template = match compiled {
             Ok(template) => Arc::new(template),
             Err(message) => {

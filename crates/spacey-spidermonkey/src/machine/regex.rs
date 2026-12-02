@@ -29,41 +29,79 @@
 //!
 //! Neither compiling nor matching recurses on the Rust stack beyond
 //! [`MAX_NESTING`] levels of groups: the matcher keeps its backtracking
-//! state in explicit stacks, bounded by [`MAX_BACKTRACK`] entries. Counted
-//! repetitions (`a{1000000}`) compile to a loop with a counter, not to
-//! copies of their atom, so a program is linear in the size of its
-//! pattern. The matcher calls a hook every [`TICK_INTERVAL`] steps, which
-//! can stop it (see [`Regex::search`]); that is how catastrophic
-//! backtracking is cut short.
+//! state in explicit stacks, whose size is bounded by a byte budget (see
+//! [`Exec`]); a match that needs more fails with
+//! [`MatchError::TooComplex`]. A backtracking point takes
+//! [`BACKTRACK_ENTRY_BYTES`] bytes and an undo record [`TRAIL_ENTRY_BYTES`].
+//!
+//! Counted repetitions (`a{1000000}`) compile to a loop with a counter, not
+//! to copies of their atom, so a program is linear in the size of its
+//! pattern. A repetition of anything that matches exactly one unit (`.*`,
+//! `[^\n]+`, `(?:a|\n)*`, `\d{2,}`) runs without a loop and keeps a single
+//! backtracking point, whatever the length it matches. A loop with no upper
+//! bound stops counting once its minimum is reached, and a required
+//! iteration that matches the empty string satisfies the remaining minimum
+//! at once (so `(?:){1000000000}` costs one iteration; this assumes, as is
+//! true of every body whose later iterations see the same state, that the
+//! remaining required iterations would match empty the same way).
+//!
+//! Compiling and matching both report their work to a hook every
+//! [`TICK_INTERVAL`] steps (see [`Regex::compile`] and [`Exec`]), which can
+//! stop them; that is how catastrophic backtracking is cut short and how an
+//! embedder interrupts a long match.
 
 use std::sync::OnceLock;
+
+use rustc_hash::FxHashMap;
 
 use crate::machine::convert::is_str_whitespace;
 
 /// The deepest nesting of groups and lookaheads a pattern may have.
 pub(crate) const MAX_NESTING: usize = 128;
 
-/// The most entries each of the matcher's backtracking stacks may hold
-/// before it gives up with [`MatchError::TooComplex`].
-pub(crate) const MAX_BACKTRACK: usize = 1 << 21;
-
-/// How many matcher steps pass between two calls of the step hook.
+/// How many matcher or compiler steps pass between two calls of the step
+/// hook.
 pub(crate) const TICK_INTERVAL: u64 = 1 << 12;
 
+/// The default byte budget of a match's backtracking stacks: 256 MiB.
+pub(crate) const DEFAULT_BACKTRACK_BYTES: usize = 256 << 20;
+
+/// The bytes one backtracking point takes.
+pub(crate) const BACKTRACK_ENTRY_BYTES: usize = std::mem::size_of::<Backtrack>();
+
+/// The bytes one undo record of the trail takes.
+pub(crate) const TRAIL_ENTRY_BYTES: usize = std::mem::size_of::<(u32, u32)>();
+
 /// Marks a capture or register that holds no position.
-const UNSET: usize = usize::MAX;
+const UNSET: u32 = u32::MAX;
 
 /// Why a pattern or its flags were rejected; the message of the
 /// `SyntaxError` that reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PatternError(pub(crate) String);
 
+/// Why compiling stopped without a program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CompileError {
+    /// The pattern or flags are invalid.
+    Syntax(PatternError),
+    /// The step hook asked the compiler to stop.
+    Stopped,
+}
+
+impl From<PatternError> for CompileError {
+    fn from(e: PatternError) -> CompileError {
+        CompileError::Syntax(e)
+    }
+}
+
 /// Why the matcher stopped without an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MatchError {
     /// The step hook asked the matcher to stop.
     Stopped,
-    /// A backtracking stack outgrew [`MAX_BACKTRACK`].
+    /// The backtracking stacks outgrew their byte budget, or the input is
+    /// longer than `u32::MAX - 1` units.
     TooComplex,
 }
 
@@ -101,30 +139,6 @@ impl Ranges {
         self.0.get(i).is_some_and(|&(lo, _)| lo <= u)
     }
 
-    /// The set of the units whose bit is set in `bits`.
-    fn from_bits(bits: &[u64]) -> Ranges {
-        let mut out: Vec<(u16, u16)> = Vec::new();
-        for u in 0..=u16::MAX {
-            if bits[usize::from(u) / 64] >> (u % 64) & 1 == 1 {
-                match out.last_mut() {
-                    Some((_, hi)) if u > 0 && *hi == u - 1 => *hi = u,
-                    _ => out.push((u, u)),
-                }
-            }
-        }
-        Ranges(out)
-    }
-
-    fn to_bits(&self) -> Vec<u64> {
-        let mut bits = vec![0u64; 1024];
-        for &(lo, hi) in &self.0 {
-            for u in lo..=hi {
-                bits[usize::from(u) / 64] |= 1 << (u % 64);
-            }
-        }
-        bits
-    }
-
     fn add(&mut self, lo: u16, hi: u16) {
         self.0.push((lo, hi));
     }
@@ -160,28 +174,57 @@ impl Ranges {
     }
 
     /// The units that canonicalise (ES5 15.10.2.8) like some unit of the
-    /// set: what a case-insensitive class matches.
-    fn case_closure(&self) -> Ranges {
-        let table = canonical_table();
-        let bits = self.to_bits();
-        let mut canon = vec![0u64; 1024];
-        for u in 0..=u16::MAX {
-            if bits[usize::from(u) / 64] >> (u % 64) & 1 == 1 {
-                let c = table[usize::from(u)];
-                canon[usize::from(c) / 64] |= 1 << (c % 64);
+    /// set: what a case-insensitive class matches. Only units whose case
+    /// group has other members are looked at, so the cost is the number of
+    /// such units in the set (a few thousand at most), returned as the
+    /// second value.
+    fn case_closure(&self) -> (Ranges, u64) {
+        let groups = case_groups();
+        let mut out = self.clone();
+        let mut work = 1;
+        for &(lo, hi) in &self.0 {
+            let first = groups.cased.partition_point(|&u| u < lo);
+            for &u in groups.cased[first..].iter().take_while(|&&u| u <= hi) {
+                let c = canonicalize(u);
+                let members = groups.by_canon.partition_point(|&(k, _)| k < c);
+                for &(_, m) in groups.by_canon[members..]
+                    .iter()
+                    .take_while(|&&(k, _)| k == c)
+                {
+                    out.add(m, m);
+                    work += 1;
+                }
             }
         }
-        let mut closed = vec![0u64; 1024];
-        for u in 0..=u16::MAX {
-            let c = table[usize::from(u)];
-            if canon[usize::from(c) / 64] >> (c % 64) & 1 == 1 {
-                closed[usize::from(u) / 64] |= 1 << (u % 64);
-            }
-        }
-        Ranges::from_bits(&closed)
+        (out.normalize(), work)
     }
 }
 
+/// The units that share their canonical value with another unit.
+struct CaseGroups {
+    /// Those units, ascending.
+    cased: Vec<u16>,
+    /// `(canonical value, unit)` for each of them, ascending.
+    by_canon: Vec<(u16, u16)>,
+}
+
+fn case_groups() -> &'static CaseGroups {
+    static GROUPS: OnceLock<CaseGroups> = OnceLock::new();
+    GROUPS.get_or_init(|| {
+        let table = canonical_table();
+        let mut sizes: FxHashMap<u16, u32> = FxHashMap::default();
+        for &c in table {
+            *sizes.entry(c).or_default() += 1;
+        }
+        let cased: Vec<u16> = (0..=u16::MAX)
+            .filter(|&u| sizes[&table[usize::from(u)]] > 1)
+            .collect();
+        let mut by_canon: Vec<(u16, u16)> =
+            cased.iter().map(|&u| (table[usize::from(u)], u)).collect();
+        by_canon.sort_unstable();
+        CaseGroups { cased, by_canon }
+    })
+}
 /// Canonicalize (ES5 15.10.2.8) of every code unit: its upper case when
 /// that is a single unit and does not turn a non-ASCII unit into an ASCII
 /// one; the unit itself otherwise.
@@ -332,11 +375,13 @@ enum Inst {
     },
     /// Ends an iteration: fails if it matched the empty string once the
     /// minimum is reached (ES5 15.10.2.5 RepeatMatcher step 1), otherwise
-    /// counts it and goes back to `head`.
+    /// counts it and goes back to `head`. `unbounded` when the loop has no
+    /// maximum, so that counting may stop at `min`.
     LoopTail {
         reg: u32,
         pos_reg: u32,
         min: u32,
+        unbounded: bool,
         head: u32,
     },
     /// A repetition of a single-unit atom, matched without a loop.
@@ -383,15 +428,39 @@ fn invalid_flags(flags: &[u16]) -> PatternError {
 }
 
 impl Regex {
-    /// Compiles `pattern` with `flags`.
+    /// Compiles `pattern` with `flags`, without a step hook (for patterns
+    /// known to be small).
     ///
     /// # Errors
     ///
-    /// A [`PatternError`] for flags other than `g`, `i` and `m` (each at
-    /// most once) and for patterns that do not parse or nest deeper than
-    /// [`MAX_NESTING`].
+    /// As [`Regex::compile`], but never stops.
     pub(crate) fn new(pattern: &[u16], flags: &[u16]) -> Result<Regex, PatternError> {
+        match Regex::compile(pattern, flags, &mut |_| true) {
+            Ok(regex) => Ok(regex),
+            Err(CompileError::Syntax(e)) => Err(e),
+            Err(CompileError::Stopped) => unreachable!("the hook never stops"),
+        }
+    }
+
+    /// Compiles `pattern` with `flags`. `hook` is called with the steps
+    /// taken since its last call, every [`TICK_INTERVAL`] steps and at the
+    /// end; when it returns `false` compiling stops.
+    ///
+    /// # Errors
+    ///
+    /// [`CompileError::Syntax`] for flags other than `g`, `i` and `m` (each
+    /// at most once) and for patterns that do not parse or nest deeper than
+    /// [`MAX_NESTING`]; [`CompileError::Stopped`] when the hook stopped it.
+    pub(crate) fn compile(
+        pattern: &[u16],
+        flags: &[u16],
+        hook: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Regex, CompileError> {
         let (global, ignore_case, multiline) = parse_flags(flags)?;
+        // Parsing is linear in the pattern; report it in one go.
+        if !hook(pattern.len() as u64 + 1) {
+            return Err(CompileError::Stopped);
+        }
         let mut parser = Parser {
             src: pattern,
             pos: 0,
@@ -402,7 +471,7 @@ impl Regex {
         let node = parser.parse_disjunction()?;
         if parser.pos < pattern.len() {
             // Only an unmatched `)` stops a top-level disjunction early.
-            return Err(parser.error("Unmatched ')'"));
+            return Err(parser.error("Unmatched ')'").into());
         }
         let group_count = parser.groups as usize;
         let mut compiler = Compiler {
@@ -410,9 +479,15 @@ impl Regex {
             classes: Vec::new(),
             registers: 0,
             ignore_case,
+            closures: FxHashMap::default(),
+            hook,
+            steps: 0,
         };
-        compiler.emit_node(&node);
+        compiler.emit_node(&node)?;
         compiler.insts.push(Inst::Match);
+        if compiler.steps > 0 && !(compiler.hook)(compiler.steps) {
+            return Err(CompileError::Stopped);
+        }
         let capture_slots = 2 * (group_count + 1);
         // Registers live after the capture slots.
         let base = capture_slots as u32;
@@ -455,60 +530,48 @@ impl Regex {
         s
     }
 
-    /// Matches at exactly `at` (ES5 [[Match]], 15.10.2.2). `hook` is called
-    /// with the number of steps taken since its last call, every
-    /// [`TICK_INTERVAL`] steps and once more at the end; when it returns
-    /// `false` the matcher stops.
-    ///
-    /// # Errors
-    ///
-    /// [`MatchError::Stopped`] when the hook stopped it,
-    /// [`MatchError::TooComplex`] when it ran out of backtracking room.
+    /// A matcher for this program over `input`, whose backtracking stacks
+    /// may take `max_bytes`. `hook` is called with the steps taken since its
+    /// last call, every [`TICK_INTERVAL`] steps and when a match attempt
+    /// ends; when it returns `false` the matcher stops.
+    pub(crate) fn exec<'a>(
+        &'a self,
+        input: &'a [u16],
+        max_bytes: usize,
+        hook: &'a mut dyn FnMut(u64) -> bool,
+    ) -> Exec<'a> {
+        Exec {
+            re: self,
+            input,
+            hook,
+            max_bytes,
+            steps: 0,
+            state: vec![UNSET; self.state_len],
+            trail: Vec::new(),
+            stack: Vec::new(),
+        }
+    }
+
+    /// [`Exec::match_at`] with the default budget.
+    #[cfg(test)]
     pub(crate) fn match_at(
         &self,
         input: &[u16],
         at: usize,
         hook: &mut dyn FnMut(u64) -> bool,
     ) -> Result<Option<Captures>, MatchError> {
-        let mut exec = Exec::new(self, input, hook);
-        let found = exec.run(at)?;
-        exec.flush()?;
-        Ok(found.then(|| exec.captures(at)))
+        self.exec(input, DEFAULT_BACKTRACK_BYTES, hook).match_at(at)
     }
 
-    /// The first match starting at `from` or later (the loop of ES5
-    /// 15.10.6.2 step 9), or `None`; see [`Regex::match_at`].
-    ///
-    /// # Errors
-    ///
-    /// As [`Regex::match_at`].
+    /// [`Exec::search`] with the default budget.
+    #[cfg(test)]
     pub(crate) fn search(
         &self,
         input: &[u16],
         from: usize,
         hook: &mut dyn FnMut(u64) -> bool,
     ) -> Result<Option<Captures>, MatchError> {
-        let first = match self.insts.first() {
-            Some(&Inst::Char(c)) if !self.ignore_case => Some(c),
-            _ => None,
-        };
-        let mut exec = Exec::new(self, input, hook);
-        let mut at = from;
-        while at <= input.len() {
-            if let Some(c) = first {
-                match input[at..].iter().position(|&u| u == c) {
-                    Some(skip) => at += skip,
-                    None => return Ok(None),
-                }
-            }
-            if exec.run(at)? {
-                exec.flush()?;
-                return Ok(Some(exec.captures(at)));
-            }
-            at += 1;
-        }
-        exec.flush()?;
-        Ok(None)
+        self.exec(input, DEFAULT_BACKTRACK_BYTES, hook).search(from)
     }
 }
 
@@ -935,47 +998,103 @@ fn add_class_atom(ranges: &mut Ranges, atom: ClassAtom) {
     }
 }
 
-struct Compiler {
+struct Compiler<'h> {
     insts: Vec<Inst>,
     classes: Vec<Ranges>,
     registers: u32,
     ignore_case: bool,
+    /// Case closures already computed, by the ranges they close.
+    closures: FxHashMap<Vec<(u16, u16)>, Ranges>,
+    hook: &'h mut dyn FnMut(u64) -> bool,
+    steps: u64,
 }
 
-impl Compiler {
+impl Compiler<'_> {
     fn pc(&self) -> u32 {
         self.insts.len() as u32
     }
 
-    fn class(&mut self, ranges: &Ranges, negated: bool) -> u32 {
-        let ranges = if self.ignore_case {
-            ranges.case_closure()
-        } else {
+    fn tick(&mut self, work: u64) -> Result<(), CompileError> {
+        self.steps += work;
+        if self.steps >= TICK_INTERVAL {
+            if !(self.hook)(self.steps) {
+                return Err(CompileError::Stopped);
+            }
+            self.steps = 0;
+        }
+        Ok(())
+    }
+
+    /// The units a class matches: its case closure under the `i` flag, then
+    /// its complement if negated.
+    fn class_set(&mut self, ranges: &Ranges, negated: bool) -> Result<Ranges, CompileError> {
+        self.tick(ranges.0.len() as u64 + 1)?;
+        let ranges = if !self.ignore_case {
             ranges.clone()
+        } else if let Some(closed) = self.closures.get(&ranges.0) {
+            closed.clone()
+        } else {
+            let (closed, work) = ranges.case_closure();
+            self.tick(work)?;
+            self.closures.insert(ranges.0.clone(), closed.clone());
+            closed
         };
-        let ranges = if negated { ranges.complement() } else { ranges };
-        self.classes.push(ranges);
+        Ok(if negated { ranges.complement() } else { ranges })
+    }
+
+    /// The units a node that always matches exactly one unit matches: a
+    /// unit, `.`, a class, a non-capturing group of one, or an alternation
+    /// of them (all equivalent to one class, since they cannot differ in
+    /// what follows).
+    fn unit_set(&mut self, node: &Node) -> Result<Option<Ranges>, CompileError> {
+        Ok(Some(match node {
+            Node::Char(c) => self.class_set(&Ranges(vec![(*c, *c)]), false)?,
+            Node::Any => Ranges(vec![(0x0A, 0x0A), (0x0D, 0x0D), (0x2028, 0x2029)]).complement(),
+            Node::Class(r, negated) => self.class_set(r, *negated)?,
+            Node::Group(body, None) => return self.unit_set(body),
+            Node::Alt(alternatives) => {
+                let mut all = Ranges::default();
+                for alternative in alternatives {
+                    let Some(set) = self.unit_set(alternative)? else {
+                        return Ok(None);
+                    };
+                    all.0.extend(set.0);
+                }
+                all.normalize()
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    fn push_class(&mut self, set: Ranges) -> u32 {
+        self.classes.push(set);
         (self.classes.len() - 1) as u32
     }
 
-    fn atom(&mut self, node: &Node) -> Option<Atom> {
-        Some(match node {
-            Node::Char(c) => Atom::Char(if self.ignore_case {
+    /// The node as an atom that matches exactly one unit, if it is one.
+    fn atom(&mut self, node: &Node) -> Result<Option<Atom>, CompileError> {
+        Ok(match node {
+            Node::Char(c) => Some(Atom::Char(if self.ignore_case {
                 canonicalize(*c)
             } else {
                 *c
-            }),
-            Node::Any => Atom::Any,
-            Node::Class(r, negated) => Atom::Class(self.class(r, *negated)),
-            _ => return None,
+            })),
+            Node::Any => Some(Atom::Any),
+            Node::Group(body, None) if matches!(**body, Node::Char(_) | Node::Any) => {
+                self.atom(body)?
+            }
+            _ => self
+                .unit_set(node)?
+                .map(|set| Atom::Class(self.push_class(set))),
         })
     }
 
-    fn emit_node(&mut self, node: &Node) {
+    fn emit_node(&mut self, node: &Node) -> Result<(), CompileError> {
+        self.tick(1)?;
         match node {
             Node::Empty => {}
             Node::Char(_) | Node::Any | Node::Class(..) => {
-                let inst = match self.atom(node).expect("a single-unit atom") {
+                let inst = match self.atom(node)?.expect("a single-unit atom") {
                     Atom::Char(c) => Inst::Char(c),
                     Atom::Any => Inst::Any,
                     Atom::Class(i) => Inst::Class(i),
@@ -989,10 +1108,10 @@ impl Compiler {
             Node::Group(body, index) => match index {
                 Some(n) => {
                     self.insts.push(Inst::Save(2 * n));
-                    self.emit_node(body);
+                    self.emit_node(body)?;
                     self.insts.push(Inst::Save(2 * n + 1));
                 }
-                None => self.emit_node(body),
+                None => self.emit_node(body)?,
             },
             Node::Look(body, negative) => {
                 let start = self.insts.len();
@@ -1000,7 +1119,7 @@ impl Compiler {
                     negative: *negative,
                     end: 0,
                 });
-                self.emit_node(body);
+                self.emit_node(body)?;
                 self.insts.push(Inst::LookEnd);
                 let end = self.pc();
                 self.insts[start] = Inst::LookStart {
@@ -1010,19 +1129,19 @@ impl Compiler {
             }
             Node::Concat(nodes) => {
                 for n in nodes {
-                    self.emit_node(n);
+                    self.emit_node(n)?;
                 }
             }
             Node::Alt(alternatives) => {
                 let mut jumps = Vec::new();
                 for (i, alternative) in alternatives.iter().enumerate() {
                     if i + 1 == alternatives.len() {
-                        self.emit_node(alternative);
+                        self.emit_node(alternative)?;
                         break;
                     }
                     let split = self.insts.len();
                     self.insts.push(Inst::Split(0, 0));
-                    self.emit_node(alternative);
+                    self.emit_node(alternative)?;
                     jumps.push(self.insts.len());
                     self.insts.push(Inst::Jump(0));
                     let next = self.pc();
@@ -1040,8 +1159,9 @@ impl Compiler {
                 greedy,
                 first_group,
                 end_group,
-            } => self.emit_repeat(node, *min, *max, *greedy, *first_group, *end_group),
+            } => self.emit_repeat(node, *min, *max, *greedy, *first_group, *end_group)?,
         }
+        Ok(())
     }
 
     fn emit_repeat(
@@ -1052,18 +1172,18 @@ impl Compiler {
         greedy: bool,
         first_group: u32,
         end_group: u32,
-    ) {
+    ) -> Result<(), CompileError> {
         if max == 0 {
-            return;
+            return Ok(());
         }
-        if let Some(atom) = self.atom(node) {
+        if let Some(atom) = self.atom(node)? {
             self.insts.push(Inst::Star {
                 atom,
                 min,
                 max,
                 greedy,
             });
-            return;
+            return Ok(());
         }
         let (reg, pos_reg) = (self.registers, self.registers + 1);
         self.registers += 2;
@@ -1075,11 +1195,12 @@ impl Compiler {
             from: 2 * first_group,
             to: 2 * end_group,
         });
-        self.emit_node(node);
+        self.emit_node(node)?;
         self.insts.push(Inst::LoopTail {
             reg,
             pos_reg,
             min,
+            unbounded: max == u32::MAX,
             head: head as u32,
         });
         let exit = self.pc();
@@ -1090,63 +1211,108 @@ impl Compiler {
             greedy,
             exit,
         };
+        Ok(())
     }
 }
 
-/// A backtracking point.
+/// A backtracking point. Positions, counts and trail lengths are `u32`,
+/// which keeps an entry at [`BACKTRACK_ENTRY_BYTES`] (20) bytes.
 #[derive(Debug, Clone, Copy)]
 enum Backtrack {
     /// Resume at `pc` and `pos`.
-    Alt { pc: u32, pos: usize, trail: usize },
+    Alt { pc: u32, pos: u32, trail: u32 },
     /// The start of a lookahead.
     Look {
         negative: bool,
         end: u32,
-        pos: usize,
-        trail: usize,
+        pos: u32,
+        trail: u32,
     },
     /// A greedy [`Inst::Star`] at `pc` that matched `count` units from
     /// `start` and may give one back.
     Greedy {
         pc: u32,
-        start: usize,
+        start: u32,
         count: u32,
-        trail: usize,
+        trail: u32,
     },
     /// A lazy [`Inst::Star`] at `pc` that matched `count` units from
     /// `start` and may take one more.
     Lazy {
         pc: u32,
-        start: usize,
+        start: u32,
         count: u32,
-        trail: usize,
+        trail: u32,
     },
 }
 
-/// One run of the matcher over an input.
-struct Exec<'a> {
+/// A matcher: a program, an input, a step hook and a byte budget for the
+/// backtracking stacks. It may run many match attempts; its buffers are
+/// reused between them.
+pub(crate) struct Exec<'a> {
     re: &'a Regex,
     input: &'a [u16],
     hook: &'a mut dyn FnMut(u64) -> bool,
+    /// The most bytes `stack` and `trail` may hold together.
+    max_bytes: usize,
     steps: u64,
     /// Capture slots, then loop registers.
-    state: Vec<usize>,
+    state: Vec<u32>,
     /// `(slot, old value)` for every state change a backtrack may undo.
-    trail: Vec<(u32, usize)>,
+    trail: Vec<(u32, u32)>,
     stack: Vec<Backtrack>,
 }
 
-impl<'a> Exec<'a> {
-    fn new(re: &'a Regex, input: &'a [u16], hook: &'a mut dyn FnMut(u64) -> bool) -> Exec<'a> {
-        Exec {
-            re,
-            input,
-            hook,
-            steps: 0,
-            state: vec![UNSET; re.state_len],
-            trail: Vec::new(),
-            stack: Vec::new(),
+impl Exec<'_> {
+    /// Matches at exactly `at` (ES5 [[Match]], 15.10.2.2).
+    ///
+    /// # Errors
+    ///
+    /// [`MatchError::Stopped`] when the hook stopped it,
+    /// [`MatchError::TooComplex`] when it ran out of backtracking room.
+    pub(crate) fn match_at(&mut self, at: usize) -> Result<Option<Captures>, MatchError> {
+        self.check_input()?;
+        let found = self.run(at)?;
+        self.flush()?;
+        Ok(found.then(|| self.captures(at)))
+    }
+
+    /// The first match starting at `from` or later (the loop of ES5
+    /// 15.10.6.2 step 9), or `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Exec::match_at`].
+    pub(crate) fn search(&mut self, from: usize) -> Result<Option<Captures>, MatchError> {
+        self.check_input()?;
+        let first = match self.re.insts.first() {
+            Some(&Inst::Char(c)) if !self.re.ignore_case => Some(c),
+            _ => None,
+        };
+        let mut at = from;
+        while at <= self.input.len() {
+            if let Some(c) = first {
+                match self.input[at..].iter().position(|&u| u == c) {
+                    Some(skip) => at += skip,
+                    None => break,
+                }
+            }
+            if self.run(at)? {
+                self.flush()?;
+                return Ok(Some(self.captures(at)));
+            }
+            at += 1;
         }
+        self.flush()?;
+        Ok(None)
+    }
+
+    /// Positions are kept as `u32`, `u32::MAX` meaning unset.
+    fn check_input(&self) -> Result<(), MatchError> {
+        if self.input.len() >= UNSET as usize {
+            return Err(MatchError::TooComplex);
+        }
+        Ok(())
     }
 
     /// Reports the steps not reported yet to the hook.
@@ -1160,21 +1326,28 @@ impl<'a> Exec<'a> {
 
     fn captures(&self, at: usize) -> Captures {
         let mut out = Vec::with_capacity(self.re.group_count + 1);
-        out.push(Some((at, self.state[1])));
+        out.push(Some((at, self.state[1] as usize)));
         for g in 1..=self.re.group_count {
             let (s, e) = (self.state[2 * g], self.state[2 * g + 1]);
-            out.push((s != UNSET && e != UNSET).then_some((s, e)));
+            out.push((s != UNSET && e != UNSET).then_some((s as usize, e as usize)));
         }
         out
     }
 
-    fn set(&mut self, slot: u32, value: usize) -> Result<(), MatchError> {
+    /// Whether `stack` and `trail` would outgrow the budget with one more
+    /// entry of `extra` bytes.
+    fn full(&self, extra: usize) -> bool {
+        self.stack.len() * BACKTRACK_ENTRY_BYTES + self.trail.len() * TRAIL_ENTRY_BYTES + extra
+            > self.max_bytes
+    }
+
+    fn set(&mut self, slot: u32, value: u32) -> Result<(), MatchError> {
         let old = self.state[slot as usize];
         if old == value {
             return Ok(());
         }
         if !self.stack.is_empty() {
-            if self.trail.len() >= 2 * MAX_BACKTRACK {
+            if self.full(TRAIL_ENTRY_BYTES) {
                 return Err(MatchError::TooComplex);
             }
             self.trail.push((slot, old));
@@ -1184,15 +1357,20 @@ impl<'a> Exec<'a> {
     }
 
     fn push(&mut self, entry: Backtrack) -> Result<(), MatchError> {
-        if self.stack.len() >= MAX_BACKTRACK {
+        if self.full(BACKTRACK_ENTRY_BYTES) {
             return Err(MatchError::TooComplex);
         }
         self.stack.push(entry);
         Ok(())
     }
 
-    fn unwind(&mut self, len: usize) {
-        while self.trail.len() > len {
+    fn trail_len(&self) -> u32 {
+        // The budget keeps the trail far below `u32::MAX` entries.
+        self.trail.len() as u32
+    }
+
+    fn unwind(&mut self, len: u32) {
+        while self.trail.len() > len as usize {
             let (slot, old) = self.trail.pop().expect("longer than len");
             self.state[slot as usize] = old;
         }
@@ -1268,10 +1446,10 @@ impl<'a> Exec<'a> {
                     (before != after) != negated
                 }
                 Inst::Split(first, second) => {
-                    let trail = self.trail.len();
+                    let trail = self.trail_len();
                     self.push(Backtrack::Alt {
                         pc: second,
-                        pos,
+                        pos: pos as u32,
                         trail,
                     })?;
                     pc = first as usize;
@@ -1282,7 +1460,7 @@ impl<'a> Exec<'a> {
                     true
                 }
                 Inst::Save(slot) => {
-                    self.set(slot, pos)?;
+                    self.set(slot, pos as u32)?;
                     pc += 1;
                     true
                 }
@@ -1291,11 +1469,11 @@ impl<'a> Exec<'a> {
                     self.back_reference(n as usize, &mut pos)
                 }
                 Inst::LookStart { negative, end } => {
-                    let trail = self.trail.len();
+                    let trail = self.trail_len();
                     self.push(Backtrack::Look {
                         negative,
                         end,
-                        pos,
+                        pos: pos as u32,
                         trail,
                     })?;
                     pc += 1;
@@ -1315,12 +1493,12 @@ impl<'a> Exec<'a> {
                     exit,
                 } => {
                     let count = self.state[reg as usize];
-                    if count < min as usize {
+                    if count < min {
                         pc += 1;
-                    } else if max != u32::MAX && count >= max as usize {
+                    } else if max != u32::MAX && count >= max {
                         pc = exit as usize;
                     } else {
-                        let trail = self.trail.len();
+                        let trail = self.trail_len();
                         let (now, later) = if greedy {
                             (pc + 1, exit as usize)
                         } else {
@@ -1328,7 +1506,7 @@ impl<'a> Exec<'a> {
                         };
                         self.push(Backtrack::Alt {
                             pc: later as u32,
-                            pos,
+                            pos: pos as u32,
                             trail,
                         })?;
                         pc = now;
@@ -1336,7 +1514,7 @@ impl<'a> Exec<'a> {
                     true
                 }
                 Inst::LoopBody { pos_reg, from, to } => {
-                    self.set(pos_reg, pos)?;
+                    self.set(pos_reg, pos as u32)?;
                     for slot in from..to {
                         self.set(slot, UNSET)?;
                     }
@@ -1347,13 +1525,25 @@ impl<'a> Exec<'a> {
                     reg,
                     pos_reg,
                     min,
+                    unbounded,
                     head,
                 } => {
                     let count = self.state[reg as usize];
-                    if count >= min as usize && pos == self.state[pos_reg as usize] {
+                    let empty = pos as u32 == self.state[pos_reg as usize];
+                    if count >= min && empty {
                         false
                     } else {
-                        self.set(reg, count + 1)?;
+                        // An empty required iteration stands for all the
+                        // remaining ones; an unbounded loop past its
+                        // minimum need not count.
+                        let next = if empty {
+                            min
+                        } else if unbounded && count >= min {
+                            count
+                        } else {
+                            count + 1
+                        };
+                        self.set(reg, next)?;
                         pc = head as usize;
                         true
                     }
@@ -1369,23 +1559,23 @@ impl<'a> Exec<'a> {
                     let mut count = 0u32;
                     while count < limit && self.atom_matches(atom, start + count as usize) {
                         count += 1;
-                        self.steps += 1;
                     }
+                    self.steps += u64::from(count);
                     if count < min {
                         false
                     } else {
-                        let trail = self.trail.len();
+                        let trail = self.trail_len();
                         if greedy && count > min {
                             self.push(Backtrack::Greedy {
                                 pc: pc as u32,
-                                start,
+                                start: start as u32,
                                 count,
                                 trail,
                             })?;
                         } else if !greedy && count < max {
                             self.push(Backtrack::Lazy {
                                 pc: pc as u32,
-                                start,
+                                start: start as u32,
                                 count,
                                 trail,
                             })?;
@@ -1396,7 +1586,7 @@ impl<'a> Exec<'a> {
                     }
                 }
                 Inst::Match => {
-                    self.state[1] = pos;
+                    self.state[1] = pos as u32;
                     return Ok(true);
                 }
             };
@@ -1411,6 +1601,7 @@ impl<'a> Exec<'a> {
         if s == UNSET || e == UNSET {
             return true;
         }
+        let (s, e) = (s as usize, e as usize);
         let len = e - s;
         let Some(here) = self.input.get(*pos..*pos + len) else {
             return false;
@@ -1442,7 +1633,7 @@ impl<'a> Exec<'a> {
                     return false;
                 }
                 *pc = end as usize;
-                *pos = start;
+                *pos = start as usize;
                 return true;
             }
         }
@@ -1460,7 +1651,7 @@ impl<'a> Exec<'a> {
                 } => {
                     self.unwind(trail);
                     *pc = target as usize;
-                    *pos = at;
+                    *pos = at as usize;
                     return Ok(true);
                 }
                 Backtrack::Look {
@@ -1473,7 +1664,7 @@ impl<'a> Exec<'a> {
                     if negative {
                         self.unwind(trail);
                         *pc = end as usize;
-                        *pos = at;
+                        *pos = at as usize;
                         return Ok(true);
                     }
                 }
@@ -1497,7 +1688,7 @@ impl<'a> Exec<'a> {
                         })?;
                     }
                     *pc = star as usize + 1;
-                    *pos = start + count as usize;
+                    *pos = start as usize + count as usize;
                     return Ok(true);
                 }
                 Backtrack::Lazy {
@@ -1510,7 +1701,7 @@ impl<'a> Exec<'a> {
                     let Inst::Star { atom, max, .. } = self.re.insts[star as usize] else {
                         unreachable!("a Lazy entry names a Star");
                     };
-                    if self.atom_matches(atom, start + count as usize) {
+                    if self.atom_matches(atom, start as usize + count as usize) {
                         let count = count + 1;
                         if count < max {
                             self.push(Backtrack::Lazy {
@@ -1521,7 +1712,7 @@ impl<'a> Exec<'a> {
                             })?;
                         }
                         *pc = star as usize + 1;
-                        *pos = start + count as usize;
+                        *pos = start as usize + count as usize;
                         return Ok(true);
                     }
                 }
@@ -1790,17 +1981,90 @@ mod tests {
     }
 
     #[test]
-    fn test_regex_backtrack_limit_is_too_complex() {
-        // Each iteration of `(?:a|b)` leaves a backtracking point.
-        let re = compile("(?:a|b)*c", "");
-        let input = vec![u16::from(b'a'); MAX_BACKTRACK + 10];
+    fn test_regex_backtrack_budget_is_too_complex() {
+        assert_eq!(BACKTRACK_ENTRY_BYTES, 20);
+        assert_eq!(TRAIL_ENTRY_BYTES, 8);
+        // Each iteration of `(?:ab)` leaves a backtracking point and a
+        // saved position: 28 bytes.
+        let re = compile("(?:ab)*c", "");
+        let input = units(&"ab".repeat(1000));
+        let mut hook = |_| true;
+        let mut exec = re.exec(&input, 20_000, &mut hook);
+        assert_eq!(exec.match_at(0), Err(MatchError::TooComplex));
+        let mut hook = |_| true;
+        let mut exec = re.exec(&input, 40_000, &mut hook);
+        assert_eq!(exec.match_at(0), Ok(None));
+        // A repetition of anything matching one unit needs one point,
+        // whatever its length.
+        for pattern in ["a*c", "(?:a|b)*c", "(?:[^\\n]|\\n)*c", "(?:a)*c"] {
+            let re = compile(pattern, "");
+            let mut hook = |_| true;
+            let mut exec = re.exec(&input, 64, &mut hook);
+            assert_eq!(exec.match_at(0), Ok(None), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn test_regex_large_inputs_fit_the_default_budget() {
+        let mut text = "line of text\n".repeat(170_000);
+        text.push('x');
+        let input = units(&text);
+        let re = compile("^(?:[^\\n]|\\n)*$", "");
+        let caps = re.match_at(&input, 0, &mut |_| true).unwrap().unwrap();
+        assert_eq!(caps[0], Some((0, input.len())));
+        let input = units(&"ab".repeat(5 << 20));
+        let re = compile("(?:ab)*$", "");
+        let caps = re.match_at(&input, 0, &mut |_| true).unwrap().unwrap();
+        assert_eq!(caps[0], Some((0, input.len())));
+    }
+
+    #[test]
+    fn test_regex_empty_required_iterations_are_skipped() {
+        let started = std::time::Instant::now();
+        assert_eq!(whole("(?:){1000000000}x", "", "x"), Some("x".into()));
+        assert_eq!(whole("(?:a?){1000000000}x", "", "aax"), Some("aax".into()));
+        assert_eq!(whole("(a|){3,}b", "", "aab"), Some("aab".into()));
         assert_eq!(
-            re.match_at(&input, 0, &mut |_| true),
-            Err(MatchError::TooComplex)
+            find("(a|){3,}b", "", "aab").unwrap()[1],
+            Some(String::new())
         );
-        // A single-unit repetition needs one point, whatever its length.
-        let re = compile("a*c", "");
-        assert_eq!(re.match_at(&input, 0, &mut |_| true), Ok(None));
+        assert!(started.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn test_regex_compile_reports_steps_and_stops() {
+        let pattern = "[a-z\\u00e0-\\u00ff]x".repeat(5000);
+        let mut total = 0u64;
+        let mut calls = 0;
+        let re = Regex::compile(&units(&pattern), &units("i"), &mut |steps| {
+            total += steps;
+            calls += 1;
+            true
+        })
+        .unwrap();
+        assert!(calls > 1 && total > 5000, "{calls} calls, {total} steps");
+        assert_eq!(re.group_count, 0);
+        let stopped = Regex::compile(&units(&pattern), &units("i"), &mut |_| false);
+        assert_eq!(stopped.err(), Some(CompileError::Stopped));
+        // Case closures, distinct ones included, stay cheap.
+        let distinct: String = (0..2000)
+            .map(|i| format!("[\\u{:04x}-\\u{:04x}]", 0x100 + i, 0x180 + i))
+            .collect();
+        let started = std::time::Instant::now();
+        compile(&distinct, "i");
+        assert!(started.elapsed().as_secs() < 2);
+    }
+
+    #[test]
+    fn test_regex_case_closure_of_classes() {
+        assert_eq!(
+            whole("[\\u00e0-\\u00e5]+", "i", "\u{c0}\u{e1}\u{c5}"),
+            Some("\u{c0}\u{e1}\u{c5}".into())
+        );
+        assert_eq!(whole("[^a]", "i", "Ab"), Some("b".into()));
+        assert_eq!(whole("[k]", "i", "K"), Some("K".into()));
+        assert_eq!(whole("(?:x|Y)+", "i", "xyXY"), Some("xyXY".into()));
+        assert_eq!(whole("\\u017f", "i", "s"), None);
     }
 
     #[test]
@@ -1810,7 +2074,6 @@ mod tests {
         assert_eq!(r.complement(), Ranges(vec![(0, 0), (6, 0xFFFF)]));
         assert_eq!(Ranges::default().complement(), Ranges(vec![(0, 0xFFFF)]));
         assert!(Ranges(vec![(0, 0xFFFF)]).complement().0.is_empty());
-        assert_eq!(Ranges::from_bits(&r.to_bits()), r);
         assert!(r.contains(3) && !r.contains(6));
     }
 }

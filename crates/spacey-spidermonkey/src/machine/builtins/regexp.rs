@@ -18,13 +18,38 @@
 //! [`check_literals`]) and give a fresh object each time they are
 //! evaluated (ES5 7.8.5).
 //!
-//! # Step budget
+//! # Budgets
 //!
-//! The matcher calls [`regexp_step_hook`] as it works. Today the hook only
-//! enforces a fixed budget of matcher steps per built-in call
-//! (`Context::regexp_step_limit`, [`DEFAULT_STEP_LIMIT`] by default) and
-//! throws `RangeError: regular expression too complex` past it; that is
-//! what stops catastrophic backtracking.
+//! The compiler and the matcher call [`regexp_step_hook`] as they work.
+//! Today the hook only enforces a budget of steps per built-in call (and
+//! per pattern compiled), [`DEFAULT_STEP_LIMIT`] by default (see
+//! [`Context::set_regexp_step_limit`]), and throws `RangeError: regular
+//! expression too complex` past it; that is what stops catastrophic
+//! backtracking. The matcher's backtracking stacks have a byte budget,
+//! 256 MiB by default (see
+//! [`Context::set_regexp_backtrack_limit`]); a match that needs more throws
+//! the same `RangeError`.
+//!
+//! # ES5 choices
+//!
+//! These follow ES5.1 where later editions differ:
+//!
+//! - A failed `exec` or `test` sets `lastIndex` to 0 even for a non-global
+//!   regexp (15.10.6.2 step 9.a.i), so on a frozen regexp it throws a
+//!   `TypeError`.
+//! - `lastIndex` is read with ToInteger, not ToLength: a negative one (as
+//!   `-1`) fails the match and resets it to 0, where ES2015 would clamp it
+//!   to 0 and search.
+//! - `RegExp(/a/, "g")` and `new RegExp(/a/, "g")` are `TypeError`s
+//!   (15.10.4.1); ES2015 allows new flags.
+//! - `source`, `global`, `ignoreCase`, `multiline` and `lastIndex` are own,
+//!   non-configurable data properties (15.10.7), so `delete r.source` is
+//!   `false`; ES2015 made the first four accessors on the prototype.
+//!
+//! One rule follows ES2015 instead: a global `match` or `replace` moves
+//! `lastIndex` one past every empty match (21.2.5.6 step 8.f.iii.4), where
+//! ES5.1's `previousLastIndex` test returned the same empty match twice when
+//! one followed a non-empty search (`"abc".match(/$/g)`).
 
 use std::rc::Rc;
 
@@ -33,21 +58,108 @@ use crate::machine::builtins::{
     define_constructor, define_method, new_string_from_units, range_error, to_integer, type_error,
 };
 use crate::machine::realm::Intrinsic;
-use crate::machine::regex::{Captures, MatchError, Regex};
+use rustc_hash::FxHashMap;
+
+use crate::machine::regex::Captures;
+use crate::machine::regex::{CompileError, Exec, MatchError, PatternError, Regex};
 use crate::machine::{
     CallArgs, Context, ErrorKind, Gc, JsResult, JsString, NativeFn, Object, ObjectKind,
     PropertyDescriptor, RegExpData, Thrown, Value,
 };
 
-/// The matcher steps one built-in call may take by default: a few seconds
-/// of matching at most.
-pub(crate) const DEFAULT_STEP_LIMIT: u64 = 100_000_000;
+/// The matcher steps one built-in call may take by default. A step is one
+/// instruction or one unit a repetition consumes; an optimised build runs
+/// about 500 million a second (measured on `/(a+)+$/`, the worst case for
+/// steps per unit of work), so the limit stops only matches that would run
+/// for some 20 seconds or more.
+pub(crate) const DEFAULT_STEP_LIMIT: u64 = 10_000_000_000;
 
 /// The message of the `RangeError` a too costly match throws.
 const TOO_COMPLEX: &str = "regular expression too complex";
 
 /// The most compiled literals the context keeps.
 const MAX_CACHED_LITERALS: usize = 256;
+
+/// The context's cache of compiled regular-expression literals, keyed by
+/// flags, `/` and pattern; past [`MAX_CACHED_LITERALS`] entries the least
+/// recently used one goes.
+#[derive(Default)]
+pub(crate) struct LiteralCache {
+    entries: FxHashMap<String, (Rc<Regex>, u64)>,
+    clock: u64,
+}
+
+impl LiteralCache {
+    fn get(&mut self, key: &str) -> Option<Rc<Regex>> {
+        self.clock += 1;
+        let (regex, used) = self.entries.get_mut(key)?;
+        *used = self.clock;
+        Some(Rc::clone(regex))
+    }
+
+    fn insert(&mut self, key: String, regex: Rc<Regex>) {
+        if self.entries.len() >= MAX_CACHED_LITERALS {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.clock += 1;
+        self.entries.insert(key, (regex, self.clock));
+    }
+}
+
+impl Context {
+    /// Sets the most steps one regular-expression built-in call (or one
+    /// pattern compiled) may take before it throws `RangeError: regular
+    /// expression too complex`. A step is one matcher instruction or one
+    /// unit a repetition consumes; the default, 10 billion, is well over
+    /// ten seconds of matching.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// cx.set_regexp_step_limit(10_000);
+    /// let origin = ScriptOrigin { name: "re.js", line: 1 };
+    /// let script = "/(a+)+b/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');";
+    /// assert!(cx.evaluate(script, &origin).is_err());
+    /// assert!(cx.take_exception().is_some());
+    /// ```
+    pub fn set_regexp_step_limit(&mut self, steps: u64) {
+        self.regexp_step_limit = steps;
+    }
+
+    /// Sets the most bytes the backtracking stacks of one match may take
+    /// (256 MiB by default); a match that needs more throws `RangeError:
+    /// regular expression too complex`. A backtracking point takes 20
+    /// bytes, an undone capture or counter 8.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// cx.set_regexp_backtrack_limit(1024);
+    /// let origin = ScriptOrigin { name: "re.js", line: 1 };
+    /// let script = "/^(?:ab)*$/.test(new Array(1001).join('ab'));";
+    /// assert!(cx.evaluate(script, &origin).is_err());
+    /// assert!(cx.take_exception().is_some());
+    ///
+    /// cx.set_regexp_backtrack_limit(1 << 20);
+    /// assert_eq!(cx.evaluate(script, &origin).unwrap(), Value::boolean(true));
+    /// ```
+    pub fn set_regexp_backtrack_limit(&mut self, bytes: usize) {
+        self.regexp_backtrack_limit = bytes;
+    }
+}
 
 /// The step hook of the matcher: called with the number of steps `steps`
 /// the matcher took since the last call (at least every
@@ -67,14 +179,45 @@ pub(crate) fn regexp_step_hook(cx: &mut Context, used: &mut u64, steps: u64) -> 
     Ok(())
 }
 
-/// Runs the matcher call `f` with [`regexp_step_hook`] as its hook.
+/// Runs `f` on a matcher for `regex` over `input` that has
+/// [`regexp_step_hook`] as its hook and the context's backtracking budget.
 fn run<T>(
     cx: &mut Context,
     used: &mut u64,
-    f: impl FnOnce(&mut dyn FnMut(u64) -> bool) -> Result<T, MatchError>,
+    regex: &Regex,
+    input: &[u16],
+    f: impl FnOnce(&mut Exec<'_>) -> Result<T, MatchError>,
 ) -> JsResult<T> {
+    let max_bytes = cx.regexp_backtrack_limit;
     let mut stopped: Option<Thrown> = None;
-    let result = f(&mut |steps| match regexp_step_hook(cx, used, steps) {
+    let mut hook = |steps| match regexp_step_hook(cx, used, steps) {
+        Ok(()) => true,
+        Err(thrown) => {
+            stopped = Some(thrown);
+            false
+        }
+    };
+    let result = f(&mut regex.exec(input, max_bytes, &mut hook));
+    match result {
+        Ok(v) => Ok(v),
+        Err(MatchError::Stopped) => Err(stopped.expect("the hook threw")),
+        Err(MatchError::TooComplex) => Err(range_error(cx, TOO_COMPLEX)),
+    }
+}
+
+/// Compiles `pattern` with `flags`, with [`regexp_step_hook`] as the
+/// compiler's hook: `Err` when the hook threw, `Ok(Err(_))` for an invalid
+/// pattern.
+fn compile(
+    cx: &mut Context,
+    pattern: &[u16],
+    flags: &[u16],
+) -> JsResult<Result<Regex, PatternError>> {
+    let mut used = 0;
+    let mut stopped: Option<Thrown> = None;
+    let result = Regex::compile(pattern, flags, &mut |steps| match regexp_step_hook(
+        cx, &mut used, steps,
+    ) {
         Ok(()) => true,
         Err(thrown) => {
             stopped = Some(thrown);
@@ -82,9 +225,17 @@ fn run<T>(
         }
     });
     match result {
-        Ok(v) => Ok(v),
-        Err(MatchError::Stopped) => Err(stopped.expect("the hook threw")),
-        Err(MatchError::TooComplex) => Err(range_error(cx, TOO_COMPLEX)),
+        Ok(regex) => Ok(Ok(regex)),
+        Err(CompileError::Syntax(e)) => Ok(Err(e)),
+        Err(CompileError::Stopped) => Err(stopped.expect("the hook threw")),
+    }
+}
+
+/// [`compile`], with an invalid pattern thrown as a `SyntaxError`.
+fn compile_or_throw(cx: &mut Context, pattern: &[u16], flags: &[u16]) -> JsResult<Rc<Regex>> {
+    match compile(cx, pattern, flags)? {
+        Ok(regex) => Ok(Rc::new(regex)),
+        Err(e) => Err(cx.throw_error(ErrorKind::Syntax, &e.0)),
     }
 }
 
@@ -157,38 +308,49 @@ fn units_of(s: &str) -> Vec<u16> {
 }
 
 /// The compiled form of the literal `/pattern/flags`, from the context's
-/// cache or compiled and cached.
-fn compile_literal(cx: &mut Context, pattern: &str, flags: &str) -> Result<Rc<Regex>, String> {
+/// cache or compiled and cached: `Err` when the step hook threw,
+/// `Ok(Err(message))` for an invalid literal.
+fn compile_literal(
+    cx: &mut Context,
+    pattern: &str,
+    flags: &str,
+) -> JsResult<Result<Rc<Regex>, String>> {
     let key = format!("{flags}/{pattern}");
     if let Some(regex) = cx.regexp_cache.get(&key) {
-        return Ok(Rc::clone(regex));
+        return Ok(Ok(regex));
     }
-    let regex = Rc::new(Regex::new(&units_of(pattern), &units_of(flags)).map_err(|e| e.0)?);
-    if cx.regexp_cache.len() >= MAX_CACHED_LITERALS {
-        cx.regexp_cache.clear();
-    }
+    let regex = match compile(cx, &units_of(pattern), &units_of(flags))? {
+        Ok(regex) => Rc::new(regex),
+        Err(e) => return Ok(Err(e.0)),
+    };
     cx.regexp_cache.insert(key, Rc::clone(&regex));
-    Ok(regex)
+    Ok(Ok(regex))
 }
 
 /// Compiles every regular-expression literal of `template` and of the
 /// functions nested in it, so that an invalid one is reported before the
-/// script runs (ES5 7.8.5: the error is an early error). Returns the
-/// message of the `SyntaxError` for the first invalid literal.
-pub(crate) fn check_literals(cx: &mut Context, template: &FunctionTemplate) -> Result<(), String> {
+/// script runs (ES5 7.8.5: the error is an early error). `Ok(Err(message))`
+/// carries the message of the `SyntaxError` for the first invalid literal;
+/// `Err` means the step hook threw while compiling.
+pub(crate) fn check_literals(
+    cx: &mut Context,
+    template: &FunctionTemplate,
+) -> JsResult<Result<(), String>> {
     let mut pending = vec![template];
     while let Some(t) = pending.pop() {
         for constant in &t.code.constants {
             match constant {
                 Constant::RegExp { pattern, flags } => {
-                    compile_literal(cx, pattern, flags)?;
+                    if let Err(message) = compile_literal(cx, pattern, flags)? {
+                        return Ok(Err(message));
+                    }
                 }
                 Constant::Function(f) => pending.push(f),
                 _ => {}
             }
         }
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// Evaluates the literal `/pattern/flags`: a new `RegExp` object each time.
@@ -198,7 +360,7 @@ pub(crate) fn check_literals(cx: &mut Context, template: &FunctionTemplate) -> R
 /// A `SyntaxError` for an invalid pattern or flags (normally caught by
 /// [`check_literals`] first).
 pub(crate) fn regexp_from_literal(cx: &mut Context, pattern: &str, flags: &str) -> JsResult<Value> {
-    match compile_literal(cx, pattern, flags) {
+    match compile_literal(cx, pattern, flags)? {
         Ok(regex) => Ok(Value::object(new_regexp(cx, regex))),
         Err(message) => Err(cx.throw_error(ErrorKind::Syntax, &message)),
     }
@@ -231,10 +393,8 @@ fn regexp_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     } else {
         cx.to_string(flags)?.code_units().to_vec()
     };
-    match Regex::new(&p, &f) {
-        Ok(regex) => Ok(Value::object(new_regexp(cx, Rc::new(regex)))),
-        Err(e) => Err(cx.throw_error(ErrorKind::Syntax, &e.0)),
-    }
+    let regex = compile_or_throw(cx, &p, &f)?;
+    Ok(Value::object(new_regexp(cx, regex)))
 }
 
 /// The `RegExp` object `this` is and its pattern; a `TypeError` otherwise.
@@ -286,7 +446,7 @@ fn builtin_exec(
         return Ok(None);
     }
     let units = s.code_units();
-    match run(cx, used, |hook| regex.search(units, i as usize, hook))? {
+    match run(cx, used, regex, units, |exec| exec.search(i as usize))? {
         None => {
             set_last_index(cx, r, 0.0)?;
             Ok(None)
@@ -378,10 +538,7 @@ fn to_regexp(cx: &mut Context, v: Value) -> JsResult<(Gc<Object>, Rc<Regex>)> {
     } else {
         cx.to_string(v)?.code_units().to_vec()
     };
-    let regex = match Regex::new(&pattern, &[]) {
-        Ok(regex) => Rc::new(regex),
-        Err(e) => return Err(cx.throw_error(ErrorKind::Syntax, &e.0)),
-    };
+    let regex = compile_or_throw(cx, &pattern, &[])?;
     let o = new_regexp(cx, Rc::clone(&regex));
     cx.root(Value::object(o));
     Ok((o, regex))
@@ -440,7 +597,7 @@ pub(crate) fn string_match(cx: &mut Context, s: Gc<JsString>, regexp: Value) -> 
 pub(crate) fn string_search(cx: &mut Context, s: Gc<JsString>, regexp: Value) -> JsResult<Value> {
     let (_, regex) = to_regexp(cx, regexp)?;
     let units = s.code_units();
-    let found = run(cx, &mut 0, |hook| regex.search(units, 0, hook))?;
+    let found = run(cx, &mut 0, &regex, units, |exec| exec.search(0))?;
     Ok(Value::number(found.map_or(-1.0, |caps| {
         caps[0].expect("a match has a whole-match range").0 as f64
     })))
@@ -572,7 +729,9 @@ pub(crate) fn string_split(
         return Ok(Value::object(cx.new_array(&[])));
     }
     let units = s.code_units();
-    let pieces = run(cx, &mut 0, |hook| split_pieces(&regex, units, lim, hook))?;
+    let pieces = run(cx, &mut 0, &regex, units, |exec| {
+        split_pieces(exec, units.len(), lim)
+    })?;
     // Allocation never collects, so the parts need no rooting.
     let parts: Vec<Value> = pieces
         .into_iter()
@@ -581,23 +740,18 @@ pub(crate) fn string_split(
     Ok(Value::object(cx.new_array(&parts)))
 }
 
-/// The ranges of the parts of `units` split by `regex` (`None` for a
-/// capture that did not take part), at most `lim` of them.
-fn split_pieces(
-    regex: &Regex,
-    units: &[u16],
-    lim: usize,
-    hook: &mut dyn FnMut(u64) -> bool,
-) -> Result<Captures, MatchError> {
-    let size = units.len();
+/// The ranges of the parts of the `size` units `exec` matches over, split
+/// by its regexp (`None` for a capture that did not take part), at most
+/// `lim` of them.
+fn split_pieces(exec: &mut Exec<'_>, size: usize, lim: usize) -> Result<Captures, MatchError> {
     if size == 0 {
-        let matched = regex.match_at(units, 0, hook)?.is_some();
+        let matched = exec.match_at(0)?.is_some();
         return Ok(if matched { vec![] } else { vec![Some((0, 0))] });
     }
     let mut parts = Vec::new();
     let (mut p, mut q) = (0, 0);
     while q != size {
-        let Some(caps) = regex.match_at(units, q, hook)? else {
+        let Some(caps) = exec.match_at(q)? else {
             q += 1;
             continue;
         };
@@ -625,11 +779,19 @@ fn split_pieces(
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
+    use super::{DEFAULT_STEP_LIMIT, MAX_CACHED_LITERALS, compile_literal};
     use crate::machine::interp::tests::{eval, eval_in, ok, ok_gc};
     use crate::machine::{Context, ScriptOrigin};
 
     fn error_name(src: &str) -> String {
         let e = eval(src).expect_err(src);
+        e.split(':').next().unwrap_or_default().to_owned()
+    }
+
+    fn error_name_in(cx: &mut Context, src: &str) -> String {
+        let e = eval_in(cx, src).expect_err(src);
         e.split(':').next().unwrap_or_default().to_owned()
     }
 
@@ -908,6 +1070,45 @@ mod tests {
             ok("var r = /a*/g; \"baa\".match(r).join(\",\") + \"|\" + r.lastIndex;"),
             ",aa,|0"
         );
+    }
+
+    #[test]
+    fn test_regexp_literal_cache_keeps_recent_entries() {
+        let mut cx = Context::new();
+        let hot = compile_literal(&mut cx, "hot", "").unwrap().unwrap();
+        for i in 0..2 * MAX_CACHED_LITERALS {
+            compile_literal(&mut cx, &format!("p{i}"), "")
+                .unwrap()
+                .unwrap();
+            let again = compile_literal(&mut cx, "hot", "").unwrap().unwrap();
+            assert!(Rc::ptr_eq(&hot, &again));
+        }
+        assert_eq!(cx.regexp_cache.entries.len(), MAX_CACHED_LITERALS);
+    }
+
+    #[test]
+    fn test_regexp_compile_counts_against_the_step_limit() {
+        let mut cx = Context::new();
+        cx.set_regexp_step_limit(1000);
+        let pattern = "[a-z]x".repeat(2000);
+        let src = format!("new RegExp(\"{pattern}\", \"i\");");
+        assert_eq!(error_name_in(&mut cx, &src), "RangeError");
+        let src = format!("/{pattern}/i;");
+        assert_eq!(error_name_in(&mut cx, &src), "RangeError");
+        cx.set_regexp_step_limit(DEFAULT_STEP_LIMIT);
+        let src = format!(
+            "new RegExp(\"{pattern}\", \"i\").test(\"{}\");",
+            "Ax".repeat(2000)
+        );
+        assert_eq!(eval_in(&mut cx, &src).unwrap(), "true");
+    }
+
+    #[test]
+    fn test_regexp_backtrack_limit_throws_range_error() {
+        let mut cx = Context::new();
+        cx.set_regexp_backtrack_limit(1000);
+        let src = "/(?:ab)*$/.test(new Array(1000).join(\"ab\"));";
+        assert_eq!(error_name_in(&mut cx, src), "RangeError");
     }
 
     #[test]

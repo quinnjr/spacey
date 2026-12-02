@@ -15,15 +15,12 @@
 //! marks.
 
 use std::panic::AssertUnwindSafe;
-use std::rc::Rc;
-
-use rustc_hash::FxHashMap;
 
 use crate::machine::builtins::console::ConsoleSink;
+use crate::machine::builtins::regexp::LiteralCache;
 use crate::machine::exception::{ErrorKind, JsResult, Thrown};
 use crate::machine::interp::VmState;
 use crate::machine::realm::{Intrinsic, Realm};
-use crate::machine::regex::Regex;
 use crate::machine::roots::{Handle, Persistent, PersistentRoots, RootStack};
 use crate::machine::{
     Gc, Heap, Interner, JsString, Object, ObjectKind, PropertyDescriptor, PropertyKey, Tracer,
@@ -151,11 +148,13 @@ pub struct Context {
     /// [`Context::set_local_offset`]).
     pub(crate) local_offset: Option<Box<dyn Fn(f64) -> f64>>,
     /// The most matcher steps one regular-expression built-in may take
-    /// (see `builtins::regexp::regexp_step_hook`).
+    /// (see [`Context::set_regexp_step_limit`]).
     pub(crate) regexp_step_limit: u64,
-    /// Compiled regular-expression literals, keyed by flags, `/` and
-    /// pattern; cleared when it grows past a few hundred entries.
-    pub(crate) regexp_cache: FxHashMap<String, Rc<Regex>>,
+    /// The most bytes a match's backtracking stacks may take (see
+    /// [`Context::set_regexp_backtrack_limit`]).
+    pub(crate) regexp_backtrack_limit: usize,
+    /// Compiled regular-expression literals.
+    pub(crate) regexp_cache: LiteralCache,
 }
 
 impl Context {
@@ -187,7 +186,8 @@ impl Context {
             clock: None,
             local_offset: None,
             regexp_step_limit: crate::machine::builtins::regexp::DEFAULT_STEP_LIMIT,
-            regexp_cache: FxHashMap::default(),
+            regexp_backtrack_limit: crate::machine::regex::DEFAULT_BACKTRACK_BYTES,
+            regexp_cache: LiteralCache::default(),
         };
         cx.define_global_values();
         crate::machine::builtins::install(&mut cx);
@@ -894,6 +894,7 @@ impl Context {
             clock: _,
             local_offset: _,
             regexp_step_limit: _,
+            regexp_backtrack_limit: _,
             regexp_cache: _,
         } = self;
         heap.collect_with(
