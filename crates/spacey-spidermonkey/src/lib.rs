@@ -441,6 +441,11 @@ impl Engine {
             return Error::InternalError("the script failed without an exception".to_owned());
         };
         let report = self.context.error_report(exception);
+        // Building the report runs script (`name` and `message` getters),
+        // which can itself be terminated.
+        if self.context.was_terminated() {
+            return Error::Terminated;
+        }
         match report.name.as_str() {
             "SyntaxError" => Error::SyntaxError(report.message),
             "TypeError" => Error::TypeError(report.message),
@@ -666,6 +671,28 @@ mod tests {
         let mut engine = Engine::new();
         engine.context().interrupt_handle().request();
         assert_eq!(engine.eval("while (true) {}"), Err(Error::Terminated));
+        assert_eq!(engine.eval("2;").unwrap().as_number(), Some(2.0));
+    }
+
+    /// Requests termination of the running script.
+    fn stop(cx: &mut Context, _args: &crate::machine::CallArgs<'_>) -> JsResult<Value> {
+        cx.interrupt_handle().request();
+        Ok(Value::UNDEFINED)
+    }
+
+    #[test]
+    fn test_eval_terminated_while_reporting_error_is_terminated() {
+        // The error's `message` getter runs while the engine builds the
+        // report, and is terminated there.
+        let mut engine = Engine::new();
+        let cx = engine.context();
+        let f = cx.new_native_function("stop", 0, stop, &[]);
+        let key = cx.key("stop");
+        cx.set(cx.global(), key, Value::object(f)).unwrap();
+        let script = "var e = new Error('x');
+            Object.defineProperty(e, 'message', { get: function () { stop(); for (;;) {} } });
+            throw e;";
+        assert_eq!(engine.eval(script), Err(Error::Terminated));
         assert_eq!(engine.eval("2;").unwrap().as_number(), Some(2.0));
     }
 
