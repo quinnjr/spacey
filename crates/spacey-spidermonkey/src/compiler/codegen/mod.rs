@@ -1947,19 +1947,52 @@ impl Compiler {
         self.compile_property_get(&member.property)
     }
 
+    /// An array literal. The elements before the first hole (elision) are
+    /// pushed and made into the array by `NewArray`; each later element is
+    /// stored at its index, so holes stay absent, and a trailing hole sets
+    /// `length`.
     fn compile_array(&mut self, arr: &ArrayExpression) -> Result<(), Error> {
-        for elem in &arr.elements {
-            if let Some(expr) = elem {
-                self.compile_expression(expr)?;
-            } else {
-                self.emit(Instruction::simple(OpCode::LoadUndefined));
-            }
+        let len = arr.elements.len();
+        let first_hole = arr.elements.iter().position(Option::is_none).unwrap_or(len);
+        for expr in arr.elements[..first_hole].iter().flatten() {
+            self.compile_expression(expr)?;
         }
 
         self.emit(Instruction::with_operand(
             OpCode::NewArray,
-            Operand::ArgCount(count_operand(arr.elements.len())?),
+            Operand::ArgCount(count_operand(first_hole)?),
         ));
+
+        for (index, elem) in arr.elements.iter().enumerate().skip(first_hole) {
+            let Some(expr) = elem else {
+                continue;
+            };
+            // [arr] -> [arr, arr, value, index] -> SetProperty -> [arr, value] -> [arr]
+            self.emit(Instruction::simple(OpCode::Dup));
+            self.compile_expression(expr)?;
+            let index = self.bytecode.add_constant(Constant::Number(index as f64));
+            self.emit(Instruction::with_operand(
+                OpCode::LoadConst,
+                Operand::Constant(index),
+            ));
+            self.emit(Instruction::simple(OpCode::SetProperty));
+            self.emit(Instruction::simple(OpCode::Pop));
+        }
+        if arr.elements.last().is_some_and(Option::is_none) {
+            // [arr] -> [arr, arr, len] -> SetProperty length -> [arr, len] -> [arr]
+            self.emit(Instruction::simple(OpCode::Dup));
+            let len = self.bytecode.add_constant(Constant::Number(len as f64));
+            self.emit(Instruction::with_operand(
+                OpCode::LoadConst,
+                Operand::Constant(len),
+            ));
+            let length = self.string_constant("length");
+            self.emit(Instruction::with_operand(
+                OpCode::SetProperty,
+                Operand::Property(length),
+            ));
+            self.emit(Instruction::simple(OpCode::Pop));
+        }
 
         Ok(())
     }
