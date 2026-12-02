@@ -37,11 +37,18 @@
 //! [`MAX_RUST_DEPTH`] nested calls from Rust; beyond either a `RangeError:
 //! Maximum call stack size exceeded` is thrown.
 //!
+//! # Realms
+//!
+//! A function object records the realm it was created in (see
+//! [`Context::realm_of`]); a call runs in that realm, which is current for
+//! its duration and is replaced by the caller's again when it returns,
+//! throws or is terminated.
+//!
 //! # `this`
 //!
 //! A native function receives `this` as the caller passed it. A non-strict
-//! script function receives the global object for `undefined` or `null` and
-//! a wrapper object for a primitive (ES5 10.4.3); a strict one receives the
+//! script function receives its realm's global object for `undefined` or
+//! `null` and a wrapper object for a primitive (ES5 10.4.3); a strict one receives the
 //! value unchanged. `new` passes a fresh object whose prototype is the
 //! callee's `prototype` property (or `Object.prototype` if that is not an
 //! object), and a call returning a non-object yields that object instead.
@@ -58,6 +65,7 @@
 //! mapping. Strict functions get an unmapped copy of the arguments.
 
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -65,8 +73,8 @@ use crate::compiler::FunctionTemplate;
 use crate::machine::interp::{Frame, LocalSlot, ScriptSource, VarCell};
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
-    Context, ErrorKind, Gc, JsResult, Object, ObjectKind, PropertyDescriptor, PropertyKey, Tracer,
-    Value, WellKnown,
+    Context, ErrorKind, Gc, JsResult, Object, ObjectKind, PropertyDescriptor, PropertyKey, Realm,
+    Thrown, Tracer, Value, WellKnown,
 };
 use crate::stack_budget::{self, StackScope};
 
@@ -75,6 +83,7 @@ fn bound_target(function: Gc<Object>) -> Option<Gc<Object>> {
     match &*function.kind() {
         ObjectKind::Function(FunctionData {
             imp: FunctionImpl::Bound { target, .. },
+            ..
         }) => Some(*target),
         _ => None,
     }
@@ -179,6 +188,7 @@ impl CallArgs<'_> {
         match &*self.callee.kind() {
             ObjectKind::Function(FunctionData {
                 imp: FunctionImpl::Native { slots, .. },
+                ..
             }) => slots.get(i).copied().unwrap_or(Value::UNDEFINED),
             _ => Value::UNDEFINED,
         }
@@ -247,10 +257,14 @@ pub(crate) enum FunctionImpl {
 /// ```
 pub struct FunctionData {
     pub(crate) imp: FunctionImpl,
+    /// The realm the function was created in, which a call runs in (see
+    /// [`Context::realm_of`]).
+    pub(crate) realm: Gc<Realm>,
 }
 
 impl FunctionData {
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
+        tracer.mark(self.realm);
         match &self.imp {
             FunctionImpl::Script {
                 captures, withs, ..
@@ -347,11 +361,12 @@ pub(crate) enum Called {
 /// What [`Context::begin_call`] needs of a callee, copied out of its kind so
 /// that no borrow is held across the call.
 enum Target {
-    Script(Arc<FunctionTemplate>, Rc<ScriptSource>),
-    Native(NativeFn),
+    Script(Arc<FunctionTemplate>, Rc<ScriptSource>, Gc<Realm>),
+    Native(NativeFn, Gc<Realm>),
     Bound(Gc<Object>, Value, Box<[Value]>),
-    /// A host object's `call` or `construct` hook, and the class name.
-    Host(NativeFn, &'static str),
+    /// A host object's `call` or `construct` hook, the class name and the
+    /// object's realm.
+    Host(NativeFn, &'static str, Gc<Realm>),
 }
 
 impl Context {
@@ -471,7 +486,10 @@ impl Context {
     /// A function object inheriting from `Function.prototype`.
     fn new_function_object(&mut self, imp: FunctionImpl) -> Gc<Object> {
         let proto = Some(self.realm.intrinsic(Intrinsic::FunctionPrototype));
-        let kind = ObjectKind::Function(FunctionData { imp });
+        let kind = ObjectKind::Function(FunctionData {
+            imp,
+            realm: self.realm,
+        });
         self.heap.alloc(Object::new(proto, kind))
     }
 
@@ -617,6 +635,21 @@ impl Context {
         args: &[Value],
         construct: bool,
     ) -> JsResult<Value> {
+        let entry = self.begin_entry();
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.call_from_rust_inner(callee, this, args, construct)
+        }));
+        self.end_entry(entry, result)
+    }
+
+    /// [`Context::call_from_rust`] without the bookkeeping of an entry.
+    fn call_from_rust_inner(
+        &mut self,
+        callee: Value,
+        this: Value,
+        args: &[Value],
+        construct: bool,
+    ) -> JsResult<Value> {
         let _scope = StackScope::enter();
         self.enter_rust_call()?;
         let base = self.vm.stack.len();
@@ -624,10 +657,15 @@ impl Context {
         self.vm.stack.push(callee);
         self.vm.stack.extend_from_slice(args);
         let entry = self.vm.frames.len();
-        let result = match self.begin_call(base, construct) {
-            Ok(Called::Returned(v)) => Ok(v),
-            Ok(Called::Entered) => self.run(entry),
+        // A call is a safepoint: the caller has rooted what it holds, and
+        // the call's slots are on the stack.
+        let result = match self.poll_interrupt() {
             Err(thrown) => Err(thrown),
+            Ok(()) => match self.begin_call(base, construct) {
+                Ok(Called::Returned(v)) => Ok(v),
+                Ok(Called::Entered) => self.run(entry),
+                Err(thrown) => Err(thrown),
+            },
         };
         self.vm.stack.truncate(base);
         self.leave_rust_call();
@@ -663,8 +701,8 @@ impl Context {
                     ObjectKind::Function(data) => Some(match &data.imp {
                         FunctionImpl::Script {
                             template, script, ..
-                        } => Target::Script(Arc::clone(template), Rc::clone(script)),
-                        FunctionImpl::Native { f, .. } => Target::Native(*f),
+                        } => Target::Script(Arc::clone(template), Rc::clone(script), data.realm),
+                        FunctionImpl::Native { f, .. } => Target::Native(*f, data.realm),
                         FunctionImpl::Bound { target, this, args } => {
                             Target::Bound(*target, *this, args.clone())
                         }
@@ -676,7 +714,7 @@ impl Context {
                         } else {
                             class.call
                         };
-                        hook.map(|f| Target::Host(f, class.name))
+                        hook.map(|f| Target::Host(f, class.name, data.realm()))
                     }
                     _ => None,
                 },
@@ -694,6 +732,9 @@ impl Context {
             let callee = callee_value.as_object().expect("a function object");
             match target {
                 Target::Bound(bound_target, bound_this, bound_args) => {
+                    // A chain of bound functions is as long as script made
+                    // it: poll once per link.
+                    self.check_interrupt()?;
                     // The bound function's state is copied into the call's
                     // slots before anything can allocate.
                     if !construct {
@@ -704,9 +745,9 @@ impl Context {
                         .stack
                         .splice(base + 2..base + 2, bound_args.iter().copied());
                 }
-                Target::Native(f) => {
+                Target::Native(f, realm) => {
                     if construct {
-                        let this = self.construct_this(callee)?;
+                        let this = self.construct_this(callee, realm)?;
                         self.vm.stack[base] = this;
                     }
                     // The arguments stay on the stack; this is only a view
@@ -718,14 +759,18 @@ impl Context {
                         callee,
                         new_target: construct.then_some(callee),
                     };
-                    let mut result = f(self, &call_args)?;
+                    let mut result = self.in_realm(realm, |cx| f(cx, &call_args))?;
+                    if self.interrupt.terminating {
+                        // The native ignored a callback's termination.
+                        return Err(Thrown);
+                    }
                     if construct && !result.is_object() {
                         result = self.vm.stack[base];
                     }
                     self.vm.stack.truncate(base);
                     return Ok(Called::Returned(result));
                 }
-                Target::Host(f, name) => {
+                Target::Host(f, name, realm) => {
                     // `this` stays as the caller passed it: `undefined` for
                     // `new`, which the hook answers with the object.
                     let args = self.vm.stack[base + 2..].to_vec();
@@ -735,7 +780,10 @@ impl Context {
                         callee,
                         new_target: construct.then_some(callee),
                     };
-                    let result = f(self, &call_args)?;
+                    let result = self.in_realm(realm, |cx| f(cx, &call_args))?;
+                    if self.interrupt.terminating {
+                        return Err(Thrown);
+                    }
                     if construct && !result.is_object() {
                         let message = format!("host constructor {name} did not return an object");
                         return Err(self.throw_error(ErrorKind::Type, &message));
@@ -743,12 +791,12 @@ impl Context {
                     self.vm.stack.truncate(base);
                     return Ok(Called::Returned(result));
                 }
-                Target::Script(template, script) => {
+                Target::Script(template, script, realm) => {
                     if construct {
-                        let this = self.construct_this(callee)?;
+                        let this = self.construct_this(callee, realm)?;
                         self.vm.stack[base] = this;
                     }
-                    self.enter_function(base, callee, template, script, construct)?;
+                    self.enter_function(base, callee, template, script, construct, realm)?;
                     return Ok(Called::Entered);
                 }
             }
@@ -766,26 +814,36 @@ impl Context {
         }
     }
 
-    /// The fresh object `new` passes as `this` (ES5 13.2.2 steps 1-7).
-    fn construct_this(&mut self, callee: Gc<Object>) -> JsResult<Value> {
+    /// The fresh object `new` passes as `this` (ES5 13.2.2 steps 1-7); its
+    /// prototype defaults to `Object.prototype` of the callee's `realm`.
+    fn construct_this(&mut self, callee: Gc<Object>, realm: Gc<Realm>) -> JsResult<Value> {
         // The getter, if any, may run script; the callee is on the stack.
         let key = self.key("prototype");
         let proto = self.get(callee, key)?;
-        let proto = proto.as_object().unwrap_or(self.realm.object_prototype());
+        let proto = proto.as_object().unwrap_or(realm.object_prototype());
         let this = self
             .heap
             .alloc(Object::new(Some(proto), ObjectKind::Ordinary));
         Ok(Value::object(this))
     }
 
-    /// The `this` a script function sees (ES5 10.4.3).
-    fn function_this(&mut self, template: &FunctionTemplate, this: Value) -> JsResult<Value> {
+    /// The `this` a script function of `realm` sees (ES5 10.4.3): the
+    /// realm's global object for `undefined` and `null`, and a wrapper
+    /// from the realm for a primitive.
+    fn function_this(
+        &mut self,
+        template: &FunctionTemplate,
+        this: Value,
+        realm: Gc<Realm>,
+    ) -> JsResult<Value> {
         if template.strict || this.is_object() {
             Ok(this)
         } else if this.is_nullish() {
-            Ok(Value::object(self.global()))
+            Ok(Value::object(realm.global()))
         } else {
-            Ok(Value::object(self.to_object(this)?))
+            Ok(Value::object(
+                self.in_realm(realm, |cx| cx.to_object(this))?,
+            ))
         }
     }
 
@@ -799,6 +857,7 @@ impl Context {
         template: Arc<FunctionTemplate>,
         script: Rc<ScriptSource>,
         construct: bool,
+        realm: Gc<Realm>,
     ) -> JsResult<()> {
         if self.vm.frames.len() >= self.vm.max_frames {
             return Err(self.throw_error(ErrorKind::Range, STACK_OVERFLOW));
@@ -806,7 +865,7 @@ impl Context {
         let this = if construct {
             self.vm.stack[base]
         } else {
-            self.function_this(&template, self.vm.stack[base])?
+            self.function_this(&template, self.vm.stack[base], realm)?
         };
         let stack_base = self.vm.stack.len();
         let argc = stack_base - base - 2;
@@ -847,7 +906,10 @@ impl Context {
             construct,
             exception: Value::UNDEFINED,
             with_base: self.vm.with_stack.len(),
+            caller_realm: self.realm,
         });
+        // The function runs in its own realm until its frame is popped.
+        self.realm = realm;
         if uses_arguments {
             let arguments = self.new_arguments_object(base, argc, mapped);
             self.vm
@@ -916,6 +978,7 @@ impl Context {
         // chains off the native stack. Targets stay alive through `f`.
         let mut f = f;
         loop {
+            self.check_interrupt()?;
             let Some(target) = f.as_object() else {
                 return Err(not_callable(self));
             };
@@ -990,6 +1053,7 @@ pub(crate) fn closure_with(frame: &Frame, index: usize) -> Option<Gc<Object>> {
     match &*callee.kind() {
         ObjectKind::Function(FunctionData {
             imp: FunctionImpl::Script { withs, .. },
+            ..
         }) => withs.get(index).copied(),
         _ => panic!("a function frame runs a script function"),
     }
@@ -1004,6 +1068,7 @@ pub(crate) fn closure_withs(frame: &Frame) -> Box<[Gc<Object>]> {
     match &*callee.kind() {
         ObjectKind::Function(FunctionData {
             imp: FunctionImpl::Script { withs, .. },
+            ..
         }) => withs.clone(),
         _ => panic!("a function frame runs a script function"),
     }
@@ -1017,6 +1082,7 @@ fn closure_capture(frame: &Frame, index: usize) -> Gc<VarCell> {
     match &*callee.kind() {
         ObjectKind::Function(FunctionData {
             imp: FunctionImpl::Script { captures, .. },
+            ..
         }) => captures[index],
         _ => panic!("a function frame runs a script function"),
     }

@@ -29,7 +29,17 @@
 //! conversion may run script and collect; a converted operand replaces the
 //! original in its slot. Collection happens only at safepoints: backward
 //! jumps and entries into script functions, when the heap has doubled since
-//! the last collection, and never below 1 MiB.
+//! the last collection, and never below 1 MiB. The same safepoints poll for
+//! interrupts (see [`crate::machine::interrupt`]).
+//!
+//! # Realms
+//!
+//! Each frame runs in a realm (see [`crate::machine::Realm`]): a function's
+//! frame in its function's realm, a script's frame in the realm current
+//! when it was evaluated. Entering a frame makes its realm current and
+//! popping it (on return, on a throw and on termination alike) makes the
+//! caller's realm current again; global variables, literals and the errors
+//! the engine throws come from the current realm.
 //!
 //! Every frame's `pc` is the instruction it is executing (for a frame below
 //! the top, the call it is waiting on) whenever code that could look at the
@@ -56,6 +66,7 @@
 
 use std::cell::Cell;
 use std::fmt::Write as _;
+use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -69,7 +80,7 @@ use crate::machine::function::{Called, DEFAULT_STACK_LIMIT};
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
     Context, ErrorData, ErrorKind, Gc, Hint, JsResult, JsString, Object, ObjectKind,
-    PropertyDescriptor, PropertyKey, Thrown, Trace, Tracer, Value,
+    PropertyDescriptor, PropertyKey, Realm, Thrown, Trace, Tracer, Value,
 };
 use crate::parser::Parser;
 use crate::stack_budget::{DEFAULT_STACK_BUDGET, StackScope};
@@ -250,6 +261,10 @@ pub(crate) struct Frame {
     pub(crate) exception: Value,
     /// Where this frame's `with` objects start in [`VmState::with_stack`].
     pub(crate) with_base: usize,
+    /// The realm that was current when the frame was pushed, current again
+    /// when it is popped (the frame itself runs in the realm of its
+    /// function, or the current realm for a script frame).
+    pub(crate) caller_realm: Gc<Realm>,
 }
 
 impl Frame {
@@ -296,6 +311,7 @@ impl VmState {
     /// Marks the frames, the operand stack, the locals and the with-stack.
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
         for frame in &self.frames {
+            tracer.mark(frame.caller_realm);
             tracer.mark_value(frame.this);
             tracer.mark_value(frame.exception);
             if let Some(callee) = frame.callee {
@@ -459,6 +475,14 @@ impl Context {
     /// assert!(cx.take_exception().is_some());
     /// ```
     pub fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
+        let entry = self.begin_entry();
+        let result =
+            std::panic::catch_unwind(AssertUnwindSafe(|| self.evaluate_inner(source, origin)));
+        self.end_entry(entry, result)
+    }
+
+    /// [`Context::evaluate`] without the bookkeeping of an entry.
+    fn evaluate_inner(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
         let _scope = StackScope::enter();
         self.enter_rust_call()?;
         let budget = self.vm.stack_budget;
@@ -507,9 +531,9 @@ impl Context {
         result
     }
 
-    /// Pushes a script frame for `template` from `script`, with the global
-    /// object as `this` and every local `undefined`; captured locals get
-    /// fresh cells.
+    /// Pushes a script frame for `template` from `script`, running in the
+    /// current realm with its global object as `this` and every local
+    /// `undefined`; captured locals get fresh cells.
     pub(crate) fn push_frame(&mut self, template: Arc<FunctionTemplate>, script: Rc<ScriptSource>) {
         let stack_base = self.vm.stack.len();
         let locals_base = self.vm.locals.len();
@@ -529,19 +553,22 @@ impl Context {
             stack_base,
             locals_base,
             call_base: stack_base,
-            this: Value::object(self.realm.global),
+            this: Value::object(self.realm.global()),
             callee: None,
             arguments: None,
             construct: false,
             exception: Value::UNDEFINED,
             with_base: self.vm.with_stack.len(),
+            caller_realm: self.realm,
         });
     }
 
     /// Pops the top frame with its operands, its call's slots, its locals
-    /// and its `with` objects, and returns it.
+    /// and its `with` objects, makes its caller's realm current again, and
+    /// returns it.
     pub(crate) fn pop_frame(&mut self) -> Frame {
         let frame = self.vm.frames.pop().expect("a frame to pop");
+        self.realm = frame.caller_realm;
         self.vm.stack.truncate(frame.call_base);
         self.vm.locals.truncate(frame.locals_base);
         self.vm.with_stack.truncate(frame.with_base);
@@ -568,17 +595,23 @@ impl Context {
                 .instructions
                 .get(pc)
                 .expect("code ends with Halt or Return");
-            match self.step(&template, instruction) {
-                Ok(Flow::Next) => pc += 1,
-                Ok(Flow::Jump(target)) => {
-                    if target <= pc {
-                        self.safepoint();
-                    }
-                    pc = target;
+            let flow = match self.step(&template, instruction) {
+                // Backward jumps and entries into functions are safepoints:
+                // everything live is in a frame, a local or on the stack.
+                Ok(Flow::Jump(target)) if target <= pc => {
+                    self.safepoint();
+                    self.poll_interrupt().map(|()| Flow::Jump(target))
                 }
                 Ok(Flow::Enter) => {
-                    // Everything live is in a frame, a local or on the stack.
                     self.safepoint();
+                    self.poll_interrupt().map(|()| Flow::Enter)
+                }
+                other => other,
+            };
+            match flow {
+                Ok(Flow::Next) => pc += 1,
+                Ok(Flow::Jump(target)) => pc = target,
+                Ok(Flow::Enter) => {
                     template = Arc::clone(&self.current_frame().template);
                     pc = 0;
                 }
@@ -626,14 +659,14 @@ impl Context {
     /// instruction, popping the frames without one, and returns the
     /// instruction of the (new) top frame to resume at. Returns `None`, with
     /// every frame above `entry` popped, when no frame above `entry` has a
-    /// handler or the exception is not catchable.
+    /// handler or the exception is not catchable (the script is being
+    /// terminated: no `catch` or `finally` block runs).
     fn unwind(&mut self, entry: usize) -> Option<usize> {
-        debug_assert!(
-            self.exception_is_catchable(),
-            "Err(Thrown) without a pending exception is reserved for terminating a script \
-             (Task 15)"
-        );
         if self.exception_is_catchable() {
+            debug_assert!(
+                self.has_pending_exception(),
+                "Err(Thrown) without a pending exception outside a termination"
+            );
             while self.vm.frames.len() > entry {
                 let frame = self.current_frame();
                 let pc = frame.pc;
@@ -650,7 +683,10 @@ impl Context {
                     // The value moves from the pending exception (a root)
                     // to the register or the stack (roots) without a
                     // collection in between.
-                    let exception = self.take_exception().expect("a catchable exception");
+                    // A native that returned `Err` without throwing breaks
+                    // its contract (asserted above); its catch sees
+                    // `undefined`.
+                    let exception = self.take_exception().unwrap_or(Value::UNDEFINED);
                     if in_try_region(&handler, pc)
                         && let Some(catch) = handler.catch_target
                     {
@@ -1581,9 +1617,10 @@ impl Context {
                 for &key in &keys {
                     crate::machine::builtins::root_key(cx, key);
                 }
-                // TODO(task-15): a host object's hooks run per key here (and
-                // may run script): check for interrupts in this loop.
+                // A host object's hooks run per key here (and may run
+                // script), so the loop polls for interrupts.
                 for key in keys {
+                    cx.check_interrupt()?;
                     if matches!(key, PropertyKey::Symbol(_)) || !seen.insert(key) {
                         continue;
                     }

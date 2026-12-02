@@ -183,8 +183,11 @@ impl Context {
 /// propagates that `Thrown` as it is, so the hook must leave the exception
 /// it wants pending (or put the context in the terminating state). Today it
 /// throws `RangeError: regular expression too complex` once `used` passes
-/// `Context::regexp_step_limit`. Task 15 adds its interrupt check here.
+/// `Context::regexp_step_limit`, and polls for interrupts (see
+/// `machine::interrupt`), so a long match or compilation can be
+/// terminated.
 pub(crate) fn regexp_step_hook(cx: &mut Context, used: &mut u64, steps: u64) -> JsResult<()> {
+    cx.check_interrupt()?;
     *used = used.saturating_add(steps);
     if *used > cx.regexp_step_limit {
         return Err(range_error(cx, TOO_COMPLEX));

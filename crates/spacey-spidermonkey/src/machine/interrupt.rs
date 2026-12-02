@@ -1,0 +1,826 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Copyright (c) 2025 Joseph R. Quinn
+
+//! Interrupts: pausing or terminating running script from another thread.
+//!
+//! An [`InterruptHandle`] (from [`Context::interrupt_handle`]) is `Send` and
+//! `Sync`; [`InterruptHandle::request`] sets one atomic flag and may be
+//! called from any thread, any number of times. Requests are
+//! level-triggered and coalesce: however many arrive before the engine
+//! looks, the handler runs once.
+//!
+//! The engine looks at the flag at its safepoints: every backward jump and
+//! every entry into a script function in the interpreter, every call from
+//! Rust into script ([`Context::call`], accessors, conversions, callbacks of
+//! built-ins), and inside the built-in loops whose length script controls
+//! without calling back into script (the regular-expression compiler and
+//! matcher, the array methods' element walks, `for`-`in` and the own-keys
+//! loops of `Object`, `Function.prototype.apply`, bound-function chains).
+//! A request made while no script runs stays pending and fires at the first
+//! safepoint of the next script; [`Context::clear_interrupt`] drops it.
+//!
+//! When the flag is seen, the handler set with
+//! [`Context::set_interrupt_handler`] runs on the engine's thread with the
+//! context. It may run script and allocate. At an interpreter safepoint or
+//! a call it may also collect; while it runs on behalf of a built-in paused
+//! inside one of its loops, collection is deferred (see
+//! [`Context::collect_garbage`]). Requests made while the handler runs are
+//! deferred until it returns. An exception the handler leaves pending is
+//! discarded. The handler returns `true` to let the script continue and
+//! `false` to terminate it; without a handler the script is terminated.
+//!
+//! Termination unwinds every frame without running `catch` or `finally`
+//! blocks, through every native function and nested call, out of the
+//! outermost [`Context::evaluate`] or [`Context::call`], which returns
+//! `Err(Thrown)` with no exception pending. [`Context::was_terminated`] then
+//! answers `true` once. A native function that ignores the error of a
+//! callback cannot stop the termination: the engine checks again when it
+//! returns.
+
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::machine::{Context, Gc, JsResult, Realm, Thrown};
+
+/// A callback run when an interrupt is requested; see
+/// [`Context::set_interrupt_handler`]. It returns `true` to continue the
+/// running script and `false` to terminate it.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::interrupt::InterruptHandler;
+///
+/// let h: InterruptHandler = Box::new(|_cx| true);
+/// # drop(h);
+/// ```
+pub type InterruptHandler = Box<dyn FnMut(&mut Context) -> bool>;
+
+/// Requests an interrupt of a [`Context`] from any thread.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+///
+/// let mut cx = Context::new();
+/// let handle = cx.interrupt_handle();
+/// let thread = std::thread::spawn(move || handle.request());
+/// thread.join().unwrap();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// // The pending request terminates the loop at its first back edge.
+/// assert!(cx.evaluate("while (true) {}", &origin).is_err());
+/// assert!(cx.take_exception().is_none());
+/// assert!(cx.was_terminated());
+/// ```
+#[derive(Clone, Debug)]
+pub struct InterruptHandle(Arc<AtomicBool>);
+
+impl InterruptHandle {
+    /// Asks the context to interrupt its running script at its next
+    /// safepoint (see the [module documentation](self)). One atomic store.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// cx.interrupt_handle().request();
+    /// cx.clear_interrupt();
+    /// ```
+    pub fn request(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A context's interrupt state.
+#[derive(Default)]
+pub(crate) struct InterruptState {
+    /// Set by [`InterruptHandle::request`], cleared when serviced.
+    requested: Arc<AtomicBool>,
+    handler: Option<InterruptHandler>,
+    /// Counts [`Context::set_interrupt_handler`] calls, so that a handler
+    /// that replaces itself is not put back.
+    generation: u64,
+    /// Whether the handler is running.
+    in_handler: bool,
+    /// Whether the running script is being terminated.
+    pub(crate) terminating: bool,
+    /// Whether the last outermost call was terminated, until asked.
+    terminated: bool,
+    /// While positive, [`Context::collect_garbage`] does nothing.
+    pub(crate) gc_deferred: u32,
+}
+
+/// What [`Context::begin_entry`] saved, for [`Context::end_entry`].
+pub(crate) struct Entry {
+    realm: Gc<Realm>,
+    realm_depth: usize,
+}
+
+impl Context {
+    /// A handle that requests interrupts of this context from any thread.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, InterruptHandle};
+    ///
+    /// fn assert_send_sync<T: Send + Sync>() {}
+    /// assert_send_sync::<InterruptHandle>();
+    /// let cx = Context::new();
+    /// let _handle = cx.interrupt_handle();
+    /// ```
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        InterruptHandle(Arc::clone(&self.interrupt.requested))
+    }
+
+    /// Sets (or with `None`, removes) the callback run when an interrupt is
+    /// requested; see the [module documentation](crate::machine::interrupt).
+    /// It returns `true` to continue and `false` to terminate the script.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::cell::Cell;
+    /// use std::rc::Rc;
+    ///
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// let handle = cx.interrupt_handle();
+    /// let calls = Rc::new(Cell::new(0));
+    /// let seen = calls.clone();
+    /// cx.set_interrupt_handler(Some(Box::new(move |_cx| {
+    ///     seen.set(seen.get() + 1);
+    ///     true
+    /// })));
+    /// handle.request();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// let v = cx.evaluate("var n = 0; while (n < 3) n++; n;", &origin).unwrap();
+    /// assert_eq!(v, Value::number(3.0));
+    /// assert_eq!(calls.get(), 1);
+    /// ```
+    pub fn set_interrupt_handler(&mut self, f: Option<InterruptHandler>) {
+        self.interrupt.handler = f;
+        self.interrupt.generation = self.interrupt.generation.wrapping_add(1);
+    }
+
+    /// Whether the last outermost [`Context::evaluate`] or
+    /// [`Context::call`] was terminated: `true` once after a termination,
+    /// then `false`. The next outermost call also resets it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// assert!(!cx.was_terminated());
+    /// ```
+    pub fn was_terminated(&mut self) -> bool {
+        std::mem::take(&mut self.interrupt.terminated)
+    }
+
+    /// Drops a pending interrupt request that has not fired yet.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// cx.interrupt_handle().request();
+    /// cx.clear_interrupt();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// assert!(cx.evaluate("for (var i = 0; i < 3; i++) {}", &origin).is_ok());
+    /// ```
+    pub fn clear_interrupt(&mut self) {
+        self.interrupt.requested.store(false, Ordering::Relaxed);
+    }
+
+    /// Services a pending interrupt at a safepoint where every live value
+    /// is rooted, so the handler may collect. `Err(Thrown)` when the script
+    /// is (or already was) being terminated.
+    #[inline]
+    pub(crate) fn poll_interrupt(&mut self) -> JsResult<()> {
+        if self.interrupt.terminating {
+            return Err(Thrown);
+        }
+        if !self.interrupt.requested.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.service_interrupt(true)
+    }
+
+    /// [`Context::poll_interrupt`] for a built-in's loop, which may hold
+    /// unrooted values: the handler runs with collection deferred.
+    #[inline]
+    pub(crate) fn check_interrupt(&mut self) -> JsResult<()> {
+        if self.interrupt.terminating {
+            return Err(Thrown);
+        }
+        if !self.interrupt.requested.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.service_interrupt(false)
+    }
+
+    /// Runs the handler for a request just seen, and terminates unless it
+    /// says to continue.
+    #[cold]
+    fn service_interrupt(&mut self, may_collect: bool) -> JsResult<()> {
+        if self.interrupt.in_handler {
+            // Deferred until the handler returns.
+            return Ok(());
+        }
+        self.interrupt.requested.store(false, Ordering::Relaxed);
+        let Some(mut handler) = self.interrupt.handler.take() else {
+            return Err(self.terminate());
+        };
+        let generation = self.interrupt.generation;
+        let saved = self.take_exception();
+        self.interrupt.in_handler = true;
+        if !may_collect {
+            self.interrupt.gc_deferred += 1;
+        }
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| handler(self)));
+        self.interrupt.in_handler = false;
+        if !may_collect {
+            self.interrupt.gc_deferred -= 1;
+        }
+        if self.interrupt.generation == generation {
+            self.interrupt.handler = Some(handler);
+        }
+        self.take_exception();
+        if let Some(v) = saved {
+            let _ = self.throw(v);
+        }
+        match result {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(self.terminate()),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// Puts the context in the terminating state.
+    fn terminate(&mut self) -> Thrown {
+        self.interrupt.terminating = true;
+        self.clear_pending_exception();
+        Thrown
+    }
+
+    /// Starts an entry from Rust into script ([`Context::evaluate`] or a
+    /// call from Rust); an outermost one forgets an earlier termination.
+    pub(crate) fn begin_entry(&mut self) -> Entry {
+        if self.vm.rust_depth == 0 {
+            self.interrupt.terminated = false;
+        }
+        Entry {
+            realm: self.realm,
+            realm_depth: self.realm_stack.len(),
+        }
+    }
+
+    /// Ends the entry `entry` with `result` (`Err` if it unwound, which is
+    /// resumed): restores the realm, and while terminating returns
+    /// `Err(Thrown)` whatever the result, the outermost entry ending the
+    /// termination.
+    pub(crate) fn end_entry<T>(
+        &mut self,
+        entry: Entry,
+        result: std::thread::Result<JsResult<T>>,
+    ) -> JsResult<T> {
+        self.realm = entry.realm;
+        self.realm_stack.truncate(entry.realm_depth);
+        let result = match result {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        if !self.interrupt.terminating {
+            return result;
+        }
+        if self.vm.rust_depth == 0 {
+            self.interrupt.terminating = false;
+            self.interrupt.terminated = true;
+            self.clear_pending_exception();
+        }
+        Err(Thrown)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::machine::interp::tests::eval_in;
+    use crate::machine::{
+        CallArgs, ErrorKind, HostClass, Object, PropertyKey, ScriptOrigin, Value,
+    };
+
+    const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
+        name: "interrupt.js",
+        line: 1,
+    };
+
+    /// Generous: the interrupt arrives after 50 ms, and a loaded machine
+    /// may be slow, but nothing should take seconds.
+    const PROMPTLY: Duration = Duration::from_secs(10);
+
+    /// Requests an interrupt of `cx` from another thread after `delay`.
+    fn request_after(cx: &Context, delay: Duration) -> std::thread::JoinHandle<()> {
+        let handle = cx.interrupt_handle();
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            handle.request();
+        })
+    }
+
+    /// Runs `src`, interrupted from another thread after 50 ms, and checks
+    /// that it was terminated promptly with nothing left behind.
+    fn terminate(cx: &mut Context, src: &str) {
+        let start = Instant::now();
+        let thread = request_after(cx, Duration::from_millis(50));
+        let result = cx.evaluate(src, &ORIGIN);
+        thread.join().unwrap();
+        assert!(result.is_err(), "{src:?} was not terminated");
+        assert!(
+            start.elapsed() < PROMPTLY,
+            "{src:?} took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(cx.take_exception(), None, "{src:?}");
+        assert!(cx.was_terminated(), "{src:?}");
+        assert!(!cx.was_terminated(), "true only once");
+        assert_resting(cx);
+    }
+
+    /// The interpreter holds nothing after an outermost call returned.
+    fn assert_resting(cx: &Context) {
+        assert!(cx.vm.frames.is_empty());
+        assert!(cx.vm.stack.is_empty());
+        assert!(cx.vm.locals.is_empty());
+        assert!(cx.vm.with_stack.is_empty());
+        assert_eq!(cx.vm.rust_depth, 0);
+        assert!(cx.realm_stack.is_empty());
+        assert!(!cx.has_pending_exception());
+        assert!(!cx.interrupt.terminating);
+        assert_eq!(cx.interrupt.gc_deferred, 0);
+    }
+
+    fn global(cx: &mut Context, name: &str) -> Value {
+        let key = cx.key(name);
+        cx.get(cx.global(), key).unwrap()
+    }
+
+    fn define(cx: &mut Context, name: &str, f: crate::machine::NativeFn) {
+        let function = cx.new_native_function(name, 1, f, &[]);
+        let key = cx.key(name);
+        cx.set(cx.global(), key, Value::object(function)).unwrap();
+    }
+
+    #[test]
+    fn test_interrupt_stops_infinite_loop() {
+        let mut cx = Context::new();
+        terminate(&mut cx, "while (true) {}");
+    }
+
+    #[test]
+    fn test_interrupt_skips_catch_and_finally() {
+        let mut cx = Context::new();
+        terminate(
+            &mut cx,
+            "var caught, fin; \
+             try { while (true) {} } catch (e) { caught = 1; } finally { fin = 1; }",
+        );
+        assert_eq!(global(&mut cx, "caught"), Value::UNDEFINED);
+        assert_eq!(global(&mut cx, "fin"), Value::UNDEFINED);
+        // A `finally` in an outer function does not run either.
+        terminate(
+            &mut cx,
+            "var outer; function spin() { while (true) {} } \
+             function f() { try { spin(); } finally { outer = 1; } } \
+             try { f(); } catch (e) { outer = 2; }",
+        );
+        assert_eq!(global(&mut cx, "outer"), Value::UNDEFINED);
+    }
+
+    #[test]
+    fn test_interrupt_handler_can_continue() {
+        let mut cx = Context::new();
+        let calls = Rc::new(Cell::new(0));
+        let seen = calls.clone();
+        let again = cx.interrupt_handle();
+        cx.set_interrupt_handler(Some(Box::new(move |_cx| {
+            seen.set(seen.get() + 1);
+            if seen.get() == 1 {
+                // Deferred until the handler returns, then serviced again.
+                again.request();
+                true
+            } else {
+                false
+            }
+        })));
+        let thread = request_after(&cx, Duration::from_millis(50));
+        let result = cx.evaluate("var n = 0; while (true) { n++; }", &ORIGIN);
+        thread.join().unwrap();
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 2);
+        assert!(cx.was_terminated());
+        let n = global(&mut cx, "n");
+        assert!(cx.to_number(n).unwrap() > 0.0);
+        // A handler that always continues lets the script finish.
+        cx.set_interrupt_handler(Some(Box::new(|_cx| true)));
+        cx.interrupt_handle().request();
+        assert_eq!(
+            eval_in(&mut cx, "for (var i = 0; i < 3; i++) {} i;"),
+            Ok("3".into())
+        );
+        assert!(!cx.was_terminated());
+    }
+
+    #[test]
+    fn test_context_usable_after_termination() {
+        let mut cx = Context::new();
+        terminate(
+            &mut cx,
+            "function f(o) { with (o) { while (true) {} } } \
+             [1].map(function () { return f({}); });",
+        );
+        assert_eq!(cx.evaluate("1 + 1;", &ORIGIN).unwrap(), Value::number(2.0));
+        assert!(!cx.was_terminated());
+        assert_eq!(
+            eval_in(&mut cx, "try { null.x; } catch (e) { e.name; }"),
+            Ok("TypeError".into())
+        );
+        assert_resting(&cx);
+    }
+
+    #[test]
+    fn test_interrupt_requested_before_evaluate_fires_at_first_safepoint() {
+        let mut cx = Context::new();
+        cx.interrupt_handle().request();
+        // Straight-line code passes no safepoint: the request stays pending.
+        assert_eq!(eval_in(&mut cx, "1;"), Ok("1".into()));
+        assert!(
+            cx.evaluate("for (var i = 0; i < 10; i++) {}", &ORIGIN)
+                .is_err()
+        );
+        assert!(cx.was_terminated());
+        // A call from Rust is a safepoint too.
+        let f = cx
+            .evaluate("(function () { return 7; });", &ORIGIN)
+            .unwrap();
+        cx.interrupt_handle().request();
+        assert!(cx.call(f, Value::UNDEFINED, &[]).is_err());
+        assert_eq!(cx.take_exception(), None);
+        assert!(cx.was_terminated());
+        assert_eq!(
+            cx.call(f, Value::UNDEFINED, &[]).unwrap(),
+            Value::number(7.0)
+        );
+        // A stale request can be dropped.
+        cx.interrupt_handle().request();
+        cx.clear_interrupt();
+        assert_eq!(
+            eval_in(&mut cx, "for (var i = 0; i < 10; i++) {} i;"),
+            Ok("10".into())
+        );
+    }
+
+    #[test]
+    fn test_was_terminated_reset_by_next_outermost_call() {
+        let mut cx = Context::new();
+        cx.interrupt_handle().request();
+        assert!(cx.evaluate("while (true) {}", &ORIGIN).is_err());
+        assert_eq!(eval_in(&mut cx, "2;"), Ok("2".into()));
+        assert!(!cx.was_terminated());
+    }
+
+    #[test]
+    fn test_interrupt_during_native_sort() {
+        let mut cx = Context::new();
+        terminate(
+            &mut cx,
+            "var a = []; for (var i = 0; i < 200000; i++) a.push((i * 7919) % 200003); \
+             while (true) a.sort(function (x, y) { return x - y; });",
+        );
+        // A sort with no comparison function runs no script at all.
+        let mut cx = Context::new();
+        let src = "var a = []; for (var i = 0; i < 300000; i++) a.push('k' + (i * 7919) % 300007);";
+        eval_in(&mut cx, src).unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let seen = calls.clone();
+        cx.set_interrupt_handler(Some(Box::new(move |_cx| {
+            seen.set(seen.get() + 1);
+            true
+        })));
+        // Requests keep coming while the sort runs: it still finishes.
+        let done = Arc::new(AtomicBool::new(false));
+        let (handle, stop) = (cx.interrupt_handle(), Arc::clone(&done));
+        let thread = std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                handle.request();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let sorted = eval_in(
+            &mut cx,
+            "a.sort(); a[0] + a[a.length - 1] + (a[1] <= a[2]);",
+        );
+        done.store(true, Ordering::Relaxed);
+        thread.join().unwrap();
+        assert_eq!(sorted, Ok("k0k99999true".into()));
+        assert!(calls.get() > 0);
+        cx.set_interrupt_handler(None);
+        terminate(&mut cx, "while (true) a.sort();");
+    }
+
+    #[test]
+    fn test_interrupt_during_pathological_regex() {
+        let mut cx = Context::new();
+        cx.set_regexp_step_limit(u64::MAX);
+        terminate(
+            &mut cx,
+            "var r; try { r = /^(a+)+$/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab'); } \
+             catch (e) { r = e; }",
+        );
+        assert_eq!(global(&mut cx, "r"), Value::UNDEFINED);
+        // Past the step limit the same match is a catchable RangeError.
+        let mut cx = Context::new();
+        cx.set_regexp_step_limit(100_000);
+        assert_eq!(
+            eval_in(
+                &mut cx,
+                "try { /^(a+)+$/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab'); } \
+                 catch (e) { e.name; }"
+            ),
+            Ok("RangeError".into())
+        );
+        assert!(!cx.was_terminated());
+    }
+
+    fn never_has(_cx: &mut Context, _o: Gc<Object>, key: PropertyKey) -> JsResult<Option<bool>> {
+        Ok(matches!(key, PropertyKey::Index(_)).then_some(false))
+    }
+
+    #[test]
+    fn test_interrupt_during_array_method_over_huge_array_likes() {
+        static EMPTY: HostClass = HostClass {
+            name: "Empty",
+            slot_count: 0,
+            finalize: None,
+            trace: None,
+            get: None,
+            set: None,
+            delete: None,
+            has: Some(never_has),
+            own_keys: None,
+            call: None,
+            construct: None,
+        };
+        let mut cx = Context::new();
+        let proto = cx.new_object();
+        let h = cx.new_host_object(&EMPTY, Some(proto), std::ptr::null_mut());
+        let (key, length) = (cx.key("h"), cx.key("length"));
+        cx.set(h, length, Value::number(4294967295.0)).unwrap();
+        cx.set(cx.global(), key, Value::object(h)).unwrap();
+        // Four billion `[[HasProperty]]` questions, each answered by a hook.
+        terminate(&mut cx, "Array.prototype.indexOf.call(h, 1);");
+        terminate(&mut cx, "Array.prototype.lastIndexOf.call(h, 1);");
+        terminate(&mut cx, "Array.prototype.join.call(h, '');");
+        // A huge sparse array, walked element by element.
+        terminate(
+            &mut cx,
+            "var a = []; for (var i = 0; i < 100000; i++) a[i * 40000] = i; \
+             while (true) a.forEach(function () {});",
+        );
+        terminate(&mut cx, "while (true) a.indexOf(-1);");
+    }
+
+    #[test]
+    fn test_interrupt_in_for_in_and_own_keys_loops() {
+        let mut cx = Context::new();
+        terminate(
+            &mut cx,
+            "var o = {}; for (var i = 0; i < 1000; i++) o['k' + i] = i; \
+             while (true) { for (var k in o) {} Object.keys(o); }",
+        );
+    }
+
+    /// Calls its argument from Rust and returns the result.
+    fn native_call(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+        cx.call(args.get(0), Value::UNDEFINED, &[])
+    }
+
+    /// Calls its argument, ignores what it throws and returns 1.
+    fn swallow(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+        if cx.call(args.get(0), Value::UNDEFINED, &[]).is_err() {
+            cx.take_exception();
+        }
+        Ok(Value::number(1.0))
+    }
+
+    /// Calls its argument and, if that fails, throws a fresh error.
+    fn convert_error(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+        match cx.call(args.get(0), Value::UNDEFINED, &[]) {
+            Ok(v) => Ok(v),
+            Err(_) => Err(cx.throw_error(ErrorKind::Error, "converted")),
+        }
+    }
+
+    #[test]
+    fn test_interrupt_in_nested_script_native_script() {
+        let mut cx = Context::new();
+        define(&mut cx, "native", native_call);
+        terminate(
+            &mut cx,
+            "var log = ''; \
+             try { native(function () { \
+                 try { native(function () { while (true) {} }); } \
+                 finally { log += 'inner'; } \
+             }); } catch (e) { log += 'caught'; } finally { log += 'outer'; }",
+        );
+        assert_eq!(eval_in(&mut cx, "log;"), Ok(String::new()));
+    }
+
+    #[test]
+    fn test_termination_not_swallowed_by_native() {
+        let mut cx = Context::new();
+        define(&mut cx, "swallow", swallow);
+        define(&mut cx, "convert", convert_error);
+        terminate(
+            &mut cx,
+            "var after, fin; \
+             try { swallow(function () { while (true) {} }); after = 1; } finally { fin = 1; }",
+        );
+        assert_eq!(global(&mut cx, "after"), Value::UNDEFINED);
+        assert_eq!(global(&mut cx, "fin"), Value::UNDEFINED);
+        terminate(
+            &mut cx,
+            "var caught; try { convert(function () { while (true) {} }); } \
+             catch (e) { caught = e; }",
+        );
+        assert_eq!(global(&mut cx, "caught"), Value::UNDEFINED);
+        // Swallowed inside a native called from Rust, too.
+        let f = cx
+            .evaluate(
+                "(function () { swallow(function () { while (true) {} }); return 2; });",
+                &ORIGIN,
+            )
+            .unwrap();
+        let thread = request_after(&cx, Duration::from_millis(50));
+        assert!(cx.call(f, Value::UNDEFINED, &[]).is_err());
+        thread.join().unwrap();
+        assert!(cx.was_terminated());
+        assert_resting(&cx);
+    }
+
+    /// `gc()`: collects garbage.
+    fn force_gc(cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+        cx.collect_garbage();
+        Ok(Value::UNDEFINED)
+    }
+
+    #[test]
+    fn test_interrupt_handler_runs_script_and_collects() {
+        let mut cx = Context::new();
+        let calls = Rc::new(Cell::new(0));
+        let seen = calls.clone();
+        cx.set_interrupt_handler(Some(Box::new(move |cx| {
+            seen.set(seen.get() + 1);
+            // The handler may run script, which may throw (the exception
+            // is discarded), allocate and collect.
+            let r = cx.evaluate(
+                "var made = []; for (var i = 0; i < 1000; i++) made.push({}); \
+                                 handled = (typeof handled === 'number' ? handled : 0) + 1;",
+                &ORIGIN,
+            );
+            assert!(r.is_ok());
+            let _ = cx.evaluate("throw 1;", &ORIGIN);
+            let before = cx.heap_live_count();
+            cx.evaluate("made = null;", &ORIGIN).unwrap();
+            cx.collect_garbage();
+            assert!(cx.heap_live_count() < before);
+            seen.get() < 2
+        })));
+        cx.interrupt_handle().request();
+        let src = "var keep = {v: 1}, t; \
+                   for (var j = 0; j < 100; j++) { t = [j, {w: j}]; } \
+                   keep.v + t[1].w;";
+        assert_eq!(eval_in(&mut cx, src), Ok("100".into()));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(eval_in(&mut cx, "handled;"), Ok("1".into()));
+        // A second request: the handler says stop.
+        cx.interrupt_handle().request();
+        assert!(cx.evaluate("while (true) {}", &ORIGIN).is_err());
+        assert_eq!(calls.get(), 2);
+        assert!(cx.was_terminated());
+        assert_resting(&cx);
+    }
+
+    #[test]
+    fn test_interrupt_handler_in_native_loop_defers_collection() {
+        let mut cx = Context::new();
+        define(&mut cx, "gc", force_gc);
+        let calls = Rc::new(Cell::new(0));
+        let seen = calls.clone();
+        cx.set_interrupt_handler(Some(Box::new(move |cx| {
+            seen.set(seen.get() + 1);
+            assert_eq!(cx.interrupt.gc_deferred, 1);
+            let before = cx.heap_live_count();
+            cx.evaluate("gc();", &ORIGIN).unwrap();
+            assert_eq!(cx.heap_live_count(), before, "collection is deferred");
+            true
+        })));
+        // As a built-in's loop asks.
+        cx.interrupt_handle().request();
+        assert!(cx.check_interrupt().is_ok());
+        assert_eq!(calls.get(), 1);
+        assert_eq!(cx.interrupt.gc_deferred, 0);
+    }
+
+    #[test]
+    fn test_interrupt_handler_replacing_itself_and_panicking() {
+        let mut cx = Context::new();
+        cx.set_interrupt_handler(Some(Box::new(|cx| {
+            cx.set_interrupt_handler(Some(Box::new(|_| false)));
+            true
+        })));
+        cx.interrupt_handle().request();
+        assert_eq!(
+            eval_in(&mut cx, "for (var i = 0; i < 3; i++) {} i;"),
+            Ok("3".into())
+        );
+        cx.interrupt_handle().request();
+        assert!(cx.evaluate("while (true) {}", &ORIGIN).is_err());
+        assert!(cx.was_terminated());
+        // A handler that panics: the panic goes on, the state is reset.
+        cx.set_interrupt_handler(Some(Box::new(|_| {
+            std::panic::resume_unwind(Box::new("test unwind"))
+        })));
+        cx.interrupt_handle().request();
+        let r = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = cx.check_interrupt();
+        }));
+        assert!(r.is_err());
+        assert!(!cx.interrupt.in_handler);
+        assert!(cx.interrupt.handler.is_some());
+    }
+
+    #[test]
+    fn test_stack_overflow_and_too_complex_regex_stay_catchable() {
+        let mut cx = Context::new();
+        assert_eq!(
+            eval_in(
+                &mut cx,
+                "function d() { return d(); } try { d(); } catch (e) { e.name; }"
+            ),
+            Ok("RangeError".into())
+        );
+        assert!(!cx.was_terminated());
+    }
+
+    #[test]
+    fn test_interrupt_in_bound_chain_and_apply() {
+        let mut cx = Context::new();
+        terminate(
+            &mut cx,
+            "var f = function () {}; for (var i = 0; i < 2000; i++) f = f.bind(null); \
+             while (true) { f(); f instanceof f; f.apply(null, {length: 1000}); }",
+        );
+    }
+
+    #[test]
+    fn test_two_contexts_on_two_threads() {
+        let (tx, rx) = mpsc::channel();
+        let spinning = std::thread::spawn(move || {
+            let mut cx = Context::new();
+            tx.send(cx.interrupt_handle()).unwrap();
+            let r = cx.evaluate("while (true) {}", &ORIGIN);
+            (r.is_err(), cx.was_terminated())
+        });
+        let finishing = std::thread::spawn(|| {
+            let mut cx = Context::new();
+            let r = cx.evaluate(
+                "var s = 0; for (var i = 0; i < 100000; i++) s += i; s;",
+                &ORIGIN,
+            );
+            (r.unwrap().as_number(), cx.was_terminated())
+        });
+        let handle = rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        handle.request();
+        assert_eq!(spinning.join().unwrap(), (true, true));
+        assert_eq!(finishing.join().unwrap(), (Some(4999950000.0), false));
+    }
+}

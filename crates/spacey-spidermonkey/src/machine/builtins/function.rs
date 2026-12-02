@@ -219,6 +219,7 @@ fn function_apply(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         }
         let mut list = Vec::with_capacity(length as usize);
         for i in 0..length {
+            cx.check_interrupt()?;
             let v = cx.get(array, PropertyKey::Index(i))?;
             cx.root(v);
             list.push(v);

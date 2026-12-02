@@ -9,7 +9,8 @@
 //! Each built-in lives in its own file with an `install` function that gives
 //! the realm's intrinsic objects (the prototypes `Realm::new` allocates,
 //! empty) their properties, creates its constructor and defines its globals.
-//! [`install`] runs them all once, when the [`Context`] is created.
+//! [`install`] runs them all for the current realm, once per realm: when the
+//! [`Context`] is created and by [`Context::create_realm`].
 //!
 //! The helpers here give every built-in the attributes ES5 clause 15 asks
 //! for:

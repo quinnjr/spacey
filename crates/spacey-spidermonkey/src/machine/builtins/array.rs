@@ -43,6 +43,10 @@ use crate::machine::{
     PropertyKey, Value,
 };
 
+/// How many comparisons of a sort without a comparison function pass
+/// between two looks at the interrupt flag.
+const SORT_POLL: u32 = 4096;
+
 /// The most code units `join` and `toLocaleString` build.
 /// 2^29 - 24 units keeps the buffer (and the string made from it, which
 /// takes the buffer over) under 1 GiB.
@@ -186,13 +190,16 @@ fn has_hooked_host(o: Gc<Object>) -> bool {
 /// hooked host object on the chain, each index is asked about in turn
 /// (which may run script).
 fn next_present(cx: &mut Context, o: Gc<Object>, from: u64, end: u64) -> JsResult<Option<u32>> {
+    // Every element walk asks for its next element here: poll once per
+    // element, and once per index asked about below.
+    cx.check_interrupt()?;
     let Ok(from) = u32::try_from(from) else {
         return Ok(None);
     };
     if has_hooked_host(o) {
-        // TODO(task-15): one `[[HasProperty]]` (host hooks, maybe script)
-        // per index: check for interrupts in this loop.
+        // One `[[HasProperty]]` (host hooks, maybe script) per index.
         for k in u64::from(from)..end {
+            cx.check_interrupt()?;
             let k = u32::try_from(k).expect("array indices are below 2^32 - 1");
             if cx.has(o, PropertyKey::Index(k))? {
                 return Ok(Some(k));
@@ -217,11 +224,12 @@ fn next_present(cx: &mut Context, o: Gc<Object>, from: u64, end: u64) -> JsResul
 /// The largest index in `start..=to` that `o` or a prototype has; as
 /// [`next_present`] with a hooked host object on the chain.
 fn prev_present(cx: &mut Context, o: Gc<Object>, to: u64, start: u64) -> JsResult<Option<u32>> {
+    cx.check_interrupt()?;
     let to = u32::try_from(to).unwrap_or(u32::MAX - 1);
     if has_hooked_host(o) {
-        // TODO(task-15): one `[[HasProperty]]` (host hooks, maybe script)
-        // per index: check for interrupts in this loop.
+        // One `[[HasProperty]]` (host hooks, maybe script) per index.
         for k in (start..=u64::from(to)).rev() {
+            cx.check_interrupt()?;
             let k = u32::try_from(k).expect("array indices are below 2^32 - 1");
             if cx.has(o, PropertyKey::Index(k))? {
                 return Ok(Some(k));
@@ -262,6 +270,7 @@ fn callback(cx: &mut Context, args: &CallArgs, method: &str) -> JsResult<Value> 
 /// down so that no element is overwritten before it moves.
 fn move_elements(cx: &mut Context, o: Gc<Object>, src: u64, dst: u64, count: u64) -> JsResult<()> {
     let move_one = |cx: &mut Context, j: u64| -> JsResult<()> {
+        cx.check_interrupt()?;
         cx.root_scope(|cx| {
             let from = index_key(cx, src + j);
             let to = index_key(cx, dst + j);
@@ -715,11 +724,32 @@ fn sort(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             // Compare by ToString, converting each value once.
             let mut keyed = Vec::with_capacity(values.len());
             for &v in &values {
+                cx.check_interrupt()?;
                 let s = cx.to_string(v)?;
                 cx.root(Value::string(s));
                 keyed.push((s, v));
             }
-            keyed.sort_by(|a, b| a.0.code_units().cmp(b.0.code_units()));
+            // The comparisons run no script: one in every `SORT_POLL` polls
+            // for interrupts, and after a termination the rest answer at
+            // once.
+            let mut compared = 0u32;
+            let mut failed = None;
+            keyed.sort_by(|a, b| {
+                if failed.is_some() {
+                    return std::cmp::Ordering::Equal;
+                }
+                compared = compared.wrapping_add(1);
+                if compared.is_multiple_of(SORT_POLL)
+                    && let Err(thrown) = cx.check_interrupt()
+                {
+                    failed = Some(thrown);
+                    return std::cmp::Ordering::Equal;
+                }
+                a.0.code_units().cmp(b.0.code_units())
+            });
+            if let Some(thrown) = failed {
+                return Err(thrown);
+            }
             values = keyed.into_iter().map(|(_, v)| v).collect();
         } else {
             merge_sort(cx, &mut values, &mut |cx, a, b| {

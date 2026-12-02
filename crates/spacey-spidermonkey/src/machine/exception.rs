@@ -11,11 +11,12 @@
 //! [`Thrown`] marker through [`JsResult`]. Whoever handles the error takes the
 //! value back with [`Context::take_exception`](crate::machine::Context::take_exception).
 //!
-//! An exception is either *catchable*, with a value pending, or not: an
-//! `Err(Thrown)` with no value pending passes every script `catch` and
-//! `finally` and leaves the interpreter (the seam for terminating a running
-//! script; see `Context::exception_is_catchable`). Everything that exists
-//! today throws catchable exceptions.
+//! An exception is *catchable* unless the running script is being
+//! terminated (see [`crate::machine::interrupt`]): a termination is an
+//! `Err(Thrown)` with no value pending that passes every script `catch` and
+//! `finally` and leaves the outermost `evaluate` or `call`. The context
+//! records the termination itself, so a native that drops the `Err` does
+//! not stop it.
 //!
 //! Error objects (`ObjectKind::Error`) record where they were created in
 //! their [`ErrorData`]; [`Context::error_report`](crate::machine::Context::error_report)

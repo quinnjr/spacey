@@ -4,12 +4,14 @@
 //
 // Copyright (c) 2025 Joseph R. Quinn
 
-//! The embedder-facing context: one runtime with one realm entered.
+//! The embedder-facing context: one runtime, its realms and its interrupt
+//! state.
 //!
 //! The context owns the heap and is the only thing that collects it, always
 //! together with the weak intern table. Collection runs only from
 //! [`Context::collect_garbage`], which the interpreter also calls at its
-//! safepoints, never from an allocation. The roots are the realm, the
+//! safepoints, never from an allocation. The roots are the current realm,
+//! the first realm, the realms saved by active realm switches, the
 //! interpreter's frames, operand stack and locals, the root stack, the
 //! persistent roots, the pending exception and whatever the embedder tracer
 //! marks.
@@ -22,12 +24,14 @@ use crate::machine::HostClass;
 use crate::machine::builtins::console::ConsoleSink;
 use crate::machine::builtins::regexp::LiteralTable;
 use crate::machine::exception::{ErrorKind, JsResult, Thrown};
+use crate::machine::function::FunctionImpl;
 use crate::machine::interp::VmState;
+use crate::machine::interrupt::InterruptState;
 use crate::machine::realm::{Intrinsic, Realm};
 use crate::machine::roots::{Handle, Persistent, PersistentRoots, RootStack};
 use crate::machine::{
-    Gc, Heap, Interner, JsString, Object, ObjectKind, PropertyDescriptor, PropertyKey, Symbol,
-    Tracer, Value,
+    FunctionData, Gc, Heap, Interner, JsString, Object, ObjectKind, PropertyDescriptor,
+    PropertyKey, Symbol, Tracer, Value,
 };
 
 /// Parses a canonical array index: decimal digits without a leading zero,
@@ -162,7 +166,8 @@ impl WellKnown {
     }
 }
 
-/// A JavaScript runtime with one realm entered.
+/// A JavaScript runtime: one heap, one or more realms (see [`Realm`]) and
+/// the interpreter.
 ///
 /// # Examples
 ///
@@ -190,7 +195,15 @@ pub struct Context {
     /// realm of the runtime and GC roots.
     pub(crate) well_known: [Gc<Symbol>; WellKnown::COUNT],
     interner: Interner,
-    pub(crate) realm: Realm,
+    /// The current realm: the one the running code belongs to, or the one
+    /// entered with [`Context::enter_realm`].
+    pub(crate) realm: Gc<Realm>,
+    /// The realm the context was created with, rooted for its lifetime.
+    default_realm: Gc<Realm>,
+    /// The realms that were current before each realm switch still active
+    /// (by [`Context::enter_realm`] or a call to a native function); the
+    /// frames of script functions record theirs instead.
+    pub(crate) realm_stack: Vec<Gc<Realm>>,
     /// The interpreter's frames, operand stack and locals.
     pub(crate) vm: VmState,
     root_stack: RootStack,
@@ -216,11 +229,15 @@ pub struct Context {
     pub(crate) regexp_backtrack_limit: usize,
     /// Compiled regular-expression literals, by the code holding them.
     pub(crate) regexp_literals: LiteralTable,
+    /// The interrupt state: the request flag, the handler and whether the
+    /// running script is being terminated (see `machine::interrupt`).
+    pub(crate) interrupt: InterruptState,
 }
 
 impl Context {
-    /// Creates a runtime with a fresh realm entered. The global object has
-    /// its value properties `NaN`, `Infinity` and `undefined`.
+    /// Creates a runtime with a fresh realm, its first, current until
+    /// another is entered and alive as long as the context. The global
+    /// object has its value properties `NaN`, `Infinity` and `undefined`.
     ///
     /// # Examples
     ///
@@ -244,6 +261,8 @@ impl Context {
             well_known,
             interner: Interner::new(),
             realm,
+            default_realm: realm,
+            realm_stack: Vec::new(),
             vm: VmState::new(),
             root_stack: RootStack::default(),
             persistent: PersistentRoots::default(),
@@ -256,6 +275,7 @@ impl Context {
             regexp_step_limit: crate::machine::builtins::regexp::DEFAULT_STEP_LIMIT,
             regexp_backtrack_limit: crate::machine::regex::DEFAULT_BACKTRACK_BYTES,
             regexp_literals: LiteralTable::default(),
+            interrupt: InterruptState::default(),
         };
         cx.define_global_values();
         crate::machine::builtins::install(&mut cx);
@@ -264,7 +284,7 @@ impl Context {
 
     /// The value properties of the global object (ES5 15.1.1): read-only,
     /// non-enumerable and non-configurable.
-    fn define_global_values(&mut self) {
+    pub(crate) fn define_global_values(&mut self) {
         let global = self.global();
         for (name, value) in [
             ("NaN", Value::number(f64::NAN)),
@@ -289,7 +309,126 @@ impl Context {
     /// assert!(ctx.global().prototype().is_some());
     /// ```
     pub fn global(&self) -> Gc<Object> {
-        self.realm.global
+        self.realm.global()
+    }
+
+    /// Creates a realm with its own global object and a complete set of
+    /// built-ins, sharing this context's heap. The realm is not entered;
+    /// see [`Context::enter_realm`]. It is not rooted either: it lives
+    /// while something reaches it (see [`Realm`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// let other = cx.create_realm();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.evaluate("var x = 1;", &origin).unwrap();
+    /// let t = cx.enter_realm(other, |cx| cx.evaluate("typeof x;", &origin)).unwrap();
+    /// assert_eq!(t.as_string().unwrap().to_rust_string_lossy(), "undefined");
+    /// ```
+    pub fn create_realm(&mut self) -> Gc<Realm> {
+        let realm = Realm::new(&mut self.heap);
+        self.enter_realm(realm, |cx| {
+            cx.define_global_values();
+            crate::machine::builtins::install(cx);
+        });
+        realm
+    }
+
+    /// The current realm: the realm of the running function, or the realm
+    /// entered with [`Context::enter_realm`], or the context's first realm.
+    /// Objects and functions are created in it, and
+    /// [`Context::evaluate`] runs code in it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// let first = cx.current_realm();
+    /// let other = cx.create_realm();
+    /// assert_eq!(cx.current_realm(), first);
+    /// cx.enter_realm(other, |cx| assert_eq!(cx.current_realm(), other));
+    /// ```
+    pub fn current_realm(&self) -> Gc<Realm> {
+        self.realm
+    }
+
+    /// Runs `f` with `realm` as the current realm, then makes the previous
+    /// realm current again, also when `f` unwinds. Calls nest.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// let (a, b) = (cx.create_realm(), cx.create_realm());
+    /// cx.enter_realm(a, |cx| {
+    ///     cx.enter_realm(b, |cx| assert_eq!(cx.global(), b.global()));
+    ///     assert_eq!(cx.global(), a.global());
+    /// });
+    /// ```
+    pub fn enter_realm<R>(&mut self, realm: Gc<Realm>, f: impl FnOnce(&mut Context) -> R) -> R {
+        let depth = self.realm_stack.len();
+        self.realm_stack.push(self.realm);
+        self.realm = realm;
+        // A drop guard cannot reach the context while `f` holds it, so catch
+        // the unwind, restore, and resume it (as `root_scope` does).
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| f(self)));
+        self.realm = self.realm_stack[depth];
+        self.realm_stack.truncate(depth);
+        match result {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// The realm `function` runs in: the realm a script, native or host
+    /// object was created in; for a bound function, its target's realm (as
+    /// ES2015 7.3.22 GetFunctionRealm). Any other object gives the current
+    /// realm.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let other = cx.create_realm();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// let f = cx.enter_realm(other, |cx| cx.evaluate("(function () {});", &origin)).unwrap();
+    /// assert_eq!(cx.realm_of(f.as_object().unwrap()), other);
+    /// ```
+    pub fn realm_of(&self, function: Gc<Object>) -> Gc<Realm> {
+        let mut f = function;
+        loop {
+            let next = match &*f.kind() {
+                ObjectKind::Function(FunctionData {
+                    imp: FunctionImpl::Bound { target, .. },
+                    ..
+                }) => *target,
+                ObjectKind::Function(data) => return data.realm,
+                ObjectKind::Host(data) => return data.realm(),
+                _ => return self.realm,
+            };
+            f = next;
+        }
+    }
+
+    /// Runs `f` with `realm` current, for a call to a native function of
+    /// that realm. Unlike [`Context::enter_realm`] it does not catch an
+    /// unwind: the enclosing `evaluate` or `call` restores the realm then.
+    pub(crate) fn in_realm<R>(&mut self, realm: Gc<Realm>, f: impl FnOnce(&mut Context) -> R) -> R {
+        self.realm_stack.push(self.realm);
+        self.realm = realm;
+        let result = f(self);
+        self.realm = self.realm_stack.pop().expect("the realm saved above");
+        result
     }
 
     /// Interns a string; equal content yields the same handle while it lives.
@@ -857,12 +996,17 @@ impl Context {
         self.throw(Value::object(error))
     }
 
-    /// Whether the exception being propagated can be caught by script: a
-    /// value is pending. An `Err(Thrown)` without one (none is made yet;
-    /// terminating a running script will) unwinds through every `catch` and
+    /// Whether the exception being propagated can be caught by script:
+    /// anything but the termination of the running script (see
+    /// `machine::interrupt`), which unwinds through every `catch` and
     /// `finally`.
     pub(crate) fn exception_is_catchable(&self) -> bool {
-        self.pending_exception.is_some()
+        !self.interrupt.terminating
+    }
+
+    /// Drops the pending exception, if any; used when terminating.
+    pub(crate) fn clear_pending_exception(&mut self) {
+        self.pending_exception = None;
     }
 
     /// Whether an exception is pending.
@@ -1044,6 +1188,11 @@ impl Context {
     /// Frees everything unreachable from the roots and drops dead entries
     /// from the intern table.
     ///
+    /// While an interrupt handler runs on behalf of a built-in that was
+    /// paused in one of its loops (see [`Context::set_interrupt_handler`]),
+    /// this does nothing: that built-in holds values the collector cannot
+    /// see, and the next safepoint collects instead.
+    ///
     /// # Examples
     ///
     /// ```
@@ -1056,11 +1205,18 @@ impl Context {
     /// assert_eq!(ctx.heap_live_count(), before);
     /// ```
     pub fn collect_garbage(&mut self) {
+        if self.interrupt.gc_deferred > 0 {
+            // A built-in paused for the interrupt handler holds values in
+            // Rust locals; the next safepoint collects instead.
+            return;
+        }
         let Context {
             heap,
             well_known,
             interner,
             realm,
+            default_realm,
+            realm_stack,
             vm,
             root_stack,
             persistent,
@@ -1074,10 +1230,16 @@ impl Context {
             regexp_step_limit: _,
             regexp_backtrack_limit: _,
             regexp_literals: _,
+            // Holds no GC values.
+            interrupt: _,
         } = self;
         heap.collect_with(
             &mut |t| {
-                realm.trace(t);
+                t.mark(*realm);
+                t.mark(*default_realm);
+                for r in realm_stack.iter() {
+                    t.mark(*r);
+                }
                 for symbol in well_known.iter() {
                     t.mark(*symbol);
                 }

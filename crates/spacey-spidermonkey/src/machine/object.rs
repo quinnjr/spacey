@@ -34,7 +34,7 @@ use rustc_hash::FxHashMap;
 use crate::machine::regex::Regex;
 use crate::machine::{
     ArgumentsData, ErrorData, FunctionData, Gc, HostData, JsString, PropertyDescriptor,
-    PropertyKey, Symbol, Trace, Tracer, Value, same_value,
+    PropertyKey, Realm, Symbol, Trace, Tracer, Value, same_value,
 };
 
 /// The most elements an array keeps in dense storage.
@@ -98,6 +98,9 @@ pub enum ObjectKind {
     Host(HostData),
     /// The `Math` object, an ordinary object whose `[[Class]]` is `Math`.
     Math,
+    /// A realm's global object, an ordinary object that keeps its realm
+    /// alive (see [`Realm`]).
+    Global(Gc<Realm>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -943,6 +946,7 @@ impl Trace for Object {
             ObjectKind::Function(f) => f.trace(tracer),
             ObjectKind::Arguments(a) => a.trace(tracer),
             ObjectKind::Host(h) => h.trace(tracer),
+            ObjectKind::Global(realm) => tracer.mark(*realm),
             ObjectKind::Ordinary
             | ObjectKind::Array
             | ObjectKind::Error(_)

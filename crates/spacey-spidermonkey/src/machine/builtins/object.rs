@@ -70,7 +70,7 @@ pub(crate) fn install(cx: &mut Context) {
 /// `Object` until its task gives it a kind of its own.
 pub(crate) fn class_of(o: Gc<Object>) -> &'static str {
     match &*o.kind() {
-        ObjectKind::Ordinary => "Object",
+        ObjectKind::Ordinary | ObjectKind::Global(_) => "Object",
         ObjectKind::Host(data) => data.class().name,
         ObjectKind::Array => "Array",
         ObjectKind::Function(_) => "Function",
@@ -230,9 +230,10 @@ fn own_names(cx: &mut Context, o: Gc<Object>, only_enumerable: bool) -> JsResult
             root_key(cx, key);
         }
         let mut names = Vec::with_capacity(keys.len());
-        // TODO(task-15): a host object's hooks run per key here (and may
-        // run script): check for interrupts in this loop.
+        // A host object's hooks run per key here (and may run script), so
+        // the loop polls for interrupts.
         for key in keys {
+            cx.check_interrupt()?;
             if only_enumerable
                 && cx
                     .own_property_listed(o, key, &listed)?

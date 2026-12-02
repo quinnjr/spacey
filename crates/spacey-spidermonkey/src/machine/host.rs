@@ -60,8 +60,8 @@ use std::fmt;
 
 use crate::machine::builtins::root_key;
 use crate::machine::{
-    Context, Gc, JsResult, NativeFn, Object, ObjectKind, PropertyDescriptor, PropertyKey, Tracer,
-    Value,
+    Context, Gc, JsResult, NativeFn, Object, ObjectKind, PropertyDescriptor, PropertyKey, Realm,
+    Tracer, Value,
 };
 
 /// A [`HostClass::get`] hook: the value of a property, or `None` to fall
@@ -350,6 +350,9 @@ pub struct HostData {
     class: &'static HostClass,
     private: *mut c_void,
     slots: Box<[Cell<Value>]>,
+    /// The realm the object was created in, which its `call` and
+    /// `construct` hooks run in.
+    realm: Gc<Realm>,
 }
 
 impl HostData {
@@ -358,8 +361,14 @@ impl HostData {
         self.class
     }
 
+    /// The realm the object was created in.
+    pub(crate) fn realm(&self) -> Gc<Realm> {
+        self.realm
+    }
+
     /// Marks the slots, then lets the class mark what the private holds.
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
+        tracer.mark(self.realm);
         for slot in &self.slots {
             tracer.mark_value(slot.get());
         }
@@ -463,6 +472,7 @@ impl Context {
             class,
             private,
             slots,
+            realm: self.realm,
         };
         self.heap.alloc(Object::new(proto, ObjectKind::Host(data)))
     }

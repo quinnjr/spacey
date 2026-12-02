@@ -316,7 +316,8 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         ObjectKind::Ordinary
         | ObjectKind::Arguments(_)
         | ObjectKind::Host(_)
-        | ObjectKind::Math => Shape::Plain,
+        | ObjectKind::Math
+        | ObjectKind::Global(_) => Shape::Plain,
     };
     match shape {
         Shape::Text(text) if !text.is_empty() => text,
