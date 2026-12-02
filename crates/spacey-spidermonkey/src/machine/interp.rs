@@ -1316,17 +1316,11 @@ impl Context {
         } else {
             self.key_operand(0)?
         };
-        let object = match base.as_object() {
-            Some(o) => o,
-            None => {
-                // ES5 8.7.2: the assignment goes to a transient wrapper.
-                let wrapper = self.to_object(base)?;
-                self.set_peek(base_depth, Value::object(wrapper));
-                wrapper
-            }
-        };
         let value = self.peek(value_depth);
-        let stored = self.set(object, key, value)?;
+        let stored = match base.as_object() {
+            Some(object) => self.set(object, key, value)?,
+            None => self.put_primitive(base, key, value)?,
+        };
         if !stored && template.strict {
             let message = format!(
                 "Cannot assign to read only property '{}'",
@@ -1337,6 +1331,45 @@ impl Context {
         self.pop_n(base_depth + 1);
         self.push(value);
         Ok(())
+    }
+
+    /// PutValue of a property reference whose base is a primitive (ES5
+    /// 8.7.2, the special `[[Put]]`), without making a wrapper. Only a
+    /// setter found on the prototype chain stores anything: it is called
+    /// with the primitive as `this`. Anything else is refused (false),
+    /// which strict code turns into a `TypeError`: the string's own
+    /// `length` and indices are read-only, and a data property, inherited
+    /// or not yet there, would go on a wrapper nothing can see again.
+    fn put_primitive(&mut self, base: Value, key: PropertyKey, value: Value) -> JsResult<bool> {
+        let proto = if let Some(s) = base.as_string() {
+            let own_index = matches!(key, PropertyKey::Index(i) if (i as usize) < s.len());
+            if is_length_key(key) || own_index {
+                return Ok(false);
+            }
+            Some(self.realm.intrinsic(Intrinsic::StringPrototype))
+        } else if base.is_number() {
+            Some(self.realm.intrinsic(Intrinsic::NumberPrototype))
+        } else if base.is_boolean() {
+            Some(self.realm.intrinsic(Intrinsic::BooleanPrototype))
+        } else {
+            self.to_object(base)?.prototype()
+        };
+        let mut cursor = proto;
+        while let Some(o) = cursor {
+            if o.string_unit(key).is_some() {
+                return Ok(false);
+            }
+            if let Some(desc) = o.get_own_property(key) {
+                let setter = desc.set.unwrap_or(Value::UNDEFINED);
+                if !desc.is_accessor_descriptor() || !self.is_callable(setter) {
+                    return Ok(false);
+                }
+                self.call(setter, base, &[value])?;
+                return Ok(true);
+            }
+            cursor = o.prototype();
+        }
+        Ok(false)
     }
 
     /// GetValue of a property reference (ES5 8.7.1) whose base is not
@@ -1920,6 +1953,31 @@ pub(crate) mod tests {
         let src = "var d = Object.getOwnPropertyDescriptor({k: 1}, \"k\"); \
                    d.writable + \",\" + d.enumerable + \",\" + d.configurable;";
         assert_eq!(ok(src), "true,true,true");
+    }
+
+    #[test]
+    fn test_put_on_primitive_follows_es5_8_7_2() {
+        let src = "\"use strict\"; var r; \
+                   Object.defineProperty(Number.prototype, \"z\", {set: function () { r = typeof this; }}); \
+                   (5).z = 1; r;";
+        assert_eq!(ok(src), "number");
+        let src = "var r; Object.defineProperty(String.prototype, \"z\", \
+                   {set: function (v) { \"use strict\"; r = typeof this + v; }}); \"a\".z = 1; r;";
+        assert_eq!(ok(src), "string1");
+        for src in [
+            "(function () { \"use strict\"; (5).x = 1; })();",
+            "(function () { \"use strict\"; \"ab\"[0] = \"x\"; })();",
+            "(function () { \"use strict\"; \"ab\".length = 1; })();",
+            "(function () { \"use strict\"; true.x = 1; })();",
+            "Number.prototype.w = 1; (function () { \"use strict\"; (5).w = 2; })();",
+            "Object.defineProperty(Number.prototype, \"g\", {get: function () { return 1; }}); \
+             (function () { \"use strict\"; (5).g = 2; })();",
+        ] {
+            assert_eq!(thrown_name(src), "TypeError", "{src}");
+        }
+        assert_eq!(ok("(5).x = 1;"), "1");
+        assert_eq!(ok("(5).x = 1; typeof (5).x;"), "undefined");
+        assert_eq!(ok("var s = \"ab\"; s[0] = \"x\"; s;"), "ab");
     }
 
     #[test]
