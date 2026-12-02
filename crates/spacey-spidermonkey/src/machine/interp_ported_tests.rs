@@ -293,6 +293,46 @@ fn test_ported_vm_helper_modules() {
 }
 
 #[test]
+fn test_ported_runtime_value_kinds() {
+    // runtime/value.rs: typeof, truthiness and ToString of each kind (the
+    // BigInt case is in machine/convert.rs: BigInt literals do not parse).
+    check(&[
+        (
+            "[typeof undefined, !!undefined, String(undefined)].join();",
+            "undefined,false,undefined",
+        ),
+        (
+            "[typeof null, !!null, String(null)].join();",
+            "object,false,null",
+        ),
+        (
+            "[typeof true, !!true, String(true), !!false, String(false)].join();",
+            "boolean,true,true,false,false",
+        ),
+        (
+            "[typeof 0, !!0, !!42, !!-1.5, !!NaN, !!Infinity, String(42), String(-1.5)].join();",
+            "number,false,true,true,false,true,42,-1.5",
+        ),
+        (
+            "[typeof '', !!'', !!'hello', String('hello')].join();",
+            "string,false,true,hello",
+        ),
+        (
+            "[typeof Symbol(), !!Symbol(), String(Symbol('123'))].join();",
+            "symbol,true,Symbol(123)",
+        ),
+        (
+            "[typeof {}, !!{}, String({})].join();",
+            "object,true,[object Object]",
+        ),
+        (
+            "[typeof function () {}, !!function () {}].join();",
+            "function,true",
+        ),
+    ]);
+}
+
+#[test]
 fn test_ported_runtime_scoping_functions_and_objects() {
     check(&[
         // runtime/environment.rs: bindings of nested scopes.
