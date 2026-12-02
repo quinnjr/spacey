@@ -587,6 +587,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "a full collection per collection point takes Miri over 25 minutes"
+    )]
     fn test_registry_entries_survive_collection_under_zeal() {
         let mut cx = Context::new();
         cx.scope(|s| {

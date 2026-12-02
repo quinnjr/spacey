@@ -398,8 +398,47 @@ impl Engine {
         &mut self.context
     }
 
+    /// Runs `source` as global code named `name` (in error reports and
+    /// stack traces) and hands its completion value to `f` inside the
+    /// scope, for results an [`OwnedValue`] does not carry, such as the
+    /// value's type. Errors are those of [`Engine::eval`]; `f` does not
+    /// run when the script fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::{Engine, Error, ValueType};
+    ///
+    /// let mut engine = Engine::new();
+    /// let t = engine.eval_with("[1, 2];", "repl", |s, v| s.type_of(v));
+    /// assert_eq!(t, Ok(ValueType::Object));
+    ///
+    /// let e = engine.eval_with("null.x;", "repl", |s, v| s.type_of(v));
+    /// assert!(matches!(e, Err(Error::TypeError(_))));
+    /// ```
+    pub fn eval_with<R>(
+        &mut self,
+        source: &str,
+        name: &str,
+        f: impl for<'s> FnOnce(&mut Scope<'s>, Local<'s>) -> R,
+    ) -> Result<R, Error> {
+        self.run_with(source, name, false, f)
+    }
+
     /// Runs `source` and copies its completion value out of the engine.
     fn run(&mut self, source: &str, name: &str, typescript: bool) -> Result<OwnedValue, Error> {
+        self.run_with(source, name, typescript, |s, v| s.to_owned_value(v))
+    }
+
+    /// Runs `source` and hands its completion value to `f`, or maps the
+    /// failure to an [`Error`] (see [`Engine::take_error`]).
+    fn run_with<R>(
+        &mut self,
+        source: &str,
+        name: &str,
+        typescript: bool,
+        f: impl for<'s> FnOnce(&mut Scope<'s>, Local<'s>) -> R,
+    ) -> Result<R, Error> {
         let origin = ScriptOrigin { name, line: 1 };
         let result = self.context.scope(|s| {
             let v = if typescript {
@@ -408,7 +447,7 @@ impl Engine {
             } else {
                 s.evaluate(source, &origin)?
             };
-            Ok(s.to_owned_value(v))
+            Ok(f(s, v))
         });
         result.map_err(|Thrown| self.take_error())
     }

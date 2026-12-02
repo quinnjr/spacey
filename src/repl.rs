@@ -14,7 +14,7 @@ use rustyline::hint::Hinter;
 use rustyline::history::DefaultHistory;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Config, Editor, Helper};
-use spacey_spidermonkey::{Engine, Error, ErrorReport, Local, Scope, ScriptOrigin, ValueType};
+use spacey_spidermonkey::{Engine, Error, Local, Scope, ValueType};
 use std::borrow::Cow;
 use std::path::PathBuf;
 
@@ -620,7 +620,7 @@ impl Repl {
     /// Runs `source` as global code named `name` and prints its formatted
     /// completion value or its error.
     fn run_and_print(&mut self, source: &str, name: &str) {
-        match self.engine.scope(|s| eval_formatted(s, source, name)) {
+        match eval_formatted(&mut self.engine, source, name) {
             Ok(text) => println!("{text}"),
             Err(e) => print_error(&e),
         }
@@ -640,32 +640,9 @@ enum CommandResult {
 }
 
 /// Runs `source` as global code named `name` and formats its completion
-/// value, or gives the error its uncaught exception maps to.
-fn eval_formatted(s: &mut Scope<'_>, source: &str, name: &str) -> Result<String, Error> {
-    let origin = ScriptOrigin { name, line: 1 };
-    match s.evaluate(source, &origin) {
-        Ok(value) => Ok(format_value(s, value)),
-        Err(_) => Err(match s.take_exception() {
-            Some(exception) => error_from_report(&s.error_report(exception)),
-            None => Error::Terminated,
-        }),
-    }
-}
-
-/// The [`Error`] an uncaught exception with `report` maps to, as
-/// [`Engine::eval`] maps it.
-fn error_from_report(report: &ErrorReport) -> Error {
-    let message = report.message.clone();
-    match report.name.as_str() {
-        "SyntaxError" => Error::SyntaxError(message),
-        "TypeError" => Error::TypeError(message),
-        "ReferenceError" => Error::ReferenceError(message),
-        "RangeError" => Error::RangeError(message),
-        "InternalError" => Error::InternalError(message),
-        "" => Error::Thrown(message),
-        name if message.is_empty() => Error::Thrown(name.to_owned()),
-        name => Error::Thrown(format!("{name}: {message}")),
-    }
+/// value, or gives the error [`Engine::eval`] would give.
+fn eval_formatted(engine: &mut Engine, source: &str, name: &str) -> Result<String, Error> {
+    engine.eval_with(source, name, format_value)
 }
 
 /// Format a JavaScript value for display with syntax coloring.
@@ -719,7 +696,7 @@ mod tests {
     #[test]
     fn test_format_value_of_each_type() {
         let mut engine = Engine::new();
-        let origin = ScriptOrigin {
+        let origin = spacey_spidermonkey::ScriptOrigin {
             name: "test",
             line: 1,
         };
@@ -754,11 +731,52 @@ mod tests {
             "throw new URIError('u');",
             "throw new Error();",
         ] {
-            let got = engine.scope(|s| eval_formatted(s, src, "test"));
+            let got = eval_formatted(&mut engine, src, "test");
             assert_eq!(got, Err(engine.eval(src).unwrap_err()), "{src}");
         }
-        let got = engine.scope(|s| eval_formatted(s, "1 + 1;", "test"));
+        let got = eval_formatted(&mut engine, "1 + 1;", "test");
         assert!(got.unwrap().contains('2'));
+    }
+
+    thread_local! {
+        static STOP: std::cell::RefCell<Option<spacey_spidermonkey::InterruptHandle>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Requests an interrupt of the engine whose handle is in `STOP`.
+    fn stop<'s>(
+        s: &mut Scope<'s>,
+        _args: &spacey_spidermonkey::Args<'s>,
+    ) -> spacey_spidermonkey::JsResult<Local<'s>> {
+        STOP.with(|h| h.borrow().as_ref().expect("a handle").request());
+        Ok(s.undefined())
+    }
+
+    #[test]
+    fn test_eval_formatted_terminations_are_terminated() {
+        let mut engine = Engine::new();
+        STOP.with(|h| *h.borrow_mut() = Some(engine.context().interrupt_handle()));
+        engine.scope(|s| {
+            let f = s.new_function("stop", 0, stop, &[]);
+            let global = s.global_object();
+            s.set(global, "stop", f).unwrap();
+        });
+        // Terminated while the script runs.
+        let got = eval_formatted(&mut engine, "stop(); for (;;) {}", "test");
+        assert_eq!(got, Err(Error::Terminated));
+        // Terminated while the error's `message` getter runs as the
+        // error is reported.
+        let src = "var e = new Error('x');
+            Object.defineProperty(e, 'message', { get: function () { stop(); for (;;) {} } });
+            throw e;";
+        let got = eval_formatted(&mut engine, src, "test");
+        assert_eq!(got, Err(Error::Terminated));
+        // The engine stays usable.
+        assert!(
+            eval_formatted(&mut engine, "2;", "test")
+                .unwrap()
+                .contains('2')
+        );
     }
 
     #[test]
