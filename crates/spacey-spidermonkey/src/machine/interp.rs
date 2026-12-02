@@ -1351,8 +1351,9 @@ impl Context {
 
     /// PutValue of a property reference whose base is a primitive (ES5
     /// 8.7.2, the special `[[Put]]`), without making a wrapper. Only a
-    /// setter found on the prototype chain stores anything: it is called
-    /// with the primitive as `this`. Anything else is refused (false),
+    /// setter found on the prototype chain (or a host object's `set` hook
+    /// there) stores anything: a setter is called with the primitive as
+    /// `this`. Anything else is refused (false),
     /// which strict code turns into a `TypeError`: the string's own
     /// `length` and indices are read-only, and a data property, inherited
     /// or not yet there, would go on a wrapper nothing can see again.
@@ -1372,22 +1373,10 @@ impl Context {
         } else {
             self.to_object(base)?.prototype()
         };
-        let mut cursor = proto;
-        while let Some(o) = cursor {
-            if o.string_unit(key).is_some() {
-                return Ok(false);
-            }
-            if let Some(desc) = o.get_own_property(key) {
-                let setter = desc.set.unwrap_or(Value::UNDEFINED);
-                if !desc.is_accessor_descriptor() || !self.is_callable(setter) {
-                    return Ok(false);
-                }
-                self.call(setter, base, &[value])?;
-                return Ok(true);
-            }
-            cursor = o.prototype();
+        match proto {
+            Some(proto) => self.put(proto, key, value, base),
+            None => Ok(false),
         }
-        Ok(false)
     }
 
     /// GetValue of a property reference (ES5 8.7.1) whose base is not
@@ -1576,29 +1565,40 @@ impl Context {
         let object = self.to_object(v)?;
         // A fresh wrapper is rooted in the operand's slot.
         self.set_peek(0, Value::object(object));
-        let mut seen = std::collections::HashSet::new();
-        let mut names = vec![Value::object(object)];
-        let mut cursor = Some(object);
-        while let Some(o) = cursor {
-            // Nothing below runs script or collects: string keys stay alive
-            // through the properties they name until the array holds them.
-            for key in self.own_keys(o)? {
-                if matches!(key, PropertyKey::Symbol(_)) || !seen.insert(key) {
-                    continue;
+        // A host object's hooks may run script and collect, so every key is
+        // rooted from the moment `own_keys` returns it, and every name from
+        // the moment it is made. Each object of the chain stays rooted while
+        // its hooks run, and nothing else collects.
+        let names = self.root_scope(|cx| -> JsResult<Vec<Value>> {
+            let mut seen = std::collections::HashSet::new();
+            let mut names = vec![Value::object(object)];
+            let mut cursor = Some(object);
+            while let Some(o) = cursor {
+                let keys = cx.own_keys(o)?;
+                for &key in &keys {
+                    crate::machine::builtins::root_key(cx, key);
                 }
-                let enumerable = self
-                    .get_own_property(o, key)
-                    .is_some_and(|desc| desc.enumerable == Some(true));
-                if enumerable {
-                    names.push(match key {
-                        PropertyKey::Index(i) => Value::string(self.intern(&i.to_string())),
-                        PropertyKey::String(s) => Value::string(s),
-                        PropertyKey::Symbol(_) => unreachable!("symbols are skipped"),
-                    });
+                for key in keys {
+                    if matches!(key, PropertyKey::Symbol(_)) || !seen.insert(key) {
+                        continue;
+                    }
+                    let enumerable = cx
+                        .get_own_property(o, key)?
+                        .is_some_and(|desc| desc.enumerable == Some(true));
+                    if enumerable {
+                        let name = match key {
+                            PropertyKey::Index(i) => Value::string(cx.intern(&i.to_string())),
+                            PropertyKey::String(s) => Value::string(s),
+                            PropertyKey::Symbol(_) => unreachable!("symbols are skipped"),
+                        };
+                        cx.root(name);
+                        names.push(name);
+                    }
                 }
+                cursor = o.prototype();
             }
-            cursor = o.prototype();
-        }
+            Ok(names)
+        })?;
         let keys = self.new_array(&names);
         self.set_peek(0, Value::object(keys));
         self.push(Value::number(1.0));

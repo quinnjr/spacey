@@ -33,8 +33,8 @@ use rustc_hash::FxHashMap;
 
 use crate::machine::regex::Regex;
 use crate::machine::{
-    ArgumentsData, ErrorData, FunctionData, Gc, JsString, PropertyDescriptor, PropertyKey, Symbol,
-    Trace, Tracer, Value, same_value,
+    ArgumentsData, ErrorData, FunctionData, Gc, HostData, JsString, PropertyDescriptor,
+    PropertyKey, Symbol, Trace, Tracer, Value, same_value,
 };
 
 /// The most elements an array keeps in dense storage.
@@ -58,10 +58,6 @@ pub const MAX_DENSE_ELEMENTS: usize = 1_048_576;
 pub struct RegExpData {
     pub(crate) regex: Rc<Regex>,
 }
-
-/// Placeholder for embedder data, filled in by a later task.
-#[derive(Clone, Debug, Default)]
-pub struct HostData {}
 
 /// The exotic or wrapper behaviour of an object, with its internal payload.
 ///
@@ -98,7 +94,7 @@ pub enum ObjectKind {
     /// An arguments object, whose mapped indices alias parameters (see
     /// [`crate::machine::function`]).
     Arguments(ArgumentsData),
-    /// An object owned by the embedder.
+    /// A host object, backed by the embedder (see [`crate::machine::host`]).
     Host(HostData),
     /// The `Math` object, an ordinary object whose `[[Class]]` is `Math`.
     Math,
@@ -952,6 +948,7 @@ impl Trace for Object {
             ObjectKind::Symbol(s) => tracer.mark(*s),
             ObjectKind::Function(f) => f.trace(tracer),
             ObjectKind::Arguments(a) => a.trace(tracer),
+            ObjectKind::Host(h) => h.trace(tracer),
             ObjectKind::Ordinary
             | ObjectKind::Array
             | ObjectKind::Error(_)
@@ -959,7 +956,6 @@ impl Trace for Object {
             | ObjectKind::Number(_)
             | ObjectKind::Date(_)
             | ObjectKind::RegExp(_)
-            | ObjectKind::Host(_)
             | ObjectKind::Math => {}
         }
         let props = self.props.borrow();

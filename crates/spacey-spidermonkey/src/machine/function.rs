@@ -6,8 +6,10 @@
 
 //! Function objects and calls.
 //!
-//! Every callable is an object of kind [`ObjectKind::Function`], and every
-//! such object is callable and constructible. Its [`FunctionData`] is one of:
+//! Every callable is an object of kind [`ObjectKind::Function`] or a host
+//! object whose class has a `call` hook (see [`crate::machine::host`]).
+//! Every function object is callable and constructible. Its
+//! [`FunctionData`] is one of:
 //!
 //! - a *script function*: a [`FunctionTemplate`] and the [`VarCell`]s its
 //!   captures resolved to when the `Closure` instruction created it;
@@ -346,6 +348,8 @@ enum Target {
     Script(Arc<FunctionTemplate>, Rc<ScriptSource>),
     Native(NativeFn),
     Bound(Gc<Object>, Value, Box<[Value]>),
+    /// A host object's `call` or `construct` hook, and the class name.
+    Host(NativeFn, &'static str),
 }
 
 impl Context {
@@ -492,8 +496,9 @@ impl Context {
         }
     }
 
-    /// Whether `v` is callable: a function object of any kind. This is the
-    /// one definition used by calls, `typeof`, accessors and ToPrimitive.
+    /// Whether `v` is callable: a function object of any kind, or a host
+    /// object with a `call` hook. This is the one definition used by calls,
+    /// `typeof`, accessors and ToPrimitive.
     ///
     /// # Examples
     ///
@@ -662,6 +667,15 @@ impl Context {
                             Target::Bound(*target, *this, args.clone())
                         }
                     }),
+                    ObjectKind::Host(data) => {
+                        let class = data.class();
+                        let hook = if construct {
+                            class.construct
+                        } else {
+                            class.call
+                        };
+                        hook.map(|f| Target::Host(f, class.name))
+                    }
                     _ => None,
                 },
                 None => None,
@@ -705,6 +719,24 @@ impl Context {
                     let mut result = f(self, &call_args)?;
                     if construct && !result.is_object() {
                         result = self.vm.stack[base];
+                    }
+                    self.vm.stack.truncate(base);
+                    return Ok(Called::Returned(result));
+                }
+                Target::Host(f, name) => {
+                    // `this` stays as the caller passed it: `undefined` for
+                    // `new`, which the hook answers with the object.
+                    let args = self.vm.stack[base + 2..].to_vec();
+                    let call_args = CallArgs {
+                        this: self.vm.stack[base],
+                        args: &args,
+                        callee,
+                        new_target: construct.then_some(callee),
+                    };
+                    let result = f(self, &call_args)?;
+                    if construct && !result.is_object() {
+                        let message = format!("host constructor {name} did not return an object");
+                        return Err(self.throw_error(ErrorKind::Type, &message));
                     }
                     self.vm.stack.truncate(base);
                     return Ok(Called::Returned(result));

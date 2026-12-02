@@ -18,7 +18,9 @@
 //! found with [`Object::next_own_index`] / [`Object::prev_own_index`] on the
 //! object and its prototypes, again after anything that may have run script.
 //! Absent indices have no observable effect, so a sparse array with a huge
-//! `length` costs time in its present elements only. `join` and
+//! `length` costs time in its present elements only. A host object whose
+//! hooks may provide indices is the exception: there each index is asked
+//! about with `[[HasProperty]]`, as ES5 does. `join` and
 //! `toLocaleString` are the exception: their result holds a separator per
 //! index, so they take time (and memory) in `length`, and throw a
 //! `RangeError` when the string would be longer than [`MAX_STRING_LENGTH`].
@@ -34,6 +36,7 @@ use crate::machine::builtins::object::class_of;
 use crate::machine::builtins::{
     define_constructor, define_method, range_error, root_key, to_integer, type_error,
 };
+use crate::machine::host::host_class_of;
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
     CallArgs, Context, Gc, JsResult, JsString, NativeFn, Object, ObjectKind, PropertyDescriptor,
@@ -163,9 +166,38 @@ fn new_result_array(cx: &mut Context) -> Gc<Object> {
     a
 }
 
-/// The smallest index in `from..end` that `o` or a prototype has.
-fn next_present(o: Gc<Object>, from: u64, end: u64) -> Option<u32> {
-    let from = u32::try_from(from).ok()?;
+/// Whether `o` or a prototype is a host object with property hooks, whose
+/// indices the hole-skipping search cannot see: only `[[HasProperty]]`
+/// can tell which of them are present.
+fn has_hooked_host(o: Gc<Object>) -> bool {
+    let mut cursor = Some(o);
+    while let Some(obj) = cursor {
+        if host_class_of(obj)
+            .is_some_and(|c| c.get.is_some() || c.has.is_some() || c.own_keys.is_some())
+        {
+            return true;
+        }
+        cursor = obj.prototype();
+    }
+    false
+}
+
+/// The smallest index in `from..end` that `o` or a prototype has. With a
+/// hooked host object on the chain, each index is asked about in turn
+/// (which may run script).
+fn next_present(cx: &mut Context, o: Gc<Object>, from: u64, end: u64) -> JsResult<Option<u32>> {
+    let Ok(from) = u32::try_from(from) else {
+        return Ok(None);
+    };
+    if has_hooked_host(o) {
+        for k in u64::from(from)..end {
+            let k = u32::try_from(k).expect("array indices are below 2^32 - 1");
+            if cx.has(o, PropertyKey::Index(k))? {
+                return Ok(Some(k));
+            }
+        }
+        return Ok(None);
+    }
     let mut best: Option<u32> = None;
     let mut cursor = Some(o);
     while let Some(obj) = cursor {
@@ -177,12 +209,22 @@ fn next_present(o: Gc<Object>, from: u64, end: u64) -> Option<u32> {
         }
         cursor = obj.prototype();
     }
-    best
+    Ok(best)
 }
 
-/// The largest index in `start..=to` that `o` or a prototype has.
-fn prev_present(o: Gc<Object>, to: u64, start: u64) -> Option<u32> {
+/// The largest index in `start..=to` that `o` or a prototype has; as
+/// [`next_present`] with a hooked host object on the chain.
+fn prev_present(cx: &mut Context, o: Gc<Object>, to: u64, start: u64) -> JsResult<Option<u32>> {
     let to = u32::try_from(to).unwrap_or(u32::MAX - 1);
+    if has_hooked_host(o) {
+        for k in (start..=u64::from(to)).rev() {
+            let k = u32::try_from(k).expect("array indices are below 2^32 - 1");
+            if cx.has(o, PropertyKey::Index(k))? {
+                return Ok(Some(k));
+            }
+        }
+        return Ok(None);
+    }
     let mut best: Option<u32> = None;
     let mut cursor = Some(o);
     while let Some(obj) = cursor {
@@ -194,7 +236,7 @@ fn prev_present(o: Gc<Object>, to: u64, start: u64) -> Option<u32> {
         }
         cursor = obj.prototype();
     }
-    best
+    Ok(best)
 }
 
 /// The callback argument of an iteration method, which must be callable
@@ -234,8 +276,8 @@ fn move_elements(cx: &mut Context, o: Gc<Object>, src: u64, dst: u64, count: u64
         // Only positions where the source or the target is present matter.
         let mut j = 0;
         while j < count {
-            let a = next_present(o, src + j, src + count).map(|i| u64::from(i) - src);
-            let b = next_present(o, dst + j, dst + count).map(|i| u64::from(i) - dst);
+            let a = next_present(cx, o, src + j, src + count)?.map(|i| u64::from(i) - src);
+            let b = next_present(cx, o, dst + j, dst + count)?.map(|i| u64::from(i) - dst);
             let Some(next) = a.into_iter().chain(b).min() else {
                 break;
             };
@@ -253,8 +295,8 @@ fn move_elements(cx: &mut Context, o: Gc<Object>, src: u64, dst: u64, count: u64
         move_one(cx, j)?;
     }
     while j > 0 {
-        let a = prev_present(o, src + j - 1, src).map(|i| u64::from(i) - src);
-        let b = prev_present(o, dst + j - 1, dst).map(|i| u64::from(i) - dst);
+        let a = prev_present(cx, o, src + j - 1, src)?.map(|i| u64::from(i) - src);
+        let b = prev_present(cx, o, dst + j - 1, dst)?.map(|i| u64::from(i) - dst);
         let Some(next) = a.into_iter().chain(b).max() else {
             break;
         };
@@ -354,7 +396,7 @@ fn join_with(
     // elements are added in bulk.
     let mut k: u64 = 0;
     loop {
-        let next = next_present(o, k, u64::from(len));
+        let next = next_present(cx, o, k, u64::from(len))?;
         // The separators before indices `max(k, 1)..=next` (or to the end).
         let last = next.map_or(u64::from(len) - 1, u64::from);
         let count = (last + 1).saturating_sub(k.max(1)) as usize;
@@ -467,8 +509,9 @@ fn reverse(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let mut lower = 0;
         while lower < middle {
             // The next pair with a present index on either side.
-            let a = next_present(o, lower, middle).map(u64::from);
-            let b = prev_present(o, len - 1 - lower, len - middle).map(|i| len - 1 - u64::from(i));
+            let a = next_present(cx, o, lower, middle)?.map(u64::from);
+            let b =
+                prev_present(cx, o, len - 1 - lower, len - middle)?.map(|i| len - 1 - u64::from(i));
             let Some(next) = a.into_iter().chain(b).min() else {
                 break;
             };
@@ -563,7 +606,7 @@ fn splice(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let removed = new_result_array(cx);
         let (start64, end) = (u64::from(start), u64::from(start) + u64::from(delete_count));
         let mut k = start64;
-        while let Some(i) = next_present(o, k, end) {
+        while let Some(i) = next_present(cx, o, k, end)? {
             let v = cx.get(o, PropertyKey::Index(i))?;
             define_element(cx, removed, u64::from(i) - start64, v)?;
             k = u64::from(i) + 1;
@@ -580,7 +623,7 @@ fn splice(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             let new_end = len64 - dc + item_count;
             let mut top = len64;
             while top > new_end {
-                let Some(i) = prev_present(o, top - 1, new_end) else {
+                let Some(i) = prev_present(cx, o, top - 1, new_end)? else {
                     break;
                 };
                 delete(cx, o, PropertyKey::Index(i))?;
@@ -654,7 +697,7 @@ fn sort(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let mut values = Vec::new();
         let mut undefineds = 0u64;
         let mut k = 0;
-        while let Some(i) = next_present(o, k, u64::from(len)) {
+        while let Some(i) = next_present(cx, o, k, u64::from(len))? {
             let v = cx.get(o, PropertyKey::Index(i))?;
             if v.is_undefined() {
                 undefineds += 1;
@@ -688,7 +731,7 @@ fn sort(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             put(cx, o, PropertyKey::Index(i as u32), Value::UNDEFINED)?;
         }
         let mut k = defined + undefineds;
-        while let Some(i) = next_present(o, k, u64::from(len)) {
+        while let Some(i) = next_present(cx, o, k, u64::from(len))? {
             delete(cx, o, PropertyKey::Index(i))?;
             k = u64::from(i) + 1;
         }
@@ -717,7 +760,7 @@ fn concat(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             };
             let len = u64::from(length_of(cx, e)?);
             let mut k = 0;
-            while let Some(i) = next_present(e, k, len) {
+            while let Some(i) = next_present(cx, e, k, len)? {
                 let v = cx.get(e, PropertyKey::Index(i))?;
                 define_element(cx, a, n + u64::from(i), v)?;
                 k = u64::from(i) + 1;
@@ -738,7 +781,7 @@ fn slice(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let end = relative_index(cx, args.get(1), len, len)?;
         let a = new_result_array(cx);
         let mut k = u64::from(start);
-        while let Some(i) = next_present(o, k, u64::from(end)) {
+        while let Some(i) = next_present(cx, o, k, u64::from(end))? {
             let v = cx.get(o, PropertyKey::Index(i))?;
             define_element(cx, a, u64::from(i - start), v)?;
             k = u64::from(i) + 1;
@@ -770,7 +813,7 @@ fn index_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             (f64::from(len) + n).max(0.0) as u64
         };
         let target = args.get(0);
-        while let Some(i) = next_present(o, k, u64::from(len)) {
+        while let Some(i) = next_present(cx, o, k, u64::from(len))? {
             let element = cx.get(o, PropertyKey::Index(i))?;
             if cx.strict_equals(target, element) {
                 return Ok(Value::number(f64::from(i)));
@@ -806,7 +849,7 @@ fn last_index_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let target = args.get(0);
         let mut top = k as u64 + 1;
         while top > 0 {
-            let Some(i) = prev_present(o, top - 1, 0) else {
+            let Some(i) = prev_present(cx, o, top - 1, 0)? else {
                 break;
             };
             let element = cx.get(o, PropertyKey::Index(i))?;
@@ -851,7 +894,7 @@ fn iterate(
         let this_arg = args.get(1);
         start(cx, len)?;
         let mut k = 0;
-        while let Some(i) = next_present(o, k, u64::from(len)) {
+        while let Some(i) = next_present(cx, o, k, u64::from(len))? {
             let v = cx.get(o, PropertyKey::Index(i))?;
             let r = cx.root_scope(|cx| {
                 // The callback may delete the element; `each` still needs it.
@@ -971,11 +1014,11 @@ fn reduce_from(cx: &mut Context, args: &CallArgs, right: bool) -> JsResult<Value
         let f = callback(cx, args, method)?;
         // The next present index in iteration order, from `k` on (`k` is
         // one past the next candidate when going right).
-        let next = |k: u64| -> Option<u32> {
-            if right {
-                k.checked_sub(1).and_then(|top| prev_present(o, top, 0))
-            } else {
-                next_present(o, k, len)
+        let next = |cx: &mut Context, k: u64| -> JsResult<Option<u32>> {
+            match k.checked_sub(1) {
+                Some(top) if right => prev_present(cx, o, top, 0),
+                None if right => Ok(None),
+                _ => next_present(cx, o, k, len),
             }
         };
         let advance = |i: u32| {
@@ -989,7 +1032,7 @@ fn reduce_from(cx: &mut Context, args: &CallArgs, right: bool) -> JsResult<Value
         let accumulator = if args.args.len() > 1 {
             args.get(1)
         } else {
-            let Some(i) = next(k) else {
+            let Some(i) = next(cx, k)? else {
                 return Err(type_error(
                     cx,
                     &format!("Array.prototype.{method} of empty array with no initial value"),
@@ -999,7 +1042,7 @@ fn reduce_from(cx: &mut Context, args: &CallArgs, right: bool) -> JsResult<Value
             cx.get(o, PropertyKey::Index(i))?
         };
         let acc = cx.root(accumulator);
-        while let Some(i) = next(k) {
+        while let Some(i) = next(cx, k)? {
             let v = cx.get(o, PropertyKey::Index(i))?;
             let previous = cx.rooted(acc);
             let r = cx.call(

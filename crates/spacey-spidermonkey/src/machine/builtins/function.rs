@@ -124,7 +124,7 @@ fn function_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 
 /// `Function.prototype.toString` (ES5 15.3.4.2): a script function's source
 /// text; `function name() { [native code] }` for native and bound
-/// functions.
+/// functions, and for callable host objects with their class name.
 fn function_to_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let Some(function) = args
         .this
@@ -146,6 +146,11 @@ fn function_to_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
                 .map(str::to_owned),
             FunctionImpl::Native { .. } | FunctionImpl::Bound { .. } => None,
         },
+        // A callable host object shows its class name.
+        ObjectKind::Host(data) => Some(format!(
+            "function {}() {{ [native code] }}",
+            data.class().name
+        )),
         _ => None,
     };
     let text = match source {
@@ -237,8 +242,9 @@ fn function_bind(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         ));
     };
     let bound_args = args.args.get(1..).unwrap_or_default();
-    // Every function has an own, non-configurable data `length`, so this
-    // runs no script.
+    // Every function object has an own, non-configurable data `length`; a
+    // callable host object may run script for it, but `this` and the
+    // arguments stay rooted on the stack.
     let key = cx.key("length");
     let target_length = cx.get(target, key)?.as_number().unwrap_or(0.0);
     let length = (target_length - bound_args.len() as f64).max(0.0);

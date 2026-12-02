@@ -14,8 +14,11 @@
 //! persistent roots, the pending exception and whatever the embedder tracer
 //! marks.
 
+use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
 
+#[cfg(doc)]
+use crate::machine::HostClass;
 use crate::machine::builtins::console::ConsoleSink;
 use crate::machine::builtins::regexp::LiteralTable;
 use crate::machine::exception::{ErrorKind, JsResult, Thrown};
@@ -65,11 +68,15 @@ pub(crate) fn is_length_key(key: PropertyKey) -> bool {
 }
 
 /// Whether `v` can be called: a function object of any kind (script,
-/// native or bound). [`Context::is_callable`] and [`Context::call`] use this
+/// native or bound) or a host object whose class has a `call` hook.
+/// [`Context::is_callable`] and [`Context::call`] use this
 /// one definition.
 pub(crate) fn is_callable(v: Value) -> bool {
-    v.as_object()
-        .is_some_and(|o| matches!(*o.kind(), ObjectKind::Function(_)))
+    v.as_object().is_some_and(|o| match &*o.kind() {
+        ObjectKind::Function(_) => true,
+        ObjectKind::Host(data) => data.class().call.is_some(),
+        _ => false,
+    })
 }
 
 /// A seed for a context's `Math.random`: the time, a per-process counter
@@ -364,11 +371,12 @@ impl Context {
     }
 
     /// `[[Get]]` (ES5 8.12.3): finds `key` on `obj` or its prototype chain,
-    /// calling a getter with `obj` as `this`.
+    /// calling a getter with `obj` as `this`. A host object on the way is
+    /// asked through its `get` hook first (see [`HostClass`]).
     ///
     /// # Errors
     ///
-    /// Propagates an exception thrown by a getter.
+    /// Propagates an exception thrown by a getter or a host hook.
     ///
     /// # Examples
     ///
@@ -399,7 +407,10 @@ impl Context {
     ) -> JsResult<Value> {
         let mut cursor = Some(start);
         while let Some(o) = cursor {
-            if let Some(desc) = self.get_own_property(o, key) {
+            if let Some(v) = self.host_get(o, key, receiver)? {
+                return Ok(v);
+            }
+            if let Some(desc) = self.ordinary_own_property(o, key) {
                 if let Some(v) = desc.value {
                     return Ok(v);
                 }
@@ -416,7 +427,12 @@ impl Context {
 
     /// `[[GetOwnProperty]]` (ES5 8.12.1, and 15.5.5.2 for `String`
     /// wrappers): [`Object::get_own_property`], plus the index properties of
-    /// a `String` wrapper, whose one-unit string values are made here.
+    /// a `String` wrapper, whose one-unit string values are made here, and
+    /// the properties a host object's hooks provide (see [`HostClass`]).
+    ///
+    /// # Errors
+    ///
+    /// Propagates an exception thrown by a host hook.
     ///
     /// # Examples
     ///
@@ -426,13 +442,26 @@ impl Context {
     /// let mut ctx = Context::new();
     /// let s = ctx.new_string("ab");
     /// let wrapper = ctx.to_object(s).unwrap();
-    /// let desc = ctx.get_own_property(wrapper, PropertyKey::Index(1)).unwrap();
+    /// let desc = ctx.get_own_property(wrapper, PropertyKey::Index(1)).unwrap().unwrap();
     /// let b = desc.value.unwrap().as_string().unwrap();
     /// assert_eq!(b.to_rust_string_lossy(), "b");
     /// assert_eq!((desc.writable, desc.enumerable, desc.configurable),
     ///            (Some(false), Some(true), Some(false)));
     /// ```
     pub fn get_own_property(
+        &mut self,
+        obj: Gc<Object>,
+        key: PropertyKey,
+    ) -> JsResult<Option<PropertyDescriptor>> {
+        if let Some(desc) = self.host_own_property(obj, key)? {
+            return Ok(Some(desc));
+        }
+        Ok(self.ordinary_own_property(obj, key))
+    }
+
+    /// [`Context::get_own_property`] without the properties host hooks
+    /// provide; runs no script and never collects.
+    pub(crate) fn ordinary_own_property(
         &mut self,
         obj: Gc<Object>,
         key: PropertyKey,
@@ -448,12 +477,13 @@ impl Context {
     /// own or inherited setter, updating an own data property or creating
     /// one. Returns false when the assignment is refused (read-only, missing
     /// setter or non-extensible); a strict-mode caller turns that into a
-    /// `TypeError`.
+    /// `TypeError`. A host object on the way is asked through its `set`
+    /// hook first (see [`HostClass`]).
     ///
     /// # Errors
     ///
     /// Throws a `RangeError` for an invalid array `length`, and propagates an
-    /// exception thrown by a setter.
+    /// exception thrown by a setter or a host hook.
     ///
     /// # Examples
     ///
@@ -469,12 +499,31 @@ impl Context {
     /// assert!(!ctx.set(o, x, Value::number(2.0)).unwrap());
     /// ```
     pub fn set(&mut self, obj: Gc<Object>, key: PropertyKey, value: Value) -> JsResult<bool> {
+        self.put(obj, key, value, Value::object(obj))
+    }
+
+    /// `[[Put]]` looking for `key` from `start` up its prototype chain, with
+    /// `receiver` as the object assigned to and a setter's `this`. A
+    /// primitive receiver (the special `[[Put]]` of ES5 8.7.2) only lets a
+    /// setter or a host hook store anything: a data property, inherited or
+    /// not yet there, would go on a wrapper nothing can see again, so that
+    /// is refused.
+    pub(crate) fn put(
+        &mut self,
+        start: Gc<Object>,
+        key: PropertyKey,
+        value: Value,
+        receiver: Value,
+    ) -> JsResult<bool> {
         let mut found = None;
-        let mut cursor = Some(obj);
+        let mut cursor = Some(start);
         while let Some(o) = cursor {
             if o.string_unit(key).is_some() {
                 // A `String` wrapper's index is read-only.
                 return Ok(false);
+            }
+            if let Some(stored) = self.host_set(o, key, value, receiver)? {
+                return Ok(stored);
             }
             if let Some(desc) = o.get_own_property(key) {
                 found = Some((o, desc));
@@ -488,26 +537,32 @@ impl Context {
                 if !is_callable(setter) {
                     return Ok(false);
                 }
-                self.call(setter, Value::object(obj), &[value])?;
+                self.call(setter, receiver, &[value])?;
                 Ok(true)
             }
             Some((_, desc)) if desc.writable == Some(false) => Ok(false),
-            Some((owner, _)) if owner == obj => {
+            _ if !receiver.is_object() => Ok(false),
+            Some((owner, _)) if Value::object(owner) == receiver => {
                 let update = PropertyDescriptor {
                     value: Some(value),
                     ..PropertyDescriptor::default()
                 };
-                self.define_property(obj, key, update)
+                self.define_property(owner, key, update)
             }
-            _ => self.define_property(obj, key, PropertyDescriptor::data(value, true, true, true)),
+            _ => {
+                let obj = receiver.as_object().expect("an object receiver");
+                self.define_property(obj, key, PropertyDescriptor::data(value, true, true, true))
+            }
         }
     }
 
     /// `[[HasProperty]]`: whether `key` is on `obj` or its prototype chain.
+    /// A host object on the way is asked through its `has` hook first, then
+    /// for the own properties its hooks provide (see [`HostClass`]).
     ///
     /// # Errors
     ///
-    /// Never fails yet; exotic objects may throw later.
+    /// Propagates an exception thrown by a host hook.
     ///
     /// # Examples
     ///
@@ -524,7 +579,13 @@ impl Context {
     pub fn has(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
         let mut cursor = Some(obj);
         while let Some(o) = cursor {
-            if o.string_unit(key).is_some() || o.get_own_property(key).is_some() {
+            if let Some(found) = self.host_has(o, key)? {
+                return Ok(found);
+            }
+            if o.string_unit(key).is_some()
+                || o.get_own_property(key).is_some()
+                || self.host_own_property(o, key)?.is_some()
+            {
                 return Ok(true);
             }
             cursor = o.prototype();
@@ -533,11 +594,12 @@ impl Context {
     }
 
     /// `[[Delete]]` of an own property: true if it is gone afterwards, false
-    /// if it is non-configurable.
+    /// if it is non-configurable. A host object's `delete` hook is asked
+    /// first (see [`HostClass`]).
     ///
     /// # Errors
     ///
-    /// Never fails yet; exotic objects may throw later.
+    /// Propagates an exception thrown by a host hook.
     ///
     /// # Examples
     ///
@@ -552,10 +614,15 @@ impl Context {
     /// assert!(!ctx.has(o, x).unwrap());
     /// ```
     pub fn delete(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
+        if let Some(deleted) = self.host_delete(obj, key)? {
+            return Ok(deleted);
+        }
         Ok(obj.delete_own(key))
     }
 
-    /// `[[DefineOwnProperty]]`: false when the definition is rejected.
+    /// `[[DefineOwnProperty]]`: false when the definition is rejected. On a
+    /// host object it defines an ordinary own property; no hook is
+    /// consulted.
     ///
     /// A value for an array's `length` is converted as ES5 15.4.5.1 step 3
     /// says: it must satisfy `ToUint32(v) == ToNumber(v)`, and the property
@@ -626,17 +693,17 @@ impl Context {
 
     /// `[[OwnPropertyKeys]]`: indices ascending, then strings in insertion
     /// order (the `length` of an array or `String` wrapper first), then
-    /// symbols.
+    /// symbols. A host object's `own_keys` hook reports its keys before
+    /// these, each key once (see [`HostClass`]).
     ///
-    /// The interpreter's `ForInInit` relies on this and `get_own_property`
-    /// not running script (nor collecting): it walks the prototype chain
-    /// with them while the names it gathers are rooted only through the
-    /// properties they name. An exotic object whose keys come from script
-    /// must change `ForInInit` first.
+    /// The hook may run script and collect, and the keys returned are not
+    /// rooted: a caller that may collect while it uses them (by calling
+    /// [`Context::get_own_property`] or [`Context::get`], say) must root
+    /// them first.
     ///
     /// # Errors
     ///
-    /// Never fails yet; exotic objects may throw later.
+    /// Propagates an exception thrown by a host hook.
     ///
     /// # Examples
     ///
@@ -649,6 +716,19 @@ impl Context {
     /// assert_eq!(ctx.own_keys(arr).unwrap(), vec![PropertyKey::Index(0), length]);
     /// ```
     pub fn own_keys(&mut self, obj: Gc<Object>) -> JsResult<Vec<PropertyKey>> {
+        let Some(mut keys) = self.host_own_keys(obj)? else {
+            return Ok(self.ordinary_own_keys(obj));
+        };
+        // Allocation never collects: the hook's keys need no rooting here.
+        let ordinary = self.ordinary_own_keys(obj);
+        let listed: HashSet<PropertyKey> = keys.iter().copied().collect();
+        keys.extend(ordinary.into_iter().filter(|k| !listed.contains(k)));
+        Ok(keys)
+    }
+
+    /// [`Context::own_keys`] without the keys host hooks report; runs no
+    /// script and never collects.
+    pub(crate) fn ordinary_own_keys(&mut self, obj: Gc<Object>) -> Vec<PropertyKey> {
         let mut keys = obj.own_keys();
         if has_virtual_length(obj) {
             let length = PropertyKey::String(self.intern("length"));
@@ -658,7 +738,7 @@ impl Context {
                 .unwrap_or(keys.len());
             keys.insert(at, length);
         }
-        Ok(keys)
+        keys
     }
 
     /// Makes the property key for `name`: a canonical array index such as

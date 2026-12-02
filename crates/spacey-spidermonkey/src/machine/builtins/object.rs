@@ -66,11 +66,12 @@ pub(crate) fn install(cx: &mut Context) {
 }
 
 /// The `[[Class]]` of `o` (ES5 8.6.2), as `Object.prototype.toString`
-/// reports it. `JSON` reports `Object` until its task gives it a kind of
-/// its own.
+/// reports it; a host object reports its class name. `JSON` reports
+/// `Object` until its task gives it a kind of its own.
 pub(crate) fn class_of(o: Gc<Object>) -> &'static str {
     match &*o.kind() {
-        ObjectKind::Ordinary | ObjectKind::Host(_) => "Object",
+        ObjectKind::Ordinary => "Object",
+        ObjectKind::Host(data) => data.class().name,
         ObjectKind::Array => "Array",
         ObjectKind::Function(_) => "Function",
         ObjectKind::Error(_) => "Error",
@@ -146,8 +147,8 @@ fn to_property_descriptor(cx: &mut Context, v: Value) -> JsResult<PropertyDescri
 /// FromPropertyDescriptor (ES5 8.10.4): a new object with the fields of the
 /// complete descriptor `desc`.
 fn from_property_descriptor(cx: &mut Context, desc: PropertyDescriptor) -> Gc<Object> {
-    // Nothing here runs script or collects: `desc`'s values belong to a
-    // property of an object the caller holds.
+    // Nothing here runs script or collects, so `desc`'s values (which a
+    // host hook may just have made) need no rooting.
     let result = cx.new_object();
     let fields = [
         ("value", desc.value),
@@ -201,7 +202,7 @@ fn define_properties_from(cx: &mut Context, o: Gc<Object>, properties: Value) ->
         let mut descriptors = Vec::new();
         for key in keys {
             let enumerable = cx
-                .get_own_property(props, key)
+                .get_own_property(props, key)?
                 .is_some_and(|desc| desc.enumerable == Some(true));
             if !enumerable {
                 continue;
@@ -220,32 +221,42 @@ fn define_properties_from(cx: &mut Context, o: Gc<Object>, properties: Value) ->
 /// The own string keys of `o` as an array of strings, only the enumerable
 /// ones if `only_enumerable` (`Object.keys`, `Object.getOwnPropertyNames`).
 fn own_names(cx: &mut Context, o: Gc<Object>, only_enumerable: bool) -> JsResult<Value> {
-    let keys = cx.own_keys(o)?;
-    let mut names = Vec::with_capacity(keys.len());
-    // Allocation never collects, so the names need no rooting.
-    for key in keys {
-        if only_enumerable
-            && cx
-                .get_own_property(o, key)
-                .is_none_or(|desc| desc.enumerable != Some(true))
-        {
-            continue;
+    // A host object's hooks may run script and collect: the keys and names
+    // are rooted until the array holds them.
+    cx.root_scope(|cx| {
+        cx.root(Value::object(o));
+        let keys = cx.own_keys(o)?;
+        for &key in &keys {
+            root_key(cx, key);
         }
-        names.push(match key {
-            PropertyKey::Index(i) => cx.new_string(&i.to_string()),
-            PropertyKey::String(s) => Value::string(s),
-            PropertyKey::Symbol(_) => continue,
-        });
-    }
-    Ok(Value::object(cx.new_array(&names)))
+        let mut names = Vec::with_capacity(keys.len());
+        for key in keys {
+            if only_enumerable
+                && cx
+                    .get_own_property(o, key)?
+                    .is_none_or(|desc| desc.enumerable != Some(true))
+            {
+                continue;
+            }
+            let name = match key {
+                PropertyKey::Index(i) => cx.new_string(&i.to_string()),
+                PropertyKey::String(s) => Value::string(s),
+                PropertyKey::Symbol(_) => continue,
+            };
+            cx.root(name);
+            names.push(name);
+        }
+        Ok(Value::object(cx.new_array(&names)))
+    })
 }
 
 /// SetIntegrityLevel: makes every own property non-configurable (and every
 /// data property read-only if `frozen`), then `o` non-extensible (ES5
-/// 15.2.3.8, 15.2.3.9).
+/// 15.2.3.8, 15.2.3.9). The properties a host object's hooks provide are
+/// left to the hooks.
 fn set_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> JsResult<Value> {
-    for key in cx.own_keys(o)? {
-        let Some(current) = cx.get_own_property(o, key) else {
+    for key in cx.ordinary_own_keys(o) {
+        let Some(current) = cx.ordinary_own_property(o, key) else {
             continue;
         };
         let desc = PropertyDescriptor {
@@ -261,13 +272,14 @@ fn set_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> JsResult<Valu
 
 /// TestIntegrityLevel: whether `o` is non-extensible and every own property
 /// non-configurable (and every data property read-only if `frozen`) (ES5
-/// 15.2.3.11, 15.2.3.12).
+/// 15.2.3.11, 15.2.3.12). As with `set_integrity`, the properties a host
+/// object's hooks provide are not considered.
 fn test_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> JsResult<Value> {
     if o.is_extensible() {
         return Ok(Value::FALSE);
     }
-    for key in cx.own_keys(o)? {
-        let Some(desc) = cx.get_own_property(o, key) else {
+    for key in cx.ordinary_own_keys(o) {
+        let Some(desc) = cx.ordinary_own_property(o, key) else {
             continue;
         };
         if desc.configurable == Some(true) || (frozen && desc.writable == Some(true)) {
@@ -288,7 +300,7 @@ fn get_own_property_descriptor(cx: &mut Context, args: &CallArgs) -> JsResult<Va
     let o = require_object(cx, args.get(0), "Object.getOwnPropertyDescriptor")?;
     let key = to_property_key(cx, args.get(1))?;
     Ok(cx
-        .get_own_property(o, key)
+        .get_own_property(o, key)?
         .map_or(Value::UNDEFINED, |desc| {
             Value::object(from_property_descriptor(cx, desc))
         }))
@@ -447,9 +459,10 @@ fn value_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 /// 15.2.4.5 and 15.2.4.7 steps 1-3).
 fn own_property_of_this(cx: &mut Context, args: &CallArgs) -> JsResult<Option<PropertyDescriptor>> {
     let key = to_property_key(cx, args.get(0))?;
-    // Nothing below collects, so the key needs no rooting.
+    // ToObject never collects, and `get_own_property` keeps the key and the
+    // object rooted while a host hook runs.
     let o = cx.to_object(args.this)?;
-    Ok(cx.get_own_property(o, key))
+    cx.get_own_property(o, key)
 }
 
 /// `Object.prototype.hasOwnProperty(V)` (ES5 15.2.4.5).
