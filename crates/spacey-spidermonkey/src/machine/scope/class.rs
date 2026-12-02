@@ -1225,6 +1225,10 @@ mod tests {
             Some(receiver)
         } else if key_is(s, key, "holder") {
             Some(holder.value())
+        } else if key_is(s, key, "probe") {
+            // Records who asked, for `in` and `Scope::has`.
+            s.set_host_slot(holder, 0, receiver);
+            Some(s.boolean(true))
         } else {
             None
         })
@@ -1261,6 +1265,33 @@ mod tests {
             let recorded = s.host_slot(m, 0);
             let o = s.evaluate("o;", &ORIGIN).unwrap();
             assert!(s.strict_equals(recorded, o));
+        });
+    }
+
+    #[test]
+    fn test_has_passes_lookup_start_as_receiver_to_get_hook() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let m = s.new_host_object(None, Box::new(Mirror));
+            set_global(s, "m", m.value());
+            // Through `in`, from an object inheriting from the host object.
+            assert_eq!(
+                eval_string(s, "var o = Object.create(m); 'probe' in o;"),
+                "true"
+            );
+            let o = s.evaluate("o;", &ORIGIN).unwrap();
+            let recorded = s.host_slot(m, 0);
+            assert!(s.strict_equals(recorded, o));
+            // Through `Scope::has`, from a second level down.
+            let deeper = s.evaluate("Object.create(o);", &ORIGIN).unwrap();
+            let deeper = s.to_object_local(deeper).unwrap();
+            assert!(s.has(deeper, "probe").unwrap());
+            let recorded = s.host_slot(m, 0);
+            assert!(s.strict_equals(recorded, deeper.value()));
+            // Asked directly, the holder is the receiver.
+            assert!(s.has(m, "probe").unwrap());
+            let recorded = s.host_slot(m, 0);
+            assert!(s.strict_equals(recorded, m.value()));
         });
     }
 

@@ -25,7 +25,7 @@ use crate::machine::builtins::console::ConsoleSink;
 use crate::machine::builtins::regexp::LiteralTable;
 use crate::machine::exception::{ErrorKind, ErrorReport, JsResult, Thrown};
 use crate::machine::function::FunctionImpl;
-use crate::machine::host::is_host_global;
+use crate::machine::host::{host_class_of, is_host_global};
 use crate::machine::interp::VmState;
 use crate::machine::interrupt::InterruptState;
 use crate::machine::realm::{EmbedderData, Intrinsic, Realm};
@@ -924,18 +924,33 @@ impl Context {
     /// });
     /// ```
     pub(crate) fn has(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
+        let depth = self.root_depth();
+        let result = self.has_from(obj, key);
+        self.truncate_roots(depth);
+        result
+    }
+
+    /// [`Context::has`]'s walk. A host object's `get` hook is given `obj`,
+    /// where the lookup started, as the receiver; `obj` is rooted (until
+    /// `has` returns) before the first hook of a prototype can collect.
+    fn has_from(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
         let mut cursor = Some(obj);
+        let mut receiver_rooted = false;
         while let Some(o) = cursor {
             // A host global's own properties come before its hooks.
             if is_host_global(o) && o.get_own_property(key).is_some() {
                 return Ok(true);
+            }
+            if !receiver_rooted && o != obj && host_class_of(o).is_some() {
+                self.root(Value::object(obj));
+                receiver_rooted = true;
             }
             if let Some(found) = self.host_has(o, key)? {
                 return Ok(found);
             }
             if o.string_unit(key).is_some()
                 || o.get_own_property(key).is_some()
-                || self.host_get(o, key, Value::object(o))?.is_some()
+                || self.host_get(o, key, Value::object(obj))?.is_some()
             {
                 return Ok(true);
             }
