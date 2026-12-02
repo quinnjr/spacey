@@ -1,108 +1,305 @@
 //! Asynchronous JavaScript engine APIs.
 //!
-//! This module provides async/await compatible APIs for the JavaScript engine,
-//! enabling non-blocking file I/O and concurrent evaluation.
-//!
-//! # Features
-//!
-//! - Async file evaluation with `eval_file_async`
-//! - Parallel module loading
-//! - Non-blocking execution
+//! A [`Context`](crate::Context) belongs to one thread, so [`AsyncEngine`]
+//! keeps an [`Engine`] on a thread of its own and talks to it over
+//! channels: its methods queue a script and await the result without
+//! blocking the async executor. Results cross threads as [`OwnedValue`]s.
 //!
 //! # Example
 //!
-//! ```ignore
-//! use spacey_spidermonkey::AsyncEngine;
+//! ```
+//! use spacey_spidermonkey::{AsyncEngine, OwnedValue};
 //!
-//! #[tokio::main]
-//! async fn main() {
-//!     let mut engine = AsyncEngine::new();
-//!     let result = engine.eval_file_async("script.js").await.unwrap();
-//!     println!("{}", result);
-//! }
+//! # tokio::runtime::Runtime::new().unwrap().block_on(async {
+//! let engine = AsyncEngine::new();
+//! engine.eval("var x = 40;").await.unwrap();
+//! assert_eq!(engine.eval("x + 2;").await.unwrap(), OwnedValue::Number(42.0));
+//! # });
 //! ```
 
 #[cfg(feature = "async")]
 use tokio::fs;
 #[cfg(feature = "async")]
-use tokio::sync::RwLock;
+use tokio::sync::oneshot;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 
-use crate::Error;
 use crate::compiler::Compiler;
 use crate::parser::Parser;
-use crate::runtime::value::Value;
-use crate::vm::VM;
+use crate::{Engine, Error, InterruptHandle, Value};
+
+/// A JavaScript value that can leave the engine's thread.
+///
+/// Primitives are copied; any other value (an object, a function, a symbol
+/// or a BigInt) crosses as its string form (see [`Engine::display`]),
+/// because its identity means nothing outside the engine.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::OwnedValue;
+///
+/// fn assert_send<T: Send>() {}
+/// assert_send::<OwnedValue>();
+/// assert_ne!(OwnedValue::Null, OwnedValue::Undefined);
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub enum OwnedValue {
+    /// `undefined`.
+    Undefined,
+    /// `null`.
+    Null,
+    /// A boolean.
+    Boolean(bool),
+    /// A number.
+    Number(f64),
+    /// A string.
+    String(String),
+    /// Any other value, by its string form.
+    Object(String),
+}
+
+impl OwnedValue {
+    /// Copies `value`, the completion value of the last script `engine` ran
+    /// (or another value that is still valid).
+    fn new(engine: &mut Engine, value: Value) -> OwnedValue {
+        if value.is_undefined() {
+            OwnedValue::Undefined
+        } else if value.is_null() {
+            OwnedValue::Null
+        } else if let Some(b) = value.as_boolean() {
+            OwnedValue::Boolean(b)
+        } else if let Some(n) = value.as_number() {
+            OwnedValue::Number(n)
+        } else if value.is_string() {
+            OwnedValue::String(engine.display(value))
+        } else {
+            OwnedValue::Object(engine.display(value))
+        }
+    }
+
+    /// Whether this is `undefined`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::OwnedValue;
+    ///
+    /// assert!(OwnedValue::Undefined.is_undefined());
+    /// assert!(!OwnedValue::Null.is_undefined());
+    /// ```
+    pub fn is_undefined(&self) -> bool {
+        matches!(self, OwnedValue::Undefined)
+    }
+}
+
+impl std::fmt::Display for OwnedValue {
+    /// The value as JavaScript's `String(value)` shows it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::OwnedValue;
+    ///
+    /// assert_eq!(OwnedValue::Number(42.0).to_string(), "42");
+    /// assert_eq!(OwnedValue::Object("1,2".into()).to_string(), "1,2");
+    /// ```
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OwnedValue::Undefined => f.write_str("undefined"),
+            OwnedValue::Null => f.write_str("null"),
+            OwnedValue::Boolean(b) => write!(f, "{b}"),
+            OwnedValue::Number(n) => f.write_str(&crate::machine::convert::number_to_string(*n)),
+            OwnedValue::String(s) | OwnedValue::Object(s) => f.write_str(s),
+        }
+    }
+}
+
+/// A script for the engine thread to run.
+struct Job {
+    source: String,
+    /// The origin name for error reports.
+    name: String,
+    reply: oneshot::Sender<Result<OwnedValue, Error>>,
+}
 
 /// An asynchronous JavaScript engine.
 ///
-/// This engine wraps the synchronous engine and provides async APIs
-/// for file I/O and concurrent operations.
+/// It owns an [`Engine`] on a dedicated thread. Scripts run one at a time,
+/// in the order they were queued, and share the engine's global state.
+/// Awaiting a result does not block the async executor.
+///
+/// Dropping the engine terminates the script that is running, if any,
+/// discards the scripts still queued and joins the thread.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::{AsyncEngine, OwnedValue};
+///
+/// fn assert_send_sync<T: Send + Sync>() {}
+/// assert_send_sync::<AsyncEngine>();
+///
+/// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+/// let engine = AsyncEngine::new();
+/// let v = engine.eval("'a' + 'b';").await.unwrap();
+/// assert_eq!(v, OwnedValue::String("ab".into()));
+/// # });
+/// ```
 #[cfg(feature = "async")]
 pub struct AsyncEngine {
-    /// The underlying VM (thread-safe wrapper)
-    vm: Arc<RwLock<VM>>,
+    /// Queues scripts for the engine thread; `None` once dropping.
+    jobs: Option<mpsc::Sender<Job>>,
+    interrupt: InterruptHandle,
+    /// Set when dropping: the thread discards queued scripts.
+    closing: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
 }
 
 #[cfg(feature = "async")]
 impl AsyncEngine {
-    /// Creates a new async engine.
+    /// Creates an engine and starts its thread. It waits for the thread to
+    /// create the engine's context, which takes about a millisecond.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the operating system cannot start a thread.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::AsyncEngine;
+    ///
+    /// let engine = AsyncEngine::new();
+    /// drop(engine);
+    /// ```
     pub fn new() -> Self {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let (handle_tx, handle_rx) = mpsc::channel();
+        let closing = Arc::new(AtomicBool::new(false));
+        let thread_closing = Arc::clone(&closing);
+        let thread = std::thread::Builder::new()
+            .name("spacey-engine".to_owned())
+            .spawn(move || {
+                let mut engine = Engine::new();
+                let _ = handle_tx.send(engine.context().interrupt_handle());
+                for job in queue {
+                    let result = if thread_closing.load(Ordering::Acquire) {
+                        Err(Error::Terminated)
+                    } else {
+                        run_job(&mut engine, &job.source, &job.name)
+                    };
+                    // The caller may have stopped waiting.
+                    let _ = job.reply.send(result);
+                }
+            })
+            .expect("failed to start the engine thread");
+        let interrupt = handle_rx
+            .recv()
+            .expect("the engine thread sends its interrupt handle");
         Self {
-            vm: Arc::new(RwLock::new(VM::new())),
+            jobs: Some(jobs),
+            interrupt,
+            closing,
+            thread: Some(thread),
         }
     }
 
-    /// Evaluates JavaScript source code asynchronously.
+    /// Evaluates JavaScript source code as global code on the engine
+    /// thread and returns its completion value.
     ///
-    /// The parsing and compilation happen synchronously, but the VM
-    /// execution can be awaited.
-    pub async fn eval(&self, source: &str) -> Result<Value, Error> {
-        // Parse and compile synchronously (CPU-bound)
-        let mut parser = Parser::new(source);
-        let ast = parser.parse_program()?;
-
-        let mut compiler = Compiler::new();
-        let bytecode = compiler.compile(&ast)?;
-
-        // Execute with write lock
-        let mut vm = self.vm.write().await;
-        vm.execute(&bytecode)
+    /// # Errors
+    ///
+    /// As [`Engine::eval`]; [`Error::InternalError`] if the engine thread
+    /// has stopped (after a panic in a native function, say).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::{AsyncEngine, Error, OwnedValue};
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = AsyncEngine::new();
+    /// assert_eq!(engine.eval("1 + 2;").await, Ok(OwnedValue::Number(3.0)));
+    /// assert!(matches!(engine.eval("let = 5;").await, Err(Error::SyntaxError(_))));
+    /// # });
+    /// ```
+    pub async fn eval(&self, source: &str) -> Result<OwnedValue, Error> {
+        self.submit(source.to_owned(), "<eval>".to_owned()).await
     }
 
-    /// Evaluates a JavaScript file asynchronously.
+    /// Evaluates a JavaScript file. The file is read with tokio's async
+    /// file I/O, then run as [`AsyncEngine::eval`] does, named by its path
+    /// in error reports.
     ///
-    /// Uses tokio's async file I/O for non-blocking reads.
-    pub async fn eval_file(&self, path: impl AsRef<Path>) -> Result<Value, Error> {
+    /// # Errors
+    ///
+    /// [`Error::Io`] if the file cannot be read, otherwise as
+    /// [`AsyncEngine::eval`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::{AsyncEngine, Error};
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = AsyncEngine::new();
+    /// let r = engine.eval_file("/no/such/script.js").await;
+    /// assert!(matches!(r, Err(Error::Io(_))));
+    /// # });
+    /// ```
+    pub async fn eval_file(&self, path: impl AsRef<Path>) -> Result<OwnedValue, Error> {
         let path = path.as_ref();
-
-        // Async file read
         let source = fs::read_to_string(path)
             .await
             .map_err(|e| Error::Io(format!("Failed to read {}: {}", path.display(), e)))?;
-
-        self.eval(&source).await
+        self.submit(source, path.display().to_string()).await
     }
 
-    /// Evaluates multiple JavaScript files in parallel.
+    /// Evaluates several JavaScript files: they are read concurrently and
+    /// each runs as soon as it has been read, so they run in the order
+    /// their reads finish. The results are in the order of `paths`.
     ///
-    /// Each file is loaded asynchronously, and all are evaluated
-    /// in the order they complete.
-    pub async fn eval_files(&self, paths: &[impl AsRef<Path>]) -> Vec<Result<Value, Error>> {
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::AsyncEngine;
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = AsyncEngine::new();
+    /// let results = engine.eval_files(&["/no/such/a.js", "/no/such/b.js"]).await;
+    /// assert_eq!(results.len(), 2);
+    /// assert!(results.iter().all(|r| r.is_err()));
+    /// # });
+    /// ```
+    pub async fn eval_files(&self, paths: &[impl AsRef<Path>]) -> Vec<Result<OwnedValue, Error>> {
         let futures: Vec<_> = paths.iter().map(|p| self.eval_file(p)).collect();
 
         futures::future::join_all(futures).await
     }
 
-    /// Evaluates multiple JavaScript files and returns results in order.
+    /// Evaluates several JavaScript files one after another, in the order
+    /// of `paths`, each read only when the previous one has run.
     ///
-    /// Unlike `eval_files`, this preserves the original order of results.
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::AsyncEngine;
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = AsyncEngine::new();
+    /// let results = engine.eval_files_ordered(&["/no/such/a.js"]).await;
+    /// assert!(results[0].is_err());
+    /// # });
+    /// ```
     pub async fn eval_files_ordered(
         &self,
         paths: &[impl AsRef<Path>],
-    ) -> Vec<Result<Value, Error>> {
+    ) -> Vec<Result<OwnedValue, Error>> {
         let mut results = Vec::with_capacity(paths.len());
         for path in paths {
             results.push(self.eval_file(path).await);
@@ -110,10 +307,45 @@ impl AsyncEngine {
         results
     }
 
-    /// Gets a clone of the VM for inspection.
-    pub async fn vm(&self) -> VM {
-        self.vm.read().await.clone()
+    /// A handle that interrupts the engine's running script from any
+    /// thread (see [`InterruptHandle`]): with no interrupt handler, the
+    /// script is terminated and its `eval` returns [`Error::Terminated`]. A
+    /// request made while no script runs terminates the next one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::{AsyncEngine, Error};
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = AsyncEngine::new();
+    /// engine.interrupt_handle().request();
+    /// assert_eq!(engine.eval("while (true) {}").await, Err(Error::Terminated));
+    /// # });
+    /// ```
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.interrupt.clone()
     }
+
+    /// Queues a script and waits for its result.
+    async fn submit(&self, source: String, name: String) -> Result<OwnedValue, Error> {
+        let stopped = || Error::InternalError("the engine thread has stopped".to_owned());
+        let (reply, result) = oneshot::channel();
+        let jobs = self.jobs.as_ref().ok_or_else(stopped)?;
+        jobs.send(Job {
+            source,
+            name,
+            reply,
+        })
+        .map_err(|_| stopped())?;
+        result.await.map_err(|_| stopped())?
+    }
+}
+
+/// Runs one script on the engine thread.
+fn run_job(engine: &mut Engine, source: &str, name: &str) -> Result<OwnedValue, Error> {
+    let value = engine.run(source, name, false)?;
+    Ok(OwnedValue::new(engine, value))
 }
 
 #[cfg(feature = "async")]
@@ -123,7 +355,33 @@ impl Default for AsyncEngine {
     }
 }
 
-/// A task executor for running JavaScript in a thread pool.
+#[cfg(feature = "async")]
+impl Drop for AsyncEngine {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+        // Terminates a running script; harmless if none runs, since the
+        // thread then exits without running another.
+        self.interrupt.request();
+        // Closing the queue ends the thread's loop.
+        drop(self.jobs.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A thread pool that parses and compiles JavaScript sources in parallel.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::ParallelExecutor;
+///
+/// let executor = ParallelExecutor::with_threads(2);
+/// let results = executor.compile_parallel(&["1 + 2;", "var = ;"]);
+/// assert!(results[0].is_ok());
+/// assert!(results[1].is_err());
+/// ```
 #[cfg(all(feature = "async", feature = "parallel"))]
 pub struct ParallelExecutor {
     /// Thread pool for CPU-bound work
@@ -133,6 +391,19 @@ pub struct ParallelExecutor {
 #[cfg(all(feature = "async", feature = "parallel"))]
 impl ParallelExecutor {
     /// Creates a new parallel executor with the default number of threads.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the thread pool cannot be created.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::ParallelExecutor;
+    ///
+    /// let executor = ParallelExecutor::new();
+    /// assert_eq!(executor.parse_parallel(&["1;"]).len(), 1);
+    /// ```
     pub fn new() -> Self {
         Self {
             pool: rayon::ThreadPoolBuilder::new()
@@ -142,6 +413,19 @@ impl ParallelExecutor {
     }
 
     /// Creates a parallel executor with a specific number of threads.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the thread pool cannot be created.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::ParallelExecutor;
+    ///
+    /// let executor = ParallelExecutor::with_threads(1);
+    /// assert_eq!(executor.compile_parallel(&["1;"]).len(), 1);
+    /// ```
     pub fn with_threads(num_threads: usize) -> Self {
         Self {
             pool: rayon::ThreadPoolBuilder::new()
@@ -154,6 +438,15 @@ impl ParallelExecutor {
     /// Compiles multiple source files in parallel.
     ///
     /// Returns compiled bytecode for each source.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::ParallelExecutor;
+    ///
+    /// let results = ParallelExecutor::new().compile_parallel(&["let x = 1;", "let = 2;"]);
+    /// assert!(results[0].is_ok() && results[1].is_err());
+    /// ```
     pub fn compile_parallel(
         &self,
         sources: &[&str],
@@ -176,6 +469,15 @@ impl ParallelExecutor {
     /// Parses multiple source files in parallel.
     ///
     /// Returns ASTs for each source.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::ParallelExecutor;
+    ///
+    /// let results = ParallelExecutor::new().parse_parallel(&["1 + 2;", "let = ;"]);
+    /// assert!(results[0].is_ok() && results[1].is_err());
+    /// ```
     pub fn parse_parallel(&self, sources: &[&str]) -> Vec<Result<crate::ast::Program, Error>> {
         use rayon::prelude::*;
 
@@ -200,6 +502,8 @@ impl Default for ParallelExecutor {
 
 #[cfg(all(test, feature = "async"))]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[tokio::test]
@@ -218,87 +522,96 @@ mod tests {
     async fn test_async_eval() {
         let engine = AsyncEngine::new();
         let result = engine.eval("1 + 2;").await.unwrap();
-        assert!(matches!(result, Value::Number(n) if n == 3.0));
+        assert_eq!(result, OwnedValue::Number(3.0));
     }
 
     #[tokio::test]
     async fn test_async_eval_string() {
         let engine = AsyncEngine::new();
         let result = engine.eval("\"hello\";").await.unwrap();
-        assert!(matches!(result, Value::String(s) if s == "hello"));
+        assert_eq!(result, OwnedValue::String("hello".to_owned()));
     }
 
     #[tokio::test]
     async fn test_async_eval_number() {
         let engine = AsyncEngine::new();
         let result = engine.eval("42;").await.unwrap();
-        assert!(matches!(result, Value::Number(n) if n == 42.0));
+        assert_eq!(result, OwnedValue::Number(42.0));
     }
 
     #[tokio::test]
     async fn test_async_eval_boolean() {
         let engine = AsyncEngine::new();
-        assert!(matches!(
+        assert_eq!(
             engine.eval("true;").await.unwrap(),
-            Value::Boolean(true)
-        ));
-        assert!(matches!(
+            OwnedValue::Boolean(true)
+        );
+        assert_eq!(
             engine.eval("false;").await.unwrap(),
-            Value::Boolean(false)
-        ));
+            OwnedValue::Boolean(false)
+        );
     }
 
     #[tokio::test]
     async fn test_async_eval_null() {
         let engine = AsyncEngine::new();
         let result = engine.eval("null;").await.unwrap();
-        assert!(matches!(result, Value::Null));
+        assert_eq!(result, OwnedValue::Null);
     }
 
     #[tokio::test]
     async fn test_async_eval_variable() {
         let engine = AsyncEngine::new();
         let result = engine.eval("let x = 5; x;").await.unwrap();
-        assert!(matches!(result, Value::Number(n) if n == 5.0));
+        assert_eq!(result, OwnedValue::Number(5.0));
     }
 
     #[tokio::test]
     async fn test_async_eval_arithmetic() {
         let engine = AsyncEngine::new();
-        assert!(matches!(engine.eval("10 - 3;").await.unwrap(), Value::Number(n) if n == 7.0));
-        assert!(matches!(engine.eval("4 * 5;").await.unwrap(), Value::Number(n) if n == 20.0));
-        assert!(matches!(engine.eval("15 / 3;").await.unwrap(), Value::Number(n) if n == 5.0));
+        assert_eq!(
+            engine.eval("10 - 3;").await.unwrap(),
+            OwnedValue::Number(7.0)
+        );
+        assert_eq!(
+            engine.eval("4 * 5;").await.unwrap(),
+            OwnedValue::Number(20.0)
+        );
+        assert_eq!(
+            engine.eval("15 / 3;").await.unwrap(),
+            OwnedValue::Number(5.0)
+        );
     }
 
     #[tokio::test]
     async fn test_async_eval_comparison() {
         let engine = AsyncEngine::new();
-        assert!(matches!(
+        assert_eq!(
             engine.eval("1 < 2;").await.unwrap(),
-            Value::Boolean(true)
-        ));
-        assert!(matches!(
+            OwnedValue::Boolean(true)
+        );
+        assert_eq!(
             engine.eval("2 > 1;").await.unwrap(),
-            Value::Boolean(true)
-        ));
-        assert!(matches!(
+            OwnedValue::Boolean(true)
+        );
+        assert_eq!(
             engine.eval("1 == 1;").await.unwrap(),
-            Value::Boolean(true)
-        ));
+            OwnedValue::Boolean(true)
+        );
     }
 
     #[tokio::test]
     async fn test_async_eval_empty() {
         let engine = AsyncEngine::new();
         let result = engine.eval("").await.unwrap();
-        assert!(matches!(result, Value::Undefined));
+        assert!(result.is_undefined());
     }
 
     #[tokio::test]
     async fn test_async_eval_multiple_statements() {
         let engine = AsyncEngine::new();
         let result = engine.eval("let a = 1; let b = 2; a + b;").await.unwrap();
-        assert!(matches!(result, Value::Number(n) if n == 3.0));
+        assert_eq!(result, OwnedValue::Number(3.0));
     }
 
     #[tokio::test]
@@ -309,22 +622,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_async_vm_clone() {
-        let engine = AsyncEngine::new();
-        engine.eval("let x = 42;").await.unwrap();
-        let vm = engine.vm().await;
-        // VM should be cloneable
-        let _ = vm.clone();
-    }
-
-    #[tokio::test]
     async fn test_async_eval_control_flow() {
         let engine = AsyncEngine::new();
         let result = engine
             .eval("let x = 0; if (true) { x = 1; } x;")
             .await
             .unwrap();
-        assert!(matches!(result, Value::Number(n) if n == 1.0));
+        assert_eq!(result, OwnedValue::Number(1.0));
     }
 
     #[tokio::test]
@@ -334,7 +638,97 @@ mod tests {
             .eval("let sum = 0; let i = 0; while (i < 5) { sum = sum + i; i = i + 1; } sum;")
             .await
             .unwrap();
-        assert!(matches!(result, Value::Number(n) if n == 10.0));
+        assert_eq!(result, OwnedValue::Number(10.0));
+    }
+
+    #[tokio::test]
+    async fn test_async_eval_objects_cross_as_strings() {
+        let engine = AsyncEngine::new();
+        assert_eq!(
+            engine.eval("[1, 2];").await.unwrap(),
+            OwnedValue::Object("1,2".to_owned())
+        );
+        assert_eq!(
+            engine.eval("Symbol('s');").await.unwrap(),
+            OwnedValue::Object("Symbol(s)".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_async_state_persists_between_evals() {
+        let engine = AsyncEngine::new();
+        engine.eval("var counter = 1;").await.unwrap();
+        engine.eval("counter++;").await.unwrap();
+        assert_eq!(engine.eval("counter;").await, Ok(OwnedValue::Number(2.0)));
+    }
+
+    #[tokio::test]
+    async fn test_async_eval_errors() {
+        let engine = AsyncEngine::new();
+        assert!(matches!(
+            engine.eval("null.x;").await,
+            Err(Error::TypeError(_))
+        ));
+        assert_eq!(
+            engine.eval("throw 'x';").await,
+            Err(Error::Thrown("x".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_async_eval_files() {
+        let dir = std::env::temp_dir().join(format!("spacey-async-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.js");
+        let b = dir.join("b.js");
+        std::fs::write(&a, "var fromA = 1; fromA;").unwrap();
+        std::fs::write(&b, "2;").unwrap();
+        let engine = AsyncEngine::new();
+        let results = engine.eval_files(&[&a, &b]).await;
+        assert_eq!(
+            results,
+            [Ok(OwnedValue::Number(1.0)), Ok(OwnedValue::Number(2.0))]
+        );
+        let results = engine.eval_files_ordered(&[&b, &a]).await;
+        assert_eq!(
+            results,
+            [Ok(OwnedValue::Number(2.0)), Ok(OwnedValue::Number(1.0))]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_async_interrupt_terminates_running_script() {
+        let engine = AsyncEngine::new();
+        let handle = engine.interrupt_handle();
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            handle.request();
+        });
+        assert_eq!(engine.eval("while (true) {}").await, Err(Error::Terminated));
+        stopper.await.unwrap();
+        // The engine keeps working.
+        assert_eq!(engine.eval("7;").await, Ok(OwnedValue::Number(7.0)));
+    }
+
+    #[tokio::test]
+    async fn test_async_drop_terminates_running_script() {
+        let engine = AsyncEngine::new();
+        // Start an endless script, then stop waiting for it.
+        let abandoned =
+            tokio::time::timeout(Duration::from_millis(50), engine.eval("while (true) {}")).await;
+        assert!(abandoned.is_err());
+        // Dropping must terminate the script and join the thread.
+        drop(engine);
+    }
+
+    #[test]
+    fn test_owned_value_display() {
+        assert_eq!(OwnedValue::Undefined.to_string(), "undefined");
+        assert_eq!(OwnedValue::Null.to_string(), "null");
+        assert_eq!(OwnedValue::Boolean(true).to_string(), "true");
+        assert_eq!(OwnedValue::Number(0.1).to_string(), "0.1");
+        assert_eq!(OwnedValue::String("s".into()).to_string(), "s");
     }
 }
 

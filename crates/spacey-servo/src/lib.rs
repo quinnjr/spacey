@@ -26,9 +26,11 @@
 
 #![warn(missing_docs)]
 
-use parking_lot::RwLock;
-use spacey_spidermonkey::Engine;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
+
+use spacey_spidermonkey::Engine;
 
 mod bindings;
 mod event_loop;
@@ -46,10 +48,11 @@ pub use runtime::SpaceyRuntime;
 /// The main Spacey-Servo integration struct.
 ///
 /// This provides the glue between Servo's expectations and Spacey's
-/// JavaScript engine implementation.
+/// JavaScript engine implementation. Like the engine it owns, it belongs to
+/// one thread.
 #[derive(Clone)]
 pub struct SpaceyServo {
-    engine: Arc<RwLock<Engine>>,
+    engine: Rc<RefCell<Engine>>,
     event_loop: Arc<EventLoop>,
 }
 
@@ -64,15 +67,25 @@ impl SpaceyServo {
     /// let servo = SpaceyServo::new();
     /// ```
     pub fn new() -> Self {
-        let engine = Arc::new(RwLock::new(Engine::new()));
+        let engine = Rc::new(RefCell::new(Engine::new()));
         let event_loop = Arc::new(EventLoop::new());
 
         Self { engine, event_loop }
     }
 
     /// Get a reference to the JavaScript engine.
-    pub fn engine(&self) -> Arc<RwLock<Engine>> {
-        Arc::clone(&self.engine)
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use spacey_servo::SpaceyServo;
+    ///
+    /// let servo = SpaceyServo::new();
+    /// let v = servo.engine().borrow_mut().eval("1 + 1;").unwrap();
+    /// assert_eq!(v.as_number(), Some(2.0));
+    /// ```
+    pub fn engine(&self) -> Rc<RefCell<Engine>> {
+        Rc::clone(&self.engine)
     }
 
     /// Get a reference to the event loop.
@@ -80,7 +93,8 @@ impl SpaceyServo {
         Arc::clone(&self.event_loop)
     }
 
-    /// Execute JavaScript code in the Servo context.
+    /// Execute JavaScript code in the Servo context, returning the
+    /// completion value as a string (see `Engine::display`).
     ///
     /// # Example
     ///
@@ -89,12 +103,12 @@ impl SpaceyServo {
     ///
     /// let servo = SpaceyServo::new();
     /// let result = servo.eval("1 + 2;");
-    /// assert!(result.is_ok());
+    /// assert_eq!(result.as_deref(), Ok("3"));
     /// ```
     pub fn eval(&self, source: &str) -> Result<String, String> {
-        let mut engine = self.engine.write();
+        let mut engine = self.engine.borrow_mut();
         let value = engine.eval(source).map_err(|e| format!("{:?}", e))?;
-        Ok(format!("{:?}", value))
+        Ok(engine.display(value))
     }
 
     /// Execute a script file.
@@ -118,7 +132,7 @@ mod tests {
     #[test]
     fn test_create_servo() {
         let servo = SpaceyServo::new();
-        let result = servo.engine().write().eval("1 + 1;");
+        let result = servo.engine().borrow_mut().eval("1 + 1;");
         if let Err(e) = &result {
             eprintln!("Error: {:?}", e);
         }
@@ -140,6 +154,6 @@ mod tests {
         servo.eval("var y = 20;").unwrap();
         let result = servo.eval("x + y;");
 
-        assert!(result.is_ok());
+        assert_eq!(result.as_deref(), Ok("30"));
     }
 }

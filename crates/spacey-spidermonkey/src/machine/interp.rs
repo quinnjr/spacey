@@ -368,7 +368,9 @@ fn compile_error_message(error: &Error) -> &str {
         | Error::ReferenceError(m)
         | Error::RangeError(m)
         | Error::InternalError(m)
-        | Error::Io(m) => m,
+        | Error::Io(m)
+        | Error::Thrown(m) => m,
+        Error::Terminated => "terminated",
     }
 }
 
@@ -475,14 +477,39 @@ impl Context {
     /// assert!(cx.take_exception().is_some());
     /// ```
     pub fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
+        self.evaluate_with(source, origin, false)
+    }
+
+    /// [`Context::evaluate`] for TypeScript source: the parser strips the
+    /// type syntax and the rest runs as JavaScript.
+    pub(crate) fn evaluate_typescript(
+        &mut self,
+        source: &str,
+        origin: &ScriptOrigin,
+    ) -> JsResult<Value> {
+        self.evaluate_with(source, origin, true)
+    }
+
+    fn evaluate_with(
+        &mut self,
+        source: &str,
+        origin: &ScriptOrigin,
+        typescript: bool,
+    ) -> JsResult<Value> {
         let entry = self.begin_entry();
-        let result =
-            std::panic::catch_unwind(AssertUnwindSafe(|| self.evaluate_inner(source, origin)));
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.evaluate_inner(source, origin, typescript)
+        }));
         self.end_entry(entry, result)
     }
 
     /// [`Context::evaluate`] without the bookkeeping of an entry.
-    fn evaluate_inner(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
+    fn evaluate_inner(
+        &mut self,
+        source: &str,
+        origin: &ScriptOrigin,
+        typescript: bool,
+    ) -> JsResult<Value> {
         if self.interrupt.terminating {
             // A native ignored a termination and evaluates more code.
             return Err(Thrown);
@@ -491,6 +518,7 @@ impl Context {
         self.enter_rust_call()?;
         let budget = self.vm.stack_budget;
         let mut parser = Parser::new(source);
+        parser.set_typescript_mode(typescript);
         parser.set_stack_budget(budget);
         let compiled = parser.parse_program().and_then(|program| {
             let mut compiler = Compiler::new();
@@ -819,12 +847,6 @@ impl Context {
         }
     }
 
-    /// Throws the `InternalError` for an opcode a later task implements.
-    fn not_implemented(&mut self, opcode: OpCode, task: u8) -> Thrown {
-        let message = format!("opcode {opcode:?} is not implemented yet (Task {task})");
-        self.throw_named_error("InternalError", &message)
-    }
-
     /// Executes one instruction of the top frame.
     fn step(
         &mut self,
@@ -1107,10 +1129,6 @@ impl Context {
                 }
             }
             OpCode::ForInDone => self.pop_n(2),
-            // Never emitted; deleted with the old VM.
-            OpCode::MakeClosure | OpCode::LoadArgument | OpCode::ArgumentsLength => {
-                return Err(self.not_implemented(op, 16));
-            }
         }
         Ok(Flow::Next)
     }
@@ -1689,6 +1707,10 @@ impl Context {
 mod es3_tests;
 
 #[cfg(test)]
+#[path = "interp_ported_tests.rs"]
+mod ported_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::machine::{Context, Value};
@@ -2212,17 +2234,6 @@ pub(crate) mod tests {
         assert_eq!(ok(""), "undefined");
         assert_eq!(ok("if (0) 1;"), "undefined");
         assert_eq!(ok("{}"), "undefined");
-    }
-
-    #[test]
-    fn test_deferred_opcodes_throw_internal_error() {
-        // Only opcodes the old VM alone emits are left.
-        let mut cx = Context::new();
-        let _ = cx.not_implemented(OpCode::MakeClosure, 16);
-        let e = cx.take_exception().expect("thrown");
-        let e = render_thrown(&mut cx, e);
-        assert!(e.starts_with("InternalError"), "{e}");
-        assert!(e.contains("MakeClosure"), "{e}");
     }
 
     #[test]

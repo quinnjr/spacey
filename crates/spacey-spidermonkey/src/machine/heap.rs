@@ -249,6 +249,19 @@ impl<T> fmt::Debug for Gc<T> {
 /// Marking is iterative: [`Tracer::mark`] pushes newly reached cells onto a
 /// worklist that the heap drains, so arbitrarily deep object graphs never
 /// overflow the stack.
+///
+/// Embedders meet it in the tracer they give
+/// [`Context::set_embedder_tracer`](crate::machine::Context::set_embedder_tracer):
+///
+/// ```
+/// use spacey_spidermonkey::{Context, Tracer};
+///
+/// let mut cx = Context::new();
+/// let kept = cx.new_object();
+/// cx.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| t.mark(kept))));
+/// cx.collect_garbage();
+/// assert!(kept.prototype().is_some());
+/// ```
 pub struct Tracer {
     worklist: Vec<NonNull<GcHeader>>,
     /// The epoch of the collection in progress; never 0.

@@ -156,10 +156,6 @@ pub struct FunctionTemplate {
     /// The byte range of the function's source text in the compiled source
     /// (see [`crate::ast::FunctionExpression::span`]); `None` for a script.
     pub source: Option<crate::lexer::Span>,
-    /// Names of `captures`, index for index, used only by the old VM.
-    /// LEGACY(task-16): delete with the old VM.
-    #[doc(hidden)]
-    pub legacy_capture_names: Vec<String>,
 }
 
 impl FunctionTemplate {
@@ -659,11 +655,6 @@ pub enum OpCode {
     /// truncate the stack to `H.stack_depth`, push a *return(value)*
     /// completion record and jump to `H.finally_target`.
     Return,
-    /// Create a closure by capturing variables from the current scope
-    /// Operand: Constant index of base function
-    /// Top of stack should have a string with comma-separated variable names to capture
-    /// No longer emitted. LEGACY(task-16): delete with the old VM.
-    MakeClosure,
     /// Instantiate a function: `Constant(i)` naming a [`Constant::Function`],
     /// `[] -> [function]`. Each entry of the template's `captures` is
     /// resolved against the running frame: `from_parent_local` takes the
@@ -763,12 +754,6 @@ pub enum OpCode {
     /// Emitted only in function code; its presence sets
     /// [`FunctionTemplate::uses_arguments`].
     LoadArguments,
-    /// Load specific argument by index. Never emitted.
-    /// LEGACY(task-16): delete with the old VM.
-    LoadArgument,
-    /// Get arguments.length. Never emitted.
-    /// LEGACY(task-16): delete with the old VM.
-    ArgumentsLength,
     /// Throw: `[value] -> (unwinds)`; see [`Handler`] for the handler search.
     Throw,
     /// No operation
@@ -778,107 +763,9 @@ pub enum OpCode {
     Halt,
 }
 
-/// The old VM's view of a constant.
-///
-/// LEGACY(task-16): the one reference from the compiler to the old runtime;
-/// delete with the old VM.
-///
-/// # Examples
-///
-/// ```
-/// use spacey_spidermonkey::compiler::Constant;
-/// use spacey_spidermonkey::runtime::value::Value;
-///
-/// assert_eq!(Value::from(&Constant::Number(2.0)), Value::Number(2.0));
-/// ```
-impl From<&Constant> for crate::runtime::value::Value {
-    fn from(constant: &Constant) -> Self {
-        use crate::runtime::function::{Callable, Function};
-        use crate::runtime::value::Value;
-
-        match constant {
-            Constant::Number(n) => Value::Number(*n),
-            Constant::String(s) => Value::String(s.clone()),
-            // The old VM's strings are Rust strings: lone surrogates become
-            // U+FFFD.
-            Constant::StringUnits(units) => Value::String(String::from_utf16_lossy(units)),
-            Constant::BigInt(s) => Value::BigInt(s.clone()),
-            Constant::RegExp { pattern, flags } => Value::String(format!("/{pattern}/{flags}")),
-            Constant::Function(template) => {
-                // The old VM binds a named function expression through
-                // `name.is_some()`; templates do that with `LoadCallee`.
-                let mut function = Function::new(
-                    None,
-                    template.params.clone(),
-                    template.code.clone(),
-                    usize::from(template.local_count),
-                );
-                function.legacy_template = Some(Arc::clone(template));
-                Value::Function(Arc::new(Callable::Function(function)))
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::function::Callable;
-    use crate::runtime::value::Value;
-
-    fn template() -> FunctionTemplate {
-        FunctionTemplate {
-            name: Some("f".into()),
-            params: vec!["a".into()],
-            code: Bytecode::new(),
-            local_count: 2,
-            captures: vec![],
-            captured_locals: vec![],
-            strict: false,
-            uses_arguments: false,
-            lines: vec![],
-            source: None,
-            legacy_capture_names: vec![],
-        }
-    }
-
-    // LEGACY(task-16): tests of the old-VM shim; delete with it.
-    #[test]
-    fn test_from_constant_number_string_bigint() {
-        assert_eq!(Value::from(&Constant::Number(1.5)), Value::Number(1.5));
-        assert_eq!(
-            Value::from(&Constant::String("s".into())),
-            Value::String("s".into())
-        );
-        assert_eq!(
-            Value::from(&Constant::BigInt("9".into())),
-            Value::BigInt("9".into())
-        );
-    }
-
-    #[test]
-    fn test_from_constant_regexp_uses_slash_form() {
-        let c = Constant::RegExp {
-            pattern: "a+".into(),
-            flags: "g".into(),
-        };
-        assert_eq!(Value::from(&c), Value::String("/a+/g".into()));
-    }
-
-    #[test]
-    fn test_from_constant_function_keeps_template() {
-        let t = Arc::new(template());
-        let Value::Function(callable) = Value::from(&Constant::Function(Arc::clone(&t))) else {
-            panic!("expected a function value");
-        };
-        let Callable::Function(f) = callable.as_ref() else {
-            panic!("expected a script function");
-        };
-        assert_eq!(f.name, None);
-        assert_eq!(f.params, t.params);
-        assert_eq!(f.local_count, 2);
-        assert_eq!(f.legacy_template.as_deref(), Some(&*t));
-    }
 
     #[test]
     fn test_bytecode_add_constant_and_emit() {

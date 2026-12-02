@@ -51,19 +51,23 @@ pub enum Completion {
     Object(String),
 }
 
-impl From<Value> for Completion {
-    fn from(value: Value) -> Self {
-        match value {
-            Value::Undefined => Completion::Undefined,
-            Value::Null => Completion::Null,
-            Value::Boolean(boolean) => Completion::Boolean(boolean),
-            Value::Number(number) => Completion::Number(number),
-            Value::String(string) => Completion::String(string),
-            other @ (Value::Symbol(_)
-            | Value::BigInt(_)
-            | Value::Object(_)
-            | Value::Function(_)
-            | Value::NativeObject(_)) => Completion::Object(other.to_js_string()),
+impl Completion {
+    /// Copies `value`, the completion value of the last script `engine`
+    /// ran; strings and non-primitives through [`Engine::display`].
+    fn new(engine: &mut Engine, value: Value) -> Self {
+        if value.is_undefined() {
+            Completion::Undefined
+        } else if value.is_null() {
+            Completion::Null
+        } else if let Some(boolean) = value.as_boolean() {
+            Completion::Boolean(boolean)
+        } else if let Some(number) = value.as_number() {
+            Completion::Number(number)
+        } else if value.is_string() {
+            Completion::String(engine.display(value))
+        } else {
+            // Symbols, BigInts and objects.
+            Completion::Object(engine.display(value))
         }
     }
 }
@@ -81,10 +85,18 @@ pub enum ScriptErrorKind {
     Range,
     /// The engine itself failed.
     Internal,
+    /// A value that is not one of the errors above was thrown and not
+    /// caught; the message is the value as text (`name: message` for an
+    /// error object).
+    Thrown,
+    /// The script was terminated before it finished.
+    Terminated,
 }
 
 impl ScriptErrorKind {
-    /// The name of the matching ECMAScript error constructor.
+    /// The name of the matching ECMAScript error constructor; for
+    /// [`ScriptErrorKind::Thrown`] and [`ScriptErrorKind::Terminated`], a
+    /// description.
     ///
     /// ```
     /// use spacey_servo::ScriptErrorKind;
@@ -98,6 +110,8 @@ impl ScriptErrorKind {
             ScriptErrorKind::Reference => "ReferenceError",
             ScriptErrorKind::Range => "RangeError",
             ScriptErrorKind::Internal => "InternalError",
+            ScriptErrorKind::Thrown => "Uncaught exception",
+            ScriptErrorKind::Terminated => "Terminated",
         }
     }
 }
@@ -129,6 +143,11 @@ impl From<Error> for ScriptError {
             Error::InternalError(message) | Error::Io(message) => {
                 (ScriptErrorKind::Internal, message)
             }
+            Error::Thrown(message) => (ScriptErrorKind::Thrown, message),
+            Error::Terminated => (
+                ScriptErrorKind::Terminated,
+                "the script was terminated".to_owned(),
+            ),
         };
         Self { kind, message }
     }
@@ -172,9 +191,12 @@ pub fn evaluate_in_realm(realm: RealmId, source: &str) -> Result<Completion, Scr
     let mut engine = REALMS
         .with_borrow_mut(|realms| realms.remove(&realm))
         .unwrap_or_default();
-    let result = engine.eval(source);
+    let result = engine
+        .eval(source)
+        .map(|value| Completion::new(&mut engine, value))
+        .map_err(ScriptError::from);
     REALMS.with_borrow_mut(|realms| realms.insert(realm, engine));
-    result.map(Completion::from).map_err(ScriptError::from)
+    result
 }
 
 /// Destroys the realm `realm` of the current thread, dropping its engine and
@@ -341,6 +363,8 @@ mod tests {
                 ScriptErrorKind::Internal,
             ),
             (Error::Io(String::new()), ScriptErrorKind::Internal),
+            (Error::Thrown(String::new()), ScriptErrorKind::Thrown),
+            (Error::Terminated, ScriptErrorKind::Terminated),
         ];
         for (error, kind) in cases {
             assert_eq!(ScriptError::from(error).kind, kind);
@@ -353,5 +377,32 @@ mod tests {
         assert_eq!(ScriptErrorKind::Reference.name(), "ReferenceError");
         assert_eq!(ScriptErrorKind::Range.name(), "RangeError");
         assert_eq!(ScriptErrorKind::Internal.name(), "InternalError");
+        assert_eq!(ScriptErrorKind::Thrown.name(), "Uncaught exception");
+        assert_eq!(ScriptErrorKind::Terminated.name(), "Terminated");
+    }
+
+    #[test]
+    fn test_evaluate_in_realm_objects_convert_through_to_string() {
+        let realm = RealmId(110);
+        assert_eq!(
+            evaluate_in_realm(realm, "[1, [2, 3]];"),
+            Ok(Completion::Object("1,2,3".to_string()))
+        );
+        assert_eq!(
+            evaluate_in_realm(realm, "Symbol('s');"),
+            Ok(Completion::Object("Symbol(s)".to_string()))
+        );
+        discard_realm(realm);
+    }
+
+    #[test]
+    fn test_evaluate_in_realm_uncaught_throw_is_thrown_kind() {
+        let realm = RealmId(111);
+        let error = evaluate_in_realm(realm, "throw new Error('boom');").unwrap_err();
+        assert_eq!(error.kind, ScriptErrorKind::Thrown);
+        assert_eq!(error.to_string(), "Uncaught exception: Error: boom");
+        let error = evaluate_in_realm(realm, "null.x;").unwrap_err();
+        assert_eq!(error.kind, ScriptErrorKind::Type);
+        discard_realm(realm);
     }
 }

@@ -710,7 +710,6 @@ fn test_closure_opcode_references_function_constant() {
         bytecode.constants[idx as usize],
         Constant::Function(_)
     ));
-    assert!(!opcodes(&bytecode).contains(&OpCode::MakeClosure));
 }
 
 #[test]

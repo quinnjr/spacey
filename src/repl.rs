@@ -610,7 +610,7 @@ impl Repl {
 
         match self.engine.eval_file(path) {
             Ok(value) => {
-                println!("{}", format_value(&value));
+                println!("{}", format_value(&mut self.engine, value));
             }
             Err(e) => {
                 print_error(&e);
@@ -621,7 +621,7 @@ impl Repl {
     fn eval_and_print(&mut self, input: &str) {
         match self.engine.eval(input) {
             Ok(value) => {
-                println!("{}", format_value(&value));
+                println!("{}", format_value(&mut self.engine, value));
             }
             Err(e) => {
                 print_error(&e);
@@ -642,30 +642,22 @@ enum CommandResult {
     Exit,
 }
 
-/// Format a JavaScript value for display with syntax coloring
-fn format_value(value: &Value) -> String {
-    match value {
-        Value::Undefined => "undefined".blue().dimmed().to_string(),
-        Value::Null => "null".blue().to_string(),
-        Value::Boolean(b) => b.to_string().yellow().to_string(),
-        Value::Number(n) => {
-            if n.is_nan() {
-                "NaN".yellow().to_string()
-            } else if n.is_infinite() {
-                if *n > 0.0 {
-                    "Infinity".yellow().to_string()
-                } else {
-                    "-Infinity".yellow().to_string()
-                }
-            } else {
-                n.to_string().yellow().to_string()
-            }
-        }
-        Value::String(s) => format!("'{}'", s).green().to_string(),
-        Value::Symbol(id) => format!("Symbol({})", id).magenta().to_string(),
-        Value::BigInt(n) => format!("{}n", n).yellow().to_string(),
-        Value::Object(_) | Value::NativeObject(_) => "[object Object]".cyan().to_string(),
-        Value::Function(_) => "[Function]".magenta().to_string(),
+/// Format a JavaScript value for display with syntax coloring. `value` is
+/// the completion value of the engine's last script.
+fn format_value(engine: &mut Engine, value: Value) -> String {
+    if value.is_undefined() {
+        return "undefined".blue().dimmed().to_string();
+    }
+    if value.is_null() {
+        return "null".blue().to_string();
+    }
+    match engine.context().type_of(value) {
+        "boolean" | "number" => engine.display(value).yellow().to_string(),
+        "string" => format!("'{}'", engine.display(value)).green().to_string(),
+        "symbol" => engine.display(value).magenta().to_string(),
+        "bigint" => format!("{}n", engine.display(value)).yellow().to_string(),
+        "function" => "[Function]".magenta().to_string(),
+        _ => "[object Object]".cyan().to_string(),
     }
 }
 
@@ -701,6 +693,25 @@ mod tests {
             Some((ReplCommand::Load, Some("test.js")))
         ));
         assert!(ReplCommand::parse("not a command").is_none());
+    }
+
+    #[test]
+    fn test_format_value_of_each_type() {
+        let mut engine = Engine::new();
+        for (src, plain) in [
+            ("undefined;", "undefined"),
+            ("null;", "null"),
+            ("true;", "true"),
+            ("1.5;", "1.5"),
+            ("'s';", "'s'"),
+            ("Symbol('d');", "Symbol(d)"),
+            ("(function () {});", "[Function]"),
+            ("[1, 2];", "[object Object]"),
+        ] {
+            let v = engine.eval(src).unwrap();
+            let shown = format_value(&mut engine, v);
+            assert!(shown.contains(plain), "{src}: {shown}");
+        }
     }
 
     #[test]

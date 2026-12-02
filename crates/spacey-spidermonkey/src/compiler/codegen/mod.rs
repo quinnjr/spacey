@@ -93,9 +93,6 @@ struct FunctionState {
     pending_label: Option<String>,
     /// The function's captures
     captures: Vec<Capture>,
-    /// Names of `captures`, index for index.
-    /// LEGACY(task-16): only feeds `legacy_capture_names`.
-    capture_names: Vec<String>,
     /// Local slots captured by inner functions
     captured_locals: BTreeSet<u16>,
     /// Constant-pool indices of string constants, for deduplication
@@ -636,8 +633,6 @@ impl Compiler {
             uses_arguments: state.uses_arguments,
             lines: state.lines,
             source,
-            // LEGACY(task-16): names for the old VM.
-            legacy_capture_names: state.capture_names,
         }
     }
 
@@ -788,7 +783,7 @@ impl Compiler {
         }
         Ok(match Self::capture_for_child(&mut self.enclosing, name)? {
             Lookup::Capture(capture, withs) => (
-                Binding::Capture(add_capture(&mut self.state, capture, name)?),
+                Binding::Capture(add_capture(&mut self.state, capture)?),
                 with_count(own_withs + withs),
             ),
             Lookup::Global(withs) => (Binding::Global, with_count(own_withs + withs)),
@@ -828,7 +823,7 @@ impl Compiler {
             Lookup::Capture(capture, withs) => Lookup::Capture(
                 Capture {
                     from_parent_local: false,
-                    index: add_capture(&mut parent.state, capture, name)?,
+                    index: add_capture(&mut parent.state, capture)?,
                 },
                 withs + parent_withs,
             ),
@@ -2316,16 +2311,13 @@ impl Compiler {
 
 /// Adds `capture` to a function's captures (once), returning its index; a
 /// `SyntaxError` past `u16::MAX` captures.
-/// LEGACY(task-16): `name` only feeds `legacy_capture_names`.
-fn add_capture(state: &mut FunctionState, capture: Capture, name: &str) -> Result<u16, Error> {
+fn add_capture(state: &mut FunctionState, capture: Capture) -> Result<u16, Error> {
     if let Some(idx) = state.captures.iter().position(|c| *c == capture) {
         return Ok(idx as u16);
     }
     let idx = u16::try_from(state.captures.len())
         .map_err(|_| Error::SyntaxError("too many captured variables".into()))?;
     state.captures.push(capture);
-    // LEGACY(task-16): names for the old VM.
-    state.capture_names.push(name.to_string());
     Ok(idx)
 }
 

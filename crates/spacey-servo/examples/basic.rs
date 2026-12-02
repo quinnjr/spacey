@@ -16,7 +16,7 @@ fn main() {
     let bindings = DomBindings::new();
     {
         let engine_arc = servo.engine();
-        let mut engine = engine_arc.write();
+        let mut engine = engine_arc.borrow_mut();
         bindings
             .install(&mut engine)
             .expect("Failed to install DOM bindings");
