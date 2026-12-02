@@ -895,6 +895,12 @@ impl Context {
                 let s = self.intern(type_name);
                 self.push(Value::string(s));
             }
+            OpCode::DeleteGlobal => {
+                let key = self.key(property_name(template, instruction));
+                let global = self.global();
+                let deleted = self.delete(global, key)?;
+                self.push(Value::boolean(deleted));
+            }
             OpCode::DeclareGlobalVar => {
                 let key = self.key(property_name(template, instruction));
                 let global = self.global();

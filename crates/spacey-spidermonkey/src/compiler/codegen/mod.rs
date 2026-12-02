@@ -1980,10 +1980,7 @@ impl Compiler {
                 return Ok(());
             }
             UnaryOperator::Delete => unreachable!("handled above"),
-            UnaryOperator::Plus => {
-                // Unary + converts to number; not yet emitted
-                return Ok(());
-            }
+            UnaryOperator::Plus => OpCode::ToNumber,
         };
 
         self.emit(Instruction::simple(opcode));
@@ -2009,10 +2006,51 @@ impl Compiler {
                     }
                 }
             }
+            Expression::Identifier(id) => self.compile_delete_name(&id.name)?,
             _ => {
-                // delete on a variable or other expression: true, no effect
+                // Not a reference: evaluated for its effects, then true.
+                self.compile_expression(argument)?;
+                self.emit(Instruction::simple(OpCode::Pop));
                 self.emit(Instruction::simple(OpCode::LoadTrue));
             }
+        }
+        Ok(())
+    }
+
+    /// `delete name` (ES3 11.4.1): deletes the property of a `with` object
+    /// or the global object that the name resolves to, true for an
+    /// unresolvable name, and false for a variable, parameter or function
+    /// of function code (they are DontDelete).
+    fn compile_delete_name(&mut self, name: &str) -> Result<(), Error> {
+        if self.state.strict {
+            return Err(Error::SyntaxError(
+                "Delete of an unqualified identifier in strict mode".into(),
+            ));
+        }
+        let (binding, withs) = self.resolve(name);
+        let mut pending = None;
+        if withs > 0 {
+            let not_found = self.emit_with_test(name, withs);
+            let idx = self.string_constant(name);
+            self.emit(Instruction::with_operand(
+                OpCode::DeleteProperty,
+                Operand::Property(idx),
+            ));
+            pending = Some(self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0))));
+            self.patch_jump_here(not_found);
+            self.emit(Instruction::simple(OpCode::Pop));
+        }
+        if let Binding::Global = binding {
+            let idx = self.string_constant(name);
+            self.emit(Instruction::with_operand(
+                OpCode::DeleteGlobal,
+                Operand::Property(idx),
+            ));
+        } else {
+            self.emit(Instruction::simple(OpCode::LoadFalse));
+        }
+        if let Some(done) = pending {
+            self.patch_jump_here(done);
         }
         Ok(())
     }

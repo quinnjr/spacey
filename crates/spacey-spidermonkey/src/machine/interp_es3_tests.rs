@@ -714,3 +714,59 @@ fn test_var_in_named_function_expression_shadows_its_name() {
         "v"
     );
 }
+
+#[test]
+fn test_delete_identifier() {
+    assert_eq!(ok("var x = 1; delete x;"), "false");
+    assert_eq!(ok("var x = 1; delete x; x;"), "1");
+    assert_eq!(ok("y = 1; delete y;"), "true");
+    assert_eq!(ok("y = 1; delete y; typeof y;"), "undefined");
+    assert_eq!(ok("delete nope;"), "true");
+    assert_eq!(ok("function g() {} delete g;"), "false");
+    assert_eq!(ok("delete NaN;"), "false");
+    // Function code: locals, parameters, `arguments` and captured variables
+    // cannot be deleted.
+    assert_eq!(
+        ok("function f() { var a = 1; return delete a; } f();"),
+        "false"
+    );
+    assert_eq!(ok("(function (p) { return delete p; })(1);"), "false");
+    assert_eq!(ok("(function () { return delete arguments; })();"), "false");
+    assert_eq!(
+        ok("(function () { var c = 1; return (function () { return delete c; })(); })();"),
+        "false"
+    );
+    // Through `with`: the object's property, or the binding behind it.
+    assert_eq!(
+        ok("var o = {w: 1}; var r; with (o) { r = delete w; } r + ',' + ('w' in o);"),
+        "true,false"
+    );
+    assert_eq!(ok("z = 1; with ({}) { delete z; } typeof z;"), "undefined");
+    assert_eq!(
+        ok("var v = 1; var r; with ({}) { r = delete v; } r;"),
+        "false"
+    );
+    let e = err("'use strict'; var x; delete x;");
+    assert!(e.starts_with("SyntaxError"), "{e}");
+}
+
+#[test]
+fn test_delete_of_non_reference_evaluates_operand() {
+    assert_eq!(
+        ok("var n = 0; function f() { n++; return 1; } delete f(); n;"),
+        "1"
+    );
+    assert_eq!(ok("delete 1;"), "true");
+}
+
+#[test]
+fn test_unary_plus_converts_to_number() {
+    assert_eq!(ok("+'3';"), "3");
+    assert_eq!(ok("typeof +'3';"), "number");
+    assert_eq!(ok("+true;"), "1");
+    assert_eq!(ok("+'';"), "0");
+    assert_eq!(ok("+null;"), "0");
+    assert_eq!(ok("+'x';"), "NaN");
+    assert_eq!(ok("+{valueOf: function () { return 4; }};"), "4");
+    assert_eq!(ok("+'3' + +'4';"), "7");
+}

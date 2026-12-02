@@ -544,6 +544,12 @@ pub enum OpCode {
     /// `[] -> [type string]`. Yields `"undefined"` when the global object
     /// has no property `name` instead of throwing.
     TypeOfGlobal,
+    /// `delete` of an identifier that resolves to a global: `Property(name)`,
+    /// `[] -> [bool]`. Deletes the global object's own property `name`:
+    /// false if it is non-configurable, true otherwise (also when there is
+    /// no such property). Never emitted in strict code, where `delete` of an
+    /// identifier is a `SyntaxError`.
+    DeleteGlobal,
     /// Declare a global `var` or function: `Property(name)`, `[] -> []`. If
     /// the global object has no own property `name`, define it as a
     /// writable, enumerable, non-configurable (DontDelete) data property
