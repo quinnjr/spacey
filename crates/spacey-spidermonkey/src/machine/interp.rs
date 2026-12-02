@@ -6,17 +6,17 @@
 
 //! The bytecode interpreter.
 //!
-//! One dispatch loop, [`Context::run`], executes the frame on top of the
+//! One dispatch loop, `Context::run`, executes the frame on top of the
 //! context's frame stack until the frame it was entered for has finished.
 //! The loop is re-entrant: Rust code running inside it (a conversion calling
 //! `valueOf`, later a native function) may push another frame and enter the
 //! loop again, and the inner loop returns when that frame is done.
 //!
-//! Frames, the operand stack and the local slots all live in [`VmState`] on
+//! Frames, the operand stack and the local slots all live in `VmState` on
 //! the [`Context`], so a collection sees them as roots. A frame's operand
 //! stack is the part of the shared stack above its `stack_base`; its locals
 //! are the slots from its `locals_base`. A local listed in
-//! [`FunctionTemplate::captured_locals`] is a [`VarCell`] on the heap that
+//! [`FunctionTemplate::captured_locals`] is a `VarCell` on the heap that
 //! closures can share (see [`crate::compiler::bytecode`]).
 //!
 //! A call from script to a script function pushes a frame and the loop
@@ -49,7 +49,7 @@
 //! # Exceptions
 //!
 //! An instruction that throws (a `Throw`, a failing operation, a call that
-//! returns `Err(Thrown)`) hands the exception to [`Context::unwind`], the
+//! returns `Err(Thrown)`) hands the exception to `Context::unwind`, the
 //! one place that consults handler tables. It searches the top frame's
 //! table at the frame's `pc` and resumes at the catch or `finally` block it
 //! finds; otherwise it pops the frame and searches the caller at its call
@@ -63,7 +63,7 @@
 //! root); a catch block finds it in its frame's exception register, a
 //! `finally` block in the completion record on the operand stack. A
 //! completion record is two operand slots, a tag and a payload, see
-//! [`Completion`].
+//! `Completion`.
 
 use std::cell::Cell;
 use std::fmt::Write as _;

@@ -10,7 +10,7 @@
 //! recurse once per nesting level of their input. Instead of guessing a
 //! nesting limit, they measure the Rust stack they use: the outermost engine
 //! entry on a thread records the address of one of its locals (a
-//! [`StackScope`]), and every recursive entry point compares the address of
+//! `StackScope`), and every recursive entry point compares the address of
 //! one of its own locals against it. When the distance exceeds the caller's
 //! budget, the entry point fails cleanly (a `SyntaxError` from the parser
 //! and the compiler, a `RangeError` from the interpreter) instead of letting

@@ -11,7 +11,7 @@
 //! Every function object is callable and constructible. Its
 //! [`FunctionData`] is one of:
 //!
-//! - a *script function*: a [`FunctionTemplate`] and the [`VarCell`]s its
+//! - a *script function*: a [`FunctionTemplate`] and the `VarCell`s its
 //!   captures resolved to when the `Closure` instruction created it;
 //! - a *native function*: a Rust [`NativeFn`] and the slot values it was
 //!   created with (see [`Context::new_native_function`]);
@@ -57,7 +57,7 @@
 //!
 //! A frame of a template with `uses_arguments` gets an arguments object when
 //! it is entered. In non-strict code each parameter `i` below the argument
-//! count is *mapped* (ES5 10.6): the parameter's local slot is a [`VarCell`]
+//! count is *mapped* (ES5 10.6): the parameter's local slot is a `VarCell`
 //! (even when no closure captures it) and the arguments object refers to the
 //! same cell for index `i`, so `arguments[i]` and the parameter always read
 //! and write one value, including after the function has returned. Defining
@@ -605,7 +605,7 @@ impl Context {
         self.vm.stack_budget = bytes;
     }
 
-    /// Calls `callee` with `this` and `args` (ES5 13.2.1 [[Call]]).
+    /// Calls `callee` with `this` and `args` (ES5 13.2.1 \[\[Call\]\]).
     ///
     /// # Errors
     ///
@@ -631,7 +631,7 @@ impl Context {
         self.call_from_rust(callee, this, args, false)
     }
 
-    /// Applies `new` to `callee` with `args` (ES5 13.2.2 [[Construct]]).
+    /// Applies `new` to `callee` with `args` (ES5 13.2.2 \[\[Construct\]\]).
     ///
     /// # Errors
     ///
