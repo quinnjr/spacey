@@ -137,6 +137,20 @@ enum FunctionBody<'a> {
     Expression(&'a Expression),
 }
 
+/// How [`Compiler::compile_modify`] computes the value it stores from the
+/// old one.
+#[derive(Clone, Copy)]
+enum Modify<'a> {
+    /// `target op= right`: stores and yields `old op right`.
+    Compound(OpCode, &'a Expression),
+    /// `++target` (`Add`) or `--target` (`Sub`): stores and yields
+    /// `ToNumber(old) ± 1`.
+    Prefix(OpCode),
+    /// `target++` or `target--`: stores `ToNumber(old) ± 1` and yields
+    /// `ToNumber(old)`.
+    Postfix(OpCode),
+}
+
 /// How a function literal appears in the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FunctionKind {
@@ -1512,21 +1526,46 @@ impl Compiler {
         }
     }
 
+    /// Compiles an assignment (ES3 11.13). For `=` the target's object and
+    /// key are evaluated before the right side; a compound assignment reads
+    /// and writes one reference, evaluated once (see [`Compiler::compile_modify`]).
     fn compile_assignment(&mut self, assign: &AssignmentExpression) -> Result<(), Error> {
-        // Compile the right-hand side
-        self.compile_expression(&assign.right)?;
+        let operator = match assign.operator {
+            AssignmentOperator::Assign => None,
+            AssignmentOperator::AddAssign => Some(OpCode::Add),
+            AssignmentOperator::SubtractAssign => Some(OpCode::Sub),
+            AssignmentOperator::MultiplyAssign => Some(OpCode::Mul),
+            AssignmentOperator::DivideAssign => Some(OpCode::Div),
+            AssignmentOperator::ModuloAssign => Some(OpCode::Mod),
+            AssignmentOperator::LeftShiftAssign => Some(OpCode::Shl),
+            AssignmentOperator::RightShiftAssign => Some(OpCode::Shr),
+            AssignmentOperator::UnsignedRightShiftAssign => Some(OpCode::Ushr),
+            AssignmentOperator::BitwiseAndAssign => Some(OpCode::BitAnd),
+            AssignmentOperator::BitwiseOrAssign => Some(OpCode::BitOr),
+            AssignmentOperator::BitwiseXorAssign => Some(OpCode::BitXor),
+            AssignmentOperator::ExponentAssign
+            | AssignmentOperator::LogicalAndAssign
+            | AssignmentOperator::LogicalOrAssign
+            | AssignmentOperator::NullishCoalescingAssign => {
+                return Err(Error::SyntaxError("unsupported assignment operator".into()));
+            }
+        };
+        if let Some(op) = operator {
+            return self.compile_modify(&assign.left, Modify::Compound(op, &assign.right));
+        }
 
         match assign.left.as_ref() {
             Expression::Identifier(id) => {
+                self.compile_expression(&assign.right)?;
                 self.emit(Instruction::simple(OpCode::Dup)); // Keep value on stack
                 self.emit_store_name(&id.name)?;
             }
             Expression::Member(member) => {
-                // [value] -> [value, object] -> [object, value] -> SetProperty -> [value]
                 self.compile_expression(&member.object)?;
-                self.emit(Instruction::simple(OpCode::Swap));
                 match &member.property {
                     MemberProperty::Identifier(prop_id) => {
+                        // [obj, value] -> SetProperty -> [value]
+                        self.compile_expression(&assign.right)?;
                         let name_idx = self.string_constant(&prop_id.name);
                         self.emit(Instruction::with_operand(
                             OpCode::SetProperty,
@@ -1534,7 +1573,10 @@ impl Compiler {
                         ));
                     }
                     MemberProperty::Expression(prop_expr) => {
+                        // [obj, key, value] -> [obj, value, key] -> [value]
                         self.compile_expression(prop_expr)?;
+                        self.compile_expression(&assign.right)?;
+                        self.emit(Instruction::simple(OpCode::Swap));
                         self.emit(Instruction::simple(OpCode::SetProperty));
                     }
                 }
@@ -1544,6 +1586,133 @@ impl Compiler {
             }
         }
 
+        Ok(())
+    }
+
+    /// Compiles a read-modify-write of `target` (`target op= v`, `++target`,
+    /// `target++`): `[] -> [value]`. The reference is evaluated once: the
+    /// object and key of a member once each (the key converted once with
+    /// `ToPropertyKey`), and the `with` object that may hold an identifier
+    /// is looked up once.
+    fn compile_modify(&mut self, target: &Expression, modify: Modify<'_>) -> Result<(), Error> {
+        match target {
+            Expression::Identifier(id) => {
+                let name = id.name.as_str();
+                let (binding, withs) = self.resolve(name);
+                if withs == 0 {
+                    // [old] -> [(result,) new] -> [(result,) new]
+                    self.emit_static_load(binding, name);
+                    self.emit_modify(modify, 0)?;
+                    self.emit(Instruction::simple(OpCode::Dup));
+                    self.emit_static_store(binding, name)?;
+                } else {
+                    // [base] with the `with` object that has `name`, or
+                    // undefined, under the old value.
+                    let not_found = self.emit_with_test(name, withs);
+                    self.emit(Instruction::simple(OpCode::Dup));
+                    self.emit_get_named(name);
+                    let loaded =
+                        self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
+                    self.patch_jump_here(not_found);
+                    self.emit_static_load(binding, name);
+                    self.patch_jump_here(loaded);
+                    // [(result,) base, new]
+                    self.emit_modify(modify, 1)?;
+                    self.emit(Instruction::simple(OpCode::Swap));
+                    self.emit(Instruction::simple(OpCode::Dup));
+                    let static_store = self.emit(Instruction::with_operand(
+                        OpCode::JumpIfFalse,
+                        Operand::Jump(0),
+                    ));
+                    // [new, base] -> [base, new] -> [new]
+                    self.emit(Instruction::simple(OpCode::Swap));
+                    let idx = self.string_constant(name);
+                    self.emit(Instruction::with_operand(
+                        OpCode::SetProperty,
+                        Operand::Property(idx),
+                    ));
+                    let done = self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
+                    // [new, undefined] -> [new]
+                    self.patch_jump_here(static_store);
+                    self.emit(Instruction::simple(OpCode::Pop));
+                    self.emit(Instruction::simple(OpCode::Dup));
+                    self.emit_static_store(binding, name)?;
+                    self.patch_jump_here(done);
+                }
+            }
+            Expression::Member(member) => {
+                self.compile_expression(&member.object)?;
+                match &member.property {
+                    MemberProperty::Identifier(prop) => {
+                        // [obj] -> [obj, old] -> [(result,) obj, new] -> [(result,) new]
+                        self.emit(Instruction::simple(OpCode::Dup));
+                        self.emit_get_named(&prop.name);
+                        self.emit_modify(modify, 1)?;
+                        let idx = self.string_constant(&prop.name);
+                        self.emit(Instruction::with_operand(
+                            OpCode::SetProperty,
+                            Operand::Property(idx),
+                        ));
+                    }
+                    MemberProperty::Expression(key) => {
+                        // [obj, key] -> [obj, key, old] -> [(result,) obj, key, new]
+                        //   -> [(result,) obj, new, key] -> [(result,) new]
+                        self.compile_expression(key)?;
+                        self.emit(Instruction::simple(OpCode::ToPropertyKey));
+                        self.emit(Instruction::simple(OpCode::Dup2));
+                        self.emit(Instruction::simple(OpCode::GetProperty));
+                        self.emit_modify(modify, 2)?;
+                        self.emit(Instruction::simple(OpCode::Swap));
+                        self.emit(Instruction::simple(OpCode::SetProperty));
+                    }
+                }
+            }
+            _ => {
+                return Err(Error::SyntaxError(match modify {
+                    Modify::Compound(..) => "Invalid assignment target".into(),
+                    Modify::Prefix(_) | Modify::Postfix(_) => {
+                        "Invalid update expression argument".into()
+                    }
+                }));
+            }
+        }
+        if let Modify::Postfix(_) = modify {
+            // Drop the stored value, leaving the old one.
+            self.emit(Instruction::simple(OpCode::Pop));
+        }
+        Ok(())
+    }
+
+    /// `[base.., old] -> [base.., new]`, or for a postfix update
+    /// `[base.., old] -> [ToNumber(old), base.., new]`, where `base` is the
+    /// `slots` values (0 to 2) the reference keeps on the stack.
+    fn emit_modify(&mut self, modify: Modify<'_>, slots: usize) -> Result<(), Error> {
+        match modify {
+            Modify::Compound(op, right) => {
+                self.compile_expression(right)?;
+                self.emit(Instruction::simple(op));
+            }
+            Modify::Prefix(step) => {
+                self.emit(Instruction::simple(OpCode::ToNumber));
+                self.emit_one();
+                self.emit(Instruction::simple(step));
+            }
+            Modify::Postfix(step) => {
+                self.emit(Instruction::simple(OpCode::ToNumber));
+                self.emit(Instruction::simple(OpCode::Dup));
+                match slots {
+                    0 => {}
+                    1 => {
+                        self.emit(Instruction::simple(OpCode::Rot3));
+                    }
+                    _ => {
+                        self.emit(Instruction::simple(OpCode::Rot4));
+                    }
+                }
+                self.emit_one();
+                self.emit(Instruction::simple(step));
+            }
+        }
         Ok(())
     }
 
@@ -1823,36 +1992,12 @@ impl Compiler {
             UpdateOperator::Increment => OpCode::Add,
             UpdateOperator::Decrement => OpCode::Sub,
         };
-        match update.argument.as_ref() {
-            Expression::Identifier(id) => {
-                self.emit_load_name(&id.name);
-                if update.prefix {
-                    // ++x: [x] -> [x+1] -> [x+1, x+1] -> store -> [x+1]
-                    self.emit_one();
-                    self.emit(Instruction::simple(step));
-                    self.emit(Instruction::simple(OpCode::Dup));
-                } else {
-                    // x++: [x] -> [x, x] -> [x, x+1] -> store -> [x]
-                    self.emit(Instruction::simple(OpCode::Dup));
-                    self.emit_one();
-                    self.emit(Instruction::simple(step));
-                }
-                self.emit_store_name(&id.name)?;
-            }
-            Expression::Member(member) => {
-                // Not yet stored back: only computes the new value.
-                self.compile_member(member)?;
-                self.emit_one();
-                self.emit(Instruction::simple(step));
-            }
-            _ => {
-                return Err(Error::SyntaxError(
-                    "Invalid update expression argument".into(),
-                ));
-            }
-        }
-
-        Ok(())
+        let modify = if update.prefix {
+            Modify::Prefix(step)
+        } else {
+            Modify::Postfix(step)
+        };
+        self.compile_modify(&update.argument, modify)
     }
 
     fn emit_one(&mut self) {

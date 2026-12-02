@@ -784,6 +784,29 @@ impl Context {
                 let len = self.vm.stack.len();
                 self.vm.stack.swap(len - 1, len - 2);
             }
+            OpCode::Dup2 => {
+                let (a, b) = (self.peek(1), self.peek(0));
+                self.push(a);
+                self.push(b);
+            }
+            OpCode::Rot3 | OpCode::Rot4 => {
+                let depth = if op == OpCode::Rot3 { 3 } else { 4 };
+                let v = self.pop();
+                let at = self.vm.stack.len() + 1 - depth;
+                self.vm.stack.insert(at, v);
+            }
+            OpCode::ToNumber => {
+                self.number_operand(0)?;
+            }
+            OpCode::ToPropertyKey => {
+                let key = self.key_operand(0)?;
+                let v = match key {
+                    PropertyKey::Index(i) => Value::number(f64::from(i)),
+                    PropertyKey::String(s) => Value::string(s),
+                    PropertyKey::Symbol(symbol) => Value::symbol(symbol),
+                };
+                self.set_peek(0, v);
+            }
 
             OpCode::Add => self.op_add()?,
             OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Mod | OpCode::Pow => {

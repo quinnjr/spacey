@@ -52,6 +52,25 @@ fn binary_operator(kind: &TokenKind) -> Option<(BinaryOperator, u8)> {
     })
 }
 
+/// The ES3 assignment operator a token denotes (ES3 11.13).
+fn assignment_operator(kind: &TokenKind) -> Option<AssignmentOperator> {
+    Some(match kind {
+        TokenKind::Equal => AssignmentOperator::Assign,
+        TokenKind::PlusEqual => AssignmentOperator::AddAssign,
+        TokenKind::MinusEqual => AssignmentOperator::SubtractAssign,
+        TokenKind::StarEqual => AssignmentOperator::MultiplyAssign,
+        TokenKind::SlashEqual => AssignmentOperator::DivideAssign,
+        TokenKind::PercentEqual => AssignmentOperator::ModuloAssign,
+        TokenKind::LeftShiftEqual => AssignmentOperator::LeftShiftAssign,
+        TokenKind::RightShiftEqual => AssignmentOperator::RightShiftAssign,
+        TokenKind::UnsignedRightShiftEqual => AssignmentOperator::UnsignedRightShiftAssign,
+        TokenKind::AmpersandEqual => AssignmentOperator::BitwiseAndAssign,
+        TokenKind::PipeEqual => AssignmentOperator::BitwiseOrAssign,
+        TokenKind::CaretEqual => AssignmentOperator::BitwiseXorAssign,
+        _ => return None,
+    })
+}
+
 /// A recursive descent parser for JavaScript.
 pub struct Parser<'a> {
     scanner: Scanner<'a>,
@@ -839,11 +858,11 @@ impl<'a> Parser<'a> {
         self.guard_stack()?;
         let expr = self.parse_conditional()?;
 
-        if self.check(&TokenKind::Equal) {
+        if let Some(operator) = assignment_operator(&self.current.kind) {
             self.advance();
             let value = self.parse_assignment()?;
             return Ok(Expression::Assignment(AssignmentExpression {
-                operator: AssignmentOperator::Assign,
+                operator,
                 left: Box::new(expr),
                 right: Box::new(value),
             }));
@@ -2225,6 +2244,42 @@ mod tests {
     #[test]
     fn test_parse_assignment_operators() {
         parse_ok("a = b;");
+    }
+
+    #[test]
+    fn test_parse_compound_assignment_operators() {
+        for (src, operator) in [
+            ("a = b;", AssignmentOperator::Assign),
+            ("a += b;", AssignmentOperator::AddAssign),
+            ("a -= b;", AssignmentOperator::SubtractAssign),
+            ("a *= b;", AssignmentOperator::MultiplyAssign),
+            ("a /= b;", AssignmentOperator::DivideAssign),
+            ("a %= b;", AssignmentOperator::ModuloAssign),
+            ("a <<= b;", AssignmentOperator::LeftShiftAssign),
+            ("a >>= b;", AssignmentOperator::RightShiftAssign),
+            ("a >>>= b;", AssignmentOperator::UnsignedRightShiftAssign),
+            ("a &= b;", AssignmentOperator::BitwiseAndAssign),
+            ("a |= b;", AssignmentOperator::BitwiseOrAssign),
+            ("a ^= b;", AssignmentOperator::BitwiseXorAssign),
+        ] {
+            let Statement::Expression(stmt) = parse_stmt(src) else {
+                panic!("{src}: expected an expression statement");
+            };
+            let Expression::Assignment(assign) = stmt.expression else {
+                panic!("{src}: expected an assignment");
+            };
+            assert_eq!(assign.operator, operator, "{src}");
+        }
+        // Right-associative: `a += b -= c` is `a += (b -= c)`.
+        let Statement::Expression(stmt) = parse_stmt("a += b -= c;") else {
+            panic!("expected an expression statement");
+        };
+        let Expression::Assignment(assign) = stmt.expression else {
+            panic!("expected an assignment");
+        };
+        assert!(matches!(*assign.right, Expression::Assignment(_)));
+        // Operators outside ES3 are not accepted.
+        assert!(matches!(parse_err("a **= b;"), Error::SyntaxError(_)));
     }
 
     #[test]

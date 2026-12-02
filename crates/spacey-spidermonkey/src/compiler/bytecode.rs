@@ -449,6 +449,21 @@ pub enum OpCode {
     Dup,
     /// Swap top two values on stack
     Swap,
+    /// Duplicate the top two values: `[a, b] -> [a, b, a, b]`.
+    Dup2,
+    /// Move the top value under the next two: `[a, b, c] -> [c, a, b]`.
+    Rot3,
+    /// Move the top value under the next three: `[a, b, c, d] -> [d, a, b, c]`.
+    Rot4,
+    /// ToNumber: `[value] -> [number]`. Emitted for unary `+` and for the
+    /// old value of `++`/`--`.
+    ToNumber,
+    /// Convert a computed property key once: `[key] -> [key']`, where `key'`
+    /// is a number, string or symbol that `GetProperty`, `SetProperty` and
+    /// `DeleteProperty` turn into the same property key without running
+    /// script (an object is converted with ToString). Emitted where one
+    /// computed reference is both read and written (`o[k] += v`, `o[k]++`).
+    ToPropertyKey,
 
     // Arithmetic operations
     /// Add top two values

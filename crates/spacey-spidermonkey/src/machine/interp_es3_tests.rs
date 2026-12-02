@@ -380,3 +380,110 @@ fn test_with_objects_survive_collection() {
     let src = "var f; with ({x: 'closed'}) { f = function () { return x; }; } gc(); f();";
     assert_eq!(run(&mut cx, src), Ok("closed".to_owned()));
 }
+
+#[test]
+fn test_compound_assignment_on_identifiers() {
+    assert_eq!(
+        ok("var x = 5; x += 2; x -= 1; x *= 3; x /= 2; x %= 5; x;"),
+        "4"
+    );
+    assert_eq!(
+        ok("var b = 5; b <<= 2; b >>= 1; b |= 1; b &= 7; b ^= 2; b;"),
+        "1"
+    );
+    assert_eq!(ok("var u = -16; u >>>= 28; u;"), "15");
+    assert_eq!(ok("var s = 'a'; s += 1; s;"), "a1");
+    // The expression's value is the stored value.
+    assert_eq!(ok("var x = 1; var y = x += 2; y + ',' + x;"), "3,3");
+    // The old value is read before the right side runs.
+    assert_eq!(ok("var x = 1; x += (0, x = 10); x;"), "11");
+    // Locals and captured variables.
+    assert_eq!(
+        ok("function f() { var a = 1; function g() { a += 10; } g(); a += 100; return a; } f();"),
+        "111"
+    );
+    let e = err("'use strict'; undeclared += 1;");
+    assert!(e.starts_with("ReferenceError"), "{e}");
+}
+
+#[test]
+fn test_compound_assignment_on_members_evaluates_reference_once() {
+    assert_eq!(ok("var o = {n: 1}; o.n += 2; o.n;"), "3");
+    assert_eq!(ok("var o = {n: 1}; var r = o.n *= 5; r;"), "5");
+    assert_eq!(
+        ok(
+            "var o = {k1: 1}; var i = 0; function f() { i++; return 'k1'; }
+            o[f()] += 5; o.k1 + ',' + i;"
+        ),
+        "6,1"
+    );
+    // The key is converted to a string once.
+    assert_eq!(
+        ok(
+            "var c = 0; var k = {toString: function () { c++; return 'p'; }};
+            var o = {p: 1}; o[k] += 1; o.p + ',' + c;"
+        ),
+        "2,1"
+    );
+    // The object expression is evaluated once.
+    assert_eq!(
+        ok(
+            "var n = 0; var o = {v: 1}; function obj() { n++; return o; }
+            obj().v *= 4; o.v + ',' + n;"
+        ),
+        "4,1"
+    );
+    assert_eq!(ok("var a = [1, 2]; a[1] -= 5; a[1];"), "-3");
+    assert_eq!(ok("var o = {}; o.s += 'x'; o.s;"), "undefinedx");
+}
+
+#[test]
+fn test_compound_assignment_through_with() {
+    assert_eq!(
+        ok("var o = {x: 1}; var x = 10; with (o) { x += 5; } o.x + ',' + x;"),
+        "6,10"
+    );
+    assert_eq!(ok("var x = 10; with ({}) { x += 5; } x;"), "15");
+}
+
+#[test]
+fn test_increment_and_decrement_on_members_store_back() {
+    assert_eq!(ok("var o = {n: 1}; o.n++; o.n;"), "2");
+    assert_eq!(ok("var o = {n: 1}; o.n--; --o.n; o.n;"), "-1");
+    // Postfix yields the old value converted with ToNumber.
+    assert_eq!(
+        ok("var o = {n: '5'}; var r = o.n++; typeof r + r + ',' + o.n;"),
+        "number5,6"
+    );
+    assert_eq!(ok("var a = [1, 2]; ++a[1]; a[1];"), "3");
+    assert_eq!(ok("var a = [1, 2]; var r = ++a[0]; r + ',' + a[0];"), "2,2");
+    assert_eq!(ok("var a = [1]; a[0]++; a[0];"), "2");
+    // The key expression runs once.
+    assert_eq!(
+        ok("var i = 0; var a = [10, 20]; a[i++]++; a[0] + ',' + a[1] + ',' + i;"),
+        "11,20,1"
+    );
+    assert_eq!(ok("var o = {}; o.x++; o.x;"), "NaN");
+    assert_eq!(ok("var o = {c: 1}; with (o) { c++; ++c; } o.c;"), "3");
+}
+
+#[test]
+fn test_increment_on_identifiers_converts_with_to_number() {
+    assert_eq!(
+        ok("var s = '5'; var r = s++; typeof r + r + ',' + s;"),
+        "number5,6"
+    );
+    assert_eq!(ok("var s = '5'; var r = ++s; typeof r + r;"), "number6");
+    assert_eq!(ok("var s = '5'; s--; s;"), "4");
+}
+
+#[test]
+fn test_member_assignment_evaluates_object_then_key_then_value() {
+    let src = "var log = ''; var o = {};
+               function t(v) { log = log + v; return v; }
+               function obj() { log = log + 'o'; return o; }
+               obj()[t('k')] = t('v');
+               obj().p = t('w');
+               log + ',' + o.k + o.p;";
+    assert_eq!(ok(src), "okvow,vw");
+}
