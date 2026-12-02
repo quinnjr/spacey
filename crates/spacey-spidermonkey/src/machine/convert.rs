@@ -514,7 +514,7 @@ impl Context {
 
     /// OrdinaryToPrimitive (ES2015 7.1.1.1, ES5 8.12.8): `valueOf` and
     /// `toString` are called in the order `hint` gives until one returns a
-    /// primitive; `Hint::Default` is `Number`. `obj` must be reachable.
+    /// primitive; `Hint::Default` is `Number`. `obj` is rooted while the methods run.
     ///
     /// # Errors
     ///
@@ -540,6 +540,22 @@ impl Context {
             }
             Err(cx.throw_error(ErrorKind::Type, "Cannot convert object to primitive value"))
         })
+    }
+
+    /// ToPropertyKey (ES2015 7.1.14): ToPrimitive with hint `String`, then a
+    /// symbol is its own key and anything else goes through ToString. The
+    /// key is not rooted.
+    pub(crate) fn property_key_of(&mut self, v: Value) -> JsResult<PropertyKey> {
+        if let Some(symbol) = v.as_symbol() {
+            return Ok(PropertyKey::Symbol(symbol));
+        }
+        let primitive = self.to_primitive(v, Hint::String)?;
+        if let Some(symbol) = primitive.as_symbol() {
+            return Ok(PropertyKey::Symbol(symbol));
+        }
+        // A primitive converts without running script.
+        let s = self.to_string(primitive)?;
+        Ok(self.key_from_string(s))
     }
 
     /// ToInt32 (ES5 9.5).

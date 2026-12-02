@@ -1180,13 +1180,11 @@ impl Context {
         {
             return Ok(PropertyKey::Index(n as u32));
         }
-        if let Some(symbol) = v.as_symbol() {
-            return Ok(PropertyKey::Symbol(symbol));
-        }
-        let s = self.to_string(v)?;
-        let key = self.key_from_string(s);
-        if let PropertyKey::String(k) = key {
-            self.set_peek(depth, Value::string(k));
+        let key = self.property_key_of(v)?;
+        match key {
+            PropertyKey::String(k) => self.set_peek(depth, Value::string(k)),
+            PropertyKey::Symbol(s) => self.set_peek(depth, Value::symbol(s)),
+            PropertyKey::Index(_) => {}
         }
         Ok(key)
     }

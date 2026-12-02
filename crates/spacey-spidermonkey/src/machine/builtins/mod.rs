@@ -217,14 +217,10 @@ pub(crate) fn require_object(cx: &mut Context, v: Value, what: &str) -> JsResult
         .ok_or_else(|| type_error(cx, &format!("{what} called on non-object")))
 }
 
-/// The property key `v` denotes: a symbol as it is, anything else through
-/// ToString. The key is not rooted (see [`root_key`]).
+/// The property key `v` denotes (ToPropertyKey, ES2015 7.1.14): see
+/// [`Context::property_key_of`]. The key is not rooted (see [`root_key`]).
 pub(crate) fn to_property_key(cx: &mut Context, v: Value) -> JsResult<PropertyKey> {
-    if let Some(symbol) = v.as_symbol() {
-        return Ok(PropertyKey::Symbol(symbol));
-    }
-    let s = cx.to_string(v)?;
-    Ok(cx.key_from_string(s))
+    cx.property_key_of(v)
 }
 
 /// Roots `key` until the enclosing [`Context::root_scope`] exits; a key made

@@ -92,7 +92,15 @@ pub(crate) fn install(cx: &mut Context) {
         define_method(cx, proto, name, arity, f);
     }
     define_accessor(cx, proto, "description", Some(description), None);
-    define_symbol_method(cx, proto, WellKnown::ToPrimitive, 1, value_of, false, true);
+    define_symbol_method(
+        cx,
+        proto,
+        WellKnown::ToPrimitive,
+        1,
+        to_primitive,
+        false,
+        true,
+    );
     // `Symbol.prototype[@@toStringTag]` is "Symbol" (ES2015 19.4.3.5).
     let tag = cx.new_string("Symbol");
     let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
@@ -141,6 +149,15 @@ fn to_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 /// 19.4.3.4).
 fn value_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     Ok(Value::symbol(this_symbol_value(cx, args.this, "valueOf")?))
+}
+
+/// `Symbol.prototype[@@toPrimitive]()` (ES2015 19.4.3.4).
+fn to_primitive(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    Ok(Value::symbol(this_symbol_value(
+        cx,
+        args.this,
+        "[Symbol.toPrimitive]",
+    )?))
 }
 
 /// The getter of `Symbol.prototype.description` (ES2015 19.4.3.2).
@@ -554,6 +571,101 @@ mod tests {
                 "var r; try { 'use strict'; var o = Object.freeze({}); (function() { 'use strict'; o[Symbol('y')] = 1; })(); } catch (e) { r = e.message; } r;"
             ),
             "Cannot assign to read only property 'Symbol(y)'"
+        );
+    }
+
+    #[test]
+    fn test_object_converting_to_symbol_is_a_property_key() {
+        let setup = "var s = Symbol('q'); var o = {};";
+        assert_eq!(ok(&format!("{setup} o[Object(s)] = 3; o[s];")), "3");
+        assert_eq!(ok(&format!("{setup} o[s] = 1; Object(s) in o;")), "true");
+        assert_eq!(
+            ok(&format!("{setup} o[s] = 1; o.hasOwnProperty(Object(s));")),
+            "true"
+        );
+        assert_eq!(
+            ok(&format!(
+                "{setup} o[s] = 3; o[{{toString: function() {{ return s; }}}}];"
+            )),
+            "3"
+        );
+        assert_eq!(
+            ok(&format!(
+                "{setup} Object.defineProperty(o, Object(s), {{value: 4}}); o[s];"
+            )),
+            "4"
+        );
+        assert_eq!(
+            ok(&format!(
+                "{setup} o[s] = 1; Object.defineProperty(o, s, {{enumerable: true}}); \
+                 o.propertyIsEnumerable(Object(s)) + ',' + delete o[Object(s)] + ',' + (s in o);"
+            )),
+            "true,true,false"
+        );
+        assert_eq!(
+            ok(&format!(
+                "{setup} o[s] = 1; Object.getOwnPropertyDescriptor(o, Object(s)).value;"
+            )),
+            "1"
+        );
+        assert_eq!(
+            ok(&format!("{setup} o[Object(s)] += 1; typeof o[s];")),
+            "number"
+        );
+    }
+
+    #[test]
+    fn test_define_properties_with_symbol_keyed_descriptor() {
+        assert_eq!(
+            ok(
+                "var s = Symbol(); var o = {}; var d = {}; d[s] = {value: 5, enumerable: true}; \
+                Object.defineProperties(o, d); o[s] + ',' + Object.getOwnPropertySymbols(o).length;"
+            ),
+            "5,1"
+        );
+    }
+
+    #[test]
+    fn test_bound_function_consults_target_has_instance() {
+        assert_eq!(
+            ok(
+                "function F() {} Object.defineProperty(F, Symbol.hasInstance, \
+                {value: function() { return true; }}); var B = F.bind(null); 1 instanceof B;"
+            ),
+            "true"
+        );
+        assert_eq!(
+            ok("function F() {} var B = F.bind(null); (new F) instanceof B;"),
+            "true"
+        );
+        assert_eq!(
+            ok(
+                "function F() {} var B = F; for (var i = 0; i < 5000; i++) B = B.bind(null); \
+                (new F) instanceof B;"
+            ),
+            "true"
+        );
+    }
+
+    #[test]
+    fn test_date_without_to_primitive_uses_ordinary_default() {
+        assert_eq!(
+            ok("delete Date.prototype[Symbol.toPrimitive]; new Date(0) + 1;"),
+            "1"
+        );
+    }
+
+    #[test]
+    fn test_to_primitive_method_reports_its_own_name() {
+        let e = eval("Symbol.prototype[Symbol.toPrimitive].call({});").unwrap_err();
+        assert!(e.contains("[Symbol.toPrimitive]"), "{e}");
+        assert_eq!(ok("Object.prototype.toString.call(Math);"), "[object Math]");
+        assert_eq!(
+            ok(
+                "var d = Object.getOwnPropertyDescriptor(Math, Symbol.toStringTag); \
+                d.value + d.writable + d.enumerable + d.configurable;"
+            ),
+            "Mathfalsefalsetrue"
         );
     }
 }

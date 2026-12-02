@@ -8,7 +8,10 @@
 
 use crate::machine::builtins::{define_constant, define_hidden, define_method};
 use crate::machine::interp::js_pow;
-use crate::machine::{CallArgs, Context, JsResult, NativeFn, Object, ObjectKind, Value};
+use crate::machine::{
+    CallArgs, Context, JsResult, NativeFn, Object, ObjectKind, PropertyDescriptor, PropertyKey,
+    Value, WellKnown,
+};
 
 /// Defines the global `Math` object with its constants and functions.
 pub(crate) fn install(cx: &mut Context) {
@@ -16,6 +19,11 @@ pub(crate) fn install(cx: &mut Context) {
     let math = cx.heap.alloc(Object::new(proto, ObjectKind::Math));
     let global = cx.global();
     define_hidden(cx, global, "Math", Value::object(math));
+    // ES2015 20.2.1.9: `Math[@@toStringTag]` is "Math".
+    let tag = cx.new_string("Math");
+    let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
+    let defined = math.define_own_property(key, PropertyDescriptor::data(tag, false, false, true));
+    debug_assert!(defined, "a fresh object accepts new properties");
     for (name, value) in [
         ("E", std::f64::consts::E),
         ("LN10", std::f64::consts::LN_10),

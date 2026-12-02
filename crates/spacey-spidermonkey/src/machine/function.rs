@@ -68,6 +68,16 @@ use crate::machine::{
 };
 use crate::stack_budget::{self, StackScope};
 
+/// The target of `function` if it is a bound function.
+fn bound_target(function: Gc<Object>) -> Option<Gc<Object>> {
+    match &*function.kind() {
+        ObjectKind::Function(FunctionData {
+            imp: FunctionImpl::Bound { target, .. },
+        }) => Some(*target),
+        _ => None,
+    }
+}
+
 /// The default limit on interpreter frames; see [`Context::set_stack_limit`].
 ///
 /// # Examples
@@ -865,26 +875,36 @@ impl Context {
                 "Right-hand side of 'instanceof' is not callable",
             )
         };
-        let Some(target) = f.as_object() else {
-            return Err(not_callable(self));
-        };
         let key = PropertyKey::Symbol(self.well_known(WellKnown::HasInstance));
-        let method = self.get(target, key)?;
-        if method.is_nullish() {
+        let default = self.realm.intrinsic(Intrinsic::FunctionHasInstance);
+        // A bound function defers to its target (ES2015 7.3.19 step 3),
+        // whose `@@hasInstance` is consulted in turn; the loop keeps long
+        // chains off the native stack. Targets stay alive through `f`.
+        let mut f = f;
+        loop {
+            let Some(target) = f.as_object() else {
+                return Err(not_callable(self));
+            };
+            let method = self.get(target, key)?;
+            let is_default = method.as_object() == Some(default);
+            if !method.is_nullish() && !is_default {
+                if !self.is_callable(method) {
+                    return Err(
+                        self.throw_error(ErrorKind::Type, "Symbol.hasInstance is not a function")
+                    );
+                }
+                let result = self.call(method, f, &[v])?;
+                return Ok(self.to_boolean(result));
+            }
             if !self.is_callable(f) {
                 return Err(not_callable(self));
             }
-            return self.ordinary_has_instance(f, v);
+            match bound_target(target) {
+                Some(next) => f = Value::object(next),
+                // The default method runs inline: no call, same answer.
+                None => return self.ordinary_has_instance(f, v),
+            }
         }
-        // The default method runs inline: no call, and the same answer.
-        if method.as_object() == Some(self.realm.intrinsic(Intrinsic::FunctionHasInstance)) {
-            return self.ordinary_has_instance(f, v);
-        }
-        if !self.is_callable(method) {
-            return Err(self.throw_error(ErrorKind::Type, "Symbol.hasInstance is not a function"));
-        }
-        let result = self.call(method, f, &[v])?;
-        Ok(self.to_boolean(result))
     }
 
     /// OrdinaryHasInstance (ES5 15.3.5.3, ES2015 7.3.19): whether `f`'s
@@ -893,16 +913,10 @@ impl Context {
         if !self.is_callable(f) {
             return Ok(false);
         }
-        let mut function = f.as_object().expect("callables are objects");
-        // A bound function defers to its target (ES5 15.3.4.5.3).
-        loop {
-            let target = match &*function.kind() {
-                ObjectKind::Function(FunctionData {
-                    imp: FunctionImpl::Bound { target, .. },
-                }) => *target,
-                _ => break,
-            };
-            function = target;
+        let function = f.as_object().expect("callables are objects");
+        // A bound function defers to its target (ES2015 7.3.19 step 3).
+        if let Some(target) = bound_target(function) {
+            return self.instance_of(v, Value::object(target));
         }
         let Some(object) = v.as_object() else {
             return Ok(false);
