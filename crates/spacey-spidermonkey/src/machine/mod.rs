@@ -43,7 +43,7 @@ pub use object::{Object, ObjectKind, RegExpData};
 pub use property::{PropertyDescriptor, PropertyKey};
 pub use realm::Realm;
 pub use roots::{Handle, Persistent};
-pub use scope::{Any, Kind, Local, Obj, Scope, Str, Sym, ValueType};
+pub use scope::{Any, Descriptor, IntoKey, Key, Kind, Local, Obj, Scope, Str, Sym, ValueType};
 pub(crate) use string::Interner;
 pub use string::{JsString, Symbol};
 pub use value::{Value, same_value};

@@ -44,6 +44,10 @@ use crate::machine::{
     Context, Handle, JsResult, JsString, ScriptOrigin, Value, WellKnown, same_value,
 };
 
+mod object;
+
+pub use object::{Descriptor, IntoKey, Key};
+
 mod sealed {
     use crate::machine::Value;
 
@@ -364,10 +368,6 @@ impl<'s> Scope<'s> {
 
     /// The context, for the operations built on the raw API. Code using it
     /// must leave the root stack no lower than it found it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for the object and host APIs built on scopes")
-    )]
     pub(crate) fn cx(&mut self) -> &mut Context {
         self.cx
     }
