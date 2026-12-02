@@ -19,11 +19,21 @@
 //! [`FunctionTemplate::captured_locals`] is a [`VarCell`] on the heap that
 //! closures can share (see [`crate::compiler::bytecode`]).
 //!
+//! A call from script to a script function pushes a frame and the loop
+//! continues in it; returning pops it and the loop resumes the caller. Only
+//! calls made from Rust (natives, accessors, conversions, the embedder) run
+//! the loop recursively. See [`crate::machine::function`] for the calling
+//! convention.
+//!
 //! Operands stay on the stack while an instruction converts them, because a
 //! conversion may run script and collect; a converted operand replaces the
 //! original in its slot. Collection happens only at safepoints: backward
-//! jumps (and, later, calls), when the heap has doubled since the last
-//! collection, and never below 1 MiB.
+//! jumps and entries into script functions, when the heap has doubled since
+//! the last collection, and never below 1 MiB.
+//!
+//! Every frame's `pc` is the instruction it is executing (for a frame below
+//! the top, the call it is waiting on) whenever code that could look at the
+//! frames runs.
 //!
 //! An exception leaves the loop through [`Context::unwind`], the single place
 //! that will consult the code's handler table once `try` is executed.
@@ -35,9 +45,10 @@ use crate::Error;
 use crate::compiler::{Compiler, Constant, FunctionTemplate, Instruction, OpCode, Operand};
 use crate::machine::context::is_length_key;
 use crate::machine::convert::{f64_to_int32, f64_to_uint32, number_to_string};
+use crate::machine::function::{Called, DEFAULT_STACK_LIMIT};
 use crate::machine::{
-    Context, ErrorKind, Gc, Hint, JsResult, JsString, PropertyDescriptor, PropertyKey, Thrown,
-    Trace, Tracer, Value,
+    Context, ErrorKind, Gc, Hint, JsResult, JsString, Object, PropertyDescriptor, PropertyKey,
+    Thrown, Trace, Tracer, Value,
 };
 use crate::parser::Parser;
 
@@ -68,7 +79,7 @@ pub(crate) struct VarCell {
 }
 
 impl VarCell {
-    fn new(value: Value) -> VarCell {
+    pub(crate) fn new(value: Value) -> VarCell {
         VarCell {
             value: Cell::new(value),
         }
@@ -102,13 +113,25 @@ pub(crate) enum LocalSlot {
 pub(crate) struct Frame {
     /// The code being run.
     pub(crate) template: Arc<FunctionTemplate>,
-    /// The instruction to resume at; up to date whenever the loop is not
-    /// running this frame, and at the faulting instruction during unwinding.
+    /// The instruction being executed: for the top frame, the current one;
+    /// for a frame below it, the call it waits on (it resumes at `pc + 1`).
     pub(crate) pc: usize,
     /// Where this frame's operand stack starts in [`VmState::stack`].
     pub(crate) stack_base: usize,
     /// Where this frame's locals start in [`VmState::locals`].
     pub(crate) locals_base: usize,
+    /// Where the call's `[this, callee, args..]` slots start; they end at
+    /// `stack_base`. Equal to `stack_base` for a script frame.
+    pub(crate) call_base: usize,
+    /// The `this` value (the global object for a script frame).
+    pub(crate) this: Value,
+    /// The function being run; `None` for a script frame.
+    pub(crate) callee: Option<Gc<Object>>,
+    /// The arguments object, if the template uses one.
+    pub(crate) arguments: Option<Gc<Object>>,
+    /// Whether the frame runs a `new` call, whose result is `this` unless
+    /// the function returns an object.
+    pub(crate) construct: bool,
 }
 
 /// The interpreter's state: every frame, operand and local of every active
@@ -119,6 +142,10 @@ pub(crate) struct VmState {
     pub(crate) locals: Vec<LocalSlot>,
     /// A safepoint collects once the heap holds this many bytes.
     gc_threshold: usize,
+    /// The most frames that may be active.
+    pub(crate) max_frames: usize,
+    /// How many calls from Rust into script are active.
+    pub(crate) rust_depth: usize,
 }
 
 impl VmState {
@@ -128,11 +155,22 @@ impl VmState {
             stack: Vec::new(),
             locals: Vec::new(),
             gc_threshold: MIN_GC_THRESHOLD,
+            max_frames: DEFAULT_STACK_LIMIT,
+            rust_depth: 0,
         }
     }
 
-    /// Marks the operand stack and the locals.
+    /// Marks the frames, the operand stack and the locals.
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
+        for frame in &self.frames {
+            tracer.mark_value(frame.this);
+            if let Some(callee) = frame.callee {
+                tracer.mark(callee);
+            }
+            if let Some(arguments) = frame.arguments {
+                tracer.mark(arguments);
+            }
+        }
         for &v in &self.stack {
             tracer.mark_value(v);
         }
@@ -161,6 +199,10 @@ enum Flow {
     Next,
     /// Continue at this instruction.
     Jump(usize),
+    /// A script function's frame was pushed; continue in it.
+    Enter,
+    /// The top frame returns the value on top of its stack.
+    Return,
     /// The script has finished.
     Halt,
 }
@@ -195,6 +237,13 @@ fn index_operand(instruction: &Instruction) -> usize {
 fn jump_operand(instruction: &Instruction) -> usize {
     match *operand(instruction) {
         Operand::Jump(target) => usize::try_from(target).expect("jump targets are not negative"),
+        ref other => panic!("{:?} has operand {other:?}", instruction.opcode),
+    }
+}
+
+fn capture_operand(instruction: &Instruction) -> usize {
+    match *operand(instruction) {
+        Operand::Capture(i) => usize::from(i),
         ref other => panic!("{:?} has operand {other:?}", instruction.opcode),
     }
 }
@@ -270,22 +319,25 @@ impl Context {
     pub fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
         // TODO(task 8): record the origin for error reports.
         let _ = origin;
-        let compiled = Parser::new(source)
-            .parse_program()
+        let compiled = Parser::parse_script(source)
             .and_then(|program| Compiler::new().compile_script(&program));
         let template = match compiled {
             Ok(template) => Arc::new(template),
+            Err(Error::RangeError(_)) => return Err(self.throw_stack_overflow()),
             Err(e) => {
                 return Err(self.throw_error(ErrorKind::Syntax, compile_error_message(&e)));
             }
         };
+        self.enter_rust_call()?;
         let entry = self.vm.frames.len();
         self.push_frame(template);
-        self.run(entry)
+        let result = self.run(entry);
+        self.leave_rust_call();
+        result
     }
 
-    /// Pushes a frame for `template` with every local `undefined`; captured
-    /// locals get fresh cells.
+    /// Pushes a script frame for `template`, with the global object as
+    /// `this` and every local `undefined`; captured locals get fresh cells.
     pub(crate) fn push_frame(&mut self, template: Arc<FunctionTemplate>) {
         let stack_base = self.vm.stack.len();
         let locals_base = self.vm.locals.len();
@@ -303,14 +355,21 @@ impl Context {
             pc: 0,
             stack_base,
             locals_base,
+            call_base: stack_base,
+            this: Value::object(self.realm.global),
+            callee: None,
+            arguments: None,
+            construct: false,
         });
     }
 
-    /// Pops the top frame with its operands and locals.
-    pub(crate) fn pop_frame(&mut self) {
+    /// Pops the top frame with its operands, its call's slots and its
+    /// locals, and returns it.
+    pub(crate) fn pop_frame(&mut self) -> Frame {
         let frame = self.vm.frames.pop().expect("a frame to pop");
-        self.vm.stack.truncate(frame.stack_base);
+        self.vm.stack.truncate(frame.call_base);
         self.vm.locals.truncate(frame.locals_base);
+        frame
     }
 
     fn current_frame(&self) -> &Frame {
@@ -322,9 +381,12 @@ impl Context {
     /// caller pushed the frame to run.
     pub(crate) fn run(&mut self, entry: usize) -> JsResult<Value> {
         let frame = self.current_frame();
-        let template = Arc::clone(&frame.template);
+        let mut template = Arc::clone(&frame.template);
         let mut pc = frame.pc;
         loop {
+            // Kept current so that code re-entered from this instruction
+            // (and the unwinder) sees where every frame is.
+            self.vm.frames.last_mut().expect("a running frame").pc = pc;
             let instruction = template
                 .code
                 .instructions
@@ -338,6 +400,28 @@ impl Context {
                     }
                     pc = target;
                 }
+                Ok(Flow::Enter) => {
+                    // Everything live is in a frame, a local or on the stack.
+                    self.safepoint();
+                    template = Arc::clone(&self.current_frame().template);
+                    pc = 0;
+                }
+                Ok(Flow::Return) => {
+                    let value = self.pop();
+                    let frame = self.pop_frame();
+                    let value = if frame.construct && !value.is_object() {
+                        frame.this
+                    } else {
+                        value
+                    };
+                    if self.vm.frames.len() == entry {
+                        return Ok(value);
+                    }
+                    self.push(value);
+                    let caller = self.current_frame();
+                    template = Arc::clone(&caller.template);
+                    pc = caller.pc + 1;
+                }
                 Ok(Flow::Halt) => {
                     let frame = self.current_frame();
                     let value = if self.vm.stack.len() > frame.stack_base {
@@ -349,10 +433,7 @@ impl Context {
                     debug_assert_eq!(self.vm.frames.len(), entry, "Halt ends the entry frame");
                     return Ok(value);
                 }
-                Err(thrown) => {
-                    self.vm.frames.last_mut().expect("a running frame").pc = pc;
-                    return Err(self.unwind(entry, thrown));
-                }
+                Err(thrown) => return Err(self.unwind(entry, thrown)),
             }
         }
     }
@@ -360,7 +441,8 @@ impl Context {
     /// Handles an exception raised at the `pc` saved in the top frame.
     ///
     /// No code runs `try` yet, so this discards every frame above `entry`
-    /// and lets the exception propagate to the caller of [`Context::run`].
+    /// (with its operands, locals and call slots) and lets the exception
+    /// propagate to the caller of [`Context::run`].
     // TODO(task 8): search each frame's `code.handlers` before discarding it.
     fn unwind(&mut self, entry: usize, thrown: Thrown) -> Thrown {
         while self.vm.frames.len() > entry {
@@ -530,19 +612,57 @@ impl Context {
             OpCode::Nop => {}
             OpCode::Halt => return Ok(Flow::Halt),
 
-            OpCode::Call
-            | OpCode::CallMethod
-            | OpCode::New
-            | OpCode::Return
-            | OpCode::Closure
-            | OpCode::LoadCallee
-            | OpCode::LoadThis
-            | OpCode::LoadArguments
-            | OpCode::LoadArgument
-            | OpCode::ArgumentsLength
-            | OpCode::LoadUpvalue
-            | OpCode::StoreUpvalue
-            | OpCode::InstanceOf => return Err(self.not_implemented(op, 7)),
+            OpCode::Call | OpCode::New => {
+                // Insert the `this` slot under the callee: `undefined` for a
+                // plain call, the fresh object for `new` (filled in later).
+                let base = self.vm.stack.len() - count_operand(instruction) - 1;
+                self.vm.stack.insert(base, Value::UNDEFINED);
+                return self.invoke(base, op == OpCode::New);
+            }
+            OpCode::CallMethod => {
+                // The receiver is already the `this` slot.
+                let base = self.vm.stack.len() - count_operand(instruction) - 2;
+                return self.invoke(base, false);
+            }
+            OpCode::Return => return Ok(Flow::Return),
+            OpCode::Closure => {
+                let Constant::Function(function) =
+                    &template.code.constants[index_operand(instruction)]
+                else {
+                    panic!("Closure names a function constant");
+                };
+                let f = self.new_script_function(function);
+                self.push(Value::object(f));
+            }
+            OpCode::LoadCallee => {
+                let callee = self
+                    .current_frame()
+                    .callee
+                    .expect("LoadCallee in a function");
+                self.push(Value::object(callee));
+            }
+            OpCode::LoadThis => self.push(self.current_frame().this),
+            OpCode::LoadArguments => {
+                let arguments = self
+                    .current_frame()
+                    .arguments
+                    .expect("LoadArguments sets uses_arguments");
+                self.push(Value::object(arguments));
+            }
+            OpCode::LoadUpvalue => {
+                let v = self.upvalue(capture_operand(instruction)).get();
+                self.push(v);
+            }
+            OpCode::StoreUpvalue => {
+                let v = self.pop();
+                self.upvalue(capture_operand(instruction)).set(v);
+            }
+            OpCode::InstanceOf => {
+                // Both operands stay on the stack while a getter may run.
+                let result = self.instance_of(self.peek(1), self.peek(0))?;
+                self.pop_n(2);
+                self.push(Value::boolean(result));
+            }
             OpCode::Throw
             | OpCode::Leave
             | OpCode::NormalCompletion
@@ -558,9 +678,23 @@ impl Context {
             | OpCode::ForInNext
             | OpCode::ForInDone => return Err(self.not_implemented(op, 9)),
             // Never emitted; deleted with the old VM.
-            OpCode::MakeClosure => return Err(self.not_implemented(op, 16)),
+            OpCode::MakeClosure | OpCode::LoadArgument | OpCode::ArgumentsLength => {
+                return Err(self.not_implemented(op, 16));
+            }
         }
         Ok(Flow::Next)
+    }
+
+    /// Starts the call whose slots begin at `base` (see
+    /// [`Context::begin_call`]).
+    fn invoke(&mut self, base: usize, construct: bool) -> JsResult<Flow> {
+        match self.begin_call(base, construct)? {
+            Called::Returned(v) => {
+                self.push(v);
+                Ok(Flow::Next)
+            }
+            Called::Entered => Ok(Flow::Enter),
+        }
     }
 
     fn load_constant(&mut self, constant: &Constant) -> JsResult<Value> {
@@ -866,7 +1000,7 @@ impl Context {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::machine::{Context, Value};
 
@@ -890,7 +1024,7 @@ mod tests {
             .expect("the thrown value converts to a string")
     }
 
-    fn eval_in(cx: &mut Context, src: &str) -> Result<String, String> {
+    pub(crate) fn eval_in(cx: &mut Context, src: &str) -> Result<String, String> {
         match cx.evaluate(src, &ORIGIN) {
             Ok(v) => Ok(cx
                 .to_rust_string(v)
@@ -902,11 +1036,11 @@ mod tests {
         }
     }
 
-    fn eval(src: &str) -> Result<String, String> {
+    pub(crate) fn eval(src: &str) -> Result<String, String> {
         eval_in(&mut Context::new(), src)
     }
 
-    fn ok(src: &str) -> String {
+    pub(crate) fn ok(src: &str) -> String {
         eval(src).unwrap_or_else(|e| panic!("{src:?} threw {e}"))
     }
 
@@ -1145,8 +1279,6 @@ mod tests {
     #[test]
     fn test_deferred_opcodes_throw_internal_error() {
         for (src, op) in [
-            ("this;", "LoadThis"),
-            ("var f; f();", "Call"),
             ("throw 1;", "Throw"),
             ("var o = {}; delete o.x;", "DeleteProperty"),
             ("/a/;", "RegExp"),

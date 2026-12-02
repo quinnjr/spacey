@@ -424,7 +424,7 @@ impl Context {
                 let key = cx.key(name);
                 let method = cx.get(obj, key)?;
                 if is_callable(method) {
-                    let result = cx.call_function(method, v, &[])?;
+                    let result = cx.call(method, v, &[])?;
                     if !result.is_object() {
                         return Ok(result);
                     }
@@ -686,12 +686,12 @@ mod tests {
     }
 
     #[test]
-    fn test_to_primitive_goes_through_call_hook() {
-        // Until functions exist the hook throws "not callable"; that error
-        // shows the method was found and called rather than skipped.
+    fn test_to_primitive_calls_the_method() {
+        // The method throws "called", showing it was found and called
+        // rather than skipped.
         let mut cx = Context::new();
         let o = cx.new_object();
-        let f = cx.new_function_kind_object_for_test();
+        let f = cx.new_throwing_function_for_test();
         let value_of = cx.key("valueOf");
         cx.define_property(o, value_of, PropertyDescriptor::data(f, true, true, true))
             .unwrap();
@@ -699,10 +699,7 @@ mod tests {
         let e = cx.take_exception().unwrap().as_object().unwrap();
         let message = cx.key("message");
         let m = cx.get(e, message).unwrap();
-        assert_eq!(
-            m.as_string().unwrap().to_rust_string_lossy(),
-            "not callable"
-        );
+        assert_eq!(m.as_string().unwrap().to_rust_string_lossy(), "called");
     }
 
     #[test]
@@ -814,7 +811,7 @@ mod tests {
         let mut cx = Context::new();
         let s = cx.new_string("");
         let o = Value::object(cx.new_object());
-        let f = cx.new_function_kind_object_for_test();
+        let f = cx.new_throwing_function_for_test();
         let big = cx.new_bigint_for_test(1);
         assert_eq!(cx.type_of(Value::UNDEFINED), "undefined");
         assert_eq!(cx.type_of(Value::NULL), "object");

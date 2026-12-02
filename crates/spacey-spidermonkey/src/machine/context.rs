@@ -56,7 +56,9 @@ pub(crate) fn is_length_key(key: PropertyKey) -> bool {
     matches!(key, PropertyKey::String(s) if s.code_units().iter().copied().eq("length".encode_utf16()))
 }
 
-/// Whether `v` can be called. Only function objects are callable.
+/// Whether `v` can be called: a function object of any kind (script,
+/// native or bound). [`Context::is_callable`] and [`Context::call`] use this
+/// one definition.
 pub(crate) fn is_callable(v: Value) -> bool {
     v.as_object()
         .is_some_and(|o| matches!(*o.kind(), ObjectKind::Function(_)))
@@ -273,7 +275,7 @@ impl Context {
                 if !is_callable(getter) {
                     return Ok(Value::UNDEFINED);
                 }
-                return self.call_function(getter, Value::object(obj), &[]);
+                return self.call(getter, Value::object(obj), &[]);
             }
             cursor = o.prototype();
         }
@@ -320,7 +322,7 @@ impl Context {
                 if !is_callable(setter) {
                     return Ok(false);
                 }
-                self.call_function(setter, Value::object(obj), &[value])?;
+                self.call(setter, Value::object(obj), &[value])?;
                 Ok(true)
             }
             Some((_, desc)) if desc.writable == Some(false) => Ok(false),
@@ -802,19 +804,6 @@ impl Context {
     pub fn heap_live_count(&self) -> usize {
         self.heap.live_count()
     }
-
-    /// Internal hook that calls `callee` with `this` and `args`; accessors go
-    /// through it. Functions do not exist yet, so it throws a `TypeError`.
-    // TODO(task 7): invoke real function objects here.
-    pub(crate) fn call_function(
-        &mut self,
-        callee: Value,
-        this: Value,
-        args: &[Value],
-    ) -> JsResult<Value> {
-        let _ = (callee, this, args);
-        Err(self.throw_error(ErrorKind::Type, "not callable"))
-    }
 }
 
 impl Default for Context {
@@ -825,11 +814,13 @@ impl Default for Context {
 
 #[cfg(test)]
 impl Context {
-    /// A function-kind object, standing in for a callable until Task 7.
-    pub(crate) fn new_function_kind_object_for_test(&mut self) -> Value {
-        let proto = Some(self.realm.object_prototype);
-        let kind = ObjectKind::Function(crate::machine::FunctionData::default());
-        Value::object(self.heap.alloc(Object::new(proto, kind)))
+    /// A native function that throws a `TypeError` with message `"called"`,
+    /// for checking that a call happened.
+    pub(crate) fn new_throwing_function_for_test(&mut self) -> Value {
+        fn throws(cx: &mut Context, _args: &crate::machine::CallArgs) -> JsResult<Value> {
+            Err(cx.throw_error(ErrorKind::Type, "called"))
+        }
+        Value::object(self.new_native_function("throws", 0, throws, &[]))
     }
 
     /// A BigInt value; script cannot make one yet.
@@ -858,9 +849,9 @@ mod tests {
         v.as_string().expect("a string").to_rust_string_lossy()
     }
 
-    /// A function-kind object, standing in for a callable until Task 7.
+    /// A function that throws a `TypeError` "called" when called.
     fn function_object(ctx: &mut Context) -> Value {
-        ctx.new_function_kind_object_for_test()
+        ctx.new_throwing_function_for_test()
     }
 
     /// Takes the pending exception and returns its `name` and `message`.
@@ -966,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn test_accessor_with_function_calls_hook_which_throws_for_now() {
+    fn test_accessor_with_function_calls_it() {
         let mut ctx = Context::new();
         let o = ctx.new_object();
         let child = ctx.new_object();
@@ -980,7 +971,7 @@ mod tests {
         assert_eq!(ctx.set(o, x, num(1.0)), Err(Thrown));
         assert_eq!(take_error(&mut ctx).0, "TypeError");
         assert_eq!(ctx.set(child, x, num(1.0)), Err(Thrown));
-        assert_eq!(take_error(&mut ctx).1, "not callable");
+        assert_eq!(take_error(&mut ctx).1, "called");
     }
 
     #[test]

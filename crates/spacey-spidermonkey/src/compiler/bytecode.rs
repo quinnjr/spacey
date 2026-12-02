@@ -21,6 +21,11 @@
 //! `LoadLocal`/`StoreLocal` on such a slot read and write the cell's contents,
 //! so the cell is invisible to the code of the frame itself.
 //!
+//! In a non-strict function with [`FunctionTemplate::uses_arguments`], each
+//! parameter slot below the number of arguments passed is also a cell, and
+//! the arguments object maps that index to the same cell (ES3 10.1.8), so
+//! `arguments[i]` and the parameter are one variable.
+//!
 //! # Operand stack
 //!
 //! Stack heights in this module (`Handler::stack_depth`, `Operand::Leave`) are
@@ -134,7 +139,9 @@ pub struct FunctionTemplate {
     /// directive.
     pub strict: bool,
     /// Whether the body reads `arguments` (through [`OpCode::LoadArguments`]),
-    /// so the interpreter must create an arguments object.
+    /// so the interpreter must create an arguments object when it enters the
+    /// function; in non-strict code its indices alias the parameters (see
+    /// the module documentation).
     pub uses_arguments: bool,
     /// Names of `captures`, index for index, used only by the old VM.
     /// LEGACY(task-16): delete with the old VM.
@@ -471,8 +478,10 @@ pub enum OpCode {
     /// Load a global: `Property(name)`, `[] -> [value]`. Throws
     /// `ReferenceError` if the global object has no property `name`.
     LoadGlobal,
-    /// Store a global: `Property(name)`, `[value] -> []`. Creates the
-    /// property if it is missing (non-strict assignment semantics).
+    /// Store a global: `Property(name)`, `[value] -> []`. In non-strict code
+    /// it creates the property if it is missing. In strict code it throws
+    /// `ReferenceError` if the global object has no property `name`, and
+    /// `TypeError` if the assignment is refused (a read-only property).
     StoreGlobal,
     /// Load a captured variable: `Capture(i)`, `[] -> [value]`; reads the
     /// cell of `captures[i]` of the running closure.
@@ -547,17 +556,25 @@ pub enum OpCode {
 
     // Function operations
     /// Call a function: `ArgCount(n)`, `[callee, arg1..argn] -> [result]`.
-    /// `this` is `undefined` (the global object in non-strict code).
+    /// `this` is `undefined`, which a non-strict script function sees as the
+    /// global object. Throws `TypeError` if `callee` is not callable.
     Call,
     /// Call a method: `ArgCount(n)`,
-    /// `[receiver, callee, arg1..argn] -> [result]`, with `this = receiver`.
+    /// `[receiver, callee, arg1..argn] -> [result]`, with `this = receiver`
+    /// (a non-strict script function sees a primitive receiver wrapped in an
+    /// object, and `undefined`/`null` as the global object).
     /// Emitted for `o.m(..)`, `o[k](..)` and for calls of identifiers that
     /// carry a `WithBase` guard (the receiver is then its result).
     CallMethod,
     /// Construct: `ArgCount(n)`, `[constructor, arg1..argn] -> [object]`
-    /// (the `new` operator).
+    /// (the `new` operator). `this` is a fresh object inheriting from the
+    /// constructor's `prototype` property (`Object.prototype` if that is not
+    /// an object); the result is the function's return value if that is an
+    /// object, otherwise `this`. Throws `TypeError` if `constructor` is not
+    /// callable.
     New,
-    /// Return from the function: `[value] -> (frame exits)`. If this
+    /// Return from the function: `[value] -> (frame exits)`; the caller's
+    /// call instruction then pushes the result. If this
     /// instruction lies in the try or catch region of a handler with a
     /// `finally_target`, the first such handler `H` is used instead:
     /// truncate the stack to `H.stack_depth`, push a *return(value)*
@@ -587,7 +604,9 @@ pub enum OpCode {
     NewArray,
     /// `typeof` of the value on the stack: `[value] -> [type string]`.
     TypeOf,
-    /// instanceof operator
+    /// instanceof operator: `[value, constructor] -> [bool]`. Throws
+    /// `TypeError` if `constructor` is not callable or (for an object
+    /// `value`) its `prototype` property is not an object.
     InstanceOf,
     /// in operator
     In,
@@ -651,15 +670,18 @@ pub enum OpCode {
     LogicalOr,
 
     // Special
-    /// this keyword
+    /// Push the `this` value of the running frame: `[] -> [this]`; the global
+    /// object in script code.
     LoadThis,
     /// Push the arguments object of the running function: `[] -> [object]`.
     /// Emitted only in function code; its presence sets
     /// [`FunctionTemplate::uses_arguments`].
     LoadArguments,
-    /// Load specific argument by index
+    /// Load specific argument by index. Never emitted.
+    /// LEGACY(task-16): delete with the old VM.
     LoadArgument,
-    /// Get arguments.length
+    /// Get arguments.length. Never emitted.
+    /// LEGACY(task-16): delete with the old VM.
     ArgumentsLength,
     /// Throw: `[value] -> (unwinds)`; see [`Handler`] for the handler search.
     Throw,

@@ -22,15 +22,12 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use rustc_hash::FxHashMap;
 
 use crate::machine::{
-    Gc, JsString, PropertyDescriptor, PropertyKey, Trace, Tracer, Value, same_value,
+    ArgumentsData, FunctionData, Gc, JsString, PropertyDescriptor, PropertyKey, Trace, Tracer,
+    Value, same_value,
 };
 
 /// The most elements an array keeps in dense storage.
 pub const MAX_DENSE_ELEMENTS: usize = 1_048_576;
-
-/// Placeholder for function internals, filled in by a later task.
-#[derive(Clone, Debug, Default)]
-pub struct FunctionData {}
 
 /// Placeholder for regular-expression internals, filled in by a later task.
 #[derive(Clone, Debug, Default)]
@@ -70,8 +67,9 @@ pub enum ObjectKind {
     Date(f64),
     /// A regular expression.
     RegExp(RegExpData),
-    /// An arguments object.
-    Arguments,
+    /// An arguments object, whose mapped indices alias parameters (see
+    /// [`crate::machine::function`]).
+    Arguments(ArgumentsData),
     /// An object owned by the embedder.
     Host(HostData),
 }
@@ -471,17 +469,45 @@ impl Object {
     }
 
     fn lookup(&self, key: PropertyKey) -> Option<Property> {
-        if self.is_array() {
-            if is_length_key(key) {
-                return Some(self.length_property());
+        match &*self.kind.borrow() {
+            ObjectKind::Array => {
+                if is_length_key(key) {
+                    return Some(self.length_property());
+                }
+                if let PropertyKey::Index(i) = key
+                    && let Some(v) = self.props.borrow().elements.get(i as usize)
+                {
+                    return Some(Property::element(*v));
+                }
             }
-            if let PropertyKey::Index(i) = key
-                && let Some(v) = self.props.borrow().elements.get(i as usize)
-            {
-                return Some(Property::element(*v));
+            ObjectKind::Arguments(arguments) => {
+                if let Some(cell) = arguments.cell(key) {
+                    // A mapped index reads its parameter (ES5 10.6
+                    // [[GetOwnProperty]] step 5).
+                    let mut prop = self.props.borrow().map.get(key)?;
+                    if let Slot::Data { value, .. } = &mut prop.slot {
+                        *value = cell.get();
+                    }
+                    return Some(prop);
+                }
             }
+            _ => {}
         }
         self.props.borrow().map.get(key)
+    }
+
+    /// The parameter cell a mapped index of an arguments object aliases.
+    fn mapped_cell(&self, key: PropertyKey) -> Option<Gc<crate::machine::interp::VarCell>> {
+        match &*self.kind.borrow() {
+            ObjectKind::Arguments(arguments) => arguments.cell(key),
+            _ => None,
+        }
+    }
+
+    fn unmap(&self, key: PropertyKey) {
+        if let ObjectKind::Arguments(arguments) = &mut *self.kind.borrow_mut() {
+            arguments.unmap(key);
+        }
     }
 
     fn length_property(&self) -> Property {
@@ -562,7 +588,28 @@ impl Object {
     /// let other = PropertyDescriptor::data(Value::FALSE, false, false, false);
     /// assert!(!o.define_own_property(key, other));
     /// ```
-    pub fn define_own_property(&self, key: PropertyKey, desc: PropertyDescriptor) -> bool {
+    pub fn define_own_property(&self, key: PropertyKey, mut desc: PropertyDescriptor) -> bool {
+        if let Some(cell) = self.mapped_cell(key) {
+            // ES5 10.6 [[DefineOwnProperty]], with the ES2015 fix that keeps
+            // the parameter's value when the index becomes read-only.
+            if desc.is_data_descriptor() && desc.value.is_none() && desc.writable == Some(false) {
+                desc.value = Some(cell.get());
+            }
+            if !self.define_ordinary(key, desc) {
+                return false;
+            }
+            if desc.is_accessor_descriptor() {
+                self.unmap(key);
+            } else {
+                if let Some(v) = desc.value {
+                    cell.set(v);
+                }
+                if desc.writable == Some(false) {
+                    self.unmap(key);
+                }
+            }
+            return true;
+        }
         if self.is_array() {
             if is_length_key(key) {
                 return self.define_array_length(desc);
@@ -669,6 +716,7 @@ impl Object {
             None => true,
             Some(p) if !p.configurable => false,
             Some(_) => {
+                self.unmap(key);
                 let mut props = self.props.borrow_mut();
                 if let (true, PropertyKey::Index(i)) = (self.is_array(), key) {
                     let i = i as usize;
@@ -734,15 +782,15 @@ impl Trace for Object {
         }
         match &*self.kind.borrow() {
             ObjectKind::String(s) => tracer.mark(*s),
+            ObjectKind::Function(f) => f.trace(tracer),
+            ObjectKind::Arguments(a) => a.trace(tracer),
             ObjectKind::Ordinary
             | ObjectKind::Array
-            | ObjectKind::Function(_)
             | ObjectKind::Error
             | ObjectKind::Boolean(_)
             | ObjectKind::Number(_)
             | ObjectKind::Date(_)
             | ObjectKind::RegExp(_)
-            | ObjectKind::Arguments
             | ObjectKind::Host(_) => {}
         }
         let props = self.props.borrow();

@@ -4,6 +4,65 @@ use crate::Error;
 use crate::ast::*;
 use crate::lexer::{Scanner, Token, TokenKind};
 
+/// The deepest nesting of `(`, `[` and `{` that [`Parser::parse_script`]
+/// accepts.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::parser::MAX_NESTING_DEPTH;
+///
+/// assert_eq!(MAX_NESTING_DEPTH, 2_000);
+/// ```
+pub const MAX_NESTING_DEPTH: usize = 2_000;
+
+/// The deepest nesting of `(`, `[` and `{` in `source`, scanning tokens
+/// without parsing. A `/` that cannot end an operand starts a regular
+/// expression, as in the parser. Scanning stops at the first invalid token;
+/// the parser reports it.
+fn nesting_depth(source: &str) -> usize {
+    let mut scanner = Scanner::new(source);
+    let mut depth = 0usize;
+    let mut deepest = 0usize;
+    // Whether the previous token ends an operand, so that `/` divides.
+    let mut after_operand = false;
+    loop {
+        let mut token = scanner.next_token();
+        if matches!(token.kind, TokenKind::Slash | TokenKind::SlashEqual) && !after_operand {
+            token = scanner.rescan_as_regex(token.span.start);
+        }
+        match token.kind {
+            TokenKind::Eof | TokenKind::Invalid => return deepest,
+            TokenKind::LeftParen | TokenKind::LeftBracket | TokenKind::LeftBrace => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        after_operand = matches!(
+            token.kind,
+            TokenKind::Number(_)
+                | TokenKind::BigInt(_)
+                | TokenKind::String(_)
+                | TokenKind::Template(_)
+                | TokenKind::RegExp { .. }
+                | TokenKind::True
+                | TokenKind::False
+                | TokenKind::Null
+                | TokenKind::This
+                | TokenKind::Identifier(_)
+                | TokenKind::RightParen
+                | TokenKind::RightBracket
+                | TokenKind::RightBrace
+                | TokenKind::PlusPlus
+                | TokenKind::MinusMinus
+        );
+    }
+}
+
 /// A recursive descent parser for JavaScript.
 pub struct Parser<'a> {
     scanner: Scanner<'a>,
@@ -32,6 +91,36 @@ impl<'a> Parser<'a> {
             current,
             previous: Token::new(TokenKind::Eof, crate::lexer::Span::new(0, 0)),
         }
+    }
+
+    /// Parses `source` as a script, first refusing bracket nesting deeper
+    /// than [`MAX_NESTING_DEPTH`].
+    ///
+    /// The parser and the compiler recurse once per nesting level, so very
+    /// deep sources would overflow the Rust stack. The nesting is measured
+    /// by a flat scan of the tokens before any recursive parsing starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::RangeError`] when `(`, `[` and `{` nest more than
+    /// [`MAX_NESTING_DEPTH`] levels deep, otherwise any error of
+    /// [`Parser::parse_program`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::Error;
+    /// use spacey_spidermonkey::parser::Parser;
+    ///
+    /// assert_eq!(Parser::parse_script("[[1]];").unwrap().body.len(), 1);
+    /// let deep = format!("{}{};", "[".repeat(5000), "]".repeat(5000));
+    /// assert!(matches!(Parser::parse_script(&deep), Err(Error::RangeError(_))));
+    /// ```
+    pub fn parse_script(source: &str) -> Result<Program, Error> {
+        if nesting_depth(source) > MAX_NESTING_DEPTH {
+            return Err(Error::RangeError("Maximum call stack size exceeded".into()));
+        }
+        Parser::new(source).parse_program()
     }
 
     /// Parses the source code into a Program AST node.

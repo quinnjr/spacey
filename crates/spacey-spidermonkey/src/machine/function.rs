@@ -1,0 +1,1520 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Copyright (c) 2025 Joseph R. Quinn
+
+//! Function objects and calls.
+//!
+//! Every callable is an object of kind [`ObjectKind::Function`], and every
+//! such object is callable and constructible. Its [`FunctionData`] is one of:
+//!
+//! - a *script function*: a [`FunctionTemplate`] and the [`VarCell`]s its
+//!   captures resolved to when the `Closure` instruction created it;
+//! - a *native function*: a Rust [`NativeFn`] and the slot values it was
+//!   created with (see [`Context::new_native_function`]);
+//! - a *bound function*: a target function, a `this` value and leading
+//!   arguments (made by `Function.prototype.bind` once it exists).
+//!
+//! # Calling convention
+//!
+//! A call occupies consecutive slots of the interpreter's value stack,
+//! `[this, callee, arg0..argN]`, from the moment the call starts until it
+//! returns, so `this`, the callee and the arguments are GC roots for the
+//! whole call. The interpreter arranges the slots in place for `Call`,
+//! `CallMethod` and `New`; [`Context::call`] and [`Context::construct`] push
+//! them. A bound function is unwrapped by rewriting its slots into the
+//! target's (`this`, target, bound arguments, then the call's arguments).
+//!
+//! A native function runs at once, from Rust. A script function gets a
+//! frame: when the call comes from the interpreter, the loop continues in
+//! the new frame without recursing on the Rust stack; only a call from Rust
+//! ([`Context::call`], [`Context::construct`], accessors, ToPrimitive)
+//! enters the loop again. Both depths are limited: at most
+//! [`DEFAULT_STACK_LIMIT`] frames (see [`Context::set_stack_limit`]) and
+//! [`MAX_RUST_DEPTH`] nested calls from Rust; beyond either a `RangeError:
+//! Maximum call stack size exceeded` is thrown.
+//!
+//! # `this`
+//!
+//! A native function receives `this` as the caller passed it. A non-strict
+//! script function receives the global object for `undefined` or `null` and
+//! a wrapper object for a primitive (ES5 10.4.3); a strict one receives the
+//! value unchanged. `new` passes a fresh object whose prototype is the
+//! callee's `prototype` property (or `Object.prototype` if that is not an
+//! object), and a call returning a non-object yields that object instead.
+//!
+//! # `arguments`
+//!
+//! A frame of a template with `uses_arguments` gets an arguments object when
+//! it is entered. In non-strict code each parameter `i` below the argument
+//! count is *mapped* (ES5 10.6): the parameter's local slot is a [`VarCell`]
+//! (even when no closure captures it) and the arguments object refers to the
+//! same cell for index `i`, so `arguments[i]` and the parameter always read
+//! and write one value, including after the function has returned. Defining
+//! the index as an accessor or read-only, or deleting it, removes the
+//! mapping. Strict functions get an unmapped copy of the arguments.
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::compiler::FunctionTemplate;
+use crate::machine::interp::{Frame, LocalSlot, VarCell};
+use crate::machine::{
+    Context, ErrorKind, Gc, JsResult, Object, ObjectKind, PropertyDescriptor, PropertyKey, Thrown,
+    Tracer, Value,
+};
+
+/// The default limit on interpreter frames; see [`Context::set_stack_limit`].
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::function::DEFAULT_STACK_LIMIT;
+///
+/// assert_eq!(DEFAULT_STACK_LIMIT, 10_000);
+/// ```
+pub const DEFAULT_STACK_LIMIT: usize = 10_000;
+
+/// The most calls from Rust into script ([`Context::call`],
+/// [`Context::construct`], [`Context::evaluate`]) that may be nested.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::function::MAX_RUST_DEPTH;
+///
+/// assert_eq!(MAX_RUST_DEPTH, 512);
+/// ```
+pub const MAX_RUST_DEPTH: usize = 512;
+
+const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
+
+/// The arguments of a call to a native function.
+///
+/// `this` and `args` stay on the interpreter's value stack while the native
+/// function runs, so they are rooted; so is `callee`.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{CallArgs, Context, JsResult, Value};
+///
+/// fn second(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+///     Ok(args.get(1))
+/// }
+///
+/// let mut cx = Context::new();
+/// let f = cx.new_native_function("second", 2, second, &[]);
+/// let r = cx.call(Value::object(f), Value::UNDEFINED, &[Value::TRUE, Value::FALSE]);
+/// assert_eq!(r.unwrap(), Value::FALSE);
+/// ```
+pub struct CallArgs<'a> {
+    /// The `this` value, as the caller passed it (a fresh object for `new`).
+    pub this: Value,
+    /// The arguments.
+    pub args: &'a [Value],
+    /// The native function being called.
+    pub callee: Gc<Object>,
+    /// The constructor `new` was applied to; `None` for a plain call.
+    pub new_target: Option<Gc<Object>>,
+}
+
+impl CallArgs<'_> {
+    /// Argument `i`, or `undefined` if fewer were passed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{CallArgs, Context, JsResult, Value};
+    ///
+    /// fn third(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    ///     Ok(args.get(2))
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// let f = Value::object(cx.new_native_function("third", 0, third, &[]));
+    /// assert_eq!(cx.call(f, Value::UNDEFINED, &[]).unwrap(), Value::UNDEFINED);
+    /// ```
+    pub fn get(&self, i: usize) -> Value {
+        self.args.get(i).copied().unwrap_or(Value::UNDEFINED)
+    }
+
+    /// Slot `i` of the native function, as given to
+    /// [`Context::new_native_function`]; `undefined` if there is no such
+    /// slot.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{CallArgs, Context, JsResult, Value};
+    ///
+    /// fn constant(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    ///     Ok(args.slot(0))
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// let f = cx.new_native_function("constant", 0, constant, &[Value::number(7.0)]);
+    /// let r = cx.call(Value::object(f), Value::UNDEFINED, &[]).unwrap();
+    /// assert_eq!(r, Value::number(7.0));
+    /// ```
+    pub fn slot(&self, i: usize) -> Value {
+        match &*self.callee.kind() {
+            ObjectKind::Function(FunctionData {
+                imp: FunctionImpl::Native { slots, .. },
+            }) => slots.get(i).copied().unwrap_or(Value::UNDEFINED),
+            _ => Value::UNDEFINED,
+        }
+    }
+}
+
+/// A function implemented in Rust.
+///
+/// It returns the call's result, or `Err(Thrown)` with an exception pending
+/// (see [`Context::throw`]). A value it keeps in a Rust local across
+/// [`Context::call`], [`Context::construct`] or [`Context::evaluate`] must be
+/// rooted with [`Context::root`] (its arguments and `this` already are).
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{CallArgs, Context, JsResult, NativeFn, Value};
+///
+/// fn nothing(_cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+///     Ok(Value::UNDEFINED)
+/// }
+///
+/// let f: NativeFn = nothing;
+/// let mut cx = Context::new();
+/// cx.new_native_function("nothing", 0, f, &[]);
+/// ```
+pub type NativeFn = fn(&mut Context, &CallArgs) -> JsResult<Value>;
+
+/// What a function object runs.
+pub(crate) enum FunctionImpl {
+    /// A compiled function and the cells its captures resolved to.
+    Script {
+        template: Arc<FunctionTemplate>,
+        captures: Box<[Gc<VarCell>]>,
+    },
+    /// A Rust function and its slots.
+    Native { f: NativeFn, slots: Box<[Value]> },
+    /// A bound function (ES5 15.3.4.5).
+    Bound {
+        target: Gc<Object>,
+        this: Value,
+        args: Box<[Value]>,
+    },
+}
+
+/// The internals of a function object (see the
+/// [module documentation](self)).
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{CallArgs, Context, JsResult, ObjectKind, Value};
+///
+/// fn nothing(_cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+///     Ok(Value::UNDEFINED)
+/// }
+///
+/// let mut cx = Context::new();
+/// let f = cx.new_native_function("nothing", 0, nothing, &[]);
+/// assert!(matches!(*f.kind(), ObjectKind::Function(_)));
+/// ```
+pub struct FunctionData {
+    pub(crate) imp: FunctionImpl,
+}
+
+impl FunctionData {
+    pub(crate) fn trace(&self, tracer: &mut Tracer) {
+        match &self.imp {
+            FunctionImpl::Script { captures, .. } => {
+                for &cell in captures.iter() {
+                    tracer.mark(cell);
+                }
+            }
+            FunctionImpl::Native { slots, .. } => {
+                for &v in slots.iter() {
+                    tracer.mark_value(v);
+                }
+            }
+            FunctionImpl::Bound { target, this, args } => {
+                tracer.mark(*target);
+                tracer.mark_value(*this);
+                for &v in args.iter() {
+                    tracer.mark_value(v);
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Debug for FunctionData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match &self.imp {
+            FunctionImpl::Script { .. } => "script",
+            FunctionImpl::Native { .. } => "native",
+            FunctionImpl::Bound { .. } => "bound",
+        };
+        f.debug_struct("FunctionData")
+            .field("kind", &kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The internals of an arguments object: the cells of its mapped
+/// parameters (see the [module documentation](self)).
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{Context, ObjectKind, ScriptOrigin};
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// let a = cx.evaluate("(function () { return arguments; })(1);", &origin).unwrap();
+/// assert!(matches!(*a.as_object().unwrap().kind(), ObjectKind::Arguments(_)));
+/// ```
+#[derive(Debug, Default)]
+pub struct ArgumentsData {
+    /// Index `i` is mapped to cell `mapped[i]` while that is `Some`.
+    mapped: Vec<Option<Gc<VarCell>>>,
+}
+
+impl ArgumentsData {
+    /// The cell index `key` is mapped to, if any.
+    pub(crate) fn cell(&self, key: PropertyKey) -> Option<Gc<VarCell>> {
+        match key {
+            PropertyKey::Index(i) => self.mapped.get(i as usize).copied().flatten(),
+            _ => None,
+        }
+    }
+
+    /// Removes the mapping of `key`.
+    pub(crate) fn unmap(&mut self, key: PropertyKey) {
+        if let PropertyKey::Index(i) = key
+            && let Some(slot) = self.mapped.get_mut(i as usize)
+        {
+            *slot = None;
+        }
+    }
+
+    pub(crate) fn trace(&self, tracer: &mut Tracer) {
+        for cell in self.mapped.iter().flatten() {
+            tracer.mark(*cell);
+        }
+    }
+}
+
+/// How a call started by [`Context::begin_call`] went on.
+pub(crate) enum Called {
+    /// A native function ran; this is its result, and the call's slots are
+    /// gone from the stack.
+    Returned(Value),
+    /// A script function's frame was pushed; run it.
+    Entered,
+}
+
+/// What [`Context::begin_call`] needs of a callee, copied out of its kind so
+/// that no borrow is held across the call.
+enum Target {
+    Script(Arc<FunctionTemplate>),
+    Native(NativeFn),
+    Bound(Gc<Object>, Value, Box<[Value]>),
+}
+
+impl Context {
+    /// Creates a native function object with `length` `arity` and `name`
+    /// `name`. `slots` are values the function can read back with
+    /// [`CallArgs::slot`]; they live as long as the function object.
+    ///
+    /// The result is not rooted.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{CallArgs, Context, JsResult, ScriptOrigin, Value};
+    ///
+    /// fn add(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    ///     let a = cx.to_number(args.get(0))?;
+    ///     let b = cx.to_number(args.get(1))?;
+    ///     Ok(Value::number(a + b))
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// let f = cx.new_native_function("add", 2, add, &[]);
+    /// let key = cx.key("add");
+    /// cx.set(cx.global(), key, Value::object(f)).unwrap();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// assert_eq!(cx.evaluate("add(2, 3);", &origin).unwrap(), Value::number(5.0));
+    /// ```
+    pub fn new_native_function(
+        &mut self,
+        name: &str,
+        arity: u32,
+        f: NativeFn,
+        slots: &[Value],
+    ) -> Gc<Object> {
+        let imp = FunctionImpl::Native {
+            f,
+            slots: slots.into(),
+        };
+        // Allocation never collects, so `slots` need no rooting here.
+        let function = self.new_function_object(imp);
+        self.define_function_properties(function, name, arity);
+        function
+    }
+
+    /// Creates a bound function (ES5 15.3.4.5 steps 4-14, without the
+    /// `length` property, which `Function.prototype.bind` defines).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn new_bound_function(
+        &mut self,
+        target: Gc<Object>,
+        this: Value,
+        args: &[Value],
+    ) -> Gc<Object> {
+        debug_assert!(self.is_callable(Value::object(target)));
+        self.new_function_object(FunctionImpl::Bound {
+            target,
+            this,
+            args: args.into(),
+        })
+    }
+
+    /// Instantiates `template` as a closure of the running frame (the
+    /// `Closure` instruction), with a fresh `prototype` object.
+    pub(crate) fn new_script_function(&mut self, template: &Arc<FunctionTemplate>) -> Gc<Object> {
+        let frame = self.vm.frames.last().expect("a running frame");
+        let captures: Box<[Gc<VarCell>]> = template
+            .captures
+            .iter()
+            .map(|capture| {
+                let index = usize::from(capture.index);
+                if capture.from_parent_local {
+                    match self.vm.locals[frame.locals_base + index] {
+                        LocalSlot::Cell(cell) => cell,
+                        LocalSlot::Value(_) => panic!("captured local {index} is not a cell"),
+                    }
+                } else {
+                    closure_capture(frame, index)
+                }
+            })
+            .collect();
+        let imp = FunctionImpl::Script {
+            template: Arc::clone(template),
+            captures,
+        };
+        // Allocation never collects: the cells stay reachable from the
+        // frame until the function object holds them.
+        let function = self.new_function_object(imp);
+        let arity = u32::try_from(template.params.len()).expect("too many parameters");
+        self.define_function_properties(function, template.name.as_deref().unwrap_or(""), arity);
+        let prototype = self.new_object();
+        let constructor = self.key("constructor");
+        let defined = prototype.define_own_property(
+            constructor,
+            PropertyDescriptor::data(Value::object(function), true, false, true),
+        );
+        debug_assert!(defined, "a fresh object accepts new properties");
+        let key = self.key("prototype");
+        let defined = function.define_own_property(
+            key,
+            PropertyDescriptor::data(Value::object(prototype), true, false, false),
+        );
+        debug_assert!(defined, "a fresh function accepts new properties");
+        function
+    }
+
+    /// A function object inheriting from `Object.prototype` (until
+    /// `Function.prototype` exists).
+    fn new_function_object(&mut self, imp: FunctionImpl) -> Gc<Object> {
+        let proto = Some(self.realm.object_prototype);
+        let kind = ObjectKind::Function(FunctionData { imp });
+        self.heap.alloc(Object::new(proto, kind))
+    }
+
+    /// Defines `length` (read-only, non-enumerable, non-configurable as in
+    /// ES5 15.3.5.1) and `name` (read-only, non-enumerable, configurable).
+    fn define_function_properties(&mut self, function: Gc<Object>, name: &str, arity: u32) {
+        let length = self.key("length");
+        let name_key = self.key("name");
+        let name = Value::string(self.intern(name));
+        for (key, desc) in [
+            (
+                length,
+                PropertyDescriptor::data(Value::number(f64::from(arity)), false, false, false),
+            ),
+            (name_key, PropertyDescriptor::data(name, false, false, true)),
+        ] {
+            let defined = function.define_own_property(key, desc);
+            debug_assert!(defined, "a fresh function accepts new properties");
+        }
+    }
+
+    /// Whether `v` is callable: a function object of any kind. This is the
+    /// one definition used by calls, `typeof`, accessors and ToPrimitive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// let f = cx.evaluate("(function () {});", &origin).unwrap();
+    /// assert!(cx.is_callable(f));
+    /// let o = Value::object(cx.new_object());
+    /// assert!(!cx.is_callable(o));
+    /// ```
+    pub fn is_callable(&self, v: Value) -> bool {
+        crate::machine::context::is_callable(v)
+    }
+
+    /// Sets the most interpreter frames that may be active at once; a call
+    /// that would exceed it throws `RangeError: Maximum call stack size
+    /// exceeded`. The default is [`DEFAULT_STACK_LIMIT`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// cx.set_stack_limit(10);
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// let src = "function d(n) { return n ? d(n - 1) : 0; } d(20);";
+    /// assert!(cx.evaluate(src, &origin).is_err());
+    /// cx.take_exception();
+    /// ```
+    pub fn set_stack_limit(&mut self, max_frames: usize) {
+        self.vm.max_frames = max_frames;
+    }
+
+    /// Calls `callee` with `this` and `args` (ES5 13.2.1 [[Call]]).
+    ///
+    /// # Errors
+    ///
+    /// Throws a `TypeError` if `callee` is not callable and a `RangeError`
+    /// when the call nesting limits are exceeded (see the
+    /// [module documentation](self)); propagates what the callee throws.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// let f = cx.evaluate("(function (a, b) { return a * b; });", &origin).unwrap();
+    /// let r = cx.call(f, Value::UNDEFINED, &[Value::number(6.0), Value::number(7.0)]);
+    /// assert_eq!(r.unwrap(), Value::number(42.0));
+    ///
+    /// assert!(cx.call(Value::NULL, Value::UNDEFINED, &[]).is_err());
+    /// cx.take_exception();
+    /// ```
+    pub fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> JsResult<Value> {
+        self.call_from_rust(callee, this, args, false)
+    }
+
+    /// Applies `new` to `callee` with `args` (ES5 13.2.2 [[Construct]]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Context::call`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// let p = cx.evaluate("(function P(x) { this.x = x; });", &origin).unwrap();
+    /// let o = cx.construct(p, &[Value::number(3.0)]).unwrap().as_object().unwrap();
+    /// let x = cx.key("x");
+    /// assert_eq!(cx.get(o, x).unwrap(), Value::number(3.0));
+    /// ```
+    pub fn construct(&mut self, callee: Value, args: &[Value]) -> JsResult<Value> {
+        self.call_from_rust(callee, Value::UNDEFINED, args, true)
+    }
+
+    fn call_from_rust(
+        &mut self,
+        callee: Value,
+        this: Value,
+        args: &[Value],
+        construct: bool,
+    ) -> JsResult<Value> {
+        self.enter_rust_call()?;
+        let base = self.vm.stack.len();
+        self.vm.stack.push(this);
+        self.vm.stack.push(callee);
+        self.vm.stack.extend_from_slice(args);
+        let entry = self.vm.frames.len();
+        let result = match self.begin_call(base, construct) {
+            Ok(Called::Returned(v)) => Ok(v),
+            Ok(Called::Entered) => self.run(entry),
+            Err(thrown) => Err(thrown),
+        };
+        self.vm.stack.truncate(base);
+        self.leave_rust_call();
+        result
+    }
+
+    /// Counts a call from Rust into script, throwing the `RangeError` when
+    /// [`MAX_RUST_DEPTH`] such calls are already active. Pair with
+    /// [`Context::leave_rust_call`].
+    pub(crate) fn enter_rust_call(&mut self) -> JsResult<()> {
+        if self.vm.rust_depth >= MAX_RUST_DEPTH {
+            return Err(self.throw_error(ErrorKind::Range, STACK_OVERFLOW));
+        }
+        self.vm.rust_depth += 1;
+        Ok(())
+    }
+
+    pub(crate) fn leave_rust_call(&mut self) {
+        self.vm.rust_depth -= 1;
+    }
+
+    /// Starts the call whose `[this, callee, args..]` slots begin at stack
+    /// index `base` and run to the top of the stack.
+    ///
+    /// A native callee runs to completion and its slots are popped. A script
+    /// callee gets a frame, which the caller must run; [`Context::run`]
+    /// removes the slots when the frame returns.
+    pub(crate) fn begin_call(&mut self, base: usize, construct: bool) -> JsResult<Called> {
+        loop {
+            let callee_value = self.vm.stack[base + 1];
+            let target = match callee_value.as_object() {
+                Some(callee) => match &*callee.kind() {
+                    ObjectKind::Function(data) => Some(match &data.imp {
+                        FunctionImpl::Script { template, .. } => {
+                            Target::Script(Arc::clone(template))
+                        }
+                        FunctionImpl::Native { f, .. } => Target::Native(*f),
+                        FunctionImpl::Bound { target, this, args } => {
+                            Target::Bound(*target, *this, args.clone())
+                        }
+                    }),
+                    _ => None,
+                },
+                None => None,
+            };
+            let Some(target) = target else {
+                let what = if construct {
+                    "is not a constructor"
+                } else {
+                    "is not a function"
+                };
+                let message = format!("{} {what}", self.describe_callee(callee_value));
+                return Err(self.throw_error(ErrorKind::Type, &message));
+            };
+            let callee = callee_value.as_object().expect("a function object");
+            match target {
+                Target::Bound(bound_target, bound_this, bound_args) => {
+                    // The bound function's state is copied into the call's
+                    // slots before anything can allocate.
+                    if !construct {
+                        self.vm.stack[base] = bound_this;
+                    }
+                    self.vm.stack[base + 1] = Value::object(bound_target);
+                    self.vm
+                        .stack
+                        .splice(base + 2..base + 2, bound_args.iter().copied());
+                }
+                Target::Native(f) => {
+                    if construct {
+                        let this = self.construct_this(callee)?;
+                        self.vm.stack[base] = this;
+                    }
+                    // The arguments stay on the stack; this is only a view
+                    // that does not borrow the context.
+                    let args = self.vm.stack[base + 2..].to_vec();
+                    let call_args = CallArgs {
+                        this: self.vm.stack[base],
+                        args: &args,
+                        callee,
+                        new_target: construct.then_some(callee),
+                    };
+                    let mut result = f(self, &call_args)?;
+                    if construct && !result.is_object() {
+                        result = self.vm.stack[base];
+                    }
+                    self.vm.stack.truncate(base);
+                    return Ok(Called::Returned(result));
+                }
+                Target::Script(template) => {
+                    if construct {
+                        let this = self.construct_this(callee)?;
+                        self.vm.stack[base] = this;
+                    }
+                    self.enter_function(base, callee, template, construct)?;
+                    return Ok(Called::Entered);
+                }
+            }
+        }
+    }
+
+    /// A short description of a value that is not callable, for messages.
+    fn describe_callee(&self, v: Value) -> &'static str {
+        if v.is_null() {
+            "null"
+        } else if v.is_object() {
+            "object"
+        } else {
+            self.type_of(v)
+        }
+    }
+
+    /// The fresh object `new` passes as `this` (ES5 13.2.2 steps 1-7).
+    fn construct_this(&mut self, callee: Gc<Object>) -> JsResult<Value> {
+        // The getter, if any, may run script; the callee is on the stack.
+        let key = self.key("prototype");
+        let proto = self.get(callee, key)?;
+        let proto = proto.as_object().unwrap_or(self.realm.object_prototype);
+        let this = self
+            .heap
+            .alloc(Object::new(Some(proto), ObjectKind::Ordinary));
+        Ok(Value::object(this))
+    }
+
+    /// The `this` a script function sees (ES5 10.4.3).
+    fn function_this(&mut self, template: &FunctionTemplate, this: Value) -> JsResult<Value> {
+        if template.strict || this.is_object() {
+            Ok(this)
+        } else if this.is_nullish() {
+            Ok(Value::object(self.global()))
+        } else {
+            Ok(Value::object(self.to_object(this)?))
+        }
+    }
+
+    /// Pushes the frame of a script function called with the slots at
+    /// `base`: parameters from the arguments, cells for captured and mapped
+    /// parameters, and the arguments object if the template uses it.
+    fn enter_function(
+        &mut self,
+        base: usize,
+        callee: Gc<Object>,
+        template: Arc<FunctionTemplate>,
+        construct: bool,
+    ) -> JsResult<()> {
+        if self.vm.frames.len() >= self.vm.max_frames {
+            return Err(self.throw_error(ErrorKind::Range, STACK_OVERFLOW));
+        }
+        let this = if construct {
+            self.vm.stack[base]
+        } else {
+            self.function_this(&template, self.vm.stack[base])?
+        };
+        let stack_base = self.vm.stack.len();
+        let argc = stack_base - base - 2;
+        let bound_params = argc.min(template.params.len());
+        let mapped = if template.uses_arguments && !template.strict {
+            bound_params
+        } else {
+            0
+        };
+        let locals_base = self.vm.locals.len();
+        // Allocation never collects; `this` (possibly a fresh wrapper) is
+        // stored in the frame before any script runs.
+        for slot in 0..template.local_count {
+            let index = usize::from(slot);
+            let value = if index < bound_params {
+                self.vm.stack[base + 2 + index]
+            } else {
+                Value::UNDEFINED
+            };
+            let local = if index < mapped || template.captured_locals.binary_search(&slot).is_ok() {
+                LocalSlot::Cell(self.heap.alloc(VarCell::new(value)))
+            } else {
+                LocalSlot::Value(value)
+            };
+            self.vm.locals.push(local);
+        }
+        let uses_arguments = template.uses_arguments;
+        self.vm.frames.push(Frame {
+            template,
+            pc: 0,
+            stack_base,
+            locals_base,
+            call_base: base,
+            this,
+            callee: Some(callee),
+            arguments: None,
+            construct,
+        });
+        if uses_arguments {
+            let arguments = self.new_arguments_object(base, argc, mapped);
+            self.vm
+                .frames
+                .last_mut()
+                .expect("the frame just pushed")
+                .arguments = Some(arguments);
+        }
+        Ok(())
+    }
+
+    /// The arguments object of the frame just pushed (ES5 10.6), whose
+    /// first `mapped` indices alias the parameters' cells.
+    fn new_arguments_object(&mut self, base: usize, argc: usize, mapped: usize) -> Gc<Object> {
+        let frame = self.vm.frames.last().expect("the frame just pushed");
+        let (locals_base, strict) = (frame.locals_base, frame.template.strict);
+        let callee = frame.callee.expect("a function frame");
+        let cells = (0..mapped)
+            .map(|i| match self.vm.locals[locals_base + i] {
+                LocalSlot::Cell(cell) => Some(cell),
+                LocalSlot::Value(_) => panic!("mapped parameter {i} is not a cell"),
+            })
+            .collect();
+        let proto = Some(self.realm.object_prototype);
+        let kind = ObjectKind::Arguments(ArgumentsData { mapped: cells });
+        let arguments = self.heap.alloc(Object::new(proto, kind));
+        for i in 0..argc {
+            let index = u32::try_from(i).expect("too many arguments");
+            let v = self.vm.stack[base + 2 + i];
+            let defined = arguments.define_own_property(
+                PropertyKey::Index(index),
+                PropertyDescriptor::data(v, true, true, true),
+            );
+            debug_assert!(defined, "a fresh object accepts new properties");
+        }
+        let length = self.key("length");
+        let mut properties = vec![(length, Value::number(argc as f64))];
+        if !strict {
+            // TODO(stage E): strict arguments objects get poisoned `callee`
+            // and `caller` accessors (ES5 10.6 step 14).
+            properties.push((self.key("callee"), Value::object(callee)));
+        }
+        for (key, v) in properties {
+            let defined =
+                arguments.define_own_property(key, PropertyDescriptor::data(v, true, false, true));
+            debug_assert!(defined, "a fresh object accepts new properties");
+        }
+        arguments
+    }
+
+    /// `v instanceof f` (ES5 11.8.6 and 15.3.5.3 [[HasInstance]]).
+    pub(crate) fn instance_of(&mut self, v: Value, f: Value) -> JsResult<bool> {
+        if !self.is_callable(f) {
+            return Err(self.throw_error(
+                ErrorKind::Type,
+                "Right-hand side of 'instanceof' is not callable",
+            ));
+        }
+        let mut function = f.as_object().expect("callables are objects");
+        // A bound function defers to its target (ES5 15.3.4.5.3).
+        loop {
+            let target = match &*function.kind() {
+                ObjectKind::Function(FunctionData {
+                    imp: FunctionImpl::Bound { target, .. },
+                }) => *target,
+                _ => break,
+            };
+            function = target;
+        }
+        let Some(object) = v.as_object() else {
+            return Ok(false);
+        };
+        // A getter may run script; `v` and `f` are the caller's operands, on
+        // the stack, and `f` keeps its bound targets alive.
+        let key = self.key("prototype");
+        let proto = self.get(function, key)?;
+        let Some(proto) = proto.as_object() else {
+            return Err(self.throw_error(
+                ErrorKind::Type,
+                "Function has non-object prototype in instanceof check",
+            ));
+        };
+        let mut cursor = object.prototype();
+        while let Some(p) = cursor {
+            if p == proto {
+                return Ok(true);
+            }
+            cursor = p.prototype();
+        }
+        Ok(false)
+    }
+
+    /// The cell of capture `index` of the running closure.
+    pub(crate) fn upvalue(&self, index: usize) -> Gc<VarCell> {
+        closure_capture(self.vm.frames.last().expect("a running frame"), index)
+    }
+
+    /// Throws the `RangeError` for a too-deep call stack.
+    pub(crate) fn throw_stack_overflow(&mut self) -> Thrown {
+        self.throw_error(ErrorKind::Range, STACK_OVERFLOW)
+    }
+}
+
+/// The cell of capture `index` of the closure running in `frame`.
+fn closure_capture(frame: &Frame, index: usize) -> Gc<VarCell> {
+    let callee = frame
+        .callee
+        .expect("captures exist only in function frames");
+    match &*callee.kind() {
+        ObjectKind::Function(FunctionData {
+            imp: FunctionImpl::Script { captures, .. },
+        }) => captures[index],
+        _ => panic!("a function frame runs a script function"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::interp::tests::{eval, eval_in, ok};
+    use crate::machine::{CallArgs, Context, ScriptOrigin};
+
+    const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
+        name: "test.js",
+        line: 1,
+    };
+
+    /// Defines a native function as a global.
+    fn define_native(cx: &mut Context, name: &str, f: NativeFn, slots: &[Value]) {
+        let function = cx.new_native_function(name, 0, f, slots);
+        let key = cx.key(name);
+        let global = cx.global();
+        cx.set(global, key, Value::object(function)).unwrap();
+    }
+
+    fn eval_err(cx: &mut Context, src: &str) -> String {
+        eval_in(cx, src).expect_err(src)
+    }
+
+    #[test]
+    fn test_closure_captures_by_reference() {
+        assert_eq!(
+            ok(
+                "function mk(){ var n = 0; return function(){ return ++n; }; } \
+                var f = mk(); f(); f();"
+            ),
+            "2"
+        );
+    }
+
+    #[test]
+    fn test_two_closures_share_variable() {
+        let src = "function mk() { var n = 0;
+                       return [function () { n = n + 1; return n; }, function () { return n; }]; }
+                   var p = mk(); var q = mk();
+                   p[0](); p[0](); q[0]();
+                   p[1]() * 10 + q[1]();";
+        assert_eq!(ok(src), "21");
+    }
+
+    #[test]
+    fn test_nested_closures_capture_through_intermediate_function() {
+        let src = "function a() { var x = 1;
+                       return function () { return function () { x = x + 1; return x; }; }; }
+                   var inc = a()(); inc(); inc();";
+        assert_eq!(ok(src), "3");
+        // Script-level `let` bindings are captured by cell too.
+        assert_eq!(
+            ok("let k = 1; var g = function () { return k; }; k = 5; g();"),
+            "5"
+        );
+    }
+
+    #[test]
+    fn test_method_call_binds_this() {
+        assert_eq!(
+            ok("var o = {v: 7, m: function(){ return this.v; }}; o.m();"),
+            "7"
+        );
+        assert_eq!(
+            ok("var o = {v: 8, m: function(){ return this.v; }}; o[\"m\"]();"),
+            "8"
+        );
+    }
+
+    #[test]
+    fn test_plain_call_this_is_global_object() {
+        assert_eq!(ok("var g = 4; function f() { return this.g; } f();"), "4");
+        assert_eq!(ok("this.top = 1; top;"), "1");
+        // Strict functions see `this` unchanged.
+        assert_eq!(
+            ok("function f() { \"use strict\"; return this; } typeof f();"),
+            "undefined"
+        );
+    }
+
+    #[test]
+    fn test_primitive_this_is_wrapped_for_non_strict_functions() {
+        let mut cx = Context::new();
+        let loose = cx
+            .evaluate("(function () { return typeof this; });", &ORIGIN)
+            .unwrap();
+        let strict = cx
+            .evaluate(
+                "(function () { \"use strict\"; return typeof this; });",
+                &ORIGIN,
+            )
+            .unwrap();
+        let proto = cx.realm.object_prototype;
+        for (name, f) in [("loose", loose), ("strict", strict)] {
+            let key = cx.key(name);
+            cx.set(proto, key, f).unwrap();
+        }
+        assert_eq!(eval_in(&mut cx, "(5).loose();"), Ok("object".to_owned()));
+        assert_eq!(eval_in(&mut cx, "(5).strict();"), Ok("number".to_owned()));
+    }
+
+    #[test]
+    fn test_new_uses_prototype() {
+        let mut cx = Context::new();
+        let src = "function P(){ this.a = 1; } P.prototype.b = 2; var p = new P(); p.a + p.b;";
+        assert_eq!(eval_in(&mut cx, src), Ok("3".to_owned()));
+        assert_eq!(eval_in(&mut cx, "p instanceof P;"), Ok("true".to_owned()));
+        assert_eq!(
+            eval_in(&mut cx, "function Q() {} p instanceof Q;"),
+            Ok("false".to_owned())
+        );
+        assert_eq!(eval_in(&mut cx, "1 instanceof P;"), Ok("false".to_owned()));
+        assert_eq!(
+            eval_in(&mut cx, "P.prototype.constructor === P;"),
+            Ok("true".to_owned())
+        );
+        assert_eq!(eval_in(&mut cx, "typeof new P;"), Ok("object".to_owned()));
+    }
+
+    #[test]
+    fn test_instanceof_rejects_non_callable_and_bad_prototype() {
+        let e = eval("var o = {}; o instanceof o;").unwrap_err();
+        assert!(e.starts_with("TypeError"), "{e}");
+        let e = eval("function F() {} F.prototype = 1; ({}) instanceof F;").unwrap_err();
+        assert!(e.starts_with("TypeError"), "{e}");
+    }
+
+    #[test]
+    fn test_constructor_returning_object_overrides() {
+        assert_eq!(
+            ok("function C() { this.a = 1; return {a: 2}; } new C().a;"),
+            "2"
+        );
+        // A primitive return value is ignored.
+        assert_eq!(ok("function C() { this.a = 1; return 5; } new C().a;"), "1");
+        // A non-object `prototype` falls back to Object.prototype.
+        assert_eq!(
+            ok("function C() {} C.prototype = 3; var c = new C(); typeof c;"),
+            "object"
+        );
+    }
+
+    #[test]
+    fn test_arguments_object() {
+        assert_eq!(
+            ok("function f(){ return arguments.length + arguments[1]; } f(1, 2, 3);"),
+            "5"
+        );
+        assert_eq!(
+            ok("function f(){ return arguments.callee === f; } f();"),
+            "true"
+        );
+        assert_eq!(ok("function f(a, b){ return b; } f(1);"), "undefined");
+        assert_eq!(ok("function f(a){ return arguments[1]; } f(1, 9);"), "9");
+    }
+
+    #[test]
+    fn test_arguments_alias_parameters() {
+        assert_eq!(
+            ok("function f(a){ arguments[0] = 2; return a; } f(1);"),
+            "2"
+        );
+        assert_eq!(
+            ok("function f(a){ a = 3; return arguments[0]; } f(1);"),
+            "3"
+        );
+        // A parameter beyond the argument count is not mapped.
+        assert_eq!(
+            ok("function f(a, b){ b = 3; return arguments[1]; } f(1);"),
+            "undefined"
+        );
+        // Strict functions get an unmapped copy.
+        assert_eq!(
+            ok("function f(a){ \"use strict\"; arguments[0] = 2; return a; } f(1);"),
+            "1"
+        );
+    }
+
+    #[test]
+    fn test_arguments_alias_captured_parameter() {
+        let src = "function f(a) { var get = function () { return a; };
+                       arguments[0] = 5; var first = get();
+                       a = 6; return first * 10 + arguments[0]; }
+                   f(1);";
+        assert_eq!(ok(src), "56");
+        // The mapping outlives the call.
+        let src = "function f(a) { return [arguments, function () { return a; }]; }
+                   var r = f(1); r[0][0] = 7; r[1]();";
+        assert_eq!(ok(src), "7");
+    }
+
+    #[test]
+    fn test_arguments_mapping_removed_by_accessor_or_read_only_define() {
+        let mut cx = Context::new();
+        let src = "function f(a) { return [arguments, function () { return a; },
+                                           function (v) { a = v; }]; }
+                   var r = f(1); r;";
+        let r = cx.evaluate(src, &ORIGIN).unwrap().as_object().unwrap();
+        let args = cx
+            .get(r, PropertyKey::Index(0))
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let index = PropertyKey::Index(0);
+        // Read-only: the value is frozen at the cell's current value.
+        let read_only = PropertyDescriptor {
+            writable: Some(false),
+            ..Default::default()
+        };
+        assert!(cx.define_property(args, index, read_only).unwrap());
+        assert_eq!(eval_in(&mut cx, "r[2](9); r[0][0];"), Ok("1".to_owned()));
+        assert_eq!(eval_in(&mut cx, "r[1]();"), Ok("9".to_owned()));
+
+        let r = cx
+            .evaluate("r = f(1); r;", &ORIGIN)
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let args = cx
+            .get(r, PropertyKey::Index(0))
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert!(cx.delete(args, index).unwrap());
+        assert_eq!(
+            eval_in(&mut cx, "r[2](4); r[0][0];"),
+            Ok("undefined".to_owned())
+        );
+        assert_eq!(eval_in(&mut cx, "r[0][0] = 3; r[1]();"), Ok("4".to_owned()));
+
+        let r = cx
+            .evaluate("r = f(1); r;", &ORIGIN)
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let args = cx
+            .get(r, PropertyKey::Index(0))
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let accessor = PropertyDescriptor::accessor(Value::UNDEFINED, Value::UNDEFINED, true, true);
+        assert!(cx.define_property(args, index, accessor).unwrap());
+        assert_eq!(
+            eval_in(&mut cx, "r[2](4); r[0][0];"),
+            Ok("undefined".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_named_function_expression_sees_itself() {
+        assert_eq!(
+            ok("var f = function g(n) { return n ? g(n - 1) + 1 : 0; }; f(3);"),
+            "3"
+        );
+        assert_eq!(ok("typeof g;"), "undefined");
+    }
+
+    #[test]
+    fn test_function_properties() {
+        assert_eq!(ok("function f(a, b) {} f.length;"), "2");
+        assert_eq!(ok("function f(a, b) {} f.name;"), "f");
+        assert_eq!(ok("function f() {} typeof f.prototype;"), "object");
+        assert_eq!(ok("function f() {} typeof f;"), "function");
+        assert_eq!(ok("function f() {} f.length = 5; f.length;"), "0");
+        let e = eval("function f() { \"use strict\"; f.length = 5; } f();").unwrap_err();
+        assert!(e.starts_with("TypeError"), "{e}");
+    }
+
+    #[test]
+    fn test_recursion_and_return_values() {
+        assert_eq!(
+            ok("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(15);"),
+            "610"
+        );
+        assert_eq!(ok("function f() {} f();"), "undefined");
+        assert_eq!(ok("function f() { return; } f();"), "undefined");
+        assert_eq!(ok("(function (x) { return x + 1; })(1);"), "2");
+    }
+
+    fn native_report(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+        // Returns `this.tag + ":" + args.length + ":" + arg0 + ":" + arg5`.
+        let tag = match args.this.as_object() {
+            Some(o) => {
+                let key = cx.key("tag");
+                let v = cx.get(o, key)?;
+                cx.to_rust_string(v)?
+            }
+            None => cx.type_of(args.this).to_owned(),
+        };
+        let first = cx.to_rust_string(args.get(0))?;
+        let missing = cx.to_rust_string(args.get(5))?;
+        let s = format!("{tag}:{}:{first}:{missing}", args.args.len());
+        Ok(cx.new_string(&s))
+    }
+
+    #[test]
+    fn test_native_function_receives_this_and_args() {
+        let mut cx = Context::new();
+        define_native(&mut cx, "report", native_report, &[]);
+        assert_eq!(
+            eval_in(&mut cx, "var o = {tag: \"o\", r: report}; o.r(1, 2);"),
+            Ok("o:2:1:undefined".to_owned())
+        );
+        // A plain call passes `undefined` to a native function.
+        assert_eq!(
+            eval_in(&mut cx, "report(\"x\");"),
+            Ok("undefined:1:x:undefined".to_owned())
+        );
+        assert_eq!(
+            eval_in(&mut cx, "typeof report;"),
+            Ok("function".to_owned())
+        );
+        assert_eq!(eval_in(&mut cx, "report.length;"), Ok("0".to_owned()));
+        assert_eq!(eval_in(&mut cx, "report.name;"), Ok("report".to_owned()));
+    }
+
+    fn native_slot(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+        Ok(args.slot(0))
+    }
+
+    #[test]
+    fn test_native_function_slot() {
+        let mut cx = Context::new();
+        let s = cx.new_string("kept");
+        define_native(&mut cx, "slot", native_slot, &[s]);
+        cx.collect_garbage();
+        assert_eq!(eval_in(&mut cx, "slot();"), Ok("kept".to_owned()));
+        define_native(&mut cx, "empty", native_slot, &[]);
+        assert_eq!(eval_in(&mut cx, "empty();"), Ok("undefined".to_owned()));
+    }
+
+    fn native_new_target(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+        if args.new_target == Some(args.callee) {
+            let key = cx.key("made");
+            let this = args.this.as_object().expect("new passes an object");
+            cx.set(this, key, Value::TRUE)?;
+            return Ok(Value::number(1.0));
+        }
+        Ok(Value::FALSE)
+    }
+
+    #[test]
+    fn test_native_function_as_constructor() {
+        let mut cx = Context::new();
+        define_native(&mut cx, "N", native_new_target, &[]);
+        assert_eq!(eval_in(&mut cx, "new N().made;"), Ok("true".to_owned()));
+        assert_eq!(eval_in(&mut cx, "N();"), Ok("false".to_owned()));
+        let key = cx.key("N");
+        let n = cx.get(cx.global(), key).unwrap();
+        let made = cx.construct(n, &[]).unwrap().as_object().unwrap();
+        let key = cx.key("made");
+        assert_eq!(cx.get(made, key).unwrap(), Value::TRUE);
+    }
+
+    #[test]
+    fn test_call_from_rust_runs_script_function() {
+        let mut cx = Context::new();
+        let f = cx
+            .evaluate("(function(a, b){ return a * b; });", &ORIGIN)
+            .unwrap();
+        let r = cx.call(
+            f,
+            Value::UNDEFINED,
+            &[Value::number(6.0), Value::number(7.0)],
+        );
+        assert_eq!(r, Ok(Value::number(42.0)));
+        assert!(cx.vm.frames.is_empty());
+        assert!(cx.vm.stack.is_empty());
+        assert_eq!(cx.vm.rust_depth, 0);
+        // `this` from Rust: undefined becomes the global object.
+        let g = cx
+            .evaluate("(function () { return this; });", &ORIGIN)
+            .unwrap();
+        assert_eq!(
+            cx.call(g, Value::UNDEFINED, &[]),
+            Ok(Value::object(cx.global()))
+        );
+        let o = Value::object(cx.new_object());
+        assert_eq!(cx.call(g, o, &[]), Ok(o));
+    }
+
+    fn native_each(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+        let array = args.get(0).as_object().expect("an array");
+        let length = cx.key("length");
+        let n = cx.get(array, length)?;
+        let n = cx.to_number(n)? as u32;
+        for i in 0..n {
+            let item = cx.get(array, PropertyKey::Index(i))?;
+            cx.call(args.get(1), Value::UNDEFINED, &[item])?;
+        }
+        Ok(Value::UNDEFINED)
+    }
+
+    #[test]
+    fn test_native_calls_back_into_script() {
+        let mut cx = Context::new();
+        define_native(&mut cx, "each", native_each, &[]);
+        let src = "var sum = 0; each([1, 2, 3, 4], function (x) { sum = sum + x; }); sum;";
+        assert_eq!(eval_in(&mut cx, src), Ok("10".to_owned()));
+        // An exception thrown by the callback propagates through the native.
+        let e = eval_err(&mut cx, "each([1], function () { nope; });");
+        assert!(e.starts_with("ReferenceError"), "{e}");
+        assert!(cx.vm.frames.is_empty() && cx.vm.stack.is_empty());
+        assert_eq!(cx.vm.rust_depth, 0);
+    }
+
+    fn native_caller_pc(cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+        // The calling frame's pc is the call instruction while it waits.
+        let frame = cx.vm.frames.last().expect("a calling frame");
+        let op = frame.template.code.instructions[frame.pc].opcode;
+        Ok(Value::boolean(matches!(
+            op,
+            crate::compiler::OpCode::Call | crate::compiler::OpCode::CallMethod
+        )))
+    }
+
+    #[test]
+    fn test_caller_frame_pc_is_up_to_date_during_native_call() {
+        let mut cx = Context::new();
+        define_native(&mut cx, "pc", native_caller_pc, &[]);
+        assert_eq!(
+            eval_in(&mut cx, "var a = 1; var b = a + 1; pc();"),
+            Ok("true".to_owned())
+        );
+        assert_eq!(
+            eval_in(&mut cx, "function f() { var x = 2; return pc(); } f();"),
+            Ok("true".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_call_non_callable_throws_type_error() {
+        for src in [
+            "var x = 1; x();",
+            "var o = {}; o.m();",
+            "undefined();",
+            "new 1;",
+        ] {
+            let e = eval(src).unwrap_err();
+            assert!(e.starts_with("TypeError"), "{src}: {e}");
+        }
+        let e = eval("var o = {}; new o();").unwrap_err();
+        assert_eq!(e, "TypeError: object is not a constructor");
+        let e = eval("null();").unwrap_err();
+        assert_eq!(e, "TypeError: null is not a function");
+        let mut cx = Context::new();
+        assert_eq!(cx.construct(Value::TRUE, &[]), Err(Thrown));
+        cx.take_exception();
+    }
+
+    #[test]
+    fn test_infinite_recursion_throws_range_error() {
+        let mut cx = Context::new();
+        let e = eval_err(&mut cx, "function f(){ return f(); } f();");
+        assert!(e.starts_with("RangeError"), "{e}");
+        assert!(cx.vm.frames.is_empty() && cx.vm.stack.is_empty() && cx.vm.locals.is_empty());
+        // The context is still usable.
+        assert_eq!(
+            eval_in(&mut cx, "function g(n) { return n; } g(2);"),
+            Ok("2".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_stack_limit_is_configurable() {
+        let mut cx = Context::new();
+        cx.set_stack_limit(20);
+        let src = "function d(n) { return n ? d(n - 1) : 0; }";
+        eval_in(&mut cx, src).unwrap();
+        assert_eq!(eval_in(&mut cx, "d(18);"), Ok("0".to_owned()));
+        let e = eval_err(&mut cx, "d(19);");
+        assert!(
+            e.starts_with("RangeError: Maximum call stack size exceeded"),
+            "{e}"
+        );
+    }
+
+    fn native_recurse(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+        // Calls itself through Rust until the depth limit throws.
+        cx.call(Value::object(args.callee), Value::UNDEFINED, &[])
+    }
+
+    #[test]
+    fn test_nested_rust_calls_throw_range_error() {
+        // Each level re-enters the interpreter from Rust, about 4 KiB of
+        // Rust stack per level in a debug build; give the 512 levels room.
+        let result = std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| {
+                let mut cx = Context::new();
+                define_native(&mut cx, "recurse", native_recurse, &[]);
+                let e = eval_err(&mut cx, "recurse();");
+                assert!(cx.vm.stack.is_empty());
+                assert_eq!(cx.vm.rust_depth, 0);
+                e
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(result.starts_with("RangeError"), "{result}");
+    }
+
+    #[test]
+    fn test_deeply_nested_literal_throws_range_error() {
+        let src = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let e = eval(&src).unwrap_err();
+        assert!(e.starts_with("RangeError"), "{e}");
+        // Brackets in strings, comments and regular expressions do not count.
+        let quoted = format!(
+            "\"{}\"; // {}\n/[(]{}/.x;",
+            "[".repeat(3000),
+            "(".repeat(3000),
+            "\\[".repeat(3000)
+        );
+        assert!(crate::parser::Parser::parse_script(&quoted).is_ok());
+    }
+
+    #[test]
+    fn test_accessors_and_to_primitive_call_script() {
+        let mut cx = Context::new();
+        assert_eq!(
+            eval_in(
+                &mut cx,
+                "var o = {valueOf: function () { return 5; }}; o * 2;"
+            ),
+            Ok("10".to_owned())
+        );
+        assert_eq!(
+            eval_in(
+                &mut cx,
+                "var s = {toString: function () { return \"s\"; }}; s + \"!\";"
+            ),
+            Ok("s!".to_owned())
+        );
+        let getter = cx
+            .evaluate("(function () { return this.base + 1; });", &ORIGIN)
+            .unwrap();
+        let setter = cx
+            .evaluate("(function (v) { this.base = v * 2; });", &ORIGIN)
+            .unwrap();
+        let o = cx.new_object();
+        let (base, x) = (cx.key("base"), cx.key("x"));
+        cx.set(o, base, Value::number(1.0)).unwrap();
+        let desc = PropertyDescriptor::accessor(getter, setter, true, true);
+        cx.define_property(o, x, desc).unwrap();
+        assert_eq!(cx.get(o, x), Ok(Value::number(2.0)));
+        assert_eq!(cx.set(o, x, Value::number(5.0)), Ok(true));
+        assert_eq!(cx.get(o, base), Ok(Value::number(10.0)));
+    }
+
+    fn native_keep_across_callback(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+        let callback = args.get(0);
+        cx.root_scope(|cx| {
+            let o = cx.new_object();
+            let h = cx.root(Value::object(o));
+            cx.call(callback, Value::UNDEFINED, &[])?;
+            let kept = cx.rooted(h).as_object().expect("an object");
+            let key = cx.key("survived");
+            cx.set(kept, key, Value::TRUE)?;
+            Ok(Value::object(kept))
+        })
+    }
+
+    fn native_collect(cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+        cx.collect_garbage();
+        Ok(Value::UNDEFINED)
+    }
+
+    #[test]
+    fn test_rooted_value_survives_collection_during_callback() {
+        let mut cx = Context::new();
+        define_native(&mut cx, "keep", native_keep_across_callback, &[]);
+        define_native(&mut cx, "gc", native_collect, &[]);
+        let src = "var r = keep(function () {
+                       for (var i = 0; i < 200000; i++) { var t = {}; }
+                       gc();
+                   });
+                   r.survived;";
+        assert_eq!(eval_in(&mut cx, src), Ok("true".to_owned()));
+    }
+
+    #[test]
+    fn test_collection_during_calls_keeps_frames_alive() {
+        // Closures, `this`, arguments objects and wrapper `this` values all
+        // survive collections made while their frames are active.
+        let mut cx = Context::new();
+        define_native(&mut cx, "gc", native_collect, &[]);
+        let src = "function C(a) { this.v = a; gc(); return arguments; }
+                   var args = new C({w: 3});
+                   function inner() { var o = {z: 4}; return function () { gc(); return o.z; }; }
+                   var f = inner();
+                   args[0].w + f();";
+        assert_eq!(eval_in(&mut cx, src), Ok("7".to_owned()));
+        assert_eq!(
+            eval_in(
+                &mut cx,
+                "var p = {m: function () { gc(); return this.q; }, q: 2}; p.m();"
+            ),
+            Ok("2".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_bound_function_calls_target_with_bound_this_and_args() {
+        let mut cx = Context::new();
+        let target = cx
+            .evaluate(
+                "(function (a, b) { return this.k + a * 10 + b; });",
+                &ORIGIN,
+            )
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let this = cx.new_object();
+        let k = cx.key("k");
+        cx.set(this, k, Value::number(100.0)).unwrap();
+        let bound = cx.new_bound_function(target, Value::object(this), &[Value::number(1.0)]);
+        // The bound function keeps its target, `this` and arguments alive.
+        let before = cx.heap_live_count();
+        cx.root(Value::object(bound));
+        cx.collect_garbage();
+        assert_eq!(cx.get(this, k), Ok(Value::number(100.0)));
+        assert!(cx.heap_live_count() <= before);
+        let r = cx.call(
+            Value::object(bound),
+            Value::UNDEFINED,
+            &[Value::number(2.0)],
+        );
+        assert_eq!(r, Ok(Value::number(112.0)));
+        assert!(cx.is_callable(Value::object(bound)));
+        // Bound of bound, and `new` through a bound function.
+        let twice = cx.new_bound_function(bound, Value::UNDEFINED, &[Value::number(3.0)]);
+        assert_eq!(
+            cx.call(Value::object(twice), Value::NULL, &[]),
+            Ok(Value::number(113.0))
+        );
+        let ctor = cx
+            .evaluate("function P(a) { this.a = a; } P;", &ORIGIN)
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let bound_ctor = cx.new_bound_function(ctor, Value::NULL, &[Value::number(9.0)]);
+        let made = cx.construct(Value::object(bound_ctor), &[]).unwrap();
+        let a = cx.key("a");
+        assert_eq!(cx.get(made.as_object().unwrap(), a), Ok(Value::number(9.0)));
+        assert_eq!(cx.instance_of(made, Value::object(bound_ctor)), Ok(true));
+    }
+
+    #[test]
+    fn test_strict_assignment_to_undeclared_in_function_throws_reference_error() {
+        let e = eval("function f() { \"use strict\"; nope = 1; } f();").unwrap_err();
+        assert!(e.starts_with("ReferenceError"), "{e}");
+        assert_eq!(ok("function f() { made = 1; } f(); made;"), "1");
+    }
+}
