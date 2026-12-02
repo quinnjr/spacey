@@ -914,6 +914,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "100,000 cells take Miri about ten minutes")]
     fn test_heap_collect_marks_chain_of_100_000_without_overflow() {
         let mut heap = Heap::new();
         let mut head: Option<Gc<Node>> = None;
@@ -1138,6 +1139,7 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
+    #[cfg_attr(miri, ignore = "4 MiB of small cells take Miri over ten minutes")]
     fn test_quarantine_stays_bounded_and_drops_values_at_once() {
         let drops = Rc::new(Cell::new(0));
         let mut heap = Heap::new();
@@ -1150,5 +1152,37 @@ mod tests {
         assert!(heap.quarantine_bytes <= QUARANTINE_BYTES);
         assert!(heap.quarantine.len() < n);
         assert_eq!(heap.live_count(), 0);
+    }
+
+    /// A cell big enough that a few dozen of them overflow the quarantine,
+    /// so eviction runs in few enough allocations for Miri.
+    #[cfg(debug_assertions)]
+    #[allow(dead_code, reason = "the fields are held only for their drop and size")]
+    struct Bulky(Counted, [u8; QUARANTINE_BYTES / 16]);
+
+    #[cfg(debug_assertions)]
+    impl Trace for Bulky {
+        fn trace(&self, _tracer: &mut Tracer) {}
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn test_quarantine_evicts_oldest_shells_of_large_cells() {
+        let drops = Rc::new(Cell::new(0));
+        let mut heap = Heap::new();
+        let n = 20;
+        for _ in 0..n {
+            heap.alloc(Bulky(Counted(drops.clone()), [0; QUARANTINE_BYTES / 16]));
+        }
+        let kept = heap.alloc(Leaf(3));
+        heap.collect(&mut |t| t.mark(kept));
+        assert_eq!(drops.get(), n, "every value is dropped by the sweep");
+        assert!(heap.quarantine_bytes <= QUARANTINE_BYTES);
+        assert!(
+            heap.quarantine.len() < n as usize,
+            "the oldest shells were freed"
+        );
+        assert_eq!(heap.live_count(), 1);
+        assert_eq!(kept.0, 3);
     }
 }
