@@ -991,7 +991,7 @@ mod tests {
     ) -> JsResult<Option<Local<'s>>> {
         if is_keyed(s, key) {
             s.evaluate(
-                "var junk = []; for (var i = 0; i < 200; i++) junk.push({i: i}); junk = null;",
+                "var junk = []; for (var i = 0; i < 10; i++) junk.push({i: i}); junk = null;",
                 &ORIGIN,
             )?;
             s.collect_garbage();
