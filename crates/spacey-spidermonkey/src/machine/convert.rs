@@ -393,11 +393,11 @@ impl Context {
         Ok(self.to_string(v)?.to_rust_string_lossy())
     }
 
-    /// The string form of `v` for showing to a person, as `Engine::display`
-    /// and `Scope::display` give it: ToString, except that a symbol shows
-    /// as `Symbol(description)`, and a conversion that throws gives the
-    /// text of the thrown value's [`ErrorReport`](crate::machine::ErrorReport)
-    /// (taking the exception). `v` is rooted while the conversion runs.
+    /// The string form of `v` for showing to a person, as `Scope::display`
+    /// and [`OwnedValue`](crate::OwnedValue) give it: ToString, except
+    /// that a symbol shows as `Symbol(description)`, and a conversion
+    /// that throws gives the text of the thrown value's
+    /// [`ErrorReport`](crate::machine::ErrorReport) (taking the exception). `v` is rooted while the conversion runs.
     pub(crate) fn display_string(&mut self, v: Value) -> String {
         if let Some(symbol) = v.as_symbol() {
             return crate::machine::builtins::symbol::descriptive_string(symbol);

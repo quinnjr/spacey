@@ -30,94 +30,9 @@ use std::thread::JoinHandle;
 
 use crate::compiler::Compiler;
 use crate::parser::Parser;
-use crate::{Engine, Error, InterruptHandle, Value};
+use crate::{Engine, Error, InterruptHandle};
 
-/// A JavaScript value that can leave the engine's thread.
-///
-/// Primitives are copied; any other value (an object, a function, a symbol
-/// or a BigInt) crosses as its string form (see [`Engine::display`]),
-/// because its identity means nothing outside the engine.
-///
-/// # Examples
-///
-/// ```
-/// use spacey_spidermonkey::OwnedValue;
-///
-/// fn assert_send<T: Send>() {}
-/// assert_send::<OwnedValue>();
-/// assert_ne!(OwnedValue::Null, OwnedValue::Undefined);
-/// ```
-#[derive(Debug, Clone, PartialEq)]
-pub enum OwnedValue {
-    /// `undefined`.
-    Undefined,
-    /// `null`.
-    Null,
-    /// A boolean.
-    Boolean(bool),
-    /// A number.
-    Number(f64),
-    /// A string.
-    String(String),
-    /// Any other value, by its string form.
-    Object(String),
-}
-
-impl OwnedValue {
-    /// Copies `value`, the completion value of the last script `engine` ran
-    /// (or another value that is still valid).
-    fn new(engine: &mut Engine, value: Value) -> OwnedValue {
-        if value.is_undefined() {
-            OwnedValue::Undefined
-        } else if value.is_null() {
-            OwnedValue::Null
-        } else if let Some(b) = value.as_boolean() {
-            OwnedValue::Boolean(b)
-        } else if let Some(n) = value.as_number() {
-            OwnedValue::Number(n)
-        } else if value.is_string() {
-            OwnedValue::String(engine.display(value))
-        } else {
-            OwnedValue::Object(engine.display(value))
-        }
-    }
-
-    /// Whether this is `undefined`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::OwnedValue;
-    ///
-    /// assert!(OwnedValue::Undefined.is_undefined());
-    /// assert!(!OwnedValue::Null.is_undefined());
-    /// ```
-    pub fn is_undefined(&self) -> bool {
-        matches!(self, OwnedValue::Undefined)
-    }
-}
-
-impl std::fmt::Display for OwnedValue {
-    /// The value as JavaScript's `String(value)` shows it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_spidermonkey::OwnedValue;
-    ///
-    /// assert_eq!(OwnedValue::Number(42.0).to_string(), "42");
-    /// assert_eq!(OwnedValue::Object("1,2".into()).to_string(), "1,2");
-    /// ```
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            OwnedValue::Undefined => f.write_str("undefined"),
-            OwnedValue::Null => f.write_str("null"),
-            OwnedValue::Boolean(b) => write!(f, "{b}"),
-            OwnedValue::Number(n) => f.write_str(&crate::machine::convert::number_to_string(*n)),
-            OwnedValue::String(s) | OwnedValue::Object(s) => f.write_str(s),
-        }
-    }
-}
+pub use crate::OwnedValue;
 
 /// A script for the engine thread to run.
 struct Job {
@@ -457,8 +372,7 @@ fn lock(m: &Mutex<Running>) -> std::sync::MutexGuard<'_, Running> {
 
 /// Runs one script on the engine thread.
 fn run_job(engine: &mut Engine, source: &str, name: &str) -> Result<OwnedValue, Error> {
-    let value = engine.run(source, name, false)?;
-    Ok(OwnedValue::new(engine, value))
+    engine.run(source, name, false)
 }
 
 #[cfg(feature = "async")]

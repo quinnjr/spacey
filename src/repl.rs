@@ -14,7 +14,7 @@ use rustyline::hint::Hinter;
 use rustyline::history::DefaultHistory;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Config, Editor, Helper};
-use spacey_spidermonkey::{Engine, Value};
+use spacey_spidermonkey::{Engine, Error, ErrorReport, Local, Scope, ScriptOrigin, ValueType};
 use std::borrow::Cow;
 use std::path::PathBuf;
 
@@ -606,26 +606,23 @@ impl Repl {
     }
 
     fn load_file(&mut self, path: &str) {
-        let path = std::path::Path::new(path.trim());
-
-        match self.engine.eval_file(path) {
-            Ok(value) => {
-                println!("{}", format_value(&mut self.engine, value));
-            }
-            Err(e) => {
-                print_error(&e);
-            }
+        let path = path.trim();
+        match std::fs::read_to_string(path) {
+            Ok(source) => self.run_and_print(&source, path),
+            Err(e) => print_error(&Error::Io(e.to_string())),
         }
     }
 
     fn eval_and_print(&mut self, input: &str) {
-        match self.engine.eval(input) {
-            Ok(value) => {
-                println!("{}", format_value(&mut self.engine, value));
-            }
-            Err(e) => {
-                print_error(&e);
-            }
+        self.run_and_print(input, "<repl>");
+    }
+
+    /// Runs `source` as global code named `name` and prints its formatted
+    /// completion value or its error.
+    fn run_and_print(&mut self, source: &str, name: &str) {
+        match self.engine.scope(|s| eval_formatted(s, source, name)) {
+            Ok(text) => println!("{text}"),
+            Err(e) => print_error(&e),
         }
     }
 }
@@ -642,22 +639,46 @@ enum CommandResult {
     Exit,
 }
 
-/// Format a JavaScript value for display with syntax coloring. `value` is
-/// the completion value of the engine's last script.
-fn format_value(engine: &mut Engine, value: Value) -> String {
-    if value.is_undefined() {
-        return "undefined".blue().dimmed().to_string();
+/// Runs `source` as global code named `name` and formats its completion
+/// value, or gives the error its uncaught exception maps to.
+fn eval_formatted(s: &mut Scope<'_>, source: &str, name: &str) -> Result<String, Error> {
+    let origin = ScriptOrigin { name, line: 1 };
+    match s.evaluate(source, &origin) {
+        Ok(value) => Ok(format_value(s, value)),
+        Err(_) => Err(match s.take_exception() {
+            Some(exception) => error_from_report(&s.error_report(exception)),
+            None => Error::Terminated,
+        }),
     }
-    if value.is_null() {
-        return "null".blue().to_string();
+}
+
+/// The [`Error`] an uncaught exception with `report` maps to, as
+/// [`Engine::eval`] maps it.
+fn error_from_report(report: &ErrorReport) -> Error {
+    let message = report.message.clone();
+    match report.name.as_str() {
+        "SyntaxError" => Error::SyntaxError(message),
+        "TypeError" => Error::TypeError(message),
+        "ReferenceError" => Error::ReferenceError(message),
+        "RangeError" => Error::RangeError(message),
+        "InternalError" => Error::InternalError(message),
+        "" => Error::Thrown(message),
+        name if message.is_empty() => Error::Thrown(name.to_owned()),
+        name => Error::Thrown(format!("{name}: {message}")),
     }
-    match engine.context().type_of(value) {
-        "boolean" | "number" => engine.display(value).yellow().to_string(),
-        "string" => format!("'{}'", engine.display(value)).green().to_string(),
-        "symbol" => engine.display(value).magenta().to_string(),
-        "bigint" => format!("{}n", engine.display(value)).yellow().to_string(),
-        "function" => "[Function]".magenta().to_string(),
-        _ => "[object Object]".cyan().to_string(),
+}
+
+/// Format a JavaScript value for display with syntax coloring.
+fn format_value(s: &mut Scope<'_>, value: Local<'_>) -> String {
+    match s.type_of(value) {
+        ValueType::Undefined => "undefined".blue().dimmed().to_string(),
+        ValueType::Null => "null".blue().to_string(),
+        ValueType::Boolean | ValueType::Number => s.display(value).yellow().to_string(),
+        ValueType::String => format!("'{}'", s.display(value)).green().to_string(),
+        ValueType::Symbol => s.display(value).magenta().to_string(),
+        ValueType::BigInt => format!("{}n", s.display(value)).yellow().to_string(),
+        ValueType::Object if s.is_callable(value) => "[Function]".magenta().to_string(),
+        ValueType::Object => "[object Object]".cyan().to_string(),
     }
 }
 
@@ -698,6 +719,10 @@ mod tests {
     #[test]
     fn test_format_value_of_each_type() {
         let mut engine = Engine::new();
+        let origin = ScriptOrigin {
+            name: "test",
+            line: 1,
+        };
         for (src, plain) in [
             ("undefined;", "undefined"),
             ("null;", "null"),
@@ -708,10 +733,32 @@ mod tests {
             ("(function () {});", "[Function]"),
             ("[1, 2];", "[object Object]"),
         ] {
-            let v = engine.eval(src).unwrap();
-            let shown = format_value(&mut engine, v);
+            let shown = engine.scope(|s| {
+                let v = s.evaluate(src, &origin).unwrap();
+                format_value(s, v)
+            });
             assert!(shown.contains(plain), "{src}: {shown}");
         }
+    }
+
+    #[test]
+    fn test_eval_formatted_maps_errors_as_engine_does() {
+        let mut engine = Engine::new();
+        for src in [
+            "var = ;",
+            "null.x;",
+            "nope;",
+            "throw new RangeError('r');",
+            "var e = new Error('i'); e.name = 'InternalError'; throw e;",
+            "throw 5;",
+            "throw new URIError('u');",
+            "throw new Error();",
+        ] {
+            let got = engine.scope(|s| eval_formatted(s, src, "test"));
+            assert_eq!(got, Err(engine.eval(src).unwrap_err()), "{src}");
+        }
+        let got = engine.scope(|s| eval_formatted(s, "1 + 1;", "test"));
+        assert!(got.unwrap().contains('2'));
     }
 
     #[test]

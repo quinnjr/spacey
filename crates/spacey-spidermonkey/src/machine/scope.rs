@@ -43,6 +43,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 
+use crate::OwnedValue;
 use crate::machine::convert::type_of_value;
 use crate::machine::{
     Context, Handle, JsResult, JsString, ScriptOrigin, Value, WellKnown, same_value,
@@ -1000,8 +1001,8 @@ impl<'s> Scope<'s> {
         Ok(self.root_local(v))
     }
 
-    /// The string form of `v` for showing to a person, as
-    /// [`Engine::display`](crate::Engine::display) gives it: ToString,
+    /// The string form of `v` for showing to a person, as an
+    /// [`OwnedValue`] keeps an object: ToString,
     /// except that a symbol shows as `Symbol(description)`, and a
     /// conversion that throws gives the thrown error's `name: message`
     /// (the exception is taken).
@@ -1021,7 +1022,57 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn display(&mut self, v: Local<'_>) -> String {
         let raw = self.raw(v);
-        self.cx.display_string(raw)
+        let text = self.cx.display_string(raw);
+        self.boundary();
+        text
+    }
+
+    /// A copy of `v` that holds no reference into the heap (see
+    /// [`OwnedValue`]): primitives as they are, anything else (objects,
+    /// symbols, BigInts) by its [`Scope::display`] form, which may run
+    /// script.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+    /// use spacey_spidermonkey::OwnedValue;
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// let (n, st, o) = cx.scope(|s| {
+    ///     let n = s.number(1.5);
+    ///     let st = s.string("hi");
+    ///     let o = s.evaluate("[1, 2];", &origin).unwrap();
+    ///     (s.to_owned_value(n), s.to_owned_value(st.value()), s.to_owned_value(o))
+    /// });
+    /// assert_eq!(n, OwnedValue::Number(1.5));
+    /// assert_eq!(st, OwnedValue::String("hi".into()));
+    /// assert_eq!(o, OwnedValue::Object("1,2".into()));
+    /// ```
+    pub fn to_owned_value(&mut self, v: Local<'_>) -> OwnedValue {
+        let raw = self.raw(v);
+        if raw.is_undefined() {
+            OwnedValue::Undefined
+        } else if raw.is_null() {
+            OwnedValue::Null
+        } else if let Some(b) = raw.as_boolean() {
+            OwnedValue::Boolean(b)
+        } else if let Some(n) = raw.as_number() {
+            OwnedValue::Number(n)
+        } else if raw.is_string() {
+            OwnedValue::String(self.display(v))
+        } else {
+            OwnedValue::Object(self.display(v))
+        }
+    }
+
+    /// A boundary collection point: with [`Context::set_gc_zeal`] on, a
+    /// scope method that ran script or a hook passes one just before it
+    /// returns, once its result is rooted, so a value some Rust code
+    /// forgot to root is freed at once. Without zeal it does nothing.
+    pub(crate) fn boundary(&mut self) {
+        self.cx.zeal_point();
     }
 }
 
@@ -1230,8 +1281,7 @@ mod tests {
         ];
         for src in sources {
             let mut engine = crate::Engine::new();
-            let v = engine.eval(src).unwrap();
-            let expected = engine.display(v);
+            let expected = engine.eval(src).unwrap().to_string();
             let mut cx = Context::new();
             let got = cx.scope(|s| {
                 let v = s.evaluate(src, &ORIGIN).unwrap();
