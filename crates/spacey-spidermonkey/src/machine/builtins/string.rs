@@ -1021,7 +1021,7 @@ mod tests {
         assert_eq!(convert_case(&units, counting_upper, 1000), Err(()));
         let converted = CONVERTED.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
-            converted <= 2 * CASE_CHUNK && converted < 10_000,
+            converted < units.len() / 100,
             "converted {converted} characters"
         );
         // And script sees the RangeError.
