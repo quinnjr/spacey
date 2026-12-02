@@ -33,18 +33,10 @@ jobs:
             ${{ runner.os }}-cargo-bench-
 
       - name: Run benchmarks
-        run: cargo bench --all-features -- --noplot
+        run: cargo bench -p spacey-spidermonkey --bench engine -- --noplot
 
-      - name: Store benchmark result
-        uses: benchmark-action/github-action-benchmark@v1
+      - name: Upload criterion results
+        uses: actions/upload-artifact@v4
         with:
-          name: Spacey Benchmarks
-          tool: 'cargo'
-          output-file-path: target/criterion/*/new/estimates.json
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          alert-threshold: '150%'
-          comment-on-alert: true
-          fail-on-alert: false
-        continue-on-error: true
-
+          name: criterion-results
+          path: target/criterion
