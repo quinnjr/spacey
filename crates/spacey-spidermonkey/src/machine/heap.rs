@@ -78,8 +78,8 @@ pub(crate) const QUARANTINE_BYTES: usize = 4 << 20;
 /// The panic message for a handle used after its cell was collected.
 #[cfg(debug_assertions)]
 const USE_AFTER_COLLECT: &str = "use of a garbage-collected value after it was collected; \
-     root it with Context::root, Context::persist or an embedder tracer \
-     while it is in use";
+     hold it in a Local, a GlobalHandle or a value an embedder tracer \
+     marks while it is in use";
 
 /// A value that reports the heap cells it references to a [`Tracer`].
 ///
