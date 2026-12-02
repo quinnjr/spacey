@@ -208,6 +208,11 @@ impl<'s> Scope<'s> {
     ///
     /// As [`Scope::define_methods`].
     ///
+    /// # Panics
+    ///
+    /// Panics, before defining anything, if a spec has neither a getter
+    /// nor a setter; the message names the spec.
+    ///
     /// # Examples
     ///
     /// ```
@@ -232,6 +237,12 @@ impl<'s> Scope<'s> {
         obj: Local<'_, Obj>,
         specs: &'static [AccessorSpec],
     ) -> JsResult<()> {
+        if let Some(spec) = specs.iter().find(|s| s.get.is_none() && s.set.is_none()) {
+            panic!(
+                "AccessorSpec {:?} has neither a getter nor a setter",
+                spec.name
+            );
+        }
         for spec in specs {
             self.nested(|s| {
                 let get = spec.get.map(|f| {
@@ -505,6 +516,44 @@ mod tests {
             );
             assert_eq!(names, "get rw,0,set rw,1");
             assert_eq!(eval_string(s, "o.rw = 1; o.rw;"), "7");
+        });
+    }
+
+    static EMPTY_ACCESSOR: [AccessorSpec; 2] = [
+        AccessorSpec {
+            name: "fine",
+            get: Some(seven),
+            set: None,
+            enumerable: true,
+        },
+        AccessorSpec {
+            name: "hollow",
+            get: None,
+            set: None,
+            enumerable: true,
+        },
+    ];
+
+    #[test]
+    fn test_define_accessors_without_getter_or_setter_panics() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let o = s.new_object();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                s.define_accessors(o, &EMPTY_ACCESSOR)
+            }));
+            let payload = r.expect_err("an accessor with no functions is rejected");
+            let message = payload
+                .downcast_ref::<String>()
+                .expect("a formatted message");
+            assert!(message.contains("\"hollow\""), "{message}");
+            assert!(
+                message.contains("neither a getter nor a setter"),
+                "{message}"
+            );
+            // Nothing was defined, not even the valid spec before it.
+            assert!(s.get_own_descriptor(o, "fine").unwrap().is_none());
+            assert!(s.get_own_descriptor(o, "hollow").unwrap().is_none());
         });
     }
 
