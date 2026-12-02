@@ -112,9 +112,10 @@ pub mod stack_budget;
 pub mod async_engine;
 
 pub use machine::{
-    CallArgs, ConsoleLevel, Context, ErrorKind, ErrorReport, Gc, Handle, Hint, HostClass,
-    InterruptHandle, JsResult, JsString, NativeFn, Object, Persistent, PropertyDescriptor,
-    PropertyKey, Realm, ScriptOrigin, Symbol, Thrown, Tracer, Value, WellKnown,
+    Any, CallArgs, ConsoleLevel, Context, ErrorKind, ErrorReport, Gc, Handle, Hint, HostClass,
+    InterruptHandle, JsResult, JsString, Kind, Local, NativeFn, Obj, Object, Persistent,
+    PropertyDescriptor, PropertyKey, Realm, Scope, ScriptOrigin, Str, Sym, Symbol, Thrown, Tracer,
+    Value, ValueType, WellKnown,
 };
 
 #[cfg(feature = "async")]
@@ -395,19 +396,7 @@ impl Engine {
     /// assert_eq!(engine.display(v.unwrap()), "TypeError: no");
     /// ```
     pub fn display(&mut self, value: Value) -> String {
-        if let Some(symbol) = value.as_symbol() {
-            return machine::builtins::symbol::descriptive_string(symbol);
-        }
-        self.context.root_scope(|cx| {
-            cx.root(value);
-            match cx.to_rust_string(value) {
-                Ok(s) => s,
-                Err(Thrown) => match cx.take_exception() {
-                    Some(exception) => report_text(&cx.error_report(exception)),
-                    None => String::new(),
-                },
-            }
-        })
+        self.context.display_string(value)
     }
 
     /// Runs `source` and roots its completion value in place of the last
@@ -452,7 +441,7 @@ impl Engine {
             "ReferenceError" => Error::ReferenceError(report.message),
             "RangeError" => Error::RangeError(report.message),
             "InternalError" => Error::InternalError(report.message),
-            _ => Error::Thrown(report_text(&report)),
+            _ => Error::Thrown(report.text()),
         }
     }
 }
@@ -466,16 +455,6 @@ impl Default for Engine {
 /// Reads a script file, as an [`Error::Io`] on failure.
 fn read_source(path: &Path) -> Result<String, Error> {
     std::fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()))
-}
-
-/// A report as text: `name: message`, `name` alone when the message is
-/// empty, or the message alone for a thrown value that is not an error.
-fn report_text(report: &ErrorReport) -> String {
-    match (report.name.is_empty(), report.message.is_empty()) {
-        (true, _) => report.message.clone(),
-        (false, true) => report.name.clone(),
-        (false, false) => format!("{}: {}", report.name, report.message),
-    }
 }
 
 /// Errors that can occur during JavaScript execution.

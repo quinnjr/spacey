@@ -11,6 +11,10 @@
 //! [`Context::root_scope`](crate::machine::Context::root_scope) truncates the
 //! stack when its closure returns. Persistent roots live until they are
 //! released with [`Context::unpersist`](crate::machine::Context::unpersist).
+//!
+//! The safe embedding API is built on the root stack: every
+//! [`Local`](crate::machine::Local) a [`Scope`](crate::machine::Scope)
+//! hands out is a [`Handle`] whose lifetime the compiler tracks.
 
 use crate::machine::{Tracer, Value};
 

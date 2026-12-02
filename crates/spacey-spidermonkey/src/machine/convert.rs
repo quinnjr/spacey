@@ -13,6 +13,7 @@
 
 use crate::machine::context::is_callable;
 use crate::machine::realm::Intrinsic;
+use crate::machine::scope::ValueType as Type;
 use crate::machine::{
     Context, ErrorKind, Gc, JsResult, JsString, Object, ObjectKind, PropertyKey, Value, WellKnown,
     same_value,
@@ -39,20 +40,8 @@ pub enum Hint {
     String,
 }
 
-/// The language types, for the equality algorithms.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Type {
-    Undefined,
-    Null,
-    Boolean,
-    Number,
-    String,
-    Symbol,
-    BigInt,
-    Object,
-}
-
-fn type_of_value(v: Value) -> Type {
+/// The language type of `v` (ES5 clause 8, plus Symbol and BigInt).
+pub(crate) fn type_of_value(v: Value) -> Type {
     if v.is_undefined() {
         Type::Undefined
     } else if v.is_null() {
@@ -402,6 +391,27 @@ impl Context {
     /// ```
     pub fn to_rust_string(&mut self, v: Value) -> JsResult<String> {
         Ok(self.to_string(v)?.to_rust_string_lossy())
+    }
+
+    /// The string form of `v` for showing to a person, as `Engine::display`
+    /// and `Scope::display` give it: ToString, except that a symbol shows
+    /// as `Symbol(description)`, and a conversion that throws gives the
+    /// text of the thrown value's [`ErrorReport`](crate::machine::ErrorReport)
+    /// (taking the exception). `v` is rooted while the conversion runs.
+    pub(crate) fn display_string(&mut self, v: Value) -> String {
+        if let Some(symbol) = v.as_symbol() {
+            return crate::machine::builtins::symbol::descriptive_string(symbol);
+        }
+        self.root_scope(|cx| {
+            cx.root(v);
+            match cx.to_rust_string(v) {
+                Ok(s) => s,
+                Err(_) => match cx.take_exception() {
+                    Some(exception) => cx.error_report(exception).text(),
+                    None => String::new(),
+                },
+            }
+        })
     }
 
     /// ToObject (ES5 9.9): wraps a boolean, number, string or symbol in a new

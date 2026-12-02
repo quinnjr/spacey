@@ -167,6 +167,19 @@ pub struct ErrorReport {
     pub stack: String,
 }
 
+impl ErrorReport {
+    /// The report as text: `name: message`, `name` alone when the message
+    /// is empty, or the message alone for a thrown value that is not an
+    /// error.
+    pub(crate) fn text(&self) -> String {
+        match (self.name.is_empty(), self.message.is_empty()) {
+            (true, _) => self.message.clone(),
+            (false, true) => self.name.clone(),
+            (false, false) => format!("{}: {}", self.name, self.message),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
