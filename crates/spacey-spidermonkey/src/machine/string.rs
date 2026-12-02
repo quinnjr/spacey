@@ -61,6 +61,27 @@ impl JsString {
         }
     }
 
+    /// Builds a string from UTF-16 code units, which may be ill-formed,
+    /// taking over the vector's buffer instead of copying it (spare
+    /// capacity is given back).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::JsString;
+    ///
+    /// let s = JsString::from_vec(vec![0x61, 0xD800]);
+    /// assert_eq!(s.code_units(), &[0x61, 0xD800]);
+    /// ```
+    pub fn from_vec(units: Vec<u16>) -> JsString {
+        let hash = hash_units(&units);
+        JsString {
+            units: units.into_boxed_slice(),
+            hash,
+            interned: Cell::new(false),
+        }
+    }
+
     /// Builds a string from a Rust string.
     ///
     /// # Examples

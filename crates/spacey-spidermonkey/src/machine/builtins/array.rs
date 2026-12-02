@@ -41,7 +41,9 @@ use crate::machine::{
 };
 
 /// The most code units `join` and `toLocaleString` build.
-pub(crate) const MAX_STRING_LENGTH: usize = (1 << 30) - 25;
+/// 2^29 - 24 units keeps the buffer (and the string made from it, which
+/// takes the buffer over) under 1 GiB.
+pub(crate) const MAX_STRING_LENGTH: usize = (1 << 29) - 24;
 
 /// Defines `Array`, `Array.isArray` and the methods of `Array.prototype`.
 pub(crate) fn install(cx: &mut Context) {
@@ -377,7 +379,7 @@ fn join_with(
         }
         k = u64::from(i) + 1;
     }
-    Ok(Value::string(cx.heap.alloc(JsString::from_units(&out))))
+    Ok(Value::string(cx.heap.alloc(JsString::from_vec(out))))
 }
 
 /// `Array.prototype.join(separator)` (ES5 15.4.4.5).
@@ -1112,6 +1114,13 @@ mod tests {
         );
         // A cyclic array would recurse forever; the stack limit stops it.
         assert_eq!(error_name("var a = [1]; a[1] = a; a.join();"), "RangeError");
+        // Results longer than 2^29 - 24 code units are refused before the
+        // separators are built.
+        assert_eq!(error_name("new Array(536870912).join();"), "RangeError");
+        assert_eq!(error_name("new Array(4294967295).join();"), "RangeError");
+        let src = "new Array(1000).join(new Array(600000).join(\"x\"));";
+        assert_eq!(error_name(src), "RangeError");
+        assert_eq!(ok("new Array(536870889).join(\"\").length;"), "0");
     }
 
     #[test]
