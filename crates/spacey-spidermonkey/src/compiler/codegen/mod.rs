@@ -1973,6 +1973,22 @@ impl Compiler {
 
             let key_name = match &prop.key {
                 PropertyKey::Identifier(id) => id.name.clone(),
+                PropertyKey::Literal(Literal::StringUnits(units)) => {
+                    // Not a Rust string, so not a name operand: the key is
+                    // pushed and set like a computed member.
+                    // [obj, obj, value, key] -> SetProperty -> [obj, value]
+                    self.compile_expression(&prop.value)?;
+                    let key_idx = self
+                        .bytecode
+                        .add_constant(Constant::StringUnits(units.clone()));
+                    self.emit(Instruction::with_operand(
+                        OpCode::LoadConst,
+                        Operand::Constant(key_idx),
+                    ));
+                    self.emit(Instruction::simple(OpCode::SetProperty));
+                    self.emit(Instruction::simple(OpCode::Pop));
+                    continue;
+                }
                 PropertyKey::Literal(lit) => match lit {
                     Literal::String(s) => s.clone(),
                     Literal::Number(n) => crate::machine::convert::number_to_string(*n),
@@ -2016,6 +2032,9 @@ impl Compiler {
         let constant = match lit {
             Literal::Number(n) => self.bytecode.add_constant(Constant::Number(*n)),
             Literal::String(s) => self.string_constant(s),
+            Literal::StringUnits(units) => self
+                .bytecode
+                .add_constant(Constant::StringUnits(units.clone())),
             Literal::RegExp { pattern, flags } => self.bytecode.add_constant(Constant::RegExp {
                 pattern: pattern.clone(),
                 flags: flags.clone(),

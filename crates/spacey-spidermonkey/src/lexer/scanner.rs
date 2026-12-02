@@ -493,34 +493,94 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// A string literal (ES5 7.8.4), decoded to UTF-16 code units. A
+    /// well-formed value becomes [`TokenKind::String`]; one holding a lone
+    /// surrogate (written as `\uD800`, say) cannot be a Rust `String` and
+    /// becomes [`TokenKind::StringUnits`]. A malformed `\x` or `\u` escape,
+    /// or a missing closing quote, gives [`TokenKind::Invalid`].
     fn scan_string(&mut self, quote: char) -> TokenKind {
-        let mut value = String::new();
+        let mut units: Vec<u16> = Vec::new();
 
         loop {
             match self.advance() {
                 None => return TokenKind::Invalid, // Unterminated string
                 Some((_, ch)) if ch == quote => break,
                 Some((_, '\\')) => {
-                    // Handle escape sequences
-                    if let Some((_, escaped)) = self.advance() {
-                        match escaped {
-                            'n' => value.push('\n'),
-                            'r' => value.push('\r'),
-                            't' => value.push('\t'),
-                            '\\' => value.push('\\'),
-                            '\'' => value.push('\''),
-                            '"' => value.push('"'),
-                            '0' => value.push('\0'),
-                            // TODO: Unicode escapes, hex escapes
-                            _ => value.push(escaped),
+                    let Some((_, escaped)) = self.advance() else {
+                        return TokenKind::Invalid;
+                    };
+                    match escaped {
+                        'n' => units.push(0x0A),
+                        'r' => units.push(0x0D),
+                        't' => units.push(0x09),
+                        'b' => units.push(0x08),
+                        'f' => units.push(0x0C),
+                        'v' => units.push(0x0B),
+                        'x' => match self.scan_hex_digits(2) {
+                            Some(unit) => units.push(unit),
+                            None => return TokenKind::Invalid,
+                        },
+                        'u' => match self.scan_hex_digits(4) {
+                            Some(unit) => units.push(unit),
+                            None => return TokenKind::Invalid,
+                        },
+                        '0'..='7' => units.push(self.scan_legacy_octal_escape(escaped)),
+                        // LineContinuation: the escaped line terminator
+                        // contributes nothing; CR LF counts as one.
+                        '\r' => {
+                            if self.peek() == Some('\n') {
+                                self.advance();
+                            }
+                        }
+                        '\n' | '\u{2028}' | '\u{2029}' => {}
+                        // Any other character stands for itself.
+                        _ => {
+                            let mut buf = [0u16; 2];
+                            units.extend_from_slice(escaped.encode_utf16(&mut buf));
                         }
                     }
                 }
-                Some((_, ch)) => value.push(ch),
+                Some((_, ch)) => {
+                    let mut buf = [0u16; 2];
+                    units.extend_from_slice(ch.encode_utf16(&mut buf));
+                }
             }
         }
 
-        TokenKind::String(value)
+        match String::from_utf16(&units) {
+            Ok(value) => TokenKind::String(value),
+            Err(_) => TokenKind::StringUnits(units),
+        }
+    }
+
+    /// Exactly `count` hex digits, as one code unit (`\xHH`, `\uHHHH`).
+    fn scan_hex_digits(&mut self, count: usize) -> Option<u16> {
+        let mut unit: u16 = 0;
+        for _ in 0..count {
+            let digit = self.peek()?.to_digit(16)?;
+            self.advance();
+            unit = unit * 16 + digit as u16;
+        }
+        Some(unit)
+    }
+
+    /// `\0` and the legacy octal escapes of ES5 Annex B.1.2, whose first
+    /// digit `first` has been consumed: `\0` alone is NUL, and up to three
+    /// octal digits (two when the first is 4-7) give a code unit up to
+    /// `\377`.
+    fn scan_legacy_octal_escape(&mut self, first: char) -> u16 {
+        let mut value = first.to_digit(8).expect("an octal digit") as u16;
+        let max_digits = if first <= '3' { 3 } else { 2 };
+        for _ in 1..max_digits {
+            match self.peek().and_then(|c| c.to_digit(8)) {
+                Some(d) => {
+                    self.advance();
+                    value = value * 8 + d as u16;
+                }
+                None => break,
+            }
+        }
+        value
     }
 
     fn scan_template(&mut self) -> TokenKind {
@@ -940,6 +1000,75 @@ mod tests {
             assert_eq!(s, "\n\r\t\\'\"\0");
         } else {
             panic!("Expected string");
+        }
+    }
+
+    fn scan_string_token(src: &str) -> TokenKind {
+        Scanner::new(src).next_token().kind
+    }
+
+    #[test]
+    fn test_scan_string_hex_and_unicode_escapes_decode() {
+        assert_eq!(
+            scan_string_token(r#""\x41\x7aé€""#),
+            TokenKind::String("Az\u{e9}\u{20ac}".into())
+        );
+        // A surrogate pair written as two escapes is one character.
+        assert_eq!(
+            scan_string_token(r#"'😀'"#),
+            TokenKind::String("\u{1F600}".into())
+        );
+    }
+
+    #[test]
+    fn test_scan_string_lone_surrogate_keeps_code_units() {
+        assert_eq!(
+            scan_string_token(r#""a\ud800b""#),
+            TokenKind::StringUnits(vec![0x61, 0xD800, 0x62])
+        );
+        assert_eq!(
+            scan_string_token(r#""\udc00\ud800""#),
+            TokenKind::StringUnits(vec![0xDC00, 0xD800])
+        );
+    }
+
+    #[test]
+    fn test_scan_string_single_character_escapes() {
+        assert_eq!(
+            scan_string_token(r#""\b\f\v\0\q\$""#),
+            TokenKind::String("\u{8}\u{c}\u{b}\0q$".into())
+        );
+    }
+
+    #[test]
+    fn test_scan_string_legacy_octal_escapes() {
+        assert_eq!(
+            scan_string_token(r#""\1\12\101\400\8""#),
+            TokenKind::String("\u{1}\u{a}A\u{20}0\u{38}".into())
+        );
+    }
+
+    #[test]
+    fn test_scan_string_line_continuations_are_removed() {
+        for src in [
+            "\"a\\\nb\"",
+            "\"a\\\rb\"",
+            "\"a\\\r\nb\"",
+            "\"a\\\u{2028}b\"",
+            "\"a\\\u{2029}b\"",
+        ] {
+            assert_eq!(
+                scan_string_token(src),
+                TokenKind::String("ab".into()),
+                "{src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_scan_string_malformed_escapes_are_invalid() {
+        for src in [r#""\x4""#, r#""\xg0""#, r#""\u12""#, r#""\u12x4""#, "\"\\"] {
+            assert_eq!(scan_string_token(src), TokenKind::Invalid, "{src:?}");
         }
     }
 

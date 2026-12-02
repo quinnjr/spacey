@@ -422,6 +422,9 @@ pub enum Literal {
     Number(f64),
     /// String literal
     String(String),
+    /// String literal holding a lone surrogate, as UTF-16 code units; a
+    /// well-formed string literal is a [`Literal::String`]
+    StringUnits(Vec<u16>),
     /// Boolean literal
     Boolean(bool),
     /// null literal

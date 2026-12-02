@@ -64,6 +64,9 @@ pub enum Constant {
     Number(f64),
     /// A string literal, or the name operand of a `Property` instruction.
     String(String),
+    /// A string literal holding a lone surrogate, as UTF-16 code units (a
+    /// Rust `String` cannot hold one).
+    StringUnits(Vec<u16>),
     /// A function literal; instantiated by [`OpCode::Closure`].
     Function(Arc<FunctionTemplate>),
     /// A regular-expression literal, to be turned into a fresh `RegExp`
@@ -788,6 +791,9 @@ impl From<&Constant> for crate::runtime::value::Value {
         match constant {
             Constant::Number(n) => Value::Number(*n),
             Constant::String(s) => Value::String(s.clone()),
+            // The old VM's strings are Rust strings: lone surrogates become
+            // U+FFFD.
+            Constant::StringUnits(units) => Value::String(String::from_utf16_lossy(units)),
             Constant::BigInt(s) => Value::BigInt(s.clone()),
             Constant::RegExp { pattern, flags } => Value::String(format!("/{pattern}/{flags}")),
             Constant::Function(template) => {

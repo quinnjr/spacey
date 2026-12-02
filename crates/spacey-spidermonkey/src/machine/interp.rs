@@ -1067,6 +1067,7 @@ impl Context {
         match constant {
             Constant::Number(n) => Ok(Value::number(*n)),
             Constant::String(s) => Ok(Value::string(self.intern(s))),
+            Constant::StringUnits(units) => Ok(Value::string(self.intern_units(units))),
             Constant::BigInt(digits) => match digits.parse::<num_bigint::BigInt>() {
                 Ok(n) => Ok(Value::bigint(
                     self.heap.alloc(crate::machine::BigInt::new(n)),
@@ -1723,6 +1724,23 @@ pub(crate) mod tests {
         assert_eq!(ok("\"abc\"[5];"), "undefined");
         assert_eq!(ok("(5).x;"), "undefined");
         assert_eq!(ok("true.x = 1;"), "1");
+    }
+
+    #[test]
+    fn test_string_literal_lone_surrogate_survives_into_js_string() {
+        let mut cx = Context::new();
+        let v = cx.evaluate("\"a\\ud800b\";", &ORIGIN).unwrap();
+        assert_eq!(v.as_string().unwrap().code_units(), &[0x61, 0xD800, 0x62]);
+        assert_eq!(ok("\"\\ud800\".length;"), "1");
+        assert_eq!(ok("\"\\ud800\" === \"\\ud800\";"), "true");
+        assert_eq!(ok("\"\\ud800\" === \"\\udc00\";"), "false");
+        assert_eq!(ok("\"\\ud83d\\ude00\" === \"\u{1F600}\";"), "true");
+        // As an object literal key, too.
+        assert_eq!(
+            ok("var o = {\"\\ud800\": 7, b: 8}; o[\"\\ud800\"] + o.b;"),
+            "15"
+        );
+        assert_eq!(ok("\"\\x41\\u0042\\103\";"), "ABC");
     }
 
     #[test]

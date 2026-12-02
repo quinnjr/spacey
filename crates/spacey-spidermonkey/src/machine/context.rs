@@ -185,6 +185,11 @@ impl Context {
         self.interner.intern(&mut self.heap, s)
     }
 
+    /// Interns UTF-16 code units, which may hold lone surrogates.
+    pub(crate) fn intern_units(&mut self, units: &[u16]) -> Gc<JsString> {
+        self.interner.intern_units(&mut self.heap, units)
+    }
+
     /// Allocates a new, uninterned string value.
     ///
     /// # Examples

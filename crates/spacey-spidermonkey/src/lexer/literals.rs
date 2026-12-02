@@ -54,9 +54,16 @@
 //! | `\\` | Backslash |
 //! | `\'` | Single quote |
 //! | `\"` | Double quote |
+//! | `\b` `\f` `\v` | Backspace, form feed, vertical tab |
 //! | `\0` | Null |
+//! | `\1`..`\377` | Legacy octal escape (ES5 Annex B) |
 //! | `\xNN` | Hex escape |
-//! | `\uNNNN` | Unicode escape |
+//! | `\uNNNN` | Unicode escape (one UTF-16 code unit) |
+//! | `\` + line terminator | Line continuation (nothing) |
+//!
+//! A literal is decoded to UTF-16 code units. A well-formed one is a
+//! `TokenKind::String`; one holding a lone surrogate is a
+//! `TokenKind::StringUnits`, which keeps the code units.
 //!
 //! ## Template Literals
 //!

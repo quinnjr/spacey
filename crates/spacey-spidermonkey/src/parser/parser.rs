@@ -1109,6 +1109,11 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Expression::Literal(Literal::String(value)))
             }
+            TokenKind::StringUnits(units) => {
+                let value = units.clone();
+                self.advance();
+                Ok(Expression::Literal(Literal::StringUnits(value)))
+            }
             TokenKind::True => {
                 self.advance();
                 Ok(Expression::Literal(Literal::Boolean(true)))
@@ -1379,6 +1384,11 @@ impl<'a> Parser<'a> {
             let key = match &self.current.kind {
                 TokenKind::String(s) => {
                     let key = PropertyKey::Literal(Literal::String(s.clone()));
+                    self.advance();
+                    key
+                }
+                TokenKind::StringUnits(units) => {
+                    let key = PropertyKey::Literal(Literal::StringUnits(units.clone()));
                     self.advance();
                     key
                 }
