@@ -304,6 +304,33 @@ impl Tracer {
     }
 }
 
+/// A read-only view of which cells the collection in progress marked,
+/// handed to the `after_mark` callback of [`Heap::collect_with`].
+pub struct Marks {
+    epoch: u64,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Marks {
+    /// Whether the cell behind `gc` survives this collection. Only meaningful
+    /// for handles to cells that were live when the collection began.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Heap, Object};
+    ///
+    /// let mut heap = Heap::new();
+    /// let o = heap.alloc(Object::default());
+    /// heap.collect_with(&mut |_| {}, &mut |marks| assert!(!marks.is_marked(o)));
+    /// ```
+    pub fn is_marked<T>(&self, gc: Gc<T>) -> bool {
+        // SAFETY: `gc` points at a cell that is still allocated, because the
+        // sweep has not run yet; its header is at offset zero.
+        unsafe { gc.header().as_ref().mark_epoch.get() == self.epoch }
+    }
+}
+
 /// The garbage-collected heap of one runtime.
 ///
 /// Dropping the heap drops and frees every cell still on it.
@@ -394,6 +421,36 @@ impl Heap {
     /// assert_eq!(heap.live_count(), 0);
     /// ```
     pub fn collect(&mut self, roots: &mut dyn FnMut(&mut Tracer)) {
+        self.collect_with(roots, &mut |_| {});
+    }
+
+    /// Like [`Heap::collect`], but runs `after_mark` once marking has finished
+    /// and before the sweep, so weak tables can drop entries for cells that
+    /// are about to be freed. `after_mark` receives a [`Marks`] view that
+    /// answers whether a cell survived this collection.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Heap, Object};
+    ///
+    /// let mut heap = Heap::new();
+    /// let kept = heap.alloc(Object::default());
+    /// let dead = heap.alloc(Object::default());
+    /// let mut survivors = 0;
+    /// heap.collect_with(&mut |t| t.mark(kept), &mut |marks| {
+    ///     assert!(marks.is_marked(kept));
+    ///     assert!(!marks.is_marked(dead));
+    ///     survivors += 1;
+    /// });
+    /// assert_eq!(survivors, 1);
+    /// assert_eq!(heap.live_count(), 1);
+    /// ```
+    pub fn collect_with(
+        &mut self,
+        roots: &mut dyn FnMut(&mut Tracer),
+        after_mark: &mut dyn FnMut(&Marks),
+    ) {
         // A fresh epoch makes every existing mark stale, including marks left
         // behind by an earlier collection that unwound.
         self.epoch += 1;
@@ -408,6 +465,10 @@ impl Heap {
             // installed by `alloc` for this cell's own type.
             unsafe { (header.as_ref().vtable.trace)(header, &mut tracer) };
         }
+        after_mark(&Marks {
+            epoch: self.epoch,
+            _not_send: PhantomData,
+        });
         self.sweep();
     }
 

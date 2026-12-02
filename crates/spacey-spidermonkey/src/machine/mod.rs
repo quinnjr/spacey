@@ -16,7 +16,7 @@ pub mod string;
 pub mod value;
 
 pub use bigint::BigInt;
-pub use heap::{Gc, Heap, Trace, Tracer};
+pub use heap::{Gc, Heap, Marks, Trace, Tracer};
 pub use object::Object;
-pub use string::{JsString, Symbol};
+pub use string::{Interner, JsString, Symbol};
 pub use value::Value;
