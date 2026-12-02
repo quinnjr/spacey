@@ -187,8 +187,10 @@ pub type HostOwnKeysFn = fn(&mut Context, Gc<Object>, &mut Vec<PropertyKey>) -> 
 /// but `own_keys` does not list is an own, non-enumerable property (like
 /// the DOM's named properties): `in` and `hasOwnProperty` see it,
 /// `for`-`in` and `Object.keys` skip it. A key `own_keys` lists but `get`
-/// does not answer is skipped by enumeration (and reported by
-/// `Object.getOwnPropertyNames` only if it is also an ordinary property).
+/// does not answer (and that is not an ordinary property) is not an own
+/// property: `for`-`in`, `Object.keys`, `in` and `hasOwnProperty` skip it,
+/// but `Object.getOwnPropertyNames`, which reports every key `own_keys`
+/// lists without asking `get`, still names it.
 ///
 /// Single-key tests (`in`, `hasOwnProperty`, a `[[HasProperty]]` that
 /// falls through the `has` hook) never call `own_keys`. An enumeration
@@ -1568,6 +1570,44 @@ mod tests {
             run(&mut cx, src),
             "true;true;secret;id;id;false;secret;false;true;true;true"
         );
+    }
+
+    /// Lists the key `ghost`, which no `get` hook answers.
+    fn ghost_own_keys(
+        cx: &mut Context,
+        _obj: Gc<Object>,
+        keys: &mut Vec<PropertyKey>,
+    ) -> JsResult<()> {
+        keys.push(PropertyKey::String(cx.intern("ghost")));
+        Ok(())
+    }
+
+    #[test]
+    fn test_host_listed_but_unanswered_key_is_named_but_not_enumerated() {
+        static GHOST: HostClass = HostClass {
+            name: "Ghost",
+            slot_count: 0,
+            finalize: None,
+            trace: None,
+            get: None,
+            set: None,
+            delete: None,
+            has: None,
+            own_keys: Some(ghost_own_keys),
+            call: None,
+            construct: None,
+        };
+        let mut cx = Context::new();
+        // SAFETY: a static class whose hooks never read the (null) private.
+        let g = unsafe { cx.new_host_object(&GHOST, None, std::ptr::null_mut()) };
+        global(&mut cx, "g", Value::object(g));
+        let src = "
+            var ks = [];
+            for (var k in g) ks.push(k);
+            [ks.length, Object.keys(g).length, Object.getOwnPropertyNames(g).join(),
+             Object.prototype.hasOwnProperty.call(g, 'ghost'), 'ghost' in g].join(';');
+        ";
+        assert_eq!(run(&mut cx, src), "0;0;ghost;false;false");
     }
 
     #[test]
