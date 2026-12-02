@@ -9,6 +9,9 @@ repository.workspace = true
 keywords = ["javascript", "macros", "spacey", "engine"]
 categories = ["development-tools", "rust-patterns"]
 
+[lib]
+bench = false
+
 [dependencies]
 # No dependencies needed for declarative macros
 
