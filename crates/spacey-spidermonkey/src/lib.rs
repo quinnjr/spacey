@@ -442,8 +442,9 @@ impl Engine {
         let origin = ScriptOrigin { name, line: 1 };
         let result = self.context.scope(|s| {
             let v = if typescript {
-                let v = s.cx().evaluate_typescript(source, &origin)?;
-                s.root_local(v)
+                let v = s.cx().evaluate_typescript(source, &origin);
+                let v = v.map(|v| s.root_local(v));
+                s.boundary_then(v)?
             } else {
                 s.evaluate(source, &origin)?
             };
@@ -783,6 +784,23 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v, OwnedValue::Number(5.0));
+    }
+
+    #[test]
+    fn test_eval_typescript_passes_boundary_collection_point() {
+        let mut engine = Engine::new();
+        engine.context().set_gc_zeal(1);
+        // Straight-line code: the only collection points are the
+        // boundaries, the same for both languages.
+        let before = engine.context().heap.collections();
+        engine.eval("var a = {k: 1}; a.k;").unwrap();
+        let js = engine.context().heap.collections() - before;
+        let before = engine.context().heap.collections();
+        let v = engine
+            .eval_typescript("var b: {k: number} = {k: 2}; b.k;")
+            .unwrap();
+        assert_eq!(v, OwnedValue::Number(2.0));
+        assert_eq!(engine.context().heap.collections() - before, js);
     }
 
     #[test]
