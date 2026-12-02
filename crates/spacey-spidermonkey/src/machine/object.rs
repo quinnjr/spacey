@@ -539,6 +539,7 @@ impl Object {
     }
 
     fn lookup(&self, key: PropertyKey) -> Option<Property> {
+        key.debug_assert_interned();
         match &*self.kind.borrow() {
             ObjectKind::Array => {
                 if is_length_key(key) {
@@ -597,6 +598,7 @@ impl Object {
     /// Stores `prop` under `key`, choosing dense or map storage, and
     /// reports any growth of the storage to the collector.
     fn store(&self, key: PropertyKey, prop: Property) {
+        key.debug_assert_interned();
         let mut props = self.props.borrow_mut();
         let before = props.heap_size();
         self.store_in(&mut props, key, prop);

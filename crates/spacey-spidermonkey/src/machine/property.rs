@@ -11,7 +11,11 @@ use crate::machine::{Gc, JsString, Symbol, Value};
 /// The key of an object property.
 ///
 /// String keys must be interned so that equal keys are the same cell and
-/// compare by pointer. `Index` holds canonical array indices
+/// compare by pointer: make them with [`Context::key`](crate::machine::Context::key)
+/// or [`Context::intern`](crate::machine::Context::intern), never from a
+/// string value as it is. A key built from a string that is not interned
+/// would miss the property of the same name; debug builds panic when one
+/// reaches an object. `Index` holds canonical array indices
 /// `0..=4294967294`; `"4294967295"` and above are ordinary string keys.
 ///
 /// # Examples
@@ -27,12 +31,26 @@ use crate::machine::{Gc, JsString, Symbol, Value};
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PropertyKey {
-    /// An interned string key.
+    /// An interned string key (see the type's documentation).
     String(Gc<JsString>),
     /// A symbol key.
     Symbol(Gc<Symbol>),
     /// A canonical array index.
     Index(u32),
+}
+
+impl PropertyKey {
+    /// Panics in debug builds if this is a string key that is not interned.
+    #[inline]
+    pub(crate) fn debug_assert_interned(self) {
+        if let PropertyKey::String(s) = self {
+            debug_assert!(
+                s.is_interned(),
+                "property key {:?} is not interned; make keys with Context::key or Context::intern",
+                s.to_rust_string_lossy()
+            );
+        }
+    }
 }
 
 /// A (possibly partial) property descriptor, as in ES5 8.10.
@@ -167,6 +185,17 @@ impl PropertyDescriptor {
 mod tests {
     use super::*;
     use crate::machine::{Heap, Interner};
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "is not interned")]
+    fn test_uninterned_string_key_panics_in_debug() {
+        let mut cx = crate::machine::Context::new();
+        let o = cx.new_object();
+        let s = cx.new_string("x").as_string().unwrap();
+        let desc = PropertyDescriptor::data(Value::number(1.0), true, true, true);
+        o.define_own_property(PropertyKey::String(s), desc);
+    }
 
     #[test]
     fn test_key_equality_is_by_interned_identity() {
