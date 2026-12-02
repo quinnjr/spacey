@@ -72,6 +72,7 @@ use std::sync::Arc;
 use crate::compiler::FunctionTemplate;
 use crate::machine::interp::{Frame, LocalSlot, ScriptSource, VarCell};
 use crate::machine::realm::Intrinsic;
+use crate::machine::scope::{HostFn, call_host};
 use crate::machine::{
     Context, ErrorKind, Gc, JsResult, Object, ObjectKind, PropertyDescriptor, PropertyKey, Realm,
     Thrown, Tracer, Value, WellKnown,
@@ -193,6 +194,17 @@ impl CallArgs<'_> {
             _ => Value::UNDEFINED,
         }
     }
+
+    /// How many slots the native function has (see [`CallArgs::slot`]).
+    pub(crate) fn slot_count(&self) -> usize {
+        match &*self.callee.kind() {
+            ObjectKind::Function(FunctionData {
+                imp: FunctionImpl::Native { slots, .. },
+                ..
+            }) => slots.len(),
+            _ => 0,
+        }
+    }
 }
 
 /// A function implemented in Rust.
@@ -222,6 +234,18 @@ impl CallArgs<'_> {
 /// ```
 pub type NativeFn = fn(&mut Context, &CallArgs) -> JsResult<Value>;
 
+/// The Rust code of a native function: a raw [`NativeFn`], or a [`HostFn`]
+/// written against the scoped API (see [`Scope::new_function`]).
+///
+/// [`Scope::new_function`]: crate::machine::Scope::new_function
+#[derive(Clone, Copy)]
+pub(crate) enum NativeCode {
+    /// Called with the raw [`CallArgs`].
+    Raw(NativeFn),
+    /// Called in a fresh scope with its arguments rooted as locals.
+    Scoped(HostFn),
+}
+
 /// What a function object runs.
 pub(crate) enum FunctionImpl {
     /// A compiled function and the cells its captures resolved to.
@@ -235,7 +259,7 @@ pub(crate) enum FunctionImpl {
         script: Rc<ScriptSource>,
     },
     /// A Rust function and its slots.
-    Native { f: NativeFn, slots: Box<[Value]> },
+    Native { f: NativeCode, slots: Box<[Value]> },
     /// A bound function (ES5 15.3.4.5).
     Bound {
         target: Gc<Object>,
@@ -387,7 +411,7 @@ pub(crate) enum Called {
 /// that no borrow is held across the call.
 enum Target {
     Script(Arc<FunctionTemplate>, Rc<ScriptSource>, Gc<Realm>),
-    Native(NativeFn, Gc<Realm>),
+    Native(NativeCode, Gc<Realm>),
     Bound(Gc<Object>, Value, Box<[Value]>),
     /// A host object's `call` or `construct` hook, the class name and the
     /// object's realm.
@@ -424,6 +448,18 @@ impl Context {
         name: &str,
         arity: u32,
         f: NativeFn,
+        slots: &[Value],
+    ) -> Gc<Object> {
+        self.new_native_code_function(name, arity, NativeCode::Raw(f), slots)
+    }
+
+    /// Creates a native function object running `f`; see
+    /// [`Context::new_native_function`]. The result is not rooted.
+    pub(crate) fn new_native_code_function(
+        &mut self,
+        name: &str,
+        arity: u32,
+        f: NativeCode,
         slots: &[Value],
     ) -> Gc<Object> {
         let imp = FunctionImpl::Native {
@@ -808,7 +844,7 @@ impl Context {
                         callee,
                         new_target: construct.then_some(callee),
                     };
-                    let result = self.run_native(realm, f, &call_args)?;
+                    let result = self.run_native(realm, NativeCode::Raw(f), &call_args)?;
                     if self.interrupt.terminating {
                         return Err(Thrown);
                     }
@@ -837,14 +873,23 @@ impl Context {
     /// by the enclosing `evaluate` or `call`.) The result needs no root:
     /// the caller stores it on the operand stack or returns it to Rust
     /// before anything can collect.
+    ///
+    /// A scoped host function runs in a [`Scope`] of its own (see
+    /// [`call_host`]), whose locals are released when it returns, throws
+    /// or unwinds.
+    ///
+    /// [`Scope`]: crate::machine::Scope
     fn run_native(
         &mut self,
         realm: Gc<Realm>,
-        f: NativeFn,
+        f: NativeCode,
         args: &CallArgs<'_>,
     ) -> JsResult<Value> {
         let depth = self.root_depth();
-        let result = self.in_realm(realm, |cx| f(cx, args));
+        let result = self.in_realm(realm, |cx| match f {
+            NativeCode::Raw(f) => f(cx, args),
+            NativeCode::Scoped(f) => call_host(cx, f, args),
+        });
         self.truncate_roots(depth);
         result
     }

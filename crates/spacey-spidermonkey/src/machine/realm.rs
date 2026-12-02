@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 #[cfg(doc)]
 use crate::machine::Context;
-use crate::machine::function::{FunctionImpl, NativeFn};
+use crate::machine::function::{FunctionImpl, NativeCode, NativeFn};
 use crate::machine::regex::Regex;
 use crate::machine::{
     ErrorData, ErrorKind, FunctionData, Gc, Heap, JsString, Object, ObjectKind, RegExpData, Trace,
@@ -228,7 +228,7 @@ impl Realm {
             Some(object_prototype),
             ObjectKind::Function(FunctionData {
                 imp: FunctionImpl::Native {
-                    f: call,
+                    f: NativeCode::Raw(call),
                     slots: Box::new([]),
                 },
                 realm,

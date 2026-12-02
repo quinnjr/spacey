@@ -112,10 +112,10 @@ pub mod stack_budget;
 pub mod async_engine;
 
 pub use machine::{
-    Any, CallArgs, ConsoleLevel, Context, Descriptor, ErrorKind, ErrorReport, Gc, Global, Handle,
-    Hint, HostClass, InterruptHandle, IntoKey, JsResult, JsString, Key, Kind, Local, NativeFn, Obj,
-    Object, Persistent, PinnedKey, PropertyDescriptor, PropertyKey, Realm, Scope, ScriptOrigin,
-    Str, Sym, Symbol, Thrown, Tracer, Value, ValueType, Weak, WellKnown,
+    Any, Args, CallArgs, ConsoleLevel, Context, Descriptor, ErrorKind, ErrorReport, Gc, Global,
+    Handle, Hint, HostClass, HostFn, InterruptHandle, IntoKey, JsResult, JsString, Key, Kind,
+    Local, NativeFn, Obj, Object, Persistent, PinnedKey, PropertyDescriptor, PropertyKey, Realm,
+    Scope, ScriptOrigin, Str, Sym, Symbol, Thrown, Tracer, Value, ValueType, Weak, WellKnown,
 };
 
 #[cfg(feature = "async")]

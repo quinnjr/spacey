@@ -48,9 +48,12 @@ use crate::machine::{
     Context, Handle, JsResult, JsString, ScriptOrigin, Value, WellKnown, same_value,
 };
 
+mod function;
 mod global;
 mod object;
 
+pub(crate) use function::call_host;
+pub use function::{Args, HostFn};
 pub use global::{Global, PinnedKey, Weak};
 pub use object::{Descriptor, IntoKey, Key};
 

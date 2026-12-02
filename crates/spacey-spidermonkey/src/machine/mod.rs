@@ -44,8 +44,8 @@ pub use property::{PropertyDescriptor, PropertyKey};
 pub use realm::Realm;
 pub use roots::{Handle, Persistent};
 pub use scope::{
-    Any, Descriptor, Global, IntoKey, Key, Kind, Local, Obj, PinnedKey, Scope, Str, Sym, ValueType,
-    Weak,
+    Any, Args, Descriptor, Global, HostFn, IntoKey, Key, Kind, Local, Obj, PinnedKey, Scope, Str,
+    Sym, ValueType, Weak,
 };
 pub(crate) use string::Interner;
 pub use string::{JsString, Symbol};
