@@ -64,29 +64,47 @@ impl Scope {
     /// Declare a local variable, returning its slot.
     pub fn declare(&mut self, name: String, mutable: bool) -> Result<usize, Error> {
         // Check for duplicate in same scope
-        for local in self.locals.iter().rev() {
-            if local.depth < self.depth {
-                break;
-            }
-            if local.name == name {
-                return Err(Error::SyntaxError(format!(
-                    "Variable '{}' already declared in this scope",
-                    name
-                )));
-            }
+        if self.declared_here(&name) {
+            return Err(Error::SyntaxError(format!(
+                "Variable '{}' already declared in this scope",
+                name
+            )));
         }
+        Ok(self.push_local(name, mutable, self.depth))
+    }
 
+    /// Whether `name` is declared at the current depth.
+    pub fn declared_here(&self, name: &str) -> bool {
+        self.locals
+            .iter()
+            .any(|local| local.depth == self.depth && local.name == name)
+    }
+
+    /// Declare a parameter, returning its slot. A repeated name is allowed
+    /// (non-strict code): the later parameter shadows the earlier one.
+    pub fn declare_param(&mut self, name: String) -> usize {
+        self.push_local(name, true, self.depth)
+    }
+
+    /// Declare a binding one depth outside the current scope, returning its
+    /// slot: the name of a named function expression, which anything the
+    /// function body declares shadows.
+    pub fn declare_outer(&mut self, name: String, mutable: bool) -> usize {
+        self.push_local(name, mutable, self.depth.saturating_sub(1))
+    }
+
+    fn push_local(&mut self, name: String, mutable: bool, depth: usize) -> usize {
         let slot = self.slot_count;
         self.slot_count += 1;
         self.locals.push(Local {
             name,
-            depth: self.depth,
+            depth,
             mutable,
             initialized: false,
             slot,
             with_depth: self.with_depth,
         });
-        Ok(slot)
+        slot
     }
 
     /// Mark the variable in `slot` as initialized.
@@ -174,6 +192,23 @@ mod tests {
         assert_eq!(scope.resolve_local("a").unwrap().with_depth, 0);
         assert_eq!(scope.resolve_local("b").unwrap().with_depth, 2);
         assert!(scope.resolve_local("c").is_none());
+    }
+
+    #[test]
+    fn test_scope_params_may_repeat_and_outer_names_are_shadowed() {
+        let mut scope = Scope::new();
+        scope.begin_scope();
+        assert_eq!(scope.declare_param("a".to_string()), 0);
+        assert_eq!(scope.declare_param("a".to_string()), 1);
+        assert_eq!(scope.resolve("a"), Some(1));
+        assert_eq!(scope.declare_outer("f".to_string(), false), 2);
+        assert!(!scope.declared_here("f"));
+        assert!(scope.declared_here("a"));
+        assert_eq!(scope.declare("f".to_string(), true).unwrap(), 3);
+        assert_eq!(scope.resolve("f"), Some(3));
+        // A duplicate is found even when an outer binding was declared
+        // after it.
+        assert!(scope.declare("a".to_string(), true).is_err());
     }
 
     #[test]

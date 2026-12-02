@@ -670,3 +670,47 @@ fn test_comma_operator_in_statements_and_for_clauses() {
     assert_eq!(ok("var p = 1, q = 2; q;"), "2");
     assert_eq!(ok("var r = (1, 2); r;"), "2");
 }
+
+#[test]
+fn test_duplicate_parameters_bind_the_last_one() {
+    assert_eq!(ok("function f(a, a) { return a; } f(1, 2);"), "2");
+    assert_eq!(
+        ok("function f(a, a) { return a; } typeof f(1);"),
+        "undefined"
+    );
+    assert_eq!(ok("function f(a, b, a) { return a + b; } f(1, 2, 3);"), "5");
+    assert_eq!(ok("function f(a, a) {} f.length;"), "2");
+    // `arguments` aliases the parameter that the name denotes.
+    assert_eq!(
+        ok("function g(a, a) { arguments[1] = 9; return a; } g(1, 2);"),
+        "9"
+    );
+    assert_eq!(
+        ok("function h(a, a) { arguments[0] = 9; return a; } h(1, 2);"),
+        "2"
+    );
+    let e = err("'use strict'; function s(a, a) {}");
+    assert!(e.starts_with("SyntaxError"), "{e}");
+    let e = err("function s(a, a) { 'use strict'; }");
+    assert!(e.starts_with("SyntaxError"), "{e}");
+}
+
+#[test]
+fn test_var_in_named_function_expression_shadows_its_name() {
+    assert_eq!(
+        ok("typeof (function f() { var f; return f; })();"),
+        "undefined"
+    );
+    assert_eq!(ok("(function f() { var f = 1; return f; })();"), "1");
+    assert_eq!(
+        ok("(function f() { function f() { return 'inner'; } return f(); })();"),
+        "inner"
+    );
+    assert_eq!(ok("(function f() { return typeof f; })();"), "function");
+    assert_eq!(ok("(function f(f) { return f; })(3);"), "3");
+    // A closure sees the shadowing variable too.
+    assert_eq!(
+        ok("(function f() { var f = 'v'; return (function () { return f; })(); })();"),
+        "v"
+    );
+}

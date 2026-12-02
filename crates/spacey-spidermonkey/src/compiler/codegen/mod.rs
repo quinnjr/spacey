@@ -428,16 +428,21 @@ impl Compiler {
 
         let mut func_targets = Vec::with_capacity(func_decls.len());
         if self.state.is_function {
+            // Names already declared in the body's scope (parameters, earlier
+            // hoisted names) are reused; anything else, including the name
+            // of a named function expression, gets a new slot.
             for name in &var_names {
-                if self.scope.resolve(name).is_none() {
+                if !self.scope.declared_here(name) {
                     let slot = self.scope.declare(name.clone(), true)?;
                     self.scope.mark_initialized(slot);
                 }
             }
             for func_decl in &func_decls {
-                let slot = match self.scope.resolve(&func_decl.id.name) {
-                    Some(slot) => slot,
-                    None => self.scope.declare(func_decl.id.name.clone(), true)?,
+                let name = &func_decl.id.name;
+                let slot = if self.scope.declared_here(name) {
+                    self.scope.resolve(name).expect("declared here")
+                } else {
+                    self.scope.declare(name.clone(), true)?
                 };
                 self.scope.mark_initialized(slot);
                 func_targets.push(Instruction::with_operand(
@@ -629,18 +634,31 @@ impl Compiler {
         body: FunctionBody<'_>,
         kind: FunctionKind,
     ) -> Result<(), Error> {
+        if let FunctionBody::Statements(statements) = body {
+            self.state.strict |= has_use_strict(statements);
+        }
         self.scope.begin_scope();
         for param in params {
-            let slot = self.scope.declare(param.name.clone(), true)?;
+            // Repeated names are allowed in non-strict code (ES3 10.1.3):
+            // the last one wins. Slot `i` is still parameter `i`.
+            if self.state.strict && self.scope.declared_here(&param.name) {
+                return Err(Error::SyntaxError(format!(
+                    "Duplicate parameter name '{}' not allowed in strict mode",
+                    param.name
+                )));
+            }
+            let slot = self.scope.declare_param(param.name.clone());
             self.scope.mark_initialized(slot);
         }
 
-        // A named function expression can refer to itself by name.
+        // A named function expression can refer to itself by name. The
+        // binding sits outside the body's scope, so a parameter, `var` or
+        // function declaration of the same name shadows it (ES3 13).
         if kind == FunctionKind::Expression
             && let Some(name) = name
             && self.scope.resolve(name).is_none()
         {
-            let slot = self.scope.declare(name.to_string(), false)?;
+            let slot = self.scope.declare_outer(name.to_string(), false);
             self.scope.mark_initialized(slot);
             self.emit(Instruction::simple(OpCode::LoadCallee));
             self.emit(Instruction::with_operand(
@@ -651,7 +669,6 @@ impl Compiler {
 
         match body {
             FunctionBody::Statements(statements) => {
-                self.state.strict |= has_use_strict(statements);
                 self.hoist_declarations(statements)?;
                 for stmt in statements {
                     self.compile_statement(stmt, false)?;
