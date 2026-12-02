@@ -770,3 +770,23 @@ fn test_unary_plus_converts_to_number() {
     assert_eq!(ok("+{valueOf: function () { return 4; }};"), "4");
     assert_eq!(ok("+'3' + +'4';"), "7");
 }
+
+#[test]
+fn test_try_finally_completion_value() {
+    assert_eq!(ok("try { 7; } finally {}"), "7");
+    assert_eq!(ok("try { 7; } finally { 8; }"), "7");
+    assert_eq!(ok("try { 7; } catch (e) {} finally {}"), "7");
+    assert_eq!(ok("try { throw 1; } catch (e) { 9; } finally { 10; }"), "9");
+    assert_eq!(ok("var x = 0; try { x = 5; } finally { x = 6; }"), "5");
+    assert_eq!(ok("if (true) { try { 'a'; } finally { 'b'; } }"), "a");
+    assert_eq!(ok("try { } finally { 3; }"), "undefined");
+    assert_eq!(ok("try { try { 1; } finally { 2; } } finally { 3; }"), "1");
+    assert_eq!(ok("try { 1; } finally { 2; } 3;"), "3");
+    let e = err("try { throw 'x'; } finally { 2; }");
+    assert_eq!(e, "x");
+    // A value-producing try with finally in a function leaves no trace.
+    assert_eq!(
+        ok("function f() { try { return 1; } finally { 2; } } f();"),
+        "1"
+    );
+}

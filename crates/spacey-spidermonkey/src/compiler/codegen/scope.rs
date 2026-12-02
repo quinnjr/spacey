@@ -93,6 +93,13 @@ impl Scope {
         self.push_local(name, mutable, self.depth.saturating_sub(1))
     }
 
+    /// Allocates a slot that no name refers to, for the compiler's own use.
+    pub fn declare_hidden(&mut self) -> usize {
+        let slot = self.slot_count;
+        self.slot_count += 1;
+        slot
+    }
+
     fn push_local(&mut self, name: String, mutable: bool, depth: usize) -> usize {
         let slot = self.slot_count;
         self.slot_count += 1;

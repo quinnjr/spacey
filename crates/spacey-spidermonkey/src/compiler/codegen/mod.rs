@@ -967,13 +967,7 @@ impl Compiler {
             }
             Statement::DoWhile(do_while) => self.compile_do_while_statement(do_while)?,
             Statement::Switch(switch_stmt) => self.compile_switch_statement(switch_stmt)?,
-            // A `finally` block expects its completion record at the
-            // handler's stack depth on every path, so only a `try` without
-            // one can leave its value on the stack.
-            Statement::Try(try_stmt) if keep_value && try_stmt.finalizer.is_none() => {
-                return self.compile_try_statement(try_stmt, true);
-            }
-            Statement::Try(try_stmt) => self.compile_try_statement(try_stmt, false)?,
+            Statement::Try(try_stmt) => return self.compile_try_statement(try_stmt, keep_value),
             // Function declarations are instantiated when hoisted.
             Statement::FunctionDeclaration(_) | Statement::Empty => {}
             Statement::With(with_stmt) => self.compile_with_statement(with_stmt)?,
@@ -1428,16 +1422,22 @@ impl Compiler {
     /// after:
     /// ```
     ///
-    /// With `keep_value` (only for a `try` without `finally`), the try block
-    /// and the catch block each leave the value of their last statement.
+    /// With `keep_value`, the statement leaves its completion value (ES3
+    /// 12.14): that of the try block, or of the catch block if it ran.
+    /// Without `finally` each block leaves it on the stack. A `finally` block
+    /// expects only its completion record above the handler's stack depth,
+    /// so with one the blocks store their value in a hidden local, which is
+    /// loaded after the `finally` block completes normally.
     fn compile_try_statement(
         &mut self,
         try_stmt: &TryStatement,
         keep_value: bool,
     ) -> Result<(), Error> {
-        debug_assert!(!keep_value || try_stmt.finalizer.is_none());
         let depth = self.state.held;
         let has_finally = try_stmt.finalizer.is_some();
+        let completion = (keep_value && has_finally)
+            .then(|| self.scope.declare_hidden())
+            .map(|slot| Operand::Local(slot as u16));
         let start = self.bytecode.instructions.len();
         let mut to_after = Vec::new();
         let mut to_finally = None;
@@ -1446,6 +1446,9 @@ impl Compiler {
             self.state.cleanups += 1;
         }
         self.compile_statement_list(&try_stmt.block.body, keep_value)?;
+        if let Some(slot) = &completion {
+            self.emit(Instruction::with_operand(OpCode::StoreLocal, slot.clone()));
+        }
         if has_finally {
             self.emit(Instruction::simple(OpCode::NormalCompletion));
             if try_stmt.handler.is_some() {
@@ -1464,6 +1467,9 @@ impl Compiler {
             let result = self.compile_catch_clause(handler, keep_value);
             self.scope.end_scope();
             result?;
+            if let Some(slot) = &completion {
+                self.emit(Instruction::with_operand(OpCode::StoreLocal, slot.clone()));
+            }
             if has_finally {
                 self.emit(Instruction::simple(OpCode::NormalCompletion));
             } else {
@@ -1489,6 +1495,9 @@ impl Compiler {
 
         for jump in to_after {
             self.patch_jump_here(jump);
+        }
+        if let Some(slot) = completion {
+            self.emit(Instruction::with_operand(OpCode::LoadLocal, slot));
         }
         self.bytecode.handlers.push(Handler {
             start: start as u32,
