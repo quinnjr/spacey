@@ -26,8 +26,10 @@
 //! safepoint of the next script; [`Context::clear_interrupt`] drops it.
 //!
 //! When the flag is seen, the handler set with
-//! [`Context::set_interrupt_handler`] runs on the engine's thread with the
-//! context. It may run script and allocate. At an interpreter safepoint or
+//! [`Context::set_interrupt_handler`] runs on the engine's thread with a
+//! [`Scope`] of the context (never the context
+//! itself, which the running script still uses). It may run script and
+//! allocate. At an interpreter safepoint or
 //! a call it may also collect; while it runs on behalf of a built-in paused
 //! inside one of its loops, collection is deferred (see
 //! [`Scope::collect_garbage`](crate::machine::Scope::collect_garbage)). Requests made while the handler runs are
@@ -55,21 +57,35 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::machine::{Context, ErrorKind, Gc, JsResult, Realm, Thrown};
+use crate::machine::{Context, ErrorKind, Gc, JsResult, Realm, Scope, Thrown};
 
 /// A callback run when an interrupt is requested; see
-/// [`Context::set_interrupt_handler`]. It returns `true` to continue the
-/// running script and `false` to terminate it.
+/// [`Context::set_interrupt_handler`]. It gets a [`Scope`] of the
+/// interrupted context and returns `true` to continue the running script
+/// and `false` to terminate it.
+///
+/// The handler runs while the engine's frames are live, so it gets a
+/// scope, never the [`Context`] itself: through a `&mut Context` safe code
+/// could replace or drop the running context. This does not compile:
+///
+/// ```compile_fail,E0631
+/// use spacey_spidermonkey::machine::{Context, InterruptHandler};
+///
+/// let h: InterruptHandler = Box::new(|cx: &mut Context| {
+///     drop(std::mem::replace(cx, Context::new()));
+///     true
+/// });
+/// ```
 ///
 /// # Examples
 ///
 /// ```
 /// use spacey_spidermonkey::machine::InterruptHandler;
 ///
-/// let h: InterruptHandler = Box::new(|_cx| true);
+/// let h: InterruptHandler = Box::new(|_s| true);
 /// # drop(h);
 /// ```
-pub type InterruptHandler = Box<dyn FnMut(&mut Context) -> bool>;
+pub type InterruptHandler = Box<dyn for<'s> FnMut(&mut Scope<'s>) -> bool>;
 
 /// Requests an interrupt of a [`Context`] from any thread.
 ///
@@ -191,7 +207,7 @@ impl Context {
     /// let handle = cx.interrupt_handle();
     /// let calls = Rc::new(Cell::new(0));
     /// let seen = calls.clone();
-    /// cx.set_interrupt_handler(Some(Box::new(move |_cx| {
+    /// cx.set_interrupt_handler(Some(Box::new(move |_s| {
     ///     seen.set(seen.get() + 1);
     ///     true
     /// })));
@@ -287,7 +303,8 @@ impl Context {
         if !may_collect {
             self.interrupt.gc_deferred += 1;
         }
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| handler(self)));
+        let result =
+            std::panic::catch_unwind(AssertUnwindSafe(|| handler(&mut Scope::enter(self))));
         self.interrupt.in_handler = false;
         if !may_collect {
             self.interrupt.gc_deferred -= 1;
@@ -802,7 +819,8 @@ mod tests {
         let mut cx = Context::new();
         let calls = Rc::new(Cell::new(0));
         let seen = calls.clone();
-        cx.set_interrupt_handler(Some(Box::new(move |cx| {
+        cx.set_interrupt_handler(Some(Box::new(move |s: &mut Scope<'_>| {
+            let cx = s.cx();
             seen.set(seen.get() + 1);
             // The handler may run script, which may throw (the exception
             // is discarded), allocate and collect.
@@ -835,12 +853,42 @@ mod tests {
     }
 
     #[test]
+    fn test_interrupt_handler_uses_its_scope() {
+        let mut cx = Context::new();
+        let seen = Rc::new(Cell::new(None));
+        let saw = seen.clone();
+        cx.set_interrupt_handler(Some(Box::new(move |s: &mut Scope<'_>| {
+            // Read the running script's state and leave a mark through
+            // the scope's public API.
+            let n = s.evaluate("n;", &ORIGIN).unwrap();
+            saw.set(s.as_number(n));
+            let global = s.global_object();
+            let mark = s.string("handled");
+            s.set(global, "mark", mark).unwrap();
+            s.collect_garbage();
+            true
+        })));
+        let depth = cx.root_depth();
+        let thread = request_after(&cx, Duration::from_millis(50));
+        let r = eval_in(
+            &mut cx,
+            "var n = 0; while (typeof mark === 'undefined') n++; mark;",
+        );
+        thread.join().unwrap();
+        assert_eq!(r, Ok("handled".into()));
+        assert!(seen.get().is_some_and(|n| n >= 0.0));
+        assert_eq!(cx.root_depth(), depth, "the handler's locals are released");
+        assert_resting(&cx);
+    }
+
+    #[test]
     fn test_interrupt_handler_in_native_loop_defers_collection() {
         let mut cx = Context::new();
         define(&mut cx, "gc", force_gc);
         let calls = Rc::new(Cell::new(0));
         let seen = calls.clone();
-        cx.set_interrupt_handler(Some(Box::new(move |cx| {
+        cx.set_interrupt_handler(Some(Box::new(move |s: &mut Scope<'_>| {
+            let cx = s.cx();
             seen.set(seen.get() + 1);
             assert_eq!(cx.interrupt.gc_deferred, 1);
             let before = cx.heap_live_count();
@@ -858,8 +906,8 @@ mod tests {
     #[test]
     fn test_interrupt_handler_replacing_itself_and_panicking() {
         let mut cx = Context::new();
-        cx.set_interrupt_handler(Some(Box::new(|cx| {
-            cx.set_interrupt_handler(Some(Box::new(|_| false)));
+        cx.set_interrupt_handler(Some(Box::new(|s: &mut Scope<'_>| {
+            s.cx().set_interrupt_handler(Some(Box::new(|_| false)));
             true
         })));
         cx.interrupt_handle().request();
@@ -1034,8 +1082,8 @@ mod tests {
             "var a = []; for (var i = 0; i < 1000; i++) a.push('k' + (999 - i));",
         )
         .unwrap();
-        cx.set_interrupt_handler(Some(Box::new(|cx| {
-            assert_eq!(cx.interrupt.gc_deferred, 1);
+        cx.set_interrupt_handler(Some(Box::new(|s: &mut Scope<'_>| {
+            assert_eq!(s.cx().interrupt.gc_deferred, 1);
             quiet_panic()
         })));
         cx.interrupt_handle().request();
@@ -1138,7 +1186,8 @@ mod tests {
         .unwrap();
         let calls = Rc::new(Cell::new(0));
         let seen = calls.clone();
-        cx.set_interrupt_handler(Some(Box::new(move |cx| {
+        cx.set_interrupt_handler(Some(Box::new(move |s: &mut Scope<'_>| {
+            let cx = s.cx();
             seen.set(seen.get() + 1);
             assert_eq!(cx.interrupt.gc_deferred, 1, "called from inside the sort");
             cx.evaluate(
@@ -1169,7 +1218,8 @@ mod tests {
         eval_in(&mut cx, "var a = ['b', 'a'];").unwrap();
         let drops = Rc::new(Cell::new(false));
         let seen = drops.clone();
-        cx.set_interrupt_handler(Some(Box::new(move |cx| {
+        cx.set_interrupt_handler(Some(Box::new(move |s: &mut Scope<'_>| {
+            let cx = s.cx();
             let before = cx.heap_live_count();
             // Far past the safepoint threshold: a loop of garbage whose back
             // edges would collect.
@@ -1217,7 +1267,8 @@ mod tests {
         let mut cx = Context::new();
         let calls = Rc::new(Cell::new(0));
         let seen = calls.clone();
-        cx.set_interrupt_handler(Some(Box::new(move |cx| {
+        cx.set_interrupt_handler(Some(Box::new(move |s: &mut Scope<'_>| {
+            let cx = s.cx();
             seen.set(seen.get() + 1);
             // The handler may run script while the compiler waits.
             eval_in(cx, "var during = 1;").unwrap();

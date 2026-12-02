@@ -377,7 +377,7 @@ impl Context {
 
 impl<'s> Scope<'s> {
     /// A scope whose locals start at the current top of `cx`'s root stack.
-    fn enter(cx: &'s mut Context) -> Self {
+    pub(crate) fn enter(cx: &'s mut Context) -> Self {
         let height = cx.root_depth();
         Scope {
             cx,
