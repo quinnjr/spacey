@@ -39,11 +39,14 @@
 //! pattern. A repetition of anything that matches exactly one unit (`.*`,
 //! `[^\n]+`, `(?:a|\n)*`, `\d{2,}`) runs without a loop and keeps a single
 //! backtracking point, whatever the length it matches. A loop with no upper
-//! bound stops counting once its minimum is reached, and a required
-//! iteration that matches the empty string satisfies the remaining minimum
-//! at once (so `(?:){1000000000}` costs one iteration; this assumes, as is
-//! true of every body whose later iterations see the same state, that the
-//! remaining required iterations would match empty the same way).
+//! bound stops counting once its minimum is reached. When a loop's body can
+//! only ever match the empty string, in one way (it is made of empty
+//! groups, anchors, `\b` and lookaheads, with no alternative or optional
+//! part outside a lookahead), every required iteration would do exactly
+//! what the first did, so the first one satisfies the whole minimum
+//! (`(?:){1000000000}` costs one iteration). Any other body runs each
+//! required iteration, since a later one may match differently at the same
+//! position (`(?:(?=a)|a){2}`); the step budget bounds those.
 //!
 //! Compiling and matching both report their work to a hook every
 //! [`TICK_INTERVAL`] steps (see [`Regex::compile`] and [`Exec`]), which can
@@ -376,12 +379,15 @@ enum Inst {
     /// Ends an iteration: fails if it matched the empty string once the
     /// minimum is reached (ES5 15.10.2.5 RepeatMatcher step 1), otherwise
     /// counts it and goes back to `head`. `unbounded` when the loop has no
-    /// maximum, so that counting may stop at `min`.
+    /// maximum, so that counting may stop at `min`; `only_empty` when the
+    /// body can only match the empty string, in one way (see
+    /// [`only_empty`]), so that one iteration stands for the whole minimum.
     LoopTail {
         reg: u32,
         pos_reg: u32,
         min: u32,
         unbounded: bool,
+        only_empty: bool,
         head: u32,
     },
     /// A repetition of a single-unit atom, matched without a loop.
@@ -1201,6 +1207,7 @@ impl Compiler<'_> {
             pos_reg,
             min,
             unbounded: max == u32::MAX,
+            only_empty: only_empty(node),
             head: head as u32,
         });
         let exit = self.pc();
@@ -1212,6 +1219,22 @@ impl Compiler<'_> {
             exit,
         };
         Ok(())
+    }
+}
+
+/// Whether `node` can only match the empty string, and in only one way:
+/// it holds nothing that consumes input and no choice outside lookaheads
+/// (which are atomic), so matching it twice at the same position with the
+/// same captures outside it gives the same result.
+fn only_empty(node: &Node) -> bool {
+    match node {
+        Node::Empty | Node::LineStart | Node::LineEnd | Node::WordBoundary(_) | Node::Look(..) => {
+            true
+        }
+        Node::Group(body, _) => only_empty(body),
+        Node::Concat(nodes) => nodes.iter().all(only_empty),
+        Node::Repeat { node, min, max, .. } => max == min && only_empty(node),
+        Node::Char(_) | Node::Any | Node::Class(..) | Node::BackRef(_) | Node::Alt(_) => false,
     }
 }
 
@@ -1526,6 +1549,7 @@ impl Exec<'_> {
                     pos_reg,
                     min,
                     unbounded,
+                    only_empty,
                     head,
                 } => {
                     let count = self.state[reg as usize];
@@ -1533,10 +1557,11 @@ impl Exec<'_> {
                     if count >= min && empty {
                         false
                     } else {
-                        // An empty required iteration stands for all the
-                        // remaining ones; an unbounded loop past its
+                        // An iteration of a body that can only match
+                        // empty, in one way, stands for all the remaining
+                        // required ones; an unbounded loop past its
                         // minimum need not count.
-                        let next = if empty {
+                        let next = if only_empty {
                             min
                         } else if unbounded && count >= min {
                             count
@@ -2022,13 +2047,52 @@ mod tests {
     fn test_regex_empty_required_iterations_are_skipped() {
         let started = std::time::Instant::now();
         assert_eq!(whole("(?:){1000000000}x", "", "x"), Some("x".into()));
-        assert_eq!(whole("(?:a?){1000000000}x", "", "aax"), Some("aax".into()));
+        assert_eq!(
+            whole("(?:^(?=x)\\b){1000000000}x", "", "x"),
+            Some("x".into())
+        );
+        assert_eq!(
+            whole("(?:(?:){5}$){4000000000,}", "", ""),
+            Some(String::new())
+        );
         assert_eq!(whole("(a|){3,}b", "", "aab"), Some("aab".into()));
         assert_eq!(
             find("(a|){3,}b", "", "aab").unwrap()[1],
             Some(String::new())
         );
         assert!(started.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn test_regex_required_iterations_with_choices_all_run() {
+        type Case<'a> = (&'a str, &'a str, &'a str, Option<&'a [Option<&'a str>]>);
+        let cases: [Case<'_>; 10] = [
+            ("(?:(?=a)|a){2}b", "", "ab", Some(&[Some("ab")])),
+            ("(?:(?=a)|a){2}?b", "", "ab", Some(&[Some("ab")])),
+            ("(?:(?=a)|a){3}b", "", "aab", Some(&[Some("aab")])),
+            ("(?:^|a){2}$", "m", "a", Some(&[Some("a")])),
+            ("(?:(?=ab)|a|b){3}$", "", "ab", Some(&[Some("ab")])),
+            ("(a*?){2}b", "", "ab", Some(&[Some("ab"), Some("a")])),
+            ("(?:(a*?)){3}b", "", "aab", Some(&[Some("aab"), Some("aa")])),
+            ("(?:(|a)){2}c", "", "ac", Some(&[Some("ac"), Some("a")])),
+            (
+                "((?:|a)b?){2}c",
+                "",
+                "abc",
+                Some(&[Some("abc"), Some("ab")]),
+            ),
+            (
+                "(?:()|(a)){2}b",
+                "",
+                "ab",
+                Some(&[Some("ab"), None, Some("a")]),
+            ),
+        ];
+        for (pattern, flags, input, expected) in cases {
+            let expected =
+                expected.map(|e| e.iter().map(|c| c.map(str::to_owned)).collect::<Vec<_>>());
+            assert_eq!(find(pattern, flags, input), expected, "/{pattern}/{flags}");
+        }
     }
 
     #[test]
