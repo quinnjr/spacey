@@ -579,6 +579,13 @@ impl Heap {
         });
         let ptr = NonNull::from(Box::leak(cell));
         let gc = Gc { ptr };
+        // A `Value` stores a cell's address in its 48-bit NaN-box payload.
+        // That holds on the 64-bit targets the engine supports, whose user
+        // address spaces are at most 47 bits (x86-64 and AArch64 with 4- or
+        // 5-level paging but without 57-bit user mappings, which Linux only
+        // hands out on request). A platform that returned a higher address
+        // would corrupt values, so this is checked in release builds too;
+        // it is one comparison per allocation.
         assert!(
             gc.addr() as u64 <= crate::machine::value::PAYLOAD_MASK,
             "heap address does not fit in a NaN-boxed payload"
