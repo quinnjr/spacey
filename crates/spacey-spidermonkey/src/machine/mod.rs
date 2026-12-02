@@ -10,15 +10,22 @@
 //! thread, so [`Value`] and [`Gc`] are deliberately `!Send`.
 
 pub mod bigint;
+pub mod context;
+pub mod exception;
 pub mod heap;
 pub mod object;
 pub mod property;
+mod realm;
+pub mod roots;
 pub mod string;
 pub mod value;
 
 pub use bigint::BigInt;
+pub use context::{Context, EmbedderTracer};
+pub use exception::{ErrorKind, JsResult, Thrown};
 pub use heap::{Gc, Heap, Marks, Trace, Tracer};
 pub use object::{FunctionData, HostData, Object, ObjectKind, RegExpData};
 pub use property::{PropertyDescriptor, PropertyKey};
+pub use roots::{Handle, Persistent};
 pub use string::{Interner, JsString, Symbol};
 pub use value::{Value, same_value};

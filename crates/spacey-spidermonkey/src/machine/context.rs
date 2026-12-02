@@ -1,0 +1,1124 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Copyright (c) 2025 Joseph R. Quinn
+
+//! The embedder-facing context: one runtime with one realm entered.
+//!
+//! The context owns the heap and is the only thing that collects it, always
+//! together with the weak intern table. Collection runs only from
+//! [`Context::collect_garbage`] (and, later, interpreter safepoints), never
+//! from an allocation. The roots are the realm, the root stack, the
+//! persistent roots, the pending exception and whatever the embedder tracer
+//! marks.
+
+use crate::machine::exception::{ErrorKind, JsResult, Thrown};
+use crate::machine::realm::Realm;
+use crate::machine::roots::{Handle, Persistent, PersistentRoots, RootStack};
+use crate::machine::{
+    Gc, Heap, Interner, JsString, Object, ObjectKind, PropertyDescriptor, PropertyKey, Tracer,
+    Value,
+};
+
+/// Parses a canonical array index: decimal digits without a leading zero,
+/// below `2^32 - 1`.
+fn parse_array_index(s: &str) -> Option<u32> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty()
+        || (bytes.len() > 1 && bytes[0] == b'0')
+        || !bytes.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|&i| i != u32::MAX)
+}
+
+fn is_array(obj: Gc<Object>) -> bool {
+    matches!(*obj.kind(), ObjectKind::Array)
+}
+
+fn is_length_key(key: PropertyKey) -> bool {
+    matches!(key, PropertyKey::String(s) if s.code_units().iter().copied().eq("length".encode_utf16()))
+}
+
+/// Whether `v` is a number that is exactly a valid array length.
+fn is_valid_array_length(v: Value) -> bool {
+    v.as_number()
+        .is_some_and(|n| n >= 0.0 && n <= f64::from(u32::MAX) && n.fract() == 0.0)
+}
+
+/// Whether `v` can be called. Only function objects are callable.
+fn is_callable(v: Value) -> bool {
+    v.as_object()
+        .is_some_and(|o| matches!(*o.kind(), ObjectKind::Function(_)))
+}
+
+/// A callback that marks the embedder's own roots during a collection; see
+/// [`Context::set_embedder_tracer`].
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::context::EmbedderTracer;
+///
+/// let tracer: EmbedderTracer = Box::new(|_t| {});
+/// # drop(tracer);
+/// ```
+pub type EmbedderTracer = Box<dyn FnMut(&mut Tracer)>;
+
+/// A JavaScript runtime with one realm entered.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{Context, Value};
+///
+/// let mut ctx = Context::new();
+/// let o = ctx.new_object();
+/// let x = ctx.key("x");
+/// assert!(ctx.set(o, x, Value::number(1.0)).unwrap());
+/// assert_eq!(ctx.get(o, x).unwrap(), Value::number(1.0));
+/// ```
+///
+/// A context belongs to one thread:
+///
+/// ```compile_fail
+/// use spacey_spidermonkey::machine::Context;
+///
+/// fn assert_send<T: Send>() {}
+/// assert_send::<Context>();
+/// ```
+pub struct Context {
+    heap: Heap,
+    interner: Interner,
+    realm: Realm,
+    root_stack: RootStack,
+    persistent: PersistentRoots,
+    pending_exception: Option<Value>,
+    embedder_tracer: Option<EmbedderTracer>,
+}
+
+impl Context {
+    /// Creates a runtime with a fresh realm entered.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let ctx = Context::new();
+    /// assert!(!ctx.has_pending_exception());
+    /// ```
+    pub fn new() -> Context {
+        let mut heap = Heap::new();
+        let realm = Realm::new(&mut heap);
+        Context {
+            heap,
+            interner: Interner::new(),
+            realm,
+            root_stack: RootStack::default(),
+            persistent: PersistentRoots::default(),
+            pending_exception: None,
+            embedder_tracer: None,
+        }
+    }
+
+    /// The global object of the current realm.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let ctx = Context::new();
+    /// assert!(ctx.global().prototype().is_some());
+    /// ```
+    pub fn global(&self) -> Gc<Object> {
+        self.realm.global
+    }
+
+    /// Interns a string; equal content yields the same handle while it lives.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut ctx = Context::new();
+    /// assert!(ctx.intern("a") == ctx.intern("a"));
+    /// ```
+    pub fn intern(&mut self, s: &str) -> Gc<JsString> {
+        self.interner.intern(&mut self.heap, s)
+    }
+
+    /// Allocates a new, uninterned string value.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut ctx = Context::new();
+    /// let s = ctx.new_string("hi");
+    /// assert_eq!(s.as_string().unwrap().to_rust_string_lossy(), "hi");
+    /// ```
+    pub fn new_string(&mut self, s: &str) -> Value {
+        Value::string(self.heap.alloc(JsString::from_str(s)))
+    }
+
+    /// Allocates an ordinary object inheriting from the realm's
+    /// `Object.prototype`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut ctx = Context::new();
+    /// let o = ctx.new_object();
+    /// assert_eq!(o.prototype(), ctx.global().prototype());
+    /// ```
+    pub fn new_object(&mut self) -> Gc<Object> {
+        let proto = Some(self.realm.object_prototype);
+        self.heap.alloc(Object::new(proto, ObjectKind::Ordinary))
+    }
+
+    /// Allocates an array holding `elements`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, PropertyKey, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// let arr = ctx.new_array(&[Value::TRUE]);
+    /// let length = ctx.key("length");
+    /// assert_eq!(ctx.get(arr, length).unwrap(), Value::number(1.0));
+    /// assert_eq!(ctx.get(arr, PropertyKey::Index(0)).unwrap(), Value::TRUE);
+    /// ```
+    pub fn new_array(&mut self, elements: &[Value]) -> Gc<Object> {
+        // Until Array.prototype exists, arrays inherit from Object.prototype.
+        let proto = Some(self.realm.object_prototype);
+        let arr = self.heap.alloc(Object::new(proto, ObjectKind::Array));
+        for (i, &v) in elements.iter().enumerate() {
+            let index = u32::try_from(i).expect("too many array elements");
+            let defined = arr.define_own_property(
+                PropertyKey::Index(index),
+                PropertyDescriptor::data(v, true, true, true),
+            );
+            debug_assert!(defined, "a fresh array accepts its elements");
+        }
+        arr
+    }
+
+    /// `[[Get]]` (ES5 8.12.3): finds `key` on `obj` or its prototype chain,
+    /// calling a getter with `obj` as `this`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates an exception thrown by a getter.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// let proto = ctx.new_object();
+    /// let child = ctx.new_object();
+    /// child.set_prototype(Some(proto));
+    /// let x = ctx.key("x");
+    /// ctx.set(proto, x, Value::number(1.0)).unwrap();
+    /// assert_eq!(ctx.get(child, x).unwrap(), Value::number(1.0));
+    /// ```
+    pub fn get(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<Value> {
+        let mut cursor = Some(obj);
+        while let Some(o) = cursor {
+            if let Some(desc) = o.get_own_property(key) {
+                if let Some(v) = desc.value {
+                    return Ok(v);
+                }
+                let getter = desc.get.unwrap_or(Value::UNDEFINED);
+                if !is_callable(getter) {
+                    return Ok(Value::UNDEFINED);
+                }
+                return self.call_function(getter, Value::object(obj), &[]);
+            }
+            cursor = o.prototype();
+        }
+        Ok(Value::UNDEFINED)
+    }
+
+    /// `[[Put]]` (ES5 8.12.5): assigns `value` to `key` on `obj`, calling an
+    /// own or inherited setter, updating an own data property or creating
+    /// one. Returns false when the assignment is refused (read-only, missing
+    /// setter or non-extensible); a strict-mode caller turns that into a
+    /// `TypeError`.
+    ///
+    /// # Errors
+    ///
+    /// Throws a `RangeError` for an invalid array `length`, and propagates an
+    /// exception thrown by a setter.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, PropertyDescriptor, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// let o = ctx.new_object();
+    /// let x = ctx.key("x");
+    /// assert!(ctx.set(o, x, Value::number(1.0)).unwrap());
+    /// let read_only = PropertyDescriptor { writable: Some(false), ..Default::default() };
+    /// ctx.define_property(o, x, read_only).unwrap();
+    /// assert!(!ctx.set(o, x, Value::number(2.0)).unwrap());
+    /// ```
+    pub fn set(&mut self, obj: Gc<Object>, key: PropertyKey, value: Value) -> JsResult<bool> {
+        let mut found = None;
+        let mut cursor = Some(obj);
+        while let Some(o) = cursor {
+            if let Some(desc) = o.get_own_property(key) {
+                found = Some((o, desc));
+                break;
+            }
+            cursor = o.prototype();
+        }
+        match found {
+            Some((_, desc)) if desc.is_accessor_descriptor() => {
+                let setter = desc.set.unwrap_or(Value::UNDEFINED);
+                if !is_callable(setter) {
+                    return Ok(false);
+                }
+                self.call_function(setter, Value::object(obj), &[value])?;
+                Ok(true)
+            }
+            Some((_, desc)) if desc.writable == Some(false) => Ok(false),
+            Some((owner, _)) if owner == obj => {
+                let update = PropertyDescriptor {
+                    value: Some(value),
+                    ..PropertyDescriptor::default()
+                };
+                self.define_property(obj, key, update)
+            }
+            _ => self.define_property(obj, key, PropertyDescriptor::data(value, true, true, true)),
+        }
+    }
+
+    /// `[[HasProperty]]`: whether `key` is on `obj` or its prototype chain.
+    ///
+    /// # Errors
+    ///
+    /// Never fails yet; exotic objects may throw later.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// let o = ctx.new_object();
+    /// let x = ctx.key("x");
+    /// assert!(!ctx.has(o, x).unwrap());
+    /// ctx.set(o, x, Value::NULL).unwrap();
+    /// assert!(ctx.has(o, x).unwrap());
+    /// ```
+    pub fn has(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
+        let mut cursor = Some(obj);
+        while let Some(o) = cursor {
+            if o.get_own_property(key).is_some() {
+                return Ok(true);
+            }
+            cursor = o.prototype();
+        }
+        Ok(false)
+    }
+
+    /// `[[Delete]]` of an own property: true if it is gone afterwards, false
+    /// if it is non-configurable.
+    ///
+    /// # Errors
+    ///
+    /// Never fails yet; exotic objects may throw later.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// let o = ctx.new_object();
+    /// let x = ctx.key("x");
+    /// ctx.set(o, x, Value::NULL).unwrap();
+    /// assert!(ctx.delete(o, x).unwrap());
+    /// assert!(!ctx.has(o, x).unwrap());
+    /// ```
+    pub fn delete(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
+        Ok(obj.delete_own(key))
+    }
+
+    /// `[[DefineOwnProperty]]`: false when the definition is rejected.
+    ///
+    /// # Errors
+    ///
+    /// Throws a `RangeError` when `desc` gives an array's `length` a value
+    /// that is not a valid array length (ES5 15.4.5.1 step 3.d).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, PropertyDescriptor, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// let arr = ctx.new_array(&[]);
+    /// let length = ctx.key("length");
+    /// let bad = PropertyDescriptor { value: Some(Value::number(-1.0)), ..Default::default() };
+    /// assert!(ctx.define_property(arr, length, bad).is_err());
+    /// assert!(ctx.take_exception().is_some());
+    /// ```
+    pub fn define_property(
+        &mut self,
+        obj: Gc<Object>,
+        key: PropertyKey,
+        desc: PropertyDescriptor,
+    ) -> JsResult<bool> {
+        if let Some(v) = desc.value
+            && is_length_key(key)
+            && is_array(obj)
+            && !is_valid_array_length(v)
+        {
+            return Err(self.throw_error(ErrorKind::Range, "Invalid array length"));
+        }
+        Ok(obj.define_own_property(key, desc))
+    }
+
+    /// `[[OwnPropertyKeys]]`: indices ascending, then strings in insertion
+    /// order (an array's `length` first), then symbols.
+    ///
+    /// # Errors
+    ///
+    /// Never fails yet; exotic objects may throw later.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, PropertyKey, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// let arr = ctx.new_array(&[Value::NULL]);
+    /// let length = ctx.key("length");
+    /// assert_eq!(ctx.own_keys(arr).unwrap(), vec![PropertyKey::Index(0), length]);
+    /// ```
+    pub fn own_keys(&mut self, obj: Gc<Object>) -> JsResult<Vec<PropertyKey>> {
+        let mut keys = obj.own_keys();
+        if is_array(obj) {
+            let length = PropertyKey::String(self.intern("length"));
+            let at = keys
+                .iter()
+                .position(|k| !matches!(k, PropertyKey::Index(_)))
+                .unwrap_or(keys.len());
+            keys.insert(at, length);
+        }
+        Ok(keys)
+    }
+
+    /// Makes the property key for `name`: a canonical array index such as
+    /// `"12"` becomes [`PropertyKey::Index`], anything else an interned
+    /// string key.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, PropertyKey};
+    ///
+    /// let mut ctx = Context::new();
+    /// assert_eq!(ctx.key("12"), PropertyKey::Index(12));
+    /// assert!(matches!(ctx.key("012"), PropertyKey::String(_)));
+    /// ```
+    pub fn key(&mut self, name: &str) -> PropertyKey {
+        match parse_array_index(name) {
+            Some(i) => PropertyKey::Index(i),
+            None => PropertyKey::String(self.intern(name)),
+        }
+    }
+
+    /// Makes `value` the pending exception and returns the marker to
+    /// propagate.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// let _ = ctx.throw(Value::NULL);
+    /// assert!(ctx.has_pending_exception());
+    /// ```
+    pub fn throw(&mut self, value: Value) -> Thrown {
+        self.pending_exception = Some(value);
+        Thrown
+    }
+
+    /// Throws a new error of `kind` with `message`.
+    ///
+    /// For now the error is a plain object with own `name` and `message`
+    /// properties.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ErrorKind};
+    ///
+    /// let mut ctx = Context::new();
+    /// let _ = ctx.throw_error(ErrorKind::Type, "nope");
+    /// let e = ctx.take_exception().unwrap().as_object().unwrap();
+    /// let message = ctx.key("message");
+    /// let m = ctx.get(e, message).unwrap();
+    /// assert_eq!(m.as_string().unwrap().to_rust_string_lossy(), "nope");
+    /// ```
+    pub fn throw_error(&mut self, kind: ErrorKind, message: &str) -> Thrown {
+        // Allocation never collects, so nothing here needs rooting.
+        let error = self.new_object();
+        let name_key = self.key("name");
+        let message_key = self.key("message");
+        let name = self.new_string(kind.name());
+        let message = self.new_string(message);
+        for (key, value) in [(name_key, name), (message_key, message)] {
+            let defined =
+                error.define_own_property(key, PropertyDescriptor::data(value, true, false, true));
+            debug_assert!(defined, "a fresh object accepts new properties");
+        }
+        self.throw(Value::object(error))
+    }
+
+    /// Whether an exception is pending.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// assert!(!Context::new().has_pending_exception());
+    /// ```
+    pub fn has_pending_exception(&self) -> bool {
+        self.pending_exception.is_some()
+    }
+
+    /// Takes the pending exception, leaving none pending.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// let _ = ctx.throw(Value::TRUE);
+    /// assert_eq!(ctx.take_exception(), Some(Value::TRUE));
+    /// assert_eq!(ctx.take_exception(), None);
+    /// ```
+    pub fn take_exception(&mut self) -> Option<Value> {
+        self.pending_exception.take()
+    }
+
+    /// Runs `f`, then drops every root `f` pushed with [`Context::root`].
+    ///
+    /// If `f` unwinds, its roots stay on the stack until an enclosing scope
+    /// exits; they are only ever kept alive too long, never freed early.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// ctx.root_scope(|ctx| {
+    ///     let o = ctx.new_object();
+    ///     ctx.root(Value::object(o));
+    ///     ctx.collect_garbage();
+    ///     assert!(o.is_extensible());
+    /// });
+    /// ```
+    pub fn root_scope<R>(&mut self, f: impl FnOnce(&mut Context) -> R) -> R {
+        let depth = self.root_stack.len();
+        let result = f(self);
+        self.root_stack.truncate(depth);
+        result
+    }
+
+    /// Roots `value` until the enclosing [`Context::root_scope`] exits.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// ctx.root_scope(|ctx| {
+    ///     let h = ctx.root(Value::NULL);
+    ///     assert_eq!(ctx.rooted(h), Value::NULL);
+    /// });
+    /// ```
+    pub fn root(&mut self, value: Value) -> Handle {
+        self.root_stack.push(value)
+    }
+
+    /// The value behind a scoped root.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the handle's scope has exited and the stack is now shallower.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// let h = ctx.root(Value::TRUE);
+    /// assert_eq!(ctx.rooted(h), Value::TRUE);
+    /// ```
+    pub fn rooted(&self, handle: Handle) -> Value {
+        self.root_stack.get(handle)
+    }
+
+    /// Roots `value` until [`Context::unpersist`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// let o = Value::object(ctx.new_object());
+    /// let p = ctx.persist(o);
+    /// ctx.collect_garbage();
+    /// assert_eq!(ctx.persisted(p), o);
+    /// ```
+    pub fn persist(&mut self, value: Value) -> Persistent {
+        self.persistent.insert(value)
+    }
+
+    /// The value behind a persistent root.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `p` has been released.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// let p = ctx.persist(Value::FALSE);
+    /// assert_eq!(ctx.persisted(p), Value::FALSE);
+    /// ```
+    pub fn persisted(&self, p: Persistent) -> Value {
+        self.persistent.get(p)
+    }
+
+    /// Releases a persistent root; its slot may be reused by a later
+    /// [`Context::persist`]. Releasing twice is a no-op.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Value};
+    ///
+    /// let mut ctx = Context::new();
+    /// let before = ctx.heap_live_count();
+    /// let o = Value::object(ctx.new_object());
+    /// let p = ctx.persist(o);
+    /// ctx.unpersist(p);
+    /// ctx.collect_garbage();
+    /// assert_eq!(ctx.heap_live_count(), before);
+    /// ```
+    pub fn unpersist(&mut self, p: Persistent) {
+        self.persistent.remove(p);
+    }
+
+    /// Installs (or with `None`, removes) a callback that marks the
+    /// embedder's own roots during every collection.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut ctx = Context::new();
+    /// let before = ctx.heap_live_count();
+    /// let o = ctx.new_object();
+    /// ctx.set_embedder_tracer(Some(Box::new(move |t| t.mark(o))));
+    /// ctx.collect_garbage();
+    /// assert_eq!(ctx.heap_live_count(), before + 1);
+    /// ```
+    pub fn set_embedder_tracer(&mut self, f: Option<EmbedderTracer>) {
+        self.embedder_tracer = f;
+    }
+
+    /// Frees everything unreachable from the roots and drops dead entries
+    /// from the intern table.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut ctx = Context::new();
+    /// let before = ctx.heap_live_count();
+    /// ctx.new_object();
+    /// ctx.collect_garbage();
+    /// assert_eq!(ctx.heap_live_count(), before);
+    /// ```
+    pub fn collect_garbage(&mut self) {
+        let Context {
+            heap,
+            interner,
+            realm,
+            root_stack,
+            persistent,
+            pending_exception,
+            embedder_tracer,
+        } = self;
+        heap.collect_with(
+            &mut |t| {
+                realm.trace(t);
+                root_stack.trace(t);
+                persistent.trace(t);
+                if let Some(v) = *pending_exception {
+                    t.mark_value(v);
+                }
+                if let Some(f) = embedder_tracer {
+                    f(t);
+                }
+            },
+            &mut |marks| interner.trace_weak(&|s| marks.is_marked(s)),
+        );
+    }
+
+    /// The number of cells on the heap.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut ctx = Context::new();
+    /// let before = ctx.heap_live_count();
+    /// ctx.new_object();
+    /// assert_eq!(ctx.heap_live_count(), before + 1);
+    /// ```
+    pub fn heap_live_count(&self) -> usize {
+        self.heap.live_count()
+    }
+
+    /// Internal hook that calls `callee` with `this` and `args`; accessors go
+    /// through it. Functions do not exist yet, so it throws a `TypeError`.
+    // TODO(task 7): invoke real function objects here.
+    fn call_function(&mut self, callee: Value, this: Value, args: &[Value]) -> JsResult<Value> {
+        let _ = (callee, this, args);
+        Err(self.throw_error(ErrorKind::Type, "not callable"))
+    }
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Context::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::machine::FunctionData;
+
+    fn num(n: f64) -> Value {
+        Value::number(n)
+    }
+
+    fn all(v: Value) -> PropertyDescriptor {
+        PropertyDescriptor::data(v, true, true, true)
+    }
+
+    /// The string content of `v`, which must be a string.
+    fn text(v: Value) -> String {
+        v.as_string().expect("a string").to_rust_string_lossy()
+    }
+
+    /// A function-kind object, standing in for a callable until Task 7.
+    fn function_object(ctx: &mut Context) -> Value {
+        let proto = Some(ctx.realm.object_prototype);
+        let f = ctx.heap.alloc(Object::new(
+            proto,
+            ObjectKind::Function(FunctionData::default()),
+        ));
+        Value::object(f)
+    }
+
+    /// Takes the pending exception and returns its `name` and `message`.
+    fn take_error(ctx: &mut Context) -> (String, String) {
+        let e = ctx.take_exception().expect("an exception is pending");
+        let e = e.as_object().expect("errors are objects");
+        let (name, message) = (ctx.key("name"), ctx.key("message"));
+        let name = ctx.get(e, name).unwrap();
+        let message = ctx.get(e, message).unwrap();
+        (text(name), text(message))
+    }
+
+    #[test]
+    fn test_new_context_has_global_inheriting_object_prototype() {
+        let mut ctx = Context::new();
+        let o = ctx.new_object();
+        assert_eq!(o.prototype(), Some(ctx.realm.object_prototype));
+        assert_eq!(ctx.global().prototype(), Some(ctx.realm.object_prototype));
+        assert!(!ctx.has_pending_exception());
+        assert!(Context::default().global().prototype().is_some());
+    }
+
+    #[test]
+    fn test_get_walks_prototype_chain() {
+        let mut ctx = Context::new();
+        let proto = ctx.new_object();
+        let child = ctx.new_object();
+        assert!(child.set_prototype(Some(proto)));
+        let (x, missing) = (ctx.key("x"), ctx.key("missing"));
+        assert!(ctx.define_property(proto, x, all(num(1.0))).unwrap());
+        assert_eq!(ctx.get(child, x).unwrap(), num(1.0));
+        assert_eq!(ctx.get(child, missing).unwrap(), Value::UNDEFINED);
+        // Object.prototype is on every chain.
+        let op = ctx.realm.object_prototype;
+        let y = ctx.key("y");
+        assert!(ctx.set(op, y, num(2.0)).unwrap());
+        assert_eq!(ctx.get(child, y).unwrap(), num(2.0));
+    }
+
+    #[test]
+    fn test_set_creates_own_property_shadowing_prototype() {
+        let mut ctx = Context::new();
+        let proto = ctx.new_object();
+        let child = ctx.new_object();
+        assert!(child.set_prototype(Some(proto)));
+        let x = ctx.key("x");
+        assert!(ctx.set(proto, x, num(1.0)).unwrap());
+        assert!(ctx.set(child, x, num(2.0)).unwrap());
+        assert_eq!(ctx.get(child, x).unwrap(), num(2.0));
+        assert_eq!(ctx.get(proto, x).unwrap(), num(1.0));
+        let own = child.get_own_property(x).unwrap();
+        assert_eq!(own.value, Some(num(2.0)));
+        assert_eq!(
+            (own.writable, own.enumerable, own.configurable),
+            (Some(true), Some(true), Some(true))
+        );
+        // Overwriting an existing own property keeps its attributes.
+        let y = ctx.key("y");
+        let hidden = PropertyDescriptor::data(num(0.0), true, false, false);
+        assert!(ctx.define_property(child, y, hidden).unwrap());
+        assert!(ctx.set(child, y, num(5.0)).unwrap());
+        let own = child.get_own_property(y).unwrap();
+        assert_eq!(own.value, Some(num(5.0)));
+        assert_eq!(own.enumerable, Some(false));
+    }
+
+    #[test]
+    fn test_set_on_non_writable_returns_false() {
+        let mut ctx = Context::new();
+        let proto = ctx.new_object();
+        let child = ctx.new_object();
+        assert!(child.set_prototype(Some(proto)));
+        let x = ctx.key("x");
+        let frozen = PropertyDescriptor::data(num(1.0), false, true, true);
+        assert!(ctx.define_property(proto, x, frozen).unwrap());
+        // Own non-writable, and inherited non-writable, both refuse.
+        assert!(!ctx.set(proto, x, num(2.0)).unwrap());
+        assert!(!ctx.set(child, x, num(2.0)).unwrap());
+        assert_eq!(ctx.get(child, x).unwrap(), num(1.0));
+        assert!(child.get_own_property(x).is_none());
+        assert!(!ctx.has_pending_exception());
+        // A non-extensible object refuses new properties.
+        let y = ctx.key("y");
+        child.prevent_extensions();
+        assert!(!ctx.set(child, y, num(3.0)).unwrap());
+        assert!(!ctx.has(child, y).unwrap());
+    }
+
+    #[test]
+    fn test_get_and_set_with_undefined_accessors() {
+        let mut ctx = Context::new();
+        let proto = ctx.new_object();
+        let child = ctx.new_object();
+        assert!(child.set_prototype(Some(proto)));
+        let x = ctx.key("x");
+        let acc = PropertyDescriptor::accessor(Value::UNDEFINED, Value::UNDEFINED, true, true);
+        assert!(ctx.define_property(proto, x, acc).unwrap());
+        assert_eq!(ctx.get(child, x).unwrap(), Value::UNDEFINED);
+        assert!(!ctx.set(child, x, num(1.0)).unwrap());
+        assert!(!ctx.set(proto, x, num(1.0)).unwrap());
+        assert!(child.get_own_property(x).is_none());
+        assert!(!ctx.has_pending_exception());
+    }
+
+    #[test]
+    fn test_accessor_with_function_calls_hook_which_throws_for_now() {
+        let mut ctx = Context::new();
+        let o = ctx.new_object();
+        let child = ctx.new_object();
+        assert!(child.set_prototype(Some(o)));
+        let x = ctx.key("x");
+        let f = function_object(&mut ctx);
+        let acc = PropertyDescriptor::accessor(f, f, true, true);
+        assert!(ctx.define_property(o, x, acc).unwrap());
+        assert_eq!(ctx.get(o, x), Err(Thrown));
+        assert_eq!(take_error(&mut ctx).0, "TypeError");
+        assert_eq!(ctx.set(o, x, num(1.0)), Err(Thrown));
+        assert_eq!(take_error(&mut ctx).0, "TypeError");
+        assert_eq!(ctx.set(child, x, num(1.0)), Err(Thrown));
+        assert_eq!(take_error(&mut ctx).1, "not callable");
+    }
+
+    #[test]
+    fn test_has_and_delete() {
+        let mut ctx = Context::new();
+        let proto = ctx.new_object();
+        let child = ctx.new_object();
+        assert!(child.set_prototype(Some(proto)));
+        let (x, y) = (ctx.key("x"), ctx.key("y"));
+        assert!(ctx.set(proto, x, num(1.0)).unwrap());
+        assert!(ctx.has(child, x).unwrap());
+        assert!(!ctx.has(child, y).unwrap());
+        // Delete only affects own properties.
+        assert!(ctx.delete(child, x).unwrap());
+        assert!(ctx.has(child, x).unwrap());
+        assert!(ctx.delete(proto, x).unwrap());
+        assert!(!ctx.has(child, x).unwrap());
+        let locked = PropertyDescriptor::data(num(1.0), true, true, false);
+        assert!(ctx.define_property(child, y, locked).unwrap());
+        assert!(!ctx.delete(child, y).unwrap());
+    }
+
+    #[test]
+    fn test_key_canonicalises_indices() {
+        let mut ctx = Context::new();
+        assert_eq!(ctx.key("12"), PropertyKey::Index(12));
+        assert_eq!(ctx.key("0"), PropertyKey::Index(0));
+        assert_eq!(ctx.key("4294967294"), PropertyKey::Index(4294967294));
+        for s in [
+            "012",
+            "-1",
+            "4294967295",
+            "99999999999",
+            "",
+            "1.5",
+            "+1",
+            "x",
+            " 1",
+        ] {
+            let k = ctx.key(s);
+            assert!(
+                matches!(k, PropertyKey::String(js) if js.to_rust_string_lossy() == s),
+                "{s:?} -> {k:?}"
+            );
+        }
+        assert_eq!(ctx.key("abc"), ctx.key("abc"), "string keys are interned");
+    }
+
+    #[test]
+    fn test_intern_and_new_string() {
+        let mut ctx = Context::new();
+        let a = ctx.intern("hi");
+        assert!(a == ctx.intern("hi"));
+        assert!(a.is_interned());
+        let s = ctx.new_string("hi");
+        assert_eq!(text(s), "hi");
+        assert!(s.as_string().unwrap() != a);
+    }
+
+    #[test]
+    fn test_new_array_sets_elements_and_length() {
+        let mut ctx = Context::new();
+        let arr = ctx.new_array(&[num(1.0), num(2.0)]);
+        assert!(matches!(*arr.kind(), ObjectKind::Array));
+        assert_eq!(arr.prototype(), Some(ctx.realm.object_prototype));
+        let length = ctx.key("length");
+        assert_eq!(ctx.get(arr, length).unwrap(), num(2.0));
+        assert_eq!(ctx.get(arr, PropertyKey::Index(1)).unwrap(), num(2.0));
+    }
+
+    #[test]
+    fn test_set_array_index_grows_length_and_length_truncates() {
+        let mut ctx = Context::new();
+        let arr = ctx.new_array(&[num(0.0), num(1.0), num(2.0)]);
+        let length = ctx.key("length");
+        assert!(ctx.set(arr, PropertyKey::Index(5), num(5.0)).unwrap());
+        assert_eq!(ctx.get(arr, length).unwrap(), num(6.0));
+        assert!(ctx.set(arr, length, num(1.0)).unwrap());
+        assert_eq!(ctx.get(arr, length).unwrap(), num(1.0));
+        assert!(!ctx.has(arr, PropertyKey::Index(2)).unwrap());
+        assert!(!ctx.has(arr, PropertyKey::Index(5)).unwrap());
+    }
+
+    #[test]
+    fn test_set_array_length_invalid_value_throws_range_error() {
+        let mut ctx = Context::new();
+        let arr = ctx.new_array(&[]);
+        let length = ctx.key("length");
+        for bad in [
+            num(-1.0),
+            num(1.5),
+            num(4294967296.0),
+            num(f64::NAN),
+            Value::UNDEFINED,
+        ] {
+            assert_eq!(ctx.set(arr, length, bad), Err(Thrown), "{bad:?}");
+            assert_eq!(take_error(&mut ctx).0, "RangeError");
+        }
+        let desc = PropertyDescriptor {
+            value: Some(num(-1.0)),
+            ..Default::default()
+        };
+        assert_eq!(ctx.define_property(arr, length, desc), Err(Thrown));
+        assert_eq!(take_error(&mut ctx).0, "RangeError");
+        // A valid value on a read-only length is a plain refusal.
+        let lock = PropertyDescriptor {
+            writable: Some(false),
+            ..Default::default()
+        };
+        assert!(ctx.define_property(arr, length, lock).unwrap());
+        assert!(!ctx.set(arr, length, num(3.0)).unwrap());
+        assert!(!ctx.has_pending_exception());
+        // A plain object's `length` is an ordinary property.
+        let o = ctx.new_object();
+        assert!(ctx.set(o, length, num(-1.0)).unwrap());
+    }
+
+    #[test]
+    fn test_own_keys_includes_array_length() {
+        let mut ctx = Context::new();
+        let arr = ctx.new_array(&[num(0.0), num(1.0)]);
+        let x = ctx.key("x");
+        assert!(ctx.set(arr, x, num(2.0)).unwrap());
+        let length = ctx.key("length");
+        assert_eq!(
+            ctx.own_keys(arr).unwrap(),
+            vec![PropertyKey::Index(0), PropertyKey::Index(1), length, x]
+        );
+        let o = ctx.new_object();
+        assert!(ctx.set(o, x, num(1.0)).unwrap());
+        assert_eq!(ctx.own_keys(o).unwrap(), vec![x]);
+        let empty = ctx.new_array(&[]);
+        assert_eq!(ctx.own_keys(empty).unwrap(), vec![length]);
+    }
+
+    #[test]
+    fn test_throw_error_makes_object_with_name_and_message() {
+        let mut ctx = Context::new();
+        let thrown = ctx.throw_error(ErrorKind::Range, "bad length");
+        assert_eq!(thrown, Thrown);
+        assert!(ctx.has_pending_exception());
+        assert_eq!(
+            take_error(&mut ctx),
+            ("RangeError".to_owned(), "bad length".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_take_exception_clears_pending() {
+        let mut ctx = Context::new();
+        assert_eq!(ctx.take_exception(), None);
+        let _ = ctx.throw(num(42.0));
+        assert!(ctx.has_pending_exception());
+        assert_eq!(ctx.take_exception(), Some(num(42.0)));
+        assert!(!ctx.has_pending_exception());
+        assert_eq!(ctx.take_exception(), None);
+    }
+
+    #[test]
+    fn test_collect_keeps_pending_exception() {
+        let mut ctx = Context::new();
+        let before = ctx.heap_live_count();
+        let _ = ctx.throw_error(ErrorKind::Type, "kept");
+        ctx.collect_garbage();
+        assert!(ctx.heap_live_count() > before);
+        assert_eq!(take_error(&mut ctx).1, "kept");
+        ctx.collect_garbage();
+        assert_eq!(ctx.heap_live_count(), before);
+    }
+
+    #[test]
+    fn test_collect_keeps_rooted_and_frees_after_scope() {
+        let mut ctx = Context::new();
+        ctx.collect_garbage();
+        let base = ctx.heap_live_count();
+        let kept = ctx.root_scope(|ctx| {
+            let o = ctx.new_object();
+            let h = ctx.root(Value::object(o));
+            ctx.new_object();
+            ctx.collect_garbage();
+            assert_eq!(ctx.heap_live_count(), base + 1);
+            assert_eq!(ctx.rooted(h), Value::object(o));
+            ctx.root_scope(|ctx| ctx.root(num(1.0)));
+            ctx.rooted(h)
+        });
+        assert!(kept.is_object());
+        assert_eq!(ctx.root_stack.len(), 0);
+        ctx.collect_garbage();
+        assert_eq!(ctx.heap_live_count(), base);
+    }
+
+    #[test]
+    fn test_collect_keeps_persistent_until_unpersist() {
+        let mut ctx = Context::new();
+        ctx.collect_garbage();
+        let base = ctx.heap_live_count();
+        let o = ctx.new_object();
+        let p = ctx.persist(Value::object(o));
+        ctx.collect_garbage();
+        assert_eq!(ctx.heap_live_count(), base + 1);
+        assert_eq!(ctx.persisted(p), Value::object(o));
+        ctx.unpersist(p);
+        ctx.collect_garbage();
+        assert_eq!(ctx.heap_live_count(), base);
+    }
+
+    #[test]
+    fn test_collect_keeps_embedder_traced() {
+        let mut ctx = Context::new();
+        ctx.collect_garbage();
+        let base = ctx.heap_live_count();
+        let o = ctx.new_object();
+        let calls = Rc::new(Cell::new(0));
+        let seen = calls.clone();
+        ctx.set_embedder_tracer(Some(Box::new(move |t| {
+            seen.set(seen.get() + 1);
+            t.mark(o);
+        })));
+        ctx.collect_garbage();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(ctx.heap_live_count(), base + 1);
+        ctx.set_embedder_tracer(None);
+        ctx.collect_garbage();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(ctx.heap_live_count(), base);
+    }
+
+    #[test]
+    fn test_collect_drops_dead_interned_strings_and_reinterns() {
+        let mut ctx = Context::new();
+        ctx.collect_garbage();
+        let base = ctx.heap_live_count();
+        ctx.intern("transient");
+        ctx.collect_garbage();
+        assert_eq!(ctx.heap_live_count(), base);
+        let fresh = ctx.intern("transient");
+        assert_eq!(fresh.to_rust_string_lossy(), "transient");
+        // A key still used by a live object stays interned.
+        let g = ctx.global();
+        let k = ctx.key("kept");
+        assert!(ctx.set(g, k, num(1.0)).unwrap());
+        ctx.collect_garbage();
+        assert_eq!(ctx.key("kept"), k);
+        assert_eq!(ctx.get(g, k).unwrap(), num(1.0));
+    }
+}
