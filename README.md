@@ -188,6 +188,8 @@ Spacey welcomes contributions! Areas where help is especially needed:
 
 Please see the [TODO.md](./TODO.md) for specific tasks and milestones.
 
+`cargo test` installs the git hooks in `.cargo-husky/hooks` with [cargo-husky](https://github.com/rhysd/cargo-husky): `pre-commit` runs `cargo fmt --check`, clippy and the lib tests, `commit-msg` checks the message with commitlint ([Conventional Commits](https://www.conventionalcommits.org/), configured in `commitlint.config.mjs`; CI checks it too), and `pre-push` runs the full test suite. cargo-husky copies the hooks only when its build script runs, so after they change, reinstall with `cargo clean -p cargo-husky && cargo test --no-run`.
+
 ## Related Projects
 
 - [Crow](https://github.com/quinnjr/crow) - The browser engine Spacey is built for

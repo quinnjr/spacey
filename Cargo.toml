@@ -50,4 +50,4 @@ dirs = "5.0"
 cargo-husky = { version = "1.5", default-features = false, features = ["user-hooks"] }
 
 [package.metadata.husky]
-# See .husky/ directory for hook scripts
+# Hook scripts live in .cargo-husky/hooks; `cargo test` installs them.
