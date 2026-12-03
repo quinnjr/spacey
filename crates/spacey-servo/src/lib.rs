@@ -26,13 +26,20 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod dom_exception;
+mod error;
 mod interface;
 mod realm;
 mod reflector;
 
+pub use dom_exception::DOM_EXCEPTION;
+pub use error::{
+    DomError, ErrorInfo, Fallible, error_info_from_exception, take_pending_error, throw_dom_error,
+};
 pub use interface::{
-    ConstructorSpec, INTERFACE_REALM_DATA_SLOT, InterfaceSpec, interface_object,
-    interface_prototype, resolve_all_global_interfaces, resolve_global_interface, this_object,
+    ConstructorSpec, INTERFACE_REALM_DATA_SLOT, InterfaceSpec, PrototypeParentHook,
+    interface_object, interface_prototype, resolve_all_global_interfaces, resolve_global_interface,
+    this_object,
 };
 pub use realm::{
     Completion, RealmId, ScriptError, ScriptErrorKind, discard_realm, evaluate_in_realm,

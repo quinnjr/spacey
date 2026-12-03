@@ -83,6 +83,24 @@ pub struct ConstructorSpec {
     pub arity: u32,
 }
 
+/// Gives the `[[Prototype]]` of the interface prototype object of an
+/// interface with no parent, in the current realm (see
+/// [`InterfaceSpec::prototype_parent`]).
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::PrototypeParentHook;
+/// use spacey_spidermonkey::machine::{JsResult, Local, Obj, Scope};
+///
+/// fn null_parent<'s>(s: &mut Scope<'s>) -> JsResult<Local<'s, Obj>> {
+///     Ok(s.new_object_with_prototype(None))
+/// }
+/// let hook: PrototypeParentHook = null_parent;
+/// # let _ = hook;
+/// ```
+pub type PrototypeParentHook = for<'s> fn(&mut Scope<'s>) -> JsResult<Local<'s, Obj>>;
+
 /// A WebIDL interface. Make each spec a `static`: specs are told apart by
 /// address.
 ///
@@ -122,6 +140,11 @@ pub struct InterfaceSpec {
     /// The constructor; `None` makes the interface object throw "Illegal
     /// constructor".
     pub constructor: Option<ConstructorSpec>,
+    /// For an interface with no parent, the `[[Prototype]]` of its
+    /// interface prototype object; `None` gives `Object.prototype`. WebIDL
+    /// gives `DOMException` the realm's `Error.prototype` this way. Ignored
+    /// when `parent` is set.
+    pub prototype_parent: Option<PrototypeParentHook>,
 }
 
 impl InterfaceSpec {
@@ -151,6 +174,7 @@ impl InterfaceSpec {
             static_methods: &[],
             static_attributes: &[],
             constructor: None,
+            prototype_parent: None,
         }
     }
 }
@@ -251,8 +275,14 @@ fn create_interface(s: &mut Scope<'_>, spec: &'static InterfaceSpec) -> JsResult
             let parent_proto = interface_prototype(s, parent)?;
             s.new_object_with_prototype(Some(parent_proto))
         }
-        // An ordinary object inherits the realm's `Object.prototype`.
-        None => s.new_object(),
+        None => match spec.prototype_parent {
+            Some(hook) => {
+                let parent_proto = hook(s)?;
+                s.new_object_with_prototype(Some(parent_proto))
+            }
+            // An ordinary object inherits the realm's `Object.prototype`.
+            None => s.new_object(),
+        },
     };
 
     let data = s.new_host_object(None, Box::new(InterfaceData(spec)));
