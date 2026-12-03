@@ -1139,7 +1139,7 @@ impl<'a> Parser<'a> {
                 });
             } else if self.check(&TokenKind::Dot) {
                 self.advance();
-                let property = self.expect_identifier()?;
+                let property = self.expect_identifier_name()?;
                 self.chain_link()?;
                 expr = Expression::Member(MemberExpression {
                     object: Box::new(expr),
@@ -1444,7 +1444,7 @@ impl<'a> Parser<'a> {
         loop {
             if self.check(&TokenKind::Dot) {
                 self.advance();
-                let property = self.expect_identifier()?;
+                let property = self.expect_identifier_name()?;
                 self.chain_link()?;
                 expr = Expression::Member(MemberExpression {
                     object: Box::new(expr),
@@ -1496,33 +1496,42 @@ impl<'a> Parser<'a> {
         let mut properties = Vec::new();
 
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
-            // PropertyName (ES3 11.1.5): an identifier, string or number.
-            let key = match &self.current.kind {
-                TokenKind::String(s) => {
-                    let key = PropertyKey::Literal(Literal::String(s.clone()));
-                    self.advance_string()?;
-                    key
-                }
-                TokenKind::StringUnits(units) => {
-                    let key = PropertyKey::Literal(Literal::StringUnits(units.clone()));
-                    self.advance_string()?;
-                    key
-                }
-                TokenKind::Number(n) => {
-                    let key = PropertyKey::Literal(Literal::Number(*n));
-                    self.advance();
-                    key
-                }
-                _ => PropertyKey::Identifier(self.expect_identifier()?),
-            };
-            self.expect(&TokenKind::Colon)?;
-            let value = self.parse_assignment()?;
+            let start = self.current.span.start;
+            let key = self.parse_property_name()?;
 
-            properties.push(Property {
-                key,
-                value,
-                shorthand: false,
-            });
+            // `get` or `set` followed by a property name, rather than by
+            // `:`, starts an accessor (ES5 11.1.5).
+            let accessor = match &key {
+                PropertyKey::Identifier(id) if !self.check(&TokenKind::Colon) => {
+                    match id.name.as_str() {
+                        "get" => Some(PropertyKind::Get),
+                        "set" => Some(PropertyKind::Set),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+
+            let property = if let Some(kind) = accessor {
+                let key = self.parse_property_name()?;
+                let value = self.parse_accessor_function(kind, start)?;
+                Property {
+                    key,
+                    value,
+                    shorthand: false,
+                    kind,
+                }
+            } else {
+                self.expect(&TokenKind::Colon)?;
+                let value = self.parse_assignment()?;
+                Property {
+                    key,
+                    value,
+                    shorthand: false,
+                    kind: PropertyKind::Init,
+                }
+            };
+            properties.push(property);
 
             if !self.check(&TokenKind::RightBrace) {
                 self.expect(&TokenKind::Comma)?;
@@ -1532,6 +1541,71 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RightBrace)?;
 
         Ok(Expression::Object(ObjectExpression { properties }))
+    }
+
+    /// A PropertyName (ES5 11.1.5): an IdentifierName (reserved words
+    /// included), a string literal or a numeric literal.
+    fn parse_property_name(&mut self) -> Result<PropertyKey, Error> {
+        Ok(match &self.current.kind {
+            TokenKind::String(s) => {
+                let key = PropertyKey::Literal(Literal::String(s.clone()));
+                self.advance_string()?;
+                key
+            }
+            TokenKind::StringUnits(units) => {
+                let key = PropertyKey::Literal(Literal::StringUnits(units.clone()));
+                self.advance_string()?;
+                key
+            }
+            TokenKind::Number(n) => {
+                let key = PropertyKey::Literal(Literal::Number(*n));
+                self.advance();
+                key
+            }
+            _ => PropertyKey::Identifier(self.expect_identifier_name()?),
+        })
+    }
+
+    /// The parameters and body of an object literal getter or setter, after
+    /// its name: a getter takes no parameter and a setter exactly one
+    /// (ES5 11.1.5). `start` is the offset of the `get` or `set`.
+    fn parse_accessor_function(
+        &mut self,
+        kind: PropertyKind,
+        start: usize,
+    ) -> Result<Expression, Error> {
+        self.expect(&TokenKind::LeftParen)?;
+        let params = self.parse_parameters()?;
+        self.expect(&TokenKind::RightParen)?;
+        match (kind, params.len()) {
+            (PropertyKind::Get, 0) | (PropertyKind::Set, 1) => {}
+            (PropertyKind::Get, _) => {
+                return Err(Error::SyntaxError(
+                    "Getter must not have any formal parameters".into(),
+                ));
+            }
+            _ => {
+                return Err(Error::SyntaxError(
+                    "Setter must have exactly one formal parameter".into(),
+                ));
+            }
+        }
+
+        // TypeScript: skip return type annotation
+        self.skip_return_type()?;
+
+        self.expect(&TokenKind::LeftBrace)?;
+        let body = self.parse_function_body()?;
+        self.expect(&TokenKind::RightBrace)?;
+
+        Ok(Expression::Function(FunctionExpression {
+            id: None,
+            params,
+            body,
+            is_async: false,
+            is_generator: false,
+            span: self.span_from(start),
+        }))
     }
 
     // Helper methods
@@ -1564,6 +1638,23 @@ impl<'a> Parser<'a> {
         } else {
             Err(Error::SyntaxError(format!(
                 "Expected identifier, found {:?}",
+                self.current.kind
+            )))
+        }
+    }
+
+    /// An IdentifierName (ES5 7.6): an identifier or a reserved word, as a
+    /// property name after `.` or in an object literal.
+    fn expect_identifier_name(&mut self) -> Result<Identifier, Error> {
+        if let Some(name) = self.current.kind.identifier_name() {
+            let id = Identifier {
+                name: name.to_owned(),
+            };
+            self.advance();
+            Ok(id)
+        } else {
+            Err(Error::SyntaxError(format!(
+                "Expected property name, found {:?}",
                 self.current.kind
             )))
         }
@@ -2510,7 +2601,62 @@ mod tests {
                 PropertyKey::Identifier(Identifier { name: "b".into() }),
             ]
         );
-        assert!(matches!(parse_err("({true: 1});"), Error::SyntaxError(_)));
+        // ES5 allows reserved words as property names (ES3 did not).
+        let Statement::Expression(stmt) = parse_stmt("({true: 1});") else {
+            panic!("expected an expression statement");
+        };
+        let Expression::Object(obj) = stmt.expression else {
+            panic!("expected an object literal");
+        };
+        assert_eq!(
+            obj.properties[0].key,
+            PropertyKey::Identifier(Identifier {
+                name: "true".into()
+            })
+        );
+        assert!(matches!(parse_err("({+: 1});"), Error::SyntaxError(_)));
+    }
+
+    #[test]
+    fn test_parse_object_literal_accessors() {
+        let Statement::Expression(stmt) =
+            parse_stmt("({get a() { return 1; }, set a(v) {}, get: 2, set: 3});")
+        else {
+            panic!("expected an expression statement");
+        };
+        let Expression::Object(obj) = stmt.expression else {
+            panic!("expected an object literal");
+        };
+        let kinds: Vec<_> = obj.properties.iter().map(|p| p.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                PropertyKind::Get,
+                PropertyKind::Set,
+                PropertyKind::Init,
+                PropertyKind::Init
+            ]
+        );
+        assert!(matches!(
+            obj.properties[0].value,
+            Expression::Function(FunctionExpression { id: None, .. })
+        ));
+        assert!(matches!(
+            parse_err("({get a(x) {}});"),
+            Error::SyntaxError(_)
+        ));
+        assert!(matches!(
+            parse_err("({set a() {}});"),
+            Error::SyntaxError(_)
+        ));
+        assert!(matches!(parse_err("({get a});"), Error::SyntaxError(_)));
+    }
+
+    #[test]
+    fn test_parse_reserved_word_after_dot() {
+        parse_ok("a.class; a.if.new; new a.function(); a.null = a.true;");
+        assert!(matches!(parse_err("a.;"), Error::SyntaxError(_)));
+        assert!(matches!(parse_err("a.1;"), Error::SyntaxError(_)));
     }
 
     #[test]

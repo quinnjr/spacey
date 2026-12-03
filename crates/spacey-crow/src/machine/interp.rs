@@ -1232,7 +1232,28 @@ impl Context {
                 }
             }
             OpCode::DeleteProperty => self.op_delete_property(template, instruction)?,
-            OpCode::DefineField => self.op_define_field(template, instruction)?,
+            OpCode::DefineField => self.op_define_field(template, instruction, |v| {
+                PropertyDescriptor::data(v, true, true, true)
+            })?,
+            // A partial accessor descriptor (ES5 11.1.5): defining the
+            // getter keeps a setter already defined for the name, and the
+            // other way round.
+            OpCode::DefineGetter => {
+                self.op_define_field(template, instruction, |v| PropertyDescriptor {
+                    get: Some(v),
+                    enumerable: Some(true),
+                    configurable: Some(true),
+                    ..PropertyDescriptor::default()
+                })?
+            }
+            OpCode::DefineSetter => {
+                self.op_define_field(template, instruction, |v| PropertyDescriptor {
+                    set: Some(v),
+                    enumerable: Some(true),
+                    configurable: Some(true),
+                    ..PropertyDescriptor::default()
+                })?
+            }
             OpCode::In => self.op_in()?,
             OpCode::PushWith => {
                 // The value stays on the stack until its wrapper is rooted.
@@ -1644,14 +1665,15 @@ impl Context {
         Ok(())
     }
 
-    /// `DefineField` (ES5 11.1.5): `[obj, value] -> [obj]` with a name
-    /// operand, `[obj, value, key] -> [obj]` without. Defines an own data
-    /// property, writable, enumerable and configurable, on the object
-    /// literal being built.
+    /// `DefineField`, `DefineGetter` and `DefineSetter` (ES5 11.1.5):
+    /// `[obj, value] -> [obj]` with a name operand, `[obj, value, key] ->
+    /// [obj]` without. Defines `descriptor(value)` as an own property of the
+    /// object literal being built.
     fn op_define_field(
         &mut self,
         template: &FunctionTemplate,
         instruction: &Instruction,
+        descriptor: impl FnOnce(Value) -> PropertyDescriptor,
     ) -> JsResult<()> {
         let named = instruction.operand.is_some();
         let (object_depth, value_depth) = if named { (1, 0) } else { (2, 1) };
@@ -1664,8 +1686,7 @@ impl Context {
             .peek(object_depth)
             .as_object()
             .expect("DefineField applies to the object literal being built");
-        let value = self.peek(value_depth);
-        let desc = PropertyDescriptor::data(value, true, true, true);
+        let desc = descriptor(self.peek(value_depth));
         let defined = self.define_property(object, key, desc)?;
         debug_assert!(
             defined,
@@ -1833,6 +1854,10 @@ mod es3_tests;
 #[cfg(test)]
 #[path = "interp_ported_tests.rs"]
 mod ported_tests;
+
+#[cfg(test)]
+#[path = "interp_es5_tests.rs"]
+mod es5_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

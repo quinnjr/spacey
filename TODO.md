@@ -204,9 +204,9 @@ Essential for modern web applications.
 - [ ] `Date.parse` for ISO 8601 format
 
 ### 7.3 Syntax Additions
-- [ ] Getter/setter in object literals: `{ get x() {}, set x(v) {} }`
+- [x] Getter/setter in object literals: `{ get x() {}, set x(v) {} }`
 - [ ] Trailing commas in array literals clarified
-- [ ] Reserved words as property names: `obj.class`, `obj.if`
+- [x] Reserved words as property names: `obj.class`, `obj.if`
 
 ### 7.4 Other Changes
 - [ ] `undefined` is non-writable in global scope
@@ -333,10 +333,7 @@ Found while reviewing the embedding core; not yet scheduled in a phase.
 
 - [ ] `const` reassignment is allowed (`const c = 1; c = 2;` succeeds)
 - [ ] BigInt literals (`10n`) are a `SyntaxError`
-- [ ] Getters, setters and computed keys in object literals
-  (`{ get x() {} }`, `{ [k]: v }`) are a `SyntaxError`
-- [ ] Reserved words as property names after `.` (e.g. `Symbol.for`) are a
-  `SyntaxError`
+- [ ] Computed keys in object literals (`{ [k]: v }`) are a `SyntaxError`
 - [ ] Direct `eval` runs in the global scope instead of the caller's
 
 ## Embedding API (Stage B, done)
