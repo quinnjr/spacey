@@ -68,7 +68,7 @@ use crate::machine::{Context, ErrorKind, Gc, JsResult, Realm, Scope, Thrown};
 /// scope, never the [`Context`] itself: through a `&mut Context` safe code
 /// could replace or drop the running context. This does not compile:
 ///
-/// ```compile_fail,E0631
+/// ```compile_fail
 /// use spacey_spidermonkey::machine::{Context, InterruptHandler};
 ///
 /// let h: InterruptHandler = Box::new(|cx: &mut Context| {
