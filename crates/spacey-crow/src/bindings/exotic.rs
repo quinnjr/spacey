@@ -148,6 +148,35 @@ pub trait LegacyPlatformObject: DomObject {
     /// are writable exactly when it does. Must agree with
     /// [`LegacyPlatformObject::named_set`].
     const HAS_NAMED_SETTER: bool = false;
+    /// Whether the interface is `[LegacyUnenumerableNamedProperties]`: its
+    /// named properties are then not enumerable (index properties still are).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use spacey_crow::bindings::LegacyPlatformObject;
+    /// # use spacey_crow::machine::{JsResult, Local, Obj, Scope};
+    /// # struct Quiet;
+    /// # impl spacey_crow::machine::HostObject for Quiet {
+    /// #     const CLASS: &'static spacey_crow::machine::Class = &spacey_crow::machine::Class::new("Quiet");
+    /// # }
+    /// # impl spacey_crow::bindings::DomObject for Quiet {
+    /// #     const INTERFACE: &'static spacey_crow::bindings::InterfaceSpec = &spacey_crow::bindings::InterfaceSpec::new("Quiet", &spacey_crow::machine::Class::new("Quiet"));
+    /// #     fn reflector(&self) -> &spacey_crow::bindings::Reflector { unimplemented!() }
+    /// # }
+    /// # impl spacey_crow::machine::HostView for Quiet {
+    /// #     fn view_of(c: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+    /// #         spacey_crow::machine::exact_view::<Self>(c)
+    /// #     }
+    /// # }
+    /// impl LegacyPlatformObject for Quiet {
+    ///     const LEGACY_UNENUMERABLE_NAMED_PROPERTIES: bool = true;
+    ///     fn length(_: &mut Scope<'_>, _: Local<'_, Obj>) -> JsResult<u32> { Ok(0) }
+    /// }
+    /// assert!(Quiet::LEGACY_UNENUMERABLE_NAMED_PROPERTIES);
+    /// assert!(!<Quiet as LegacyPlatformObject>::HAS_NAMED_SETTER);
+    /// ```
+    const LEGACY_UNENUMERABLE_NAMED_PROPERTIES: bool = false;
 
     /// The indexed getter at a supported `index` (below
     /// [`LegacyPlatformObject::length`]); `None` reads as `undefined`.
@@ -305,12 +334,13 @@ fn visible_named_value<'s, T: LegacyPlatformObject>(
     T::named_get(s, holder, name)
 }
 
-/// An own data property holding `value`, enumerable and configurable.
-fn data_property(value: Local<'_>, writable: bool) -> Descriptor<'_> {
+/// An own data property holding `value`, configurable, and enumerable as
+/// `enumerable` says.
+fn data_property(value: Local<'_>, writable: bool, enumerable: bool) -> Descriptor<'_> {
     Descriptor {
         value: Some(value),
         writable: Some(writable),
-        enumerable: Some(true),
+        enumerable: Some(enumerable),
         configurable: Some(true),
         ..Descriptor::default()
     }
@@ -787,8 +817,9 @@ pub fn legacy_own_keys<'s, T: LegacyPlatformObject>(
 }
 
 /// The `get_own` hook: `[[GetOwnProperty]]` of a supported index or a
-/// visible supported name, as an enumerable, configurable data property,
-/// writable when the interface has the matching setter. Anything else
+/// visible supported name, as a configurable data property, writable when
+/// the interface has the matching setter. Indices are enumerable; names are
+/// unless [`LegacyPlatformObject::LEGACY_UNENUMERABLE_NAMED_PROPERTIES`]. Anything else
 /// falls through to the ordinary own properties.
 ///
 /// # Errors
@@ -865,11 +896,15 @@ pub fn legacy_get_own<'s, T: LegacyPlatformObject>(
     key: Key<'s>,
 ) -> JsResult<Option<Descriptor<'s>>> {
     Ok(match target::<T>(s, key) {
-        Target::Index(index) => {
-            index_value::<T>(s, holder, index)?.map(|v| data_property(v, T::HAS_INDEXED_SETTER))
-        }
-        Target::Name(name) => visible_named_value::<T>(s, holder, &name)?
-            .map(|v| data_property(v, T::HAS_NAMED_SETTER)),
+        Target::Index(index) => index_value::<T>(s, holder, index)?
+            .map(|v| data_property(v, T::HAS_INDEXED_SETTER, true)),
+        Target::Name(name) => visible_named_value::<T>(s, holder, &name)?.map(|v| {
+            data_property(
+                v,
+                T::HAS_NAMED_SETTER,
+                !T::LEGACY_UNENUMERABLE_NAMED_PROPERTIES,
+            )
+        }),
         Target::Symbol => None,
     })
 }
@@ -1274,6 +1309,37 @@ mod tests {
         }
     }
 
+    // `Quiet`: a `List` whose named properties are unenumerable.
+
+    static QUIET_CLASS: Class = legacy_class!(Quiet, "Quiet");
+    static QUIET: InterfaceSpec = InterfaceSpec::new("Quiet", &QUIET_CLASS);
+    backed_type!(Quiet, QUIET_CLASS, QUIET);
+
+    impl LegacyPlatformObject for Quiet {
+        const LEGACY_UNENUMERABLE_NAMED_PROPERTIES: bool = true;
+
+        fn indexed_get<'s>(
+            s: &mut Scope<'s>,
+            this: Local<'s, Obj>,
+            index: u32,
+        ) -> JsResult<Option<Local<'s>>> {
+            Ok(item_at::<Quiet>(s, this, index))
+        }
+        fn named_get<'s>(
+            s: &mut Scope<'s>,
+            this: Local<'s, Obj>,
+            name: &str,
+        ) -> JsResult<Option<Local<'s>>> {
+            Ok(named_item::<Quiet>(s, this, name))
+        }
+        fn supported_names(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<Vec<String>> {
+            Ok(items_of::<Quiet>(s, this))
+        }
+        fn length(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
+            Ok(items_of::<Quiet>(s, this).len() as u32)
+        }
+    }
+
     /// Makes a `T` holding `items` and binds it to the global `name`.
     fn bind<'s, T: Backed>(s: &mut Scope<'s>, name: &str, items: &[&str]) -> Local<'s, Obj> {
         let items = items.iter().map(|i| (*i).to_string()).collect();
@@ -1520,6 +1586,34 @@ mod tests {
             assert_eq!(eval(s, "!('4294967295' in l)"), "true");
             bind::<List>(s, "m", &["a"]);
             assert_eq!(eval(s, "m['01'] === undefined && !('01' in m)"), "true");
+        });
+    }
+
+    #[test]
+    fn test_unenumerable_named_properties() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            bind::<Quiet>(s, "q", &["a", "b"]);
+            bind::<List>(s, "l", &["a", "b"]);
+            let src = "Object.keys(q).join() === '0,1' \
+                && Object.getOwnPropertyNames(q).join() === '0,1,a,b' \
+                && Object.getOwnPropertyDescriptor(q, 'a').enumerable === false \
+                && Object.getOwnPropertyDescriptor(q, 0).enumerable === true \
+                && Object.keys(l).join() === '0,1,a,b' \
+                && Object.getOwnPropertyDescriptor(l, 'a').enumerable === true";
+            assert_eq!(eval(s, src), "true");
+        });
+    }
+
+    #[test]
+    fn test_indexed_set_through_prototype_is_ordinary() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let sl = bind::<SetList>(s, "sl", &["a", "b"]);
+            let src = "var d = Object.create(sl); d[0] = 'x'; \
+                d.hasOwnProperty('0') && d[0] === 'x'";
+            assert_eq!(eval(s, src), "true");
+            assert_eq!(items_of::<SetList>(s, sl), ["a", "b"]);
         });
     }
 }
