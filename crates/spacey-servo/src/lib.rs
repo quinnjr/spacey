@@ -11,6 +11,9 @@
 //! - **Reflectors and traced members** ([`DomObject`], [`reflect_dom_object`],
 //!   [`with_dom`], [`Dom`], [`MutNullableDom`]): a DOM object lives inside
 //!   its reflector; Rust fields that point at other DOM objects are traced.
+//! - **Callbacks** ([`CallbackFunction`], [`CallbackInterface`]): script
+//!   functions and objects that Rust holds weakly and calls later, in their
+//!   own realm.
 //!
 //! # Examples
 //!
@@ -26,6 +29,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod callback;
 mod conversions;
 mod dom_exception;
 mod error;
@@ -33,6 +37,7 @@ mod interface;
 mod realm;
 mod reflector;
 
+pub use callback::{CallbackError, CallbackFunction, CallbackInterface, ExceptionHandling};
 pub use conversions::{
     ByteString, ConversionBehavior, ConversionResult, Finite, FromJsVal, Record,
     StringificationBehavior, ToJsVal, UsvString, convert, dictionary_object, find_enum_value,
