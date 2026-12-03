@@ -26,17 +26,11 @@ use spacey_spidermonkey::machine::{
 };
 
 use crate::check_arguments;
+use crate::collection::new_node_list;
 use crate::document::Document;
 use crate::element::Element;
+use crate::event::{EVENT_TARGET, EVENT_TARGET_CLASS, EventListeners};
 use crate::text::{Text, new_text};
-
-// --- EventTarget -----------------------------------------------------------
-
-/// The class of `EventTarget` instances; every node class descends from it.
-pub static EVENT_TARGET_CLASS: Class = Class::new("EventTarget");
-
-/// The `EventTarget` interface. It has no members yet.
-pub static EVENT_TARGET: InterfaceSpec = InterfaceSpec::new("EventTarget", &EVENT_TARGET_CLASS);
 
 // --- Node: Rust side -------------------------------------------------------
 
@@ -142,6 +136,8 @@ pub struct Node {
     parent: RefCell<Option<NodeDom>>,
     /// The children, in tree order.
     children: RefCell<Vec<NodeDom>>,
+    /// The event listeners.
+    pub listeners: EventListeners,
 }
 
 impl Node {
@@ -150,9 +146,10 @@ impl Node {
         Node::default()
     }
 
-    /// Reports the parent and the children; call it from the owner's
-    /// `trace`.
+    /// Reports the parent, the children and the listeners; call it from
+    /// the owner's `trace`.
     pub fn trace(&self, tracer: &mut Tracer) {
+        self.listeners.trace(tracer);
         if let Some(parent) = &*self.parent.borrow() {
             parent.trace(tracer);
         }
@@ -397,7 +394,7 @@ static NODE_CONSTANTS: [ConstantSpec; 3] = [
     constant("DOCUMENT_NODE", 9),
 ];
 
-static NODE_ATTRIBUTES: [AccessorSpec; 6] = [
+static NODE_ATTRIBUTES: [AccessorSpec; 7] = [
     AccessorSpec {
         name: "nodeType",
         get: Some(get_node_type),
@@ -407,6 +404,12 @@ static NODE_ATTRIBUTES: [AccessorSpec; 6] = [
     AccessorSpec {
         name: "parentNode",
         get: Some(get_parent_node),
+        set: None,
+        enumerable: true,
+    },
+    AccessorSpec {
+        name: "childNodes",
+        get: Some(get_child_nodes),
         set: None,
         enumerable: true,
     },
@@ -484,6 +487,11 @@ fn get_parent_node<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>
     let this = this_object(s, args, &NODE, "parentNode")?;
     let result = parent_of(s, this);
     Ok(node_or_null(s, result))
+}
+
+fn get_child_nodes<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+    let this = this_object(s, args, &NODE, "childNodes")?;
+    Ok(new_node_list(s, this)?.value())
 }
 
 fn get_first_child<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {

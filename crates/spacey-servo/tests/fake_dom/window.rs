@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 
 use spacey_servo::{
-    DOM_EXCEPTION, Dom, InterfaceSpec, MutNullableDom, interface_prototype,
+    DOM_EXCEPTION, Dom, InterfaceSpec, MutNullableDom, define_iterator_symbol, interface_prototype,
     resolve_all_global_interfaces, resolve_global_interface, this_object,
 };
 use spacey_spidermonkey::machine::{
@@ -18,14 +18,19 @@ use spacey_spidermonkey::machine::{
     Tracer,
 };
 
+use crate::collection::{HTML_COLLECTION, NODE_LIST, NodeList};
 use crate::document::{DOCUMENT, Document, new_document};
 use crate::element::{ELEMENT, new_element};
-use crate::node::{EVENT_TARGET, EVENT_TARGET_CLASS, NODE, append};
+use crate::event::{EVENT, EVENT_TARGET, EVENT_TARGET_CLASS};
+use crate::node::{NODE, append};
 use crate::text::TEXT;
 
 /// The interfaces the window exposes as global properties.
-static INTERFACES: [&InterfaceSpec; 7] = [
+static INTERFACES: [&InterfaceSpec; 10] = [
     &EVENT_TARGET,
+    &EVENT,
+    &HTML_COLLECTION,
+    &NODE_LIST,
     &NODE,
     &DOCUMENT,
     &ELEMENT,
@@ -149,6 +154,8 @@ pub fn new_window_in(cx: &mut Context) -> RealmHandle {
             n.set_prototype_of(global, Some(proto));
             n.define_accessors(global, &WINDOW_UNFORGEABLE)
                 .expect("the window attributes");
+            let node_list = interface_prototype(n, &NODE_LIST).expect("the NodeList prototype");
+            define_iterator_symbol::<NodeList>(n, node_list).expect("NodeList's @@iterator");
             let document = new_document(n).expect("the document");
             let html = new_element(n, "html".into()).expect("the html element");
             append(n, html, document).expect("html goes into an empty document");

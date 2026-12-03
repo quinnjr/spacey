@@ -17,6 +17,7 @@ use spacey_spidermonkey::machine::{
 };
 
 use crate::check_arguments;
+use crate::collection::{Filter, new_html_collection};
 use crate::node::{NODE, NODE_CLASS, Node, NodeRoot, append_all};
 use crate::text::new_text;
 
@@ -97,6 +98,11 @@ pub fn new_element<'s>(s: &mut Scope<'s>, local_name: String) -> Fallible<Local<
 }
 
 impl Element {
+    /// The local name, as given to `createElement`.
+    pub fn local_name(&self) -> &str {
+        &self.local_name
+    }
+
     /// The value of the attribute `name`.
     pub fn attribute(&self, name: &str) -> Option<String> {
         self.attributes
@@ -158,7 +164,7 @@ fn append_nodes<'s>(
     append_all(s, &converted, this)
 }
 
-static ELEMENT_ATTRIBUTES: [AccessorSpec; 2] = [
+static ELEMENT_ATTRIBUTES: [AccessorSpec; 3] = [
     AccessorSpec {
         name: "tagName",
         get: Some(get_tag_name),
@@ -169,6 +175,12 @@ static ELEMENT_ATTRIBUTES: [AccessorSpec; 2] = [
         name: "id",
         get: Some(get_id),
         set: Some(set_id),
+        enumerable: true,
+    },
+    AccessorSpec {
+        name: "children",
+        get: Some(get_children),
+        set: None,
         enumerable: true,
     },
 ];
@@ -237,6 +249,11 @@ fn set_id<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
         Ok(()) => Ok(s.undefined()),
         Err(e) => Err(throw_dom_error(s, e)),
     }
+}
+
+fn get_children<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+    let this = this_object(s, args, &ELEMENT, "children")?;
+    Ok(new_html_collection(s, this, Filter::Children)?.value())
 }
 
 fn get_attribute<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {

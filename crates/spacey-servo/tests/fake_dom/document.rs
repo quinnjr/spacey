@@ -6,10 +6,10 @@
 
 //! `Document`: the root of the window's tree and the node factory.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use spacey_servo::{
-    DomObject, Fallible, InterfaceSpec, Reflector, StringificationBehavior, convert,
+    Dom, DomObject, Fallible, InterfaceSpec, Reflector, StringificationBehavior, convert,
     reflect_dom_object, this_object, throw_dom_error, with_dom,
 };
 use spacey_spidermonkey::machine::{
@@ -17,6 +17,7 @@ use spacey_spidermonkey::machine::{
 };
 
 use crate::check_arguments;
+use crate::collection::{Filter, HTMLCollection, new_html_collection};
 use crate::element::{Element, new_element};
 use crate::node::{NODE, NODE_CLASS, Node, NodeDom, children_of};
 use crate::text::new_text;
@@ -40,6 +41,9 @@ pub struct Document {
     reflector: Reflector,
     /// The tree fields.
     pub node: Node,
+    /// The collections `getElementsByTagName` returned, by name, so a name
+    /// gives the same object each time.
+    tag_collections: RefCell<Vec<(String, Dom<HTMLCollection>)>>,
 }
 
 impl Drop for Document {
@@ -53,6 +57,9 @@ impl HostObject for Document {
 
     fn trace(&self, tracer: &mut Tracer) {
         self.node.trace(tracer);
+        for (_, collection) in self.tag_collections.borrow().iter() {
+            collection.trace(tracer);
+        }
     }
 }
 
@@ -69,6 +76,7 @@ pub fn new_document<'s>(s: &mut Scope<'s>) -> Fallible<Local<'s, Obj>> {
     let document = Box::new(Document {
         reflector: Reflector::new(),
         node: Node::new(),
+        tag_collections: RefCell::new(Vec::new()),
     });
     Ok(reflect_dom_object(s, document)?)
 }
@@ -115,7 +123,33 @@ static DOCUMENT_ATTRIBUTES: [AccessorSpec; 1] = [AccessorSpec {
     enumerable: true,
 }];
 
-static DOCUMENT_METHODS: [MethodSpec; 3] = [
+/// The live collection of the elements named `name` under `document`,
+/// made on the first call for `name` and the same object after that.
+fn elements_by_tag_name<'s>(
+    s: &mut Scope<'s>,
+    document: Local<'s, Obj>,
+    name: String,
+) -> JsResult<Local<'s, Obj>> {
+    let cached = with_dom::<Document, _>(s, document, |d| {
+        let collections = d.tag_collections.borrow();
+        collections
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, c)| c.clone())
+    })
+    .expect("a Document");
+    if let Some(cached) = cached {
+        return Ok(cached.root(s));
+    }
+    let collection = new_html_collection(s, document, Filter::TagName(name.clone()))?;
+    let member = Dom::new(s, collection);
+    with_dom::<Document, _>(s, document, |d| {
+        d.tag_collections.borrow_mut().push((name, member));
+    });
+    Ok(collection)
+}
+
+static DOCUMENT_METHODS: [MethodSpec; 4] = [
     MethodSpec {
         name: "createElement",
         arity: 1,
@@ -132,6 +166,12 @@ static DOCUMENT_METHODS: [MethodSpec; 3] = [
         name: "getElementById",
         arity: 1,
         call: get_element_by_id,
+        enumerable: true,
+    },
+    MethodSpec {
+        name: "getElementsByTagName",
+        arity: 1,
+        call: get_elements_by_tag_name,
         enumerable: true,
     },
 ];
@@ -188,4 +228,11 @@ fn get_element_by_id<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'
         element_by_id(s, this, &id)
     };
     Ok(object_or_null(s, result))
+}
+
+fn get_elements_by_tag_name<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+    let this = this_object(s, args, &DOCUMENT, "getElementsByTagName")?;
+    check_arguments(s, args, 1, "Document.getElementsByTagName")?;
+    let name: String = convert(s, args.get(0), StringificationBehavior::Default)?;
+    Ok(elements_by_tag_name(s, this, name)?.value())
 }

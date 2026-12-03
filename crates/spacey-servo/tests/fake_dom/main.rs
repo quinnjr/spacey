@@ -15,8 +15,10 @@
 
 #![forbid(unsafe_code)]
 
+mod collection;
 mod document;
 mod element;
+mod event;
 mod node;
 mod text;
 mod window;
