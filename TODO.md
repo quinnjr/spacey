@@ -427,6 +427,11 @@ Needs stage E (language work):
 - [ ] Arrays' `@@iterator`
 - [ ] Exact `DOMString` round-tripping: a `DOMString` converts to a Rust
   `String` lossily, replacing lone surrogates
+- [ ] Duplicate record keys: two keys that differ only in lone surrogates
+  become the same Rust `String`, so a `record<DOMString, V>` can hold the
+  same key twice
+- [ ] Interface objects' `length` is non-configurable until ES2015 function
+  `length` semantics land
 
 Known gaps of stage C:
 
@@ -434,8 +439,10 @@ Known gaps of stage C:
   scripts must write `m['delete'](k)` instead of `m.delete(k)`
 - [ ] Plain objects record no realm, so a cross-realm `{ handleEvent }`
   callback interface throws its `TypeError` in the caller's realm
-- [ ] Iterators walk their target by index until real `Map` and `Set`
-  exist, and there is no `%IteratorPrototype%`
+- [ ] Iterators and `forEach` walk their target by index until real `Map`
+  and `Set` exist (so deleting the entry being visited skips the next one),
+  and iterator objects share a per-realm prototype that does not inherit
+  from `%IteratorPrototype%`
 
 Deferred to stage D (the Servo port):
 
@@ -445,6 +452,25 @@ Deferred to stage D (the Servo port):
 - [ ] Iterable methods that reject derived-interface receivers
 - [ ] `Maplike` keys of float type are compared with `==`, so a `NaN` key
   never matches itself as SameValueZero requires
+- [ ] The `DomError` variants Servo has that `spacey-servo` lacks:
+  `QuotaExceeded`, `InUseAttribute`, `Operation`, `NotReadable`,
+  `Encoding`, `Data`, `Constraint`, and an equivalent of `JSFailed`
+- [ ] The callback lifetime model: callbacks are weak and kept alive only by
+  tracing; decide between that alone and a strong, `GlobalHandle`-backed
+  variant for untraced holders (timers, tasks, promise reactions)
+- [ ] `DomRoot` as a strong stack root that derefs to `&T`, versus the
+  current `with_dom` pattern
+- [ ] `[LegacyUnforgeable]`, `[LegacyFactoryFunction]` and `[Global]` setup
+- [ ] Constructors ignore `new.target`, so interfaces cannot be subclassed
+  yet
+
+Later:
+
+- [ ] `complete_descriptor` should `debug_assert` that a descriptor is not
+  both a data and an accessor descriptor
+- [ ] Performance: legacy platform objects enter the hooks twice for a
+  `get_own` followed by a `get`, and the legacy hooks walk the visibility
+  check three times
 
 ---
 

@@ -69,7 +69,7 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 | Built-in Objects | ✅ ES5 built-ins (no `JSON` yet), plus `Symbol`, `console` and `print` |
 | Garbage Collector | ✅ Precise, non-moving mark-and-sweep heap (single-threaded, stop-the-world) |
 | JIT Compiler | 📋 Planned |
-| Servo Integration | 📋 Planned |
+| Servo Integration | 🚧 Binding support done (stage C); porting Servo's DOM bindings next |
 
 See [TODO.md](./TODO.md) for the detailed implementation roadmap.
 
@@ -162,10 +162,12 @@ fn main() {
 
 ## Servo Integration
 
-Spacey is being developed with Servo integration as a primary goal. A Servo checkout placed next to this repository links its JavaScript engine through the `spacey-servo-js` crate, and runs classic scripts in Spacey when the `js_spacey_enabled` preference is set; see the [spacey-servo README](./crates/spacey-servo/README.md). The DOM still lives in SpiderMonkey. The planned integration points include:
+Spacey is being developed with Servo integration as a primary goal. A Servo checkout placed next to this repository links its JavaScript engine through the `spacey-servo-js` crate, and runs classic scripts in Spacey when the `js_spacey_enabled` preference is set; see the [spacey-servo README](./crates/spacey-servo/README.md). The DOM still lives in SpiderMonkey.
 
-- **Script Thread**: Direct integration with Servo's script execution pipeline
-- **DOM Bindings**: Rust-native bindings to Servo's DOM implementation
+`spacey-servo` is the layer Servo's WebIDL bindings will sit on (stage C, done): interface objects and prototypes from static tables, reflectors that own their DOM objects and trace their members, WebIDL conversions, callbacks, `DOMException` and the standard errors, legacy platform objects with indexed and named properties, and `iterable`, `maplike` and `setlike`. A fake DOM integration suite (`crates/spacey-servo/tests/fake_dom/`) exercises it the way generated bindings would. Still to come:
+
+- **DOM Bindings**: porting Servo's DOM bindings onto `spacey-servo` (stage D)
+- **Language**: `for…of`, array iterators and the other ES2015 features the bindings lean on (stage E)
 - **Web APIs**: Support for Web platform APIs through Servo's infrastructure
 - **Memory Management**: Coordination with Servo's memory management strategies
 
