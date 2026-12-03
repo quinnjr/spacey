@@ -1,0 +1,544 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Copyright (c) 2025 Joseph R. Quinn
+
+//! WebIDL conversions for sequences, records and dictionaries.
+//!
+//! `Vec<T>` is a `sequence<T>`, [`Record`] is a `record<DOMString, V>`, and
+//! [`dictionary_object`] with [`get_dictionary_member`] are the pieces a
+//! generated dictionary conversion is made of. Unions need no helper: the
+//! generator emits the per-member checks itself.
+
+use spacey_spidermonkey::machine::{JsResult, Key, Local, Obj, Scope, ValueType, WellKnown};
+
+use super::{ConversionResult, FromJsVal, ToJsVal};
+
+fn not_iterable<T>() -> JsResult<ConversionResult<T>> {
+    Ok(ConversionResult::Failure("Value is not iterable.".into()))
+}
+
+/// Whether `v` is an array, by the global `Array.isArray`. The engine has
+/// no public array check, so a script that replaces `Array.isArray` changes
+/// the answer for objects that have no `@@iterator`.
+fn is_array<'s>(s: &mut Scope<'s>, v: Local<'s, Obj>) -> JsResult<bool> {
+    let global = s.global_object();
+    let array = s.get(global, "Array")?;
+    let Some(array) = s.to_object_local(array) else {
+        return Ok(false);
+    };
+    let is_array = s.get(array, "isArray")?;
+    if !s.is_callable(is_array) {
+        return Ok(false);
+    }
+    let r = s.call(is_array, array, &[v.value()])?;
+    Ok(s.to_boolean(r))
+}
+
+/// Converts the elements of the iterator `iterator` with `config`.
+fn collect_iterator<'s, T: FromJsVal<'s>>(
+    s: &mut Scope<'s>,
+    iterator: Local<'s>,
+    config: &T::Config,
+) -> JsResult<ConversionResult<Vec<T>>>
+where
+    T::Config: Clone,
+{
+    let Some(iterator) = s.to_object_local(iterator) else {
+        return not_iterable();
+    };
+    let next = s.get(iterator, "next")?;
+    let mut out = Vec::new();
+    loop {
+        let result = s.call(next, iterator, &[])?;
+        let Some(result) = s.to_object_local(result) else {
+            return not_iterable();
+        };
+        let done = s.get(result, "done")?;
+        if s.to_boolean(done) {
+            return Ok(ConversionResult::Success(out));
+        }
+        let value = s.get(result, "value")?;
+        match T::from_js(s, value, config.clone())? {
+            ConversionResult::Success(t) => out.push(t),
+            ConversionResult::Failure(m) => return Ok(ConversionResult::Failure(m)),
+        }
+    }
+}
+
+/// A `sequence<T>`: anything iterable, or (without an `@@iterator`) an
+/// array. An element that fails to convert fails the sequence; the
+/// iterator is not closed afterwards.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::{ConversionBehavior, convert};
+/// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// cx.scope(|s| {
+///     let v = s.evaluate("[1, '2']", &origin).unwrap();
+///     let n: Vec<i32> = convert(s, v, ConversionBehavior::Default).unwrap();
+///     assert_eq!(n, vec![1, 2]);
+/// });
+/// ```
+impl<'s, T: FromJsVal<'s>> FromJsVal<'s> for Vec<T>
+where
+    T::Config: Clone,
+{
+    type Config = T::Config;
+
+    fn from_js(
+        s: &mut Scope<'s>,
+        v: Local<'s>,
+        config: T::Config,
+    ) -> JsResult<ConversionResult<Self>> {
+        let Some(obj) = s.to_object_local(v) else {
+            return not_iterable();
+        };
+        let key = s.well_known(WellKnown::Iterator);
+        let method = s.get(obj, key)?;
+        if s.is_callable(method) {
+            let iterator = s.call(method, obj, &[])?;
+            return collect_iterator(s, iterator, &config);
+        }
+        if !is_array(s, obj)? {
+            return not_iterable();
+        }
+        let length = s.get(obj, "length")?;
+        let length = s.to_number(length)? as u32;
+        let mut out = Vec::new();
+        for i in 0..length {
+            let element = s.get(obj, i)?;
+            match T::from_js(s, element, config.clone())? {
+                ConversionResult::Success(t) => out.push(t),
+                ConversionResult::Failure(m) => return Ok(ConversionResult::Failure(m)),
+            }
+        }
+        Ok(ConversionResult::Success(out))
+    }
+}
+
+impl<T: ToJsVal> ToJsVal for Vec<T> {
+    fn to_js<'s>(&self, s: &mut Scope<'s>) -> Local<'s> {
+        let elements: Vec<Local<'s>> = self.iter().map(|t| t.to_js(s)).collect();
+        s.new_array(&elements).value()
+    }
+}
+
+/// A `record<DOMString, V>`: the own enumerable string keys of an object
+/// with their converted values, in `[[OwnPropertyKeys]]` order.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::{ConversionBehavior, Record, convert};
+/// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// cx.scope(|s| {
+///     let v = s.evaluate("({b: 1, a: '2'})", &origin).unwrap();
+///     let r: Record<i32> = convert(s, v, ConversionBehavior::Default).unwrap();
+///     assert_eq!(r, Record(vec![("b".into(), 1), ("a".into(), 2)]));
+/// });
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record<V>(pub Vec<(String, V)>);
+
+impl<'s, V: FromJsVal<'s>> FromJsVal<'s> for Record<V>
+where
+    V::Config: Clone,
+{
+    type Config = V::Config;
+
+    fn from_js(
+        s: &mut Scope<'s>,
+        v: Local<'s>,
+        config: V::Config,
+    ) -> JsResult<ConversionResult<Self>> {
+        let Some(obj) = s.to_object_local(v) else {
+            return Ok(ConversionResult::Failure("Value is not an object.".into()));
+        };
+        let mut out = Vec::new();
+        for key in s.own_keys(obj)? {
+            let name = match key {
+                Key::Index(i) => i.to_string(),
+                Key::Str(st) => String::from_utf16_lossy(&s.string_units(st)),
+                Key::Sym(_) => continue,
+            };
+            let Some(desc) = s.get_own_descriptor(obj, key)? else {
+                continue;
+            };
+            if desc.enumerable != Some(true) {
+                continue;
+            }
+            let value = s.get(obj, key)?;
+            match V::from_js(s, value, config.clone())? {
+                ConversionResult::Success(converted) => out.push((name, converted)),
+                ConversionResult::Failure(m) => return Ok(ConversionResult::Failure(m)),
+            }
+        }
+        Ok(ConversionResult::Success(Self(out)))
+    }
+}
+
+impl<V: ToJsVal> ToJsVal for Record<V> {
+    fn to_js<'s>(&self, s: &mut Scope<'s>) -> Local<'s> {
+        let obj = s.new_object();
+        for (name, value) in &self.0 {
+            let value = value.to_js(s);
+            // A fresh ordinary object accepts every data property.
+            let _ = s.set(obj, name.as_str(), value);
+        }
+        obj.value()
+    }
+}
+
+/// The object a dictionary is read from: `None` for `undefined` and `null`
+/// (every member takes its default), `Some` for an object, and a failure
+/// for anything else.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::{ConversionResult, dictionary_object};
+/// use spacey_spidermonkey::machine::Context;
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let v = s.undefined();
+///     let r = dictionary_object(s, v).unwrap();
+///     assert!(matches!(r, ConversionResult::Success(None)));
+/// });
+/// ```
+pub fn dictionary_object<'s>(
+    s: &mut Scope<'s>,
+    v: Local<'s>,
+) -> JsResult<ConversionResult<Option<Local<'s, Obj>>>> {
+    if matches!(s.type_of(v), ValueType::Undefined | ValueType::Null) {
+        return Ok(ConversionResult::Success(None));
+    }
+    Ok(match s.to_object_local(v) {
+        Some(o) => ConversionResult::Success(Some(o)),
+        None => ConversionResult::Failure("Value is not an object.".into()),
+    })
+}
+
+/// The member `name` of a dictionary object, `None` when `dict` is `None`
+/// or the member is `undefined`. Generated code calls it for each member in
+/// lexicographic order.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::{ConversionResult, dictionary_object, get_dictionary_member};
+/// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// cx.scope(|s| {
+///     let v = s.evaluate("({a: 1})", &origin).unwrap();
+///     let ConversionResult::Success(dict) = dictionary_object(s, v).unwrap() else {
+///         panic!("not an object");
+///     };
+///     assert!(get_dictionary_member(s, dict, "a").unwrap().is_some());
+///     assert!(get_dictionary_member(s, dict, "b").unwrap().is_none());
+/// });
+/// ```
+pub fn get_dictionary_member<'s>(
+    s: &mut Scope<'s>,
+    dict: Option<Local<'s, Obj>>,
+    name: &str,
+) -> JsResult<Option<Local<'s>>> {
+    let Some(dict) = dict else {
+        return Ok(None);
+    };
+    let value = s.get(dict, name)?;
+    Ok((s.type_of(value) != ValueType::Undefined).then_some(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+
+    use super::*;
+    use crate::conversions::{ConversionBehavior, StringificationBehavior, convert};
+
+    /// Evaluates `src` under forced collection and runs `f` on the result.
+    fn with_js<R>(src: &str, f: impl for<'n> FnOnce(&mut Scope<'n>, Local<'n>) -> R) -> R {
+        let mut cx = Context::new();
+        cx.set_gc_zeal(1);
+        let r = cx.scope(|s| {
+            let origin = ScriptOrigin {
+                name: "t.js",
+                line: 1,
+            };
+            let v = s.evaluate(src, &origin).expect("script evaluates");
+            f(s, v)
+        });
+        cx.set_gc_zeal(0);
+        r
+    }
+
+    fn ints(src: &str) -> ConversionResult<Vec<i32>> {
+        with_js(src, |s, v| {
+            Vec::<i32>::from_js(s, v, ConversionBehavior::Default).unwrap()
+        })
+    }
+
+    fn not_iterable() -> ConversionResult<Vec<i32>> {
+        ConversionResult::Failure("Value is not iterable.".into())
+    }
+
+    #[test]
+    fn test_sequence_from_array_converts_each_element() {
+        assert_eq!(
+            ints("[1, '2', 3.7]"),
+            ConversionResult::Success(vec![1, 2, 3])
+        );
+        assert_eq!(ints("[]"), ConversionResult::Success(vec![]));
+    }
+
+    #[test]
+    fn test_sequence_from_iterator_protocol() {
+        let src = "var o = {}; o[Symbol.iterator] = function () { var i = 0; \
+                   return { next: function () { return i < 3 ? \
+                   { done: false, value: i++ } : { done: true }; } }; }; o";
+        assert_eq!(ints(src), ConversionResult::Success(vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn test_sequence_prefers_iterator_over_array_indices() {
+        let src = "var a = [1, 2]; a[Symbol.iterator] = function () { var d = false; \
+                   return { next: function () { var r = { done: d, value: 9 }; d = true; \
+                   return r; } }; }; a";
+        assert_eq!(ints(src), ConversionResult::Success(vec![9]));
+    }
+
+    #[test]
+    fn test_sequence_rejects_non_iterables() {
+        assert_eq!(ints("'abc'"), not_iterable());
+        assert_eq!(ints("5"), not_iterable());
+        assert_eq!(ints("undefined"), not_iterable());
+        assert_eq!(ints("({length: 1, 0: 1})"), not_iterable());
+        assert_eq!(
+            ints("var o = {}; o[Symbol.iterator] = 3; o"),
+            not_iterable()
+        );
+        assert_eq!(
+            ints("var o = {}; o[Symbol.iterator] = function () { return 1; }; o"),
+            not_iterable()
+        );
+    }
+
+    #[test]
+    fn test_sequence_without_usable_array_is_array_is_not_iterable() {
+        // The array check is the global `Array.isArray`; without one nothing is an array.
+        assert_eq!(ints("Array.isArray = 1; [1]"), not_iterable());
+        assert_eq!(ints("Array = 1; [1]"), not_iterable());
+    }
+
+    #[test]
+    fn test_sequence_propagates_throws_and_element_failures() {
+        with_js("[1, 2]", |s, v| {
+            let r = Vec::<crate::conversions::ByteString>::from_js(s, v, ()).unwrap();
+            assert!(matches!(r, ConversionResult::Success(_)));
+        });
+        with_js("['\\u0101']", |s, v| {
+            let r = Vec::<crate::conversions::ByteString>::from_js(s, v, ()).unwrap();
+            assert!(matches!(r, ConversionResult::Failure(_)));
+        });
+        with_js(
+            "[{valueOf: function () { throw new Error('boom'); }}]",
+            |s, v| {
+                assert!(Vec::<i32>::from_js(s, v, ConversionBehavior::Default).is_err());
+                assert!(s.has_pending_exception());
+            },
+        );
+        let throwing_next = "var o = {}; o[Symbol.iterator] = function () { return \
+                             { next: function () { throw new Error('n'); } }; }; o";
+        with_js(throwing_next, |s, v| {
+            assert!(Vec::<i32>::from_js(s, v, ConversionBehavior::Default).is_err());
+            assert!(s.has_pending_exception());
+        });
+        let bad_result = "var o = {}; o[Symbol.iterator] = function () { return \
+                          { next: function () { return 1; } }; }; o";
+        assert_eq!(ints(bad_result), not_iterable());
+    }
+
+    #[test]
+    fn test_sequence_to_js_builds_array() {
+        with_js("0", |s, _| {
+            let arr = vec![1_i32, 2, 3].to_js(s);
+            let o = s.to_object_local(arr).unwrap();
+            let len = s.get(o, "length").unwrap();
+            assert_eq!(s.as_number(len), Some(3.0));
+            let last = s.get(o, 2u32).unwrap();
+            assert_eq!(s.as_number(last), Some(3.0));
+        });
+    }
+
+    fn record(src: &str) -> ConversionResult<Record<i32>> {
+        with_js(src, |s, v| {
+            Record::<i32>::from_js(s, v, ConversionBehavior::Default).unwrap()
+        })
+    }
+
+    #[test]
+    fn test_record_from_object_keeps_order_and_enumerables() {
+        assert_eq!(
+            record("({b: 1, a: '2'})"),
+            ConversionResult::Success(Record(vec![("b".into(), 1), ("a".into(), 2)]))
+        );
+        let hidden = "var o = {x: 1}; Object.defineProperty(o, 'h', {value: 5, \
+                      enumerable: false}); o[Symbol('s')] = 7; o";
+        assert_eq!(
+            record(hidden),
+            ConversionResult::Success(Record(vec![("x".into(), 1)]))
+        );
+        assert_eq!(
+            record("({2: 1, 1: 2})"),
+            ConversionResult::Success(Record(vec![("1".into(), 2), ("2".into(), 1)]))
+        );
+        assert_eq!(
+            record("1"),
+            ConversionResult::Failure("Value is not an object.".into())
+        );
+    }
+
+    #[test]
+    fn test_record_value_failure_and_throw() {
+        with_js(
+            "({a: {valueOf: function () { throw new Error('x'); }}})",
+            |s, v| {
+                assert!(Record::<i32>::from_js(s, v, ConversionBehavior::Default).is_err());
+                assert!(s.has_pending_exception());
+            },
+        );
+        with_js("({a: 'x'})", |s, v| {
+            let r = Record::<Local<'_, Obj>>::from_js(s, v, ()).unwrap();
+            assert!(matches!(r, ConversionResult::Failure(_)));
+        });
+    }
+
+    #[test]
+    fn test_record_to_js_round_trips() {
+        with_js("0", |s, _| {
+            let rec = Record(vec![("k".to_owned(), "v".to_owned())]);
+            let v = rec.to_js(s);
+            let back = Record::<String>::from_js(s, v, StringificationBehavior::Default).unwrap();
+            assert_eq!(back, ConversionResult::Success(rec));
+        });
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct TestInit {
+        alpha: i32,
+        beta: Option<String>,
+    }
+
+    /// A dictionary conversion in the shape the generator emits.
+    fn test_init<'s>(s: &mut Scope<'s>, v: Local<'s>) -> JsResult<ConversionResult<TestInit>> {
+        let dict = match dictionary_object(s, v)? {
+            ConversionResult::Success(d) => d,
+            ConversionResult::Failure(m) => return Ok(ConversionResult::Failure(m)),
+        };
+        let alpha = match get_dictionary_member(s, dict, "alpha")? {
+            Some(m) => convert::<i32>(s, m, ConversionBehavior::Default)?,
+            None => 0,
+        };
+        let beta = match get_dictionary_member(s, dict, "beta")? {
+            Some(m) => convert::<Option<String>>(s, m, StringificationBehavior::Default)?,
+            None => None,
+        };
+        Ok(ConversionResult::Success(TestInit { alpha, beta }))
+    }
+
+    #[test]
+    fn test_dictionary_reads_members_in_lexicographic_order() {
+        let src = "var log = []; var o = {}; \
+                   Object.defineProperty(o, 'beta', {get: function () { log.push('beta'); \
+                   return 'b'; }}); \
+                   Object.defineProperty(o, 'alpha', {get: function () { log.push('alpha'); \
+                   return 4; }}); o.log = log; o";
+        with_js(src, |s, v| {
+            let r = test_init(s, v).unwrap();
+            let want = TestInit {
+                alpha: 4,
+                beta: Some("b".into()),
+            };
+            assert_eq!(r, ConversionResult::Success(want));
+            let o = s.to_object_local(v).unwrap();
+            let log = s.get(o, "log").unwrap();
+            let log = s.to_js_string(log).unwrap();
+            let log = String::from_utf16_lossy(&s.string_units(log));
+            assert_eq!(log, "alpha,beta");
+        });
+    }
+
+    #[test]
+    fn test_dictionary_defaults_and_rejections() {
+        let defaults = ConversionResult::Success(TestInit {
+            alpha: 0,
+            beta: None,
+        });
+        for src in ["undefined", "null", "({})", "({alpha: undefined})"] {
+            with_js(src, |s, v| {
+                assert_eq!(test_init(s, v).unwrap(), defaults, "{src}")
+            });
+        }
+        with_js("5", |s, v| {
+            let r = test_init(s, v).unwrap();
+            assert_eq!(
+                r,
+                ConversionResult::Failure("Value is not an object.".into())
+            );
+        });
+        with_js(
+            "({alpha: {valueOf: function () { throw new Error('x'); }}})",
+            |s, v| {
+                assert!(test_init(s, v).is_err());
+                assert!(s.has_pending_exception());
+            },
+        );
+        with_js("({beta: null})", |s, v| {
+            let r = test_init(s, v).unwrap();
+            let want = TestInit {
+                alpha: 0,
+                beta: None,
+            };
+            assert_eq!(r, ConversionResult::Success(want));
+        });
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum NumberOrString {
+        Number(f64),
+        String(String),
+    }
+
+    /// A union conversion in the shape the generator emits.
+    fn number_or_string<'s>(s: &mut Scope<'s>, v: Local<'s>) -> JsResult<NumberOrString> {
+        if s.type_of(v) == ValueType::Number {
+            return Ok(NumberOrString::Number(s.to_number(v)?));
+        }
+        convert::<String>(s, v, StringificationBehavior::Default).map(NumberOrString::String)
+    }
+
+    #[test]
+    fn test_union_picks_member_by_type() {
+        with_js("1", |s, v| {
+            assert_eq!(number_or_string(s, v).unwrap(), NumberOrString::Number(1.0));
+        });
+        for (src, text) in [("'x'", "x"), ("true", "true")] {
+            with_js(src, |s, v| {
+                let want = NumberOrString::String(text.into());
+                assert_eq!(number_or_string(s, v).unwrap(), want);
+            });
+        }
+    }
+}

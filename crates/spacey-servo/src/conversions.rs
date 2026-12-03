@@ -11,7 +11,8 @@
 //! the integer types (with [`ConversionBehavior`]), floats, [`Finite`]
 //! floats, `DOMString`, [`UsvString`], [`ByteString`], nullable types
 //! (`Option<T>`), `any` (`Local`) and `object` (`Local<Obj>`).
-//! [`find_enum_value`] matches a string against an enumeration's values.
+//! Sequences (`Vec<T>`), [`Record`] and the dictionary helpers live in the
+//! `compound` submodule. [`find_enum_value`] matches a string against an enumeration's values.
 //!
 //! # Examples
 //!
@@ -32,6 +33,10 @@
 use std::borrow::Cow;
 
 use spacey_spidermonkey::machine::{ErrorKind, JsResult, Local, Obj, Scope, ValueType};
+
+mod compound;
+
+pub use compound::{Record, dictionary_object, get_dictionary_member};
 
 /// The outcome of a conversion that did not throw: the value, or the
 /// message of the `TypeError` the caller should raise.

@@ -34,8 +34,9 @@ mod realm;
 mod reflector;
 
 pub use conversions::{
-    ByteString, ConversionBehavior, ConversionResult, Finite, FromJsVal, StringificationBehavior,
-    ToJsVal, UsvString, convert, find_enum_value,
+    ByteString, ConversionBehavior, ConversionResult, Finite, FromJsVal, Record,
+    StringificationBehavior, ToJsVal, UsvString, convert, dictionary_object, find_enum_value,
+    get_dictionary_member,
 };
 pub use dom_exception::DOM_EXCEPTION;
 pub use error::{
