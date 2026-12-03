@@ -1,0 +1,928 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Copyright (c) 2025 Joseph R. Quinn
+
+//! WebIDL interfaces declared from static tables.
+//!
+//! An [`InterfaceSpec`] describes one interface: its name, the [`Class`] of
+//! its instances, its parent interface, and the tables of its members. The
+//! interface's objects are made lazily and once per realm:
+//! [`interface_prototype`] and [`interface_object`] create the parent's
+//! objects first, then the interface prototype object and the interface
+//! object, and record both in the realm's registry under the spec's class.
+//!
+//! A global's class hooks expose interfaces as global properties on demand:
+//! its `get` and `has` hooks call [`resolve_global_interface`] and its
+//! `own_keys` hook calls [`resolve_all_global_interfaces`]. An operation or
+//! attribute checks its `this` with [`this_object`].
+//!
+//! # Examples
+//!
+//! ```
+//! use spacey_servo::{InterfaceSpec, interface_object};
+//! use spacey_spidermonkey::machine::{Class, Context, ScriptOrigin};
+//!
+//! static NODE_CLASS: Class = Class::new("Node");
+//! static NODE: InterfaceSpec = InterfaceSpec::new("Node", &NODE_CLASS);
+//!
+//! let mut cx = Context::new();
+//! let origin = ScriptOrigin { name: "a.js", line: 1 };
+//! cx.scope(|s| {
+//!     let node = interface_object(s, &NODE).unwrap();
+//!     let global = s.global_object();
+//!     s.set(global, "Node", node).unwrap();
+//!     let v = s.evaluate("try { new Node(); } catch (e) { e.message; }", &origin).unwrap();
+//!     assert_eq!(s.to_rust_string(v).unwrap(), "Illegal constructor");
+//! });
+//! ```
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+use spacey_spidermonkey::machine::{
+    AccessorSpec, Args, Class, ConstantSpec, Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, HostFn,
+    HostObject, IntoKey, JsResult, Key, Local, MethodSpec, Obj, RegistrySlot, Scope, WellKnown,
+};
+
+/// The realm embedder-data slot (see `Scope::set_realm_data`) this module
+/// uses to remember which interfaces a realm's global has exposed. Other
+/// users of realm data must leave it alone.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::INTERFACE_REALM_DATA_SLOT;
+/// use spacey_spidermonkey::machine::EMBEDDER_DATA_SLOTS;
+///
+/// assert!(INTERFACE_REALM_DATA_SLOT < EMBEDDER_DATA_SLOTS);
+/// ```
+pub const INTERFACE_REALM_DATA_SLOT: usize = EMBEDDER_DATA_SLOTS - 1;
+
+/// The constructor operation of an interface.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::ConstructorSpec;
+/// use spacey_spidermonkey::machine::{Args, JsResult, Local, Scope};
+///
+/// fn construct<'s>(s: &mut Scope<'s>, _: &Args<'s>) -> JsResult<Local<'s>> {
+///     Ok(s.new_object().value())
+/// }
+/// let spec = ConstructorSpec { call: construct, arity: 1 };
+/// assert_eq!(spec.arity, 1);
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct ConstructorSpec {
+    /// The implementation, run only for `new`; it returns the new instance.
+    pub call: HostFn,
+    /// The interface object's `length`.
+    pub arity: u32,
+}
+
+/// A WebIDL interface. Make each spec a `static`: specs are told apart by
+/// address.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::InterfaceSpec;
+/// use spacey_spidermonkey::machine::Class;
+///
+/// static NODE_CLASS: Class = Class::new("Node");
+/// static ELEMENT_CLASS: Class = Class { parent: Some(&NODE_CLASS), ..Class::new("Element") };
+/// static NODE: InterfaceSpec = InterfaceSpec::new("Node", &NODE_CLASS);
+/// static ELEMENT: InterfaceSpec =
+///     InterfaceSpec { parent: Some(&NODE), ..InterfaceSpec::new("Element", &ELEMENT_CLASS) };
+///
+/// assert_eq!(ELEMENT.parent.unwrap().name, "Node");
+/// ```
+#[derive(Debug)]
+pub struct InterfaceSpec {
+    /// The interface name: the global property, the interface object's
+    /// `name` and the prototype's `@@toStringTag`.
+    pub name: &'static str,
+    /// The class of the instances; also the realm registry key.
+    pub class: &'static Class,
+    /// The inherited interface.
+    pub parent: Option<&'static InterfaceSpec>,
+    /// Regular operations, on the prototype.
+    pub methods: &'static [MethodSpec],
+    /// Regular attributes, on the prototype.
+    pub attributes: &'static [AccessorSpec],
+    /// Constants, on both the prototype and the interface object.
+    pub constants: &'static [ConstantSpec],
+    /// Static operations, on the interface object.
+    pub static_methods: &'static [MethodSpec],
+    /// Static attributes, on the interface object.
+    pub static_attributes: &'static [AccessorSpec],
+    /// The constructor; `None` makes the interface object throw "Illegal
+    /// constructor".
+    pub constructor: Option<ConstructorSpec>,
+}
+
+impl InterfaceSpec {
+    /// An interface named `name` whose instances are of `class`, with no
+    /// parent, no members and no constructor: the base to fill in with
+    /// struct update syntax.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_servo::InterfaceSpec;
+    /// use spacey_spidermonkey::machine::Class;
+    ///
+    /// static CLASS: Class = Class::new("Thing");
+    /// static THING: InterfaceSpec = InterfaceSpec::new("Thing", &CLASS);
+    ///
+    /// assert!(THING.methods.is_empty() && THING.constructor.is_none());
+    /// ```
+    pub const fn new(name: &'static str, class: &'static Class) -> Self {
+        InterfaceSpec {
+            name,
+            class,
+            parent: None,
+            methods: &[],
+            attributes: &[],
+            constants: &[],
+            static_methods: &[],
+            static_attributes: &[],
+            constructor: None,
+        }
+    }
+}
+
+/// The interface object's link back to its spec, kept in its slot 0.
+struct InterfaceData(&'static InterfaceSpec);
+
+static INTERFACE_DATA_CLASS: Class = Class::new("InterfaceData");
+
+impl HostObject for InterfaceData {
+    const CLASS: &'static Class = &INTERFACE_DATA_CLASS;
+}
+
+/// The names of the interfaces a realm's global has exposed (spec
+/// addresses), in [`INTERFACE_REALM_DATA_SLOT`].
+#[derive(Default)]
+struct Exposed(RefCell<HashSet<usize>>);
+
+/// The interface prototype object of `spec` in the current realm, created
+/// (with its parents' objects) on first use.
+///
+/// # Errors
+///
+/// Propagates an exception thrown while installing the members.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::{InterfaceSpec, interface_prototype};
+/// use spacey_spidermonkey::machine::{Class, Context};
+///
+/// static CLASS: Class = Class::new("Thing");
+/// static THING: InterfaceSpec = InterfaceSpec::new("Thing", &CLASS);
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let a = interface_prototype(s, &THING).unwrap();
+///     let b = interface_prototype(s, &THING).unwrap();
+///     assert!(s.strict_equals(a.value(), b.value()));
+/// });
+/// ```
+pub fn interface_prototype<'s>(
+    s: &mut Scope<'s>,
+    spec: &'static InterfaceSpec,
+) -> JsResult<Local<'s, Obj>> {
+    registered(s, spec, RegistrySlot::Prototype)
+}
+
+/// The interface object of `spec` in the current realm, created (with its
+/// parents' objects) on first use.
+///
+/// # Errors
+///
+/// Propagates an exception thrown while installing the members.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::{InterfaceSpec, interface_object};
+/// use spacey_spidermonkey::machine::{Class, Context};
+///
+/// static CLASS: Class = Class::new("Thing");
+/// static THING: InterfaceSpec = InterfaceSpec::new("Thing", &CLASS);
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let thing = interface_object(s, &THING).unwrap();
+///     assert!(s.is_callable(thing));
+///     assert!(s.has_own(thing, "prototype").unwrap());
+/// });
+/// ```
+pub fn interface_object<'s>(
+    s: &mut Scope<'s>,
+    spec: &'static InterfaceSpec,
+) -> JsResult<Local<'s, Obj>> {
+    registered(s, spec, RegistrySlot::Constructor)
+}
+
+/// The `slot` object of `spec`, creating the interface's objects first if
+/// the current realm has none.
+fn registered<'s>(
+    s: &mut Scope<'s>,
+    spec: &'static InterfaceSpec,
+    slot: RegistrySlot,
+) -> JsResult<Local<'s, Obj>> {
+    if let Some(obj) = s.registry_get(spec.class, slot) {
+        return Ok(obj);
+    }
+    s.nested(|n| create_interface(n, spec))?;
+    Ok(s.registry_get(spec.class, slot)
+        .expect("the interface was just registered"))
+}
+
+/// Creates and registers the prototype and interface object of `spec`.
+fn create_interface(s: &mut Scope<'_>, spec: &'static InterfaceSpec) -> JsResult<()> {
+    let proto = match spec.parent {
+        Some(parent) => {
+            let parent_proto = interface_prototype(s, parent)?;
+            s.new_object_with_prototype(Some(parent_proto))
+        }
+        // An ordinary object inherits the realm's `Object.prototype`.
+        None => s.new_object(),
+    };
+
+    let data = s.new_host_object(None, Box::new(InterfaceData(spec)));
+    let arity = spec.constructor.map_or(0, |c| c.arity);
+    // A function inherits the realm's `Function.prototype`.
+    let object = s.new_function(spec.name, arity, call_interface_object, &[data.value()]);
+    if let Some(parent) = spec.parent {
+        let parent_object = interface_object(s, parent)?;
+        s.set_prototype_of(object, Some(parent_object));
+    }
+
+    let desc = Descriptor {
+        value: Some(proto.value()),
+        writable: Some(false),
+        enumerable: Some(false),
+        configurable: Some(false),
+        ..Descriptor::default()
+    };
+    define_or_throw(s, object, "prototype", desc)?;
+    s.define_methods(object, spec.static_methods)?;
+    s.define_accessors(object, spec.static_attributes)?;
+    s.define_constants(object, spec.constants)?;
+
+    s.define_methods(proto, spec.methods)?;
+    s.define_accessors(proto, spec.attributes)?;
+    s.define_constants(proto, spec.constants)?;
+    let desc = Descriptor {
+        value: Some(object.value()),
+        writable: Some(true),
+        enumerable: Some(false),
+        configurable: Some(true),
+        ..Descriptor::default()
+    };
+    define_or_throw(s, proto, "constructor", desc)?;
+    let tag = s.well_known(WellKnown::ToStringTag);
+    let desc = Descriptor {
+        value: Some(s.string(spec.name).value()),
+        writable: Some(false),
+        enumerable: Some(false),
+        configurable: Some(true),
+        ..Descriptor::default()
+    };
+    define_or_throw(s, proto, tag, desc)?;
+
+    s.registry_set(spec.class, RegistrySlot::Prototype, proto);
+    s.registry_set(spec.class, RegistrySlot::Constructor, object);
+    Ok(())
+}
+
+/// Defines `key` on `obj`, throwing a `TypeError` if it is refused.
+fn define_or_throw(
+    s: &mut Scope<'_>,
+    obj: Local<'_, Obj>,
+    key: impl IntoKey,
+    desc: Descriptor<'_>,
+) -> JsResult<()> {
+    if s.define(obj, key, desc)? {
+        Ok(())
+    } else {
+        Err(s.throw_error(ErrorKind::Type, "cannot define an interface property"))
+    }
+}
+
+/// `[[Call]]` and `[[Construct]]` of every interface object.
+fn call_interface_object<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+    let data = s
+        .to_object_local(args.slot(0))
+        .expect("an interface object keeps its data in slot 0");
+    let spec = s
+        .downcast::<InterfaceData>(data)
+        .expect("slot 0 holds the interface data")
+        .0;
+    let Some(constructor) = spec.constructor else {
+        return Err(s.throw_error(ErrorKind::Type, "Illegal constructor"));
+    };
+    if args.new_target().is_none() {
+        let message = format!("Constructor {} requires 'new'", spec.name);
+        return Err(s.throw_error(ErrorKind::Type, &message));
+    }
+    (constructor.call)(s, args)
+}
+
+/// Defines `global[name]` as the interface object of the interface in
+/// `interfaces` that `key` names, unless the global has exposed it before
+/// (so a script that deletes it does not get it back), and says whether it
+/// did. The objects are those of the global's realm. Call it from the
+/// global class's `get` and `has` hooks, then answer `None` so the lookup
+/// finds the new property.
+///
+/// # Errors
+///
+/// Propagates an exception thrown while creating or defining the objects.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::{InterfaceSpec, resolve_global_interface};
+/// use spacey_spidermonkey::machine::{Class, Context, Key};
+///
+/// static CLASS: Class = Class::new("Thing");
+/// static THING: InterfaceSpec = InterfaceSpec::new("Thing", &CLASS);
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let global = s.global_object();
+///     let name = Key::Str(s.string("Thing"));
+///     assert!(resolve_global_interface(s, global, name, &[&THING]).unwrap());
+///     assert!(!resolve_global_interface(s, global, name, &[&THING]).unwrap());
+///     assert!(s.has_own(global, "Thing").unwrap());
+/// });
+/// ```
+pub fn resolve_global_interface(
+    s: &mut Scope<'_>,
+    global: Local<'_, Obj>,
+    key: Key<'_>,
+    interfaces: &[&'static InterfaceSpec],
+) -> JsResult<bool> {
+    let Key::Str(name) = key else {
+        return Ok(false);
+    };
+    let units = s.string_units(name);
+    let Some(&spec) = interfaces
+        .iter()
+        .find(|spec| spec.name.encode_utf16().eq(units.iter().copied()))
+    else {
+        return Ok(false);
+    };
+    let realm = s.realm_of_object(global);
+    s.enter_realm(&realm, |n| expose(n, global, spec))
+}
+
+/// Exposes every interface in `interfaces` on `global` as
+/// [`resolve_global_interface`] does. Call it from the global class's
+/// `own_keys` hook, so enumeration lists them.
+///
+/// # Errors
+///
+/// Propagates an exception thrown while creating or defining the objects.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::{InterfaceSpec, resolve_all_global_interfaces};
+/// use spacey_spidermonkey::machine::{Class, Context};
+///
+/// static CLASS: Class = Class::new("Thing");
+/// static THING: InterfaceSpec = InterfaceSpec::new("Thing", &CLASS);
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let global = s.global_object();
+///     resolve_all_global_interfaces(s, global, &[&THING]).unwrap();
+///     assert!(s.has_own(global, "Thing").unwrap());
+/// });
+/// ```
+pub fn resolve_all_global_interfaces(
+    s: &mut Scope<'_>,
+    global: Local<'_, Obj>,
+    interfaces: &[&'static InterfaceSpec],
+) -> JsResult<()> {
+    let realm = s.realm_of_object(global);
+    s.enter_realm(&realm, |n| {
+        for &spec in interfaces {
+            expose(n, global, spec)?;
+        }
+        Ok(())
+    })
+}
+
+/// Defines `global[spec.name]` in the current realm unless it was exposed
+/// before; says whether it did.
+fn expose(
+    s: &mut Scope<'_>,
+    global: Local<'_, Obj>,
+    spec: &'static InterfaceSpec,
+) -> JsResult<bool> {
+    let id = spec as *const InterfaceSpec as usize;
+    let realm = s.current_realm();
+    if s.realm_data::<Exposed>(&realm, INTERFACE_REALM_DATA_SLOT)
+        .is_none()
+    {
+        s.set_realm_data(
+            &realm,
+            INTERFACE_REALM_DATA_SLOT,
+            Some(Box::new(Exposed::default())),
+        );
+    }
+    let exposed = s
+        .realm_data::<Exposed>(&realm, INTERFACE_REALM_DATA_SLOT)
+        .expect("the exposed set was just installed")
+        .0
+        .borrow()
+        .contains(&id);
+    if exposed {
+        return Ok(false);
+    }
+    let object = interface_object(s, spec)?;
+    let desc = Descriptor {
+        value: Some(object.value()),
+        writable: Some(true),
+        enumerable: Some(false),
+        configurable: Some(true),
+        ..Descriptor::default()
+    };
+    if !s.define(global, spec.name, desc)? {
+        return Ok(false);
+    }
+    s.realm_data::<Exposed>(&realm, INTERFACE_REALM_DATA_SLOT)
+        .expect("the exposed set was just installed")
+        .0
+        .borrow_mut()
+        .insert(id);
+    Ok(true)
+}
+
+/// `args.this()` as an object implementing `spec`: a host object of
+/// `spec.class` or of a class descending from it.
+///
+/// # Errors
+///
+/// Throws a `TypeError` naming `member` and the interface otherwise.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::{InterfaceSpec, this_object};
+/// use spacey_spidermonkey::machine::{Args, Class, Context, JsResult, Local, Scope};
+///
+/// static CLASS: Class = Class::new("Thing");
+/// static THING: InterfaceSpec = InterfaceSpec::new("Thing", &CLASS);
+///
+/// fn poke<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+///     this_object(s, args, &THING, "poke")?;
+///     Ok(s.undefined())
+/// }
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let f = s.new_function("poke", 0, poke, &[]);
+///     let plain = s.new_object();
+///     assert!(s.call(f, plain.value(), &[]).is_err());
+///     let e = s.take_exception().unwrap();
+///     let e = s.to_object_local(e).unwrap();
+///     let message = s.get(e, "message").unwrap();
+///     assert_eq!(
+///         s.to_rust_string(message).unwrap(),
+///         "'poke' called on an object that does not implement interface Thing."
+///     );
+/// });
+/// ```
+pub fn this_object<'s>(
+    s: &mut Scope<'s>,
+    args: &Args<'s>,
+    spec: &'static InterfaceSpec,
+    member: &str,
+) -> JsResult<Local<'s, Obj>> {
+    if let Some(obj) = s.to_object_local(args.this())
+        && s.is_instance(obj, spec.class)
+    {
+        return Ok(obj);
+    }
+    let message = format!(
+        "'{member}' called on an object that does not implement interface {}.",
+        spec.name
+    );
+    Err(s.throw_error(ErrorKind::Type, &message))
+}
+
+#[cfg(test)]
+mod tests {
+    use spacey_spidermonkey::machine::{
+        AccessorSpec, Args, Class, ConstantSpec, ConstantValue, Context, GlobalHandle, HostObject,
+        JsResult, Key, Local, MethodSpec, Obj, RegistrySlot, Scope, ScriptOrigin,
+    };
+
+    use super::*;
+
+    const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
+        name: "interface.js",
+        line: 1,
+    };
+
+    static BASE_CLASS: Class = Class::new("Base");
+    static DERIVED_CLASS: Class = Class {
+        parent: Some(&BASE_CLASS),
+        ..Class::new("Derived")
+    };
+
+    /// The Rust side of a `Derived` instance.
+    struct TestDerived;
+    impl HostObject for TestDerived {
+        const CLASS: &'static Class = &DERIVED_CLASS;
+    }
+
+    fn twice<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+        this_object(s, args, &DERIVED, "twice")?;
+        let n = s.to_number(args.get(0))?;
+        Ok(s.number(n * 2.0))
+    }
+
+    fn kind<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+        this_object(s, args, &DERIVED, "kind")?;
+        Ok(s.string("derived").value())
+    }
+
+    fn construct_derived<'s>(s: &mut Scope<'s>, _args: &Args<'s>) -> JsResult<Local<'s>> {
+        let proto = s
+            .registry_get(&DERIVED_CLASS, RegistrySlot::Prototype)
+            .expect("the Derived prototype is registered");
+        Ok(s.new_host_object(Some(proto), Box::new(TestDerived))
+            .value())
+    }
+
+    static DERIVED_METHODS: [MethodSpec; 1] = [MethodSpec {
+        name: "twice",
+        arity: 1,
+        call: twice,
+        enumerable: true,
+    }];
+    static DERIVED_ATTRIBUTES: [AccessorSpec; 1] = [AccessorSpec {
+        name: "kind",
+        get: Some(kind),
+        set: None,
+        enumerable: true,
+    }];
+    static DERIVED_CONSTANTS: [ConstantSpec; 1] = [ConstantSpec {
+        name: "ONE",
+        value: ConstantValue::Number(1.0),
+    }];
+
+    static BASE: InterfaceSpec = InterfaceSpec::new("Base", &BASE_CLASS);
+    static DERIVED: InterfaceSpec = InterfaceSpec {
+        parent: Some(&BASE),
+        methods: &DERIVED_METHODS,
+        attributes: &DERIVED_ATTRIBUTES,
+        constants: &DERIVED_CONSTANTS,
+        constructor: Some(ConstructorSpec {
+            call: construct_derived,
+            arity: 1,
+        }),
+        ..InterfaceSpec::new("Derived", &DERIVED_CLASS)
+    };
+    static INTERFACES: [&InterfaceSpec; 2] = [&BASE, &DERIVED];
+
+    fn global_get<'s>(
+        s: &mut Scope<'s>,
+        global: Local<'s, Obj>,
+        key: Key<'s>,
+        _receiver: Local<'s>,
+    ) -> JsResult<Option<Local<'s>>> {
+        resolve_global_interface(s, global, key, &INTERFACES)?;
+        Ok(None)
+    }
+
+    fn global_has<'s>(
+        s: &mut Scope<'s>,
+        global: Local<'s, Obj>,
+        key: Key<'s>,
+    ) -> JsResult<Option<bool>> {
+        resolve_global_interface(s, global, key, &INTERFACES)?;
+        Ok(None)
+    }
+
+    fn global_own_keys<'s>(
+        s: &mut Scope<'s>,
+        global: Local<'s, Obj>,
+        _keys: &mut Vec<Key<'s>>,
+    ) -> JsResult<()> {
+        resolve_all_global_interfaces(s, global, &INTERFACES)
+    }
+
+    static GLOBAL_CLASS: Class = Class {
+        get: Some(global_get),
+        has: Some(global_has),
+        own_keys: Some(global_own_keys),
+        ..Class::new("TestGlobal")
+    };
+
+    /// The Rust side of the test global.
+    struct TestGlobal;
+    impl HostObject for TestGlobal {
+        const CLASS: &'static Class = &GLOBAL_CLASS;
+    }
+
+    /// Runs `f` in a new realm whose global is a `TestGlobal`.
+    fn in_test_realm<R>(cx: &mut Context, f: impl for<'n> FnOnce(&mut Scope<'n>) -> R) -> R {
+        cx.scope(|s| {
+            let realm = s.create_realm_with_global(Box::new(TestGlobal));
+            s.enter_realm(&realm, f)
+        })
+    }
+
+    /// Runs `src` in `s` and gives its completion as a Rust string.
+    fn eval(s: &mut Scope<'_>, src: &str) -> String {
+        let Ok(v) = s.evaluate(src, &ORIGIN) else {
+            let e = s.take_exception().expect("an exception");
+            panic!("{src:?} threw {}", s.display(e));
+        };
+        s.to_rust_string(v).unwrap()
+    }
+
+    /// Runs `src` in a fresh test realm and asserts it completes `true`.
+    fn assert_script(src: &str) {
+        let mut cx = Context::new();
+        let got = in_test_realm(&mut cx, |s| eval(s, src));
+        assert_eq!(got, "true", "{src}");
+    }
+
+    #[test]
+    fn test_interface_object_inherits_parent_interface_object() {
+        assert_script("typeof Derived === 'function' && Object.getPrototypeOf(Derived) === Base;");
+    }
+
+    #[test]
+    fn test_root_interface_object_inherits_function_prototype() {
+        assert_script("Object.getPrototypeOf(Base) === Function.prototype;");
+    }
+
+    #[test]
+    fn test_interface_prototype_chain_and_constructor() {
+        assert_script(
+            "Object.getPrototypeOf(Derived.prototype) === Base.prototype \
+             && Derived.prototype.constructor === Derived;",
+        );
+    }
+
+    #[test]
+    fn test_root_interface_prototype_inherits_object_prototype() {
+        assert_script("Object.getPrototypeOf(Base.prototype) === Object.prototype;");
+    }
+
+    #[test]
+    fn test_interface_prototype_to_string_tag() {
+        assert_script("Object.prototype.toString.call(Derived.prototype) === '[object Derived]';");
+    }
+
+    #[test]
+    fn test_interface_property_attributes() {
+        assert_script(
+            "var p = Object.getOwnPropertyDescriptor(Derived, 'prototype'); \
+             var c = Object.getOwnPropertyDescriptor(Derived.prototype, 'constructor'); \
+             var t = Object.getOwnPropertyDescriptor(Derived.prototype, Symbol.toStringTag); \
+             var g = Object.getOwnPropertyDescriptor(this, 'Derived'); \
+             !p.writable && !p.enumerable && !p.configurable \
+             && c.writable && !c.enumerable && c.configurable \
+             && t.value === 'Derived' && !t.writable && !t.enumerable && t.configurable \
+             && g.value === Derived && g.writable && !g.enumerable && g.configurable;",
+        );
+    }
+
+    #[test]
+    fn test_interface_object_name_and_length() {
+        assert_script(
+            "Derived.name === 'Derived' && Derived.length === 1 \
+             && Base.name === 'Base' && Base.length === 0;",
+        );
+    }
+
+    #[test]
+    fn test_constants_on_interface_object_and_prototype() {
+        assert_script("Derived.ONE === 1 && Derived.prototype.ONE === 1;");
+    }
+
+    #[test]
+    fn test_members_on_prototype() {
+        assert_script(
+            "var d = new Derived(2); \
+             d.twice(4) === 8 && d.kind === 'derived' \
+             && Derived.prototype.hasOwnProperty('twice') && !d.hasOwnProperty('twice');",
+        );
+    }
+
+    #[test]
+    fn test_no_constructor_throws_illegal_constructor() {
+        assert_script(
+            "try { Base(); false; } \
+             catch (e) { e instanceof TypeError && e.message === 'Illegal constructor'; }",
+        );
+        assert_script(
+            "try { new Base(); false; } \
+             catch (e) { e instanceof TypeError && e.message === 'Illegal constructor'; }",
+        );
+    }
+
+    #[test]
+    fn test_constructor_with_new_makes_instance() {
+        assert_script("new Derived(2) instanceof Derived && new Derived(2) instanceof Base;");
+    }
+
+    #[test]
+    fn test_constructor_without_new_throws() {
+        assert_script(
+            "try { Derived(2); false; } catch (e) { \
+             e instanceof TypeError && e.message === \"Constructor Derived requires 'new'\"; }",
+        );
+    }
+
+    #[test]
+    fn test_this_object_rejects_other_objects() {
+        assert_script(
+            "try { Derived.prototype.twice.call({}, 1); false; } catch (e) { \
+             e instanceof TypeError && e.message === \
+             \"'twice' called on an object that does not implement interface Derived.\"; }",
+        );
+    }
+
+    #[test]
+    fn test_this_object_rejects_parent_instances() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            let proto = interface_prototype(s, &BASE).unwrap();
+            let base = s.new_host_object(Some(proto), Box::new(TestBaseInstance));
+            let global = s.global_object();
+            s.set(global, "b", base).unwrap();
+            let got = eval(
+                s,
+                "try { Derived.prototype.twice.call(b, 1); false; } \
+                 catch (e) { e instanceof TypeError; }",
+            );
+            assert_eq!(got, "true");
+        });
+    }
+
+    /// The Rust side of a plain `Base` instance.
+    struct TestBaseInstance;
+    impl HostObject for TestBaseInstance {
+        const CLASS: &'static Class = &BASE_CLASS;
+    }
+
+    #[test]
+    fn test_lazy_resolution_registers_on_first_lookup() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            assert!(
+                s.registry_get(&DERIVED_CLASS, RegistrySlot::Constructor)
+                    .is_none()
+            );
+            assert_eq!(eval(s, "typeof Derived;"), "function");
+            assert!(
+                s.registry_get(&DERIVED_CLASS, RegistrySlot::Constructor)
+                    .is_some()
+            );
+            assert_eq!(eval(s, "Derived === Derived;"), "true");
+            assert_eq!(eval(s, "delete Derived;"), "true");
+            assert_eq!(eval(s, "typeof Derived;"), "undefined");
+        });
+    }
+
+    #[test]
+    fn test_resolution_after_prototype_creation_still_exposes() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            // A reflector made before any global lookup creates the objects.
+            interface_prototype(s, &DERIVED).unwrap();
+            assert_eq!(
+                eval(
+                    s,
+                    "typeof Derived === 'function' && typeof Base === 'function';"
+                ),
+                "true"
+            );
+        });
+    }
+
+    #[test]
+    fn test_resolve_global_interface_reports_definition() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            let global = s.global_object();
+            let other = s.string("Other");
+            assert!(!resolve_global_interface(s, global, Key::Str(other), &INTERFACES).unwrap());
+            assert!(!resolve_global_interface(s, global, Key::Index(0), &INTERFACES).unwrap());
+            let name = s.string("Base");
+            assert!(resolve_global_interface(s, global, Key::Str(name), &INTERFACES).unwrap());
+            assert!(!resolve_global_interface(s, global, Key::Str(name), &INTERFACES).unwrap());
+        });
+    }
+
+    #[test]
+    fn test_enumeration_resolves_every_interface() {
+        assert_script(
+            "var names = Object.getOwnPropertyNames(this); \
+             names.indexOf('Base') >= 0 && names.indexOf('Derived') >= 0;",
+        );
+    }
+
+    #[test]
+    fn test_interface_objects_are_per_realm() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let mut seen: Vec<(GlobalHandle<Obj>, GlobalHandle)> = Vec::new();
+            for _ in 0..2 {
+                let realm = s.create_realm_with_global(Box::new(TestGlobal));
+                let pair = s.enter_realm(&realm, |n| {
+                    let script = n.evaluate("Derived;", &ORIGIN).unwrap();
+                    let registered = n
+                        .registry_get(&DERIVED_CLASS, RegistrySlot::Constructor)
+                        .unwrap();
+                    assert!(n.strict_equals(script, registered.value()));
+                    (n.global(registered), n.global(script))
+                });
+                seen.push(pair);
+            }
+            let a = s.local(&seen[0].0);
+            let b = s.local(&seen[1].0);
+            assert!(!s.strict_equals(a.value(), b.value()));
+        });
+    }
+
+    #[test]
+    fn test_interface_object_and_prototype_are_cached() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            let p1 = interface_prototype(s, &DERIVED).unwrap();
+            let p2 = interface_prototype(s, &DERIVED).unwrap();
+            let o1 = interface_object(s, &DERIVED).unwrap();
+            let o2 = interface_object(s, &DERIVED).unwrap();
+            assert!(s.strict_equals(p1.value(), p2.value()));
+            assert!(s.strict_equals(o1.value(), o2.value()));
+            let base = interface_prototype(s, &BASE).unwrap();
+            let parent = s.prototype_of(p1).unwrap();
+            assert!(s.strict_equals(base.value(), parent.value()));
+        });
+    }
+
+    fn answer<'s>(s: &mut Scope<'s>, _args: &Args<'s>) -> JsResult<Local<'s>> {
+        Ok(s.number(42.0))
+    }
+
+    fn size<'s>(s: &mut Scope<'s>, _args: &Args<'s>) -> JsResult<Local<'s>> {
+        Ok(s.number(3.0))
+    }
+
+    static STATICS_CLASS: Class = Class::new("Statics");
+    static STATIC_METHODS: [MethodSpec; 1] = [MethodSpec {
+        name: "answer",
+        arity: 0,
+        call: answer,
+        enumerable: true,
+    }];
+    static STATIC_ATTRIBUTES: [AccessorSpec; 1] = [AccessorSpec {
+        name: "size",
+        get: Some(size),
+        set: None,
+        enumerable: true,
+    }];
+    static STATIC_CONSTANTS: [ConstantSpec; 1] = [ConstantSpec {
+        name: "K",
+        value: ConstantValue::String("k"),
+    }];
+    static STATICS: InterfaceSpec = InterfaceSpec {
+        static_methods: &STATIC_METHODS,
+        static_attributes: &STATIC_ATTRIBUTES,
+        constants: &STATIC_CONSTANTS,
+        ..InterfaceSpec::new("Statics", &STATICS_CLASS)
+    };
+
+    #[test]
+    fn test_statics_via_interface_object() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let ctor = interface_object(s, &STATICS).unwrap();
+            let global = s.global_object();
+            s.set(global, "Statics", ctor).unwrap();
+            assert_eq!(
+                eval(
+                    s,
+                    "Statics.answer() === 42 && Statics.size === 3 && Statics.K === 'k';"
+                ),
+                "true"
+            );
+        });
+    }
+}

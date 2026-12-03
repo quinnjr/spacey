@@ -5,6 +5,9 @@
 //!
 //! - **Per-realm evaluation** ([`evaluate_in_realm`], [`discard_realm`]):
 //!   one isolated Spacey engine per Servo global, keyed by a [`RealmId`].
+//! - **WebIDL interfaces** ([`InterfaceSpec`], [`interface_object`],
+//!   [`resolve_global_interface`], [`this_object`]): interface objects and
+//!   prototypes declared from static tables, made lazily per realm.
 //!
 //! # Examples
 //!
@@ -20,8 +23,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod interface;
 mod realm;
 
+pub use interface::{
+    ConstructorSpec, INTERFACE_REALM_DATA_SLOT, InterfaceSpec, interface_object,
+    interface_prototype, resolve_all_global_interfaces, resolve_global_interface, this_object,
+};
 pub use realm::{
     Completion, RealmId, ScriptError, ScriptErrorKind, discard_realm, evaluate_in_realm,
     realm_count,
