@@ -218,6 +218,16 @@ pub trait LegacyPlatformObject: DomObject {
     fn length(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32>;
 }
 
+/// The message of a failed check that `indexed_set` agrees with
+/// [`LegacyPlatformObject::HAS_INDEXED_SETTER`].
+const INDEXED_SETTER_MISMATCH: &str =
+    "HAS_INDEXED_SETTER is true but indexed_set returned None (no indexed setter)";
+
+/// The message of a failed check that `named_set` agrees with
+/// [`LegacyPlatformObject::HAS_NAMED_SETTER`].
+const NAMED_SETTER_MISMATCH: &str =
+    "HAS_NAMED_SETTER is true but named_set returned None (no named setter)";
+
 /// What a key names on a `T`.
 enum Target {
     /// An array index, on an interface that supports indexed properties.
@@ -458,19 +468,31 @@ pub fn legacy_set<'s, T: LegacyPlatformObject>(
     let on_holder = s.strict_equals(holder.value(), receiver);
     match target::<T>(s, key) {
         Target::Index(index) => {
-            if on_holder && let Some(stored) = T::indexed_set(s, holder, index, value) {
-                stored?;
-                return Ok(Some(true));
+            if on_holder {
+                if let Some(stored) = T::indexed_set(s, holder, index, value) {
+                    stored?;
+                    return Ok(Some(true));
+                }
+                debug_assert!(!T::HAS_INDEXED_SETTER, "{INDEXED_SETTER_MISMATCH}");
             }
+            // Without a setter a supported index is read-only, also when
+            // assigned through an object inheriting from the holder.
             if !T::HAS_INDEXED_SETTER && is_supported_index::<T>(s, holder, index)? {
                 return Ok(Some(false));
             }
             Ok(None)
         }
         Target::Name(name) => {
-            if on_holder && let Some(stored) = T::named_set(s, holder, &name, value) {
-                stored?;
-                return Ok(Some(true));
+            if on_holder {
+                if let Some(stored) = T::named_set(s, holder, &name, value) {
+                    stored?;
+                    return Ok(Some(true));
+                }
+                debug_assert!(!T::HAS_NAMED_SETTER, "{NAMED_SETTER_MISMATCH}");
+            }
+            // Likewise a visible name is read-only without a named setter.
+            if !T::HAS_NAMED_SETTER && visible_named_value::<T>(s, holder, &name)?.is_some() {
+                return Ok(Some(false));
             }
             Ok(None)
         }
@@ -889,7 +911,10 @@ pub fn legacy_define<'s, T: LegacyPlatformObject>(
             let value = desc.value.unwrap_or_else(|| s.undefined());
             match T::indexed_set(s, holder, index, value) {
                 Some(stored) => stored.map(|()| Some(true)),
-                None => Ok(Some(false)),
+                None => {
+                    debug_assert!(!T::HAS_INDEXED_SETTER, "{INDEXED_SETTER_MISMATCH}");
+                    Ok(Some(false))
+                }
             }
         }
         Target::Name(name) => {
@@ -905,7 +930,10 @@ pub fn legacy_define<'s, T: LegacyPlatformObject>(
                 let value = desc.value.unwrap_or_else(|| s.undefined());
                 return match T::named_set(s, holder, &name, value) {
                     Some(stored) => stored.map(|()| Some(true)),
-                    None => Ok(Some(false)),
+                    None => {
+                        debug_assert!(false, "{NAMED_SETTER_MISMATCH}");
+                        Ok(Some(false))
+                    }
                 };
             }
             let supported = T::named_get(s, holder, &name)?.is_some();
@@ -1392,6 +1420,22 @@ mod tests {
             "var o = Object.create(l); o[0] === 'a' && o.a === 'a' && ('b' in o)",
             "var o = Object.create(l); (function(){'use strict'; try { o[0] = 1; return 'no' } \
              catch (e) { return e.name } })() === 'TypeError'",
+            "var o = Object.create(l); o.a = 'x'; !o.hasOwnProperty('a') && o.a === 'a'",
+            "var o = Object.create(l); (function(){'use strict'; try { o.a = 'x'; return 'no' } \
+             catch (e) { return e.name } })() === 'TypeError'",
         ]);
+    }
+
+    #[test]
+    fn test_legacy_get_index_boundaries() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            bind::<List>(s, "l", &["a", "01"]);
+            assert_eq!(eval(s, "l['01'] === '01' && l[1] === '01'"), "true");
+            assert_eq!(eval(s, "l[4294967295] === undefined"), "true");
+            assert_eq!(eval(s, "!('4294967295' in l)"), "true");
+            bind::<List>(s, "m", &["a"]);
+            assert_eq!(eval(s, "m['01'] === undefined && !('01' in m)"), "true");
+        });
     }
 }
