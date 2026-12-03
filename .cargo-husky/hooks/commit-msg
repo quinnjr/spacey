@@ -11,6 +11,10 @@ if ! command -v npx >/dev/null 2>&1; then
 fi
 
 root=$(git rev-parse --show-toplevel)
+# A branch from before the switch to commitlint has no config to check with.
+if [ ! -f "$root/commitlint.config.mjs" ]; then
+    exit 0
+fi
 if ! npx --yes -p @commitlint/cli@21 -p @commitlint/config-conventional@21 \
     commitlint --config "$root/commitlint.config.mjs" --edit "$1"; then
     echo ""
