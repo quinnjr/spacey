@@ -740,7 +740,7 @@ mod tests {
 
     use super::*;
     use crate::machine::context::UncaughtErrorHook;
-    use crate::machine::scope::{Class, HostObject, Key, Local, Obj, Scope};
+    use crate::machine::scope::{Class, Descriptor, HostObject, Key, Local, Obj, Scope};
     use crate::machine::{Context, ErrorReport, JsResult, ScriptOrigin, Thrown};
 
     const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
@@ -878,6 +878,108 @@ mod tests {
             let d = s.get(global, "document").unwrap();
             assert_eq!(s.to_rust_string(d).unwrap(), "document of main");
         });
+    }
+
+    thread_local! {
+        /// Whether the `Vault` hooks refuse `expando`.
+        static VAULT_REFUSES: Cell<bool> = const { Cell::new(false) };
+        /// The keys the `Vault` define hook was asked about.
+        static VAULT_DEFINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    static VAULT: Class = Class {
+        get: Some(vault_get),
+        define: Some(vault_define),
+        delete: Some(vault_delete),
+        ..Class::new("Vault")
+    };
+
+    /// A host object whose hooks answer `expando` and, while
+    /// [`VAULT_REFUSES`] is set, refuse to define or delete it; its define
+    /// hook records every key it is asked about.
+    struct Vault;
+    impl HostObject for Vault {
+        const CLASS: &'static Class = &VAULT;
+    }
+
+    fn vault_get<'s>(
+        s: &mut Scope<'s>,
+        _holder: Local<'s, Obj>,
+        key: Key<'s>,
+        _receiver: Local<'s>,
+    ) -> JsResult<Option<Local<'s>>> {
+        Ok(key_is(s, key, "expando").then(|| s.string("from the hook").value()))
+    }
+
+    fn vault_define<'s>(
+        s: &mut Scope<'s>,
+        _holder: Local<'s, Obj>,
+        key: Key<'s>,
+        _desc: Descriptor<'s>,
+    ) -> JsResult<Option<bool>> {
+        if let Key::Str(k) = key {
+            let name = String::from_utf16_lossy(&s.string_units(k));
+            VAULT_DEFINES.with(|d| d.borrow_mut().push(name));
+        }
+        let refuse = VAULT_REFUSES.with(Cell::get) && key_is(s, key, "expando");
+        Ok(refuse.then_some(false))
+    }
+
+    fn vault_delete<'s>(
+        s: &mut Scope<'s>,
+        _holder: Local<'s, Obj>,
+        key: Key<'s>,
+    ) -> JsResult<Option<bool>> {
+        let refuse = VAULT_REFUSES.with(Cell::get) && key_is(s, key, "expando");
+        Ok(refuse.then_some(false))
+    }
+
+    #[test]
+    fn test_assignment_creating_property_reaches_define_hook() {
+        VAULT_REFUSES.with(|r| r.set(true));
+        VAULT_DEFINES.with(|d| d.borrow_mut().clear());
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let v = s.new_host_object(None, Box::new(Vault));
+            let global = s.global_object();
+            s.set(global, "v", v).unwrap();
+            assert_eq!(eval_string(s, "v.fresh = 1; v.fresh;"), "1");
+            // The hook refuses the new property: the assignment fails.
+            let src = "(function () { 'use strict'; \
+                       try { v.expando = 2; return 'stored'; } \
+                       catch (e) { return e.name; } })();";
+            assert_eq!(eval_string(s, src), "TypeError");
+            assert!(s.get_ordinary_own_descriptor(v, "expando").is_none());
+        });
+        VAULT_REFUSES.with(|r| r.set(false));
+        let asked = VAULT_DEFINES.with(|d| d.borrow().clone());
+        assert_eq!(asked, ["fresh", "expando"]);
+    }
+
+    #[test]
+    fn test_host_global_expando_comes_before_define_and_delete_hooks() {
+        VAULT_REFUSES.with(|r| r.set(false));
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let realm = s.create_realm_with_global(Box::new(Vault));
+            s.enter_realm(&realm, |n| {
+                assert_eq!(eval_string(n, "expando;"), "from the hook");
+                // A window expando, made while the hooks allow it.
+                assert_eq!(eval_string(n, "expando = 1; expando;"), "1");
+                VAULT_REFUSES.with(|r| r.set(true));
+                // The own expando shadows the hooks' refusals.
+                let src = "Object.defineProperty(this, 'expando', {value: 2}); expando;";
+                assert_eq!(eval_string(n, src), "2");
+                assert_eq!(eval_string(n, "String(delete this.expando);"), "true");
+                assert_eq!(eval_string(n, "expando;"), "from the hook");
+                // Without it, the hooks answer.
+                assert_eq!(eval_string(n, "String(delete this.expando);"), "false");
+                let src = "try { Object.defineProperty(this, 'expando', {value: 3}); 'no'; } \
+                           catch (e) { e.name; }";
+                assert_eq!(eval_string(n, src), "TypeError");
+            });
+        });
+        VAULT_REFUSES.with(|r| r.set(false));
     }
 
     #[test]
