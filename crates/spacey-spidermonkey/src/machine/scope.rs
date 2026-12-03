@@ -46,7 +46,7 @@ use std::marker::PhantomData;
 use crate::OwnedValue;
 use crate::machine::convert::type_of_value;
 use crate::machine::{
-    Context, Handle, JsResult, JsString, ScriptOrigin, Value, WellKnown, same_value,
+    Context, ErrorKind, Handle, JsResult, JsString, ScriptOrigin, Value, WellKnown, same_value,
 };
 
 mod class;
@@ -677,6 +677,31 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn global_object(&mut self) -> Local<'s, Obj> {
         let v = Value::object(self.cx.global());
+        self.root_local(v)
+    }
+
+    /// The current realm's intrinsic prototype of errors of `kind`, such
+    /// as `%Error.prototype%`. Script that reassigns the global `Error`
+    /// does not change it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ErrorKind, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     let original = s.evaluate("var E = Error.prototype; Error = 5; E;", &origin).unwrap();
+    ///     let proto = s.error_prototype(ErrorKind::Error);
+    ///     assert!(s.strict_equals(proto.value(), original));
+    ///     let range = s.error_prototype(ErrorKind::Range);
+    ///     let parent = s.prototype_of(range).unwrap();
+    ///     assert!(s.strict_equals(parent.value(), proto.value()));
+    /// });
+    /// ```
+    pub fn error_prototype(&mut self, kind: ErrorKind) -> Local<'s, Obj> {
+        let v = Value::object(self.cx.realm.error_prototype(kind));
         self.root_local(v)
     }
 
