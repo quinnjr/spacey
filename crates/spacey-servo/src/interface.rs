@@ -661,13 +661,24 @@ pub fn check_arguments(
 ///
 /// ```
 /// use spacey_servo::{ConversionResult, InterfaceSpec, unwrap_interface};
-/// use spacey_spidermonkey::machine::{Class, Context};
+/// use spacey_spidermonkey::machine::{Class, Context, HostObject};
 ///
 /// static CLASS: Class = Class::new("Node");
 /// static NODE: InterfaceSpec = InterfaceSpec::new("Node", &CLASS);
 ///
+/// struct Node;
+/// impl HostObject for Node {
+///     const CLASS: &'static Class = &CLASS;
+/// }
+///
 /// let mut cx = Context::new();
 /// cx.scope(|s| {
+///     let node = s.new_host_object(None, Box::new(Node)).value();
+///     let ConversionResult::Success(obj) = unwrap_interface(s, node, &NODE) else {
+///         panic!("a Node host object implements Node");
+///     };
+///     assert!(s.strict_equals(obj.value(), node));
+///
 ///     let plain = s.new_object().value();
 ///     let r = unwrap_interface(s, plain, &NODE);
 ///     let reason = "Value does not implement interface Node.";
@@ -699,14 +710,23 @@ pub fn unwrap_interface<'s>(
 ///
 /// ```
 /// use spacey_servo::{InterfaceRoot, InterfaceSpec, convert};
-/// use spacey_spidermonkey::machine::{Class, Context};
+/// use spacey_spidermonkey::machine::{Class, Context, HostObject};
 ///
 /// static CLASS: Class = Class::new("Node");
 /// static NODE: InterfaceSpec = InterfaceSpec::new("Node", &CLASS);
 ///
+/// struct Node;
+/// impl HostObject for Node {
+///     const CLASS: &'static Class = &CLASS;
+/// }
+///
 /// let mut cx = Context::new();
 /// cx.scope(|s| {
 ///     let context = "Node.contains: Argument 1";
+///     let node = s.new_host_object(None, Box::new(Node)).value();
+///     let InterfaceRoot(obj) = convert(s, node, &NODE, context).unwrap();
+///     assert!(s.strict_equals(obj.value(), node));
+///
 ///     let null = s.null();
 ///     let other: Option<InterfaceRoot> = convert(s, null, &NODE, context).unwrap();
 ///     assert!(other.is_none());
