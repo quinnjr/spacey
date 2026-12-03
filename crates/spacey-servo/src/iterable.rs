@@ -1411,6 +1411,46 @@ mod tests {
         }
     }
 
+    /// `bagPush(item)`: appends `item` to the global `bag`'s items, so a
+    /// script can change an iterable's store.
+    fn bag_push<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+        let item = s.to_rust_string(args.get(0))?;
+        let global = s.global_object();
+        let bag = s.get(global, "bag")?;
+        let bag = s.to_object_local(bag).expect("bag is an object");
+        with_dom::<Bag, _>(s, bag, |b| b.items.borrow_mut().push(item)).expect("a Bag");
+        Ok(s.undefined())
+    }
+
+    #[test]
+    fn test_for_each_callbacks_may_change_the_store() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            install(s);
+            let push = s.new_function("bagPush", 1, bag_push, &[]);
+            let global = s.global_object();
+            s.set(global, "bagPush", push).unwrap();
+            // Items added during forEach are visited.
+            let src = "var log = []; bag.forEach(function (v) { log.push(v); \
+                       if (v === 'x') bagPush('z'); }); log.join();";
+            assert_eq!(eval(s, src), "x,y,z");
+            // An entry added is visited, one deleted before its turn is not.
+            let src = "m.set('a', 1).set('b', 2); var log = []; \
+                       m.forEach(function (v, k) { log.push(k); \
+                       if (k === 'a') { m.set('c', 3); m['delete']('b'); } }); \
+                       log.join() + '|' + m.size;";
+            assert_eq!(eval(s, src), "a,c|2");
+            let src = "var log = []; m.forEach(function (v, k) { log.push(k); m.clear(); }); \
+                       log.join() + '|' + m.size;";
+            assert_eq!(eval(s, src), "a|0");
+            let src = "t.add('p').add('q'); var log = []; \
+                       t.forEach(function (v) { log.push(v); \
+                       if (v === 'p') { t['delete']('q'); t.add('r'); } }); \
+                       log.join() + '|' + t.size;";
+            assert_eq!(eval(s, src), "p,r|2");
+        });
+    }
+
     /// Runs `src` in `s` and gives its completion as a Rust string.
     fn eval(s: &mut Scope<'_>, src: &str) -> String {
         let Ok(v) = s.evaluate(src, &ORIGIN) else {
