@@ -192,7 +192,8 @@ pub(crate) fn new_dom_exception<'s>(
 }
 
 /// The error info of `obj` if it is a `DOMException`: `"{name}: {message}"`
-/// and where it was made (an empty filename and line 0 if no script was
+/// (just one of them when the other is empty, as for a native error) and
+/// where it was made (an empty filename and line 0 if no script was
 /// running).
 pub(crate) fn dom_exception_info(s: &Scope<'_>, obj: Local<'_, Obj>) -> Option<ErrorInfo> {
     with_dom::<DomException, _>(s, obj, |e| {
@@ -201,7 +202,11 @@ pub(crate) fn dom_exception_info(s: &Scope<'_>, obj: Local<'_, Obj>) -> Option<E
             .as_ref()
             .map_or((String::new(), 0), |l| (l.origin.clone(), l.line));
         ErrorInfo {
-            message: format!("{}: {}", e.name, e.message),
+            message: match (e.name.is_empty(), e.message.is_empty()) {
+                (true, _) => e.message.clone(),
+                (false, true) => e.name.clone(),
+                (false, false) => format!("{}: {}", e.name, e.message),
+            },
             filename,
             lineno,
         }

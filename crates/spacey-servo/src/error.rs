@@ -243,7 +243,8 @@ pub struct ErrorInfo {
 ///
 /// - a native error gives `"{name}: {message}"` (just the name when the
 ///   message is empty) and where it was created;
-/// - a `DOMException` gives `"{name}: {message}"` and where it was made;
+/// - a `DOMException` gives `"{name}: {message}"` (likewise just the name
+///   when the message is empty) and where it was made;
 /// - any other value gives its string form, an empty filename and line 0.
 ///
 /// # Examples
@@ -683,6 +684,23 @@ mod tests {
             let info = take_pending_error(s).unwrap();
             assert_eq!(info.message, "AbortError: The operation was aborted.");
             assert_eq!((info.filename.as_str(), info.lineno), ("", 0));
+        });
+    }
+
+    #[test]
+    fn test_error_info_from_dom_exception_with_empty_parts() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            let cases = [
+                ("throw new DOMException();", "Error"),
+                ("throw new DOMException('', 'AbortError');", "AbortError"),
+                ("throw new DOMException('m', '');", "m"),
+            ];
+            for (src, expected) in cases {
+                assert!(s.evaluate(src, &ORIGIN).is_err());
+                let info = take_pending_error(s).unwrap();
+                assert_eq!(info.message, expected, "{src}");
+            }
         });
     }
 
