@@ -951,9 +951,14 @@ fn iterable_for_each<'s, T: Iterable>(s: &mut Scope<'s>, args: &Args<'s>) -> JsR
     let this_arg = args.get(1);
     let mut i = 0;
     while i < T::iter_len(s, this)? {
-        let key = iterable_key::<T>(s, this, i)?;
-        let value = T::iter_value(s, this, i)?;
-        s.call(callback, this_arg, &[value, key, this.value()])?;
+        // Each step's locals are released before the next.
+        s.nested(|n| {
+            let this = n.to_object_local(this.value()).expect("an object");
+            let key = iterable_key::<T>(n, this, i)?;
+            let value = T::iter_value(n, this, i)?;
+            n.call(callback, this_arg, &[value, key, this.value()])
+                .map(drop)
+        })?;
         i += 1;
     }
     Ok(s.undefined())
@@ -1043,8 +1048,13 @@ fn maplike_for_each<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsRes
     let this_arg = args.get(1);
     let mut i = 0;
     while let Some((key, value)) = with_map::<T, _>(s, this, |e| e.get(i).cloned()) {
-        let (key, value) = (key.to_js(s), value.to_js(s));
-        s.call(callback, this_arg, &[value, key, this.value()])?;
+        // Each step's locals are released before the next.
+        s.nested(|n| {
+            let (key, value) = (key.to_js(n), value.to_js(n));
+            let this = n.to_object_local(this.value()).expect("an object");
+            n.call(callback, this_arg, &[value, key, this.value()])
+                .map(drop)
+        })?;
         i += 1;
     }
     Ok(s.undefined())
@@ -1146,8 +1156,13 @@ fn setlike_for_each<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsRes
     let this_arg = args.get(1);
     let mut i = 0;
     while let Some(key) = with_set::<T, _>(s, this, |e| e.get(i).cloned()) {
-        let key = key.to_js(s);
-        s.call(callback, this_arg, &[key, key, this.value()])?;
+        // Each step's locals are released before the next.
+        s.nested(|n| {
+            let key = key.to_js(n);
+            let this = n.to_object_local(this.value()).expect("an object");
+            n.call(callback, this_arg, &[key, key, this.value()])
+                .map(drop)
+        })?;
         i += 1;
     }
     Ok(s.undefined())
