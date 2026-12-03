@@ -611,6 +611,26 @@ impl<'s> Scope<'s> {
         self.cx.is_callable(self.raw(v))
     }
 
+    /// Whether `obj` is an array: its internal class, so no script runs and
+    /// a proxy or an array-like is not one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let a = s.new_array(&[]);
+    ///     let o = s.new_object();
+    ///     assert!(s.is_array(a));
+    ///     assert!(!s.is_array(o));
+    /// });
+    /// ```
+    pub fn is_array(&self, obj: Local<'_, Obj>) -> bool {
+        matches!(*self.object(obj).kind(), ObjectKind::Array)
+    }
+
     /// Calls `callee` with `this` and `args`.
     ///
     /// # Errors
