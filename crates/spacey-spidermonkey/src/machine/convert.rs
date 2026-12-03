@@ -13,6 +13,7 @@
 
 use crate::machine::context::is_callable;
 use crate::machine::realm::Intrinsic;
+use crate::machine::scope::ValueType as Type;
 use crate::machine::{
     Context, ErrorKind, Gc, JsResult, JsString, Object, ObjectKind, PropertyKey, Value, WellKnown,
     same_value,
@@ -22,14 +23,9 @@ use crate::machine::{
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, Hint, Value};
-///
-/// let mut cx = Context::new();
-/// assert_eq!(cx.to_primitive(Value::TRUE, Hint::Number).unwrap(), Value::TRUE);
-/// ```
+/// The example is the unit test `tests::doc_hint`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hint {
+pub(crate) enum Hint {
     /// No preference: `Number`, unless the object's `@@toPrimitive` method
     /// says otherwise (a `Date`'s prefers `String`).
     Default,
@@ -39,20 +35,8 @@ pub enum Hint {
     String,
 }
 
-/// The language types, for the equality algorithms.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Type {
-    Undefined,
-    Null,
-    Boolean,
-    Number,
-    String,
-    Symbol,
-    BigInt,
-    Object,
-}
-
-fn type_of_value(v: Value) -> Type {
+/// The language type of `v` (ES5 clause 8, plus Symbol and BigInt).
+pub(crate) fn type_of_value(v: Value) -> Type {
     if v.is_undefined() {
         Type::Undefined
     } else if v.is_null() {
@@ -266,20 +250,27 @@ pub(crate) fn string_to_number(units: &[u16]) -> f64 {
     sign * unsigned.parse::<f64>().unwrap_or(f64::NAN)
 }
 
+#[allow(
+    clippy::wrong_self_convention,
+    reason = "named after the specification's abstract operations; the value converted is the argument"
+)]
 impl Context {
     /// ToBoolean (ES5 9.2).
     ///
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
     /// let mut cx = Context::new();
-    /// assert!(!cx.to_boolean(Value::number(0.0)));
-    /// let s = cx.new_string("x");
-    /// assert!(cx.to_boolean(s));
+    /// cx.scope(|s| {
+    ///     let zero = s.number(0.0);
+    ///     assert!(!s.to_boolean(zero));
+    ///     let st = s.string("x");
+    ///     assert!(s.to_boolean(st.value()));
+    /// });
     /// ```
-    pub fn to_boolean(&self, v: Value) -> bool {
+    pub(crate) fn to_boolean(&self, v: Value) -> bool {
         if let Some(b) = v.as_boolean() {
             return b;
         }
@@ -307,14 +298,17 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
     /// let mut cx = Context::new();
-    /// let s = cx.new_string(" 0x1F ");
-    /// assert_eq!(cx.to_number(s).unwrap(), 31.0);
-    /// assert!(cx.to_number(Value::UNDEFINED).unwrap().is_nan());
+    /// cx.scope(|s| {
+    ///     let st = s.string(" 0x1F ");
+    ///     assert_eq!(s.to_number(st.value()).unwrap(), 31.0);
+    ///     let u = s.undefined();
+    ///     assert!(s.to_number(u).unwrap().is_nan());
+    /// });
     /// ```
-    pub fn to_number(&mut self, v: Value) -> JsResult<f64> {
+    pub(crate) fn to_number(&mut self, v: Value) -> JsResult<f64> {
         match type_of_value(v) {
             Type::Number => Ok(v.as_number().expect("a number")),
             Type::Undefined => Ok(f64::NAN),
@@ -351,13 +345,16 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
     /// let mut cx = Context::new();
-    /// let s = cx.to_string(Value::number(1e21)).unwrap();
-    /// assert_eq!(s.to_rust_string_lossy(), "1e+21");
+    /// cx.scope(|s| {
+    ///     let n = s.number(1e21);
+    ///     let st = s.to_js_string(n).unwrap();
+    ///     assert_eq!(s.to_rust_string(st.value()).unwrap(), "1e+21");
+    /// });
     /// ```
-    pub fn to_string(&mut self, v: Value) -> JsResult<Gc<JsString>> {
+    pub(crate) fn to_string(&mut self, v: Value) -> JsResult<Gc<JsString>> {
         match type_of_value(v) {
             Type::String => Ok(v.as_string().expect("a string")),
             Type::Number => {
@@ -395,13 +392,37 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
     /// let mut cx = Context::new();
-    /// assert_eq!(cx.to_rust_string(Value::NULL).unwrap(), "null");
+    /// cx.scope(|s| {
+    ///     let null = s.null();
+    ///     assert_eq!(s.to_rust_string(null).unwrap(), "null");
+    /// });
     /// ```
-    pub fn to_rust_string(&mut self, v: Value) -> JsResult<String> {
+    pub(crate) fn to_rust_string(&mut self, v: Value) -> JsResult<String> {
         Ok(self.to_string(v)?.to_rust_string_lossy())
+    }
+
+    /// The string form of `v` for showing to a person, as `Scope::display`
+    /// and [`OwnedValue`](crate::OwnedValue) give it: ToString, except
+    /// that a symbol shows as `Symbol(description)`, and a conversion
+    /// that throws gives the text of the thrown value's
+    /// [`ErrorReport`](crate::machine::ErrorReport) (taking the exception). `v` is rooted while the conversion runs.
+    pub(crate) fn display_string(&mut self, v: Value) -> String {
+        if let Some(symbol) = v.as_symbol() {
+            return crate::machine::builtins::symbol::descriptive_string(symbol);
+        }
+        self.root_scope(|cx| {
+            cx.root(v);
+            match cx.to_rust_string(v) {
+                Ok(s) => s,
+                Err(_) => match cx.take_exception() {
+                    Some(exception) => cx.error_report(exception).text(),
+                    None => String::new(),
+                },
+            }
+        })
     }
 
     /// ToObject (ES5 9.9): wraps a boolean, number, string or symbol in a new
@@ -415,15 +436,23 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, ObjectKind, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
-    /// let o = cx.to_object(Value::TRUE).unwrap();
-    /// assert!(matches!(*o.kind(), ObjectKind::Boolean(true)));
-    /// assert!(cx.to_object(Value::NULL).is_err());
-    /// # cx.take_exception();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     let t = s.boolean(true);
+    ///     let o = s.to_object(t).unwrap();
+    ///     let global = s.global_object();
+    ///     s.set(global, "o", o).unwrap();
+    ///     let v = s.evaluate("o instanceof Boolean && o.valueOf();", &origin).unwrap();
+    ///     assert_eq!(s.as_boolean(v), Some(true));
+    ///     let null = s.null();
+    ///     assert!(s.to_object(null).is_err());
+    ///     s.take_exception();
+    /// });
     /// ```
-    pub fn to_object(&mut self, v: Value) -> JsResult<Gc<Object>> {
+    pub(crate) fn to_object(&mut self, v: Value) -> JsResult<Gc<Object>> {
         let (kind, proto) = match type_of_value(v) {
             Type::Object => return Ok(v.as_object().expect("an object")),
             Type::Boolean => (
@@ -470,18 +499,8 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Hint, Value};
-    ///
-    /// let mut cx = Context::new();
-    /// assert_eq!(cx.to_primitive(Value::NULL, Hint::Default).unwrap(), Value::NULL);
-    /// // An object without `valueOf` and `toString` cannot be converted.
-    /// let o = cx.new_object();
-    /// o.set_prototype(None);
-    /// assert!(cx.to_primitive(Value::object(o), Hint::Default).is_err());
-    /// # cx.take_exception();
-    /// ```
-    pub fn to_primitive(&mut self, v: Value, hint: Hint) -> JsResult<Value> {
+    /// The example is the unit test `tests::doc_context_to_primitive`.
+    pub(crate) fn to_primitive(&mut self, v: Value, hint: Hint) -> JsResult<Value> {
         let Some(obj) = v.as_object() else {
             return Ok(v);
         };
@@ -567,12 +586,15 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
     /// let mut cx = Context::new();
-    /// assert_eq!(cx.to_int32(Value::number(2147483648.0)).unwrap(), -2147483648);
+    /// cx.scope(|s| {
+    ///     let n = s.number(2147483648.0);
+    ///     assert_eq!(s.to_int32(n).unwrap(), -2147483648);
+    /// });
     /// ```
-    pub fn to_int32(&mut self, v: Value) -> JsResult<i32> {
+    pub(crate) fn to_int32(&mut self, v: Value) -> JsResult<i32> {
         Ok(f64_to_int32(self.to_number(v)?))
     }
 
@@ -585,12 +607,15 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
     /// let mut cx = Context::new();
-    /// assert_eq!(cx.to_uint32(Value::number(-1.0)).unwrap(), u32::MAX);
+    /// cx.scope(|s| {
+    ///     let n = s.number(-1.0);
+    ///     assert_eq!(s.to_uint32(n).unwrap(), u32::MAX);
+    /// });
     /// ```
-    pub fn to_uint32(&mut self, v: Value) -> JsResult<u32> {
+    pub(crate) fn to_uint32(&mut self, v: Value) -> JsResult<u32> {
         Ok(f64_to_uint32(self.to_number(v)?))
     }
 
@@ -599,13 +624,17 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let cx = Context::new();
-    /// assert!(cx.strict_equals(Value::number(0.0), Value::number(-0.0)));
-    /// assert!(!cx.strict_equals(Value::number(f64::NAN), Value::number(f64::NAN)));
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let (zero, minus_zero) = (s.number(0.0), s.number(-0.0));
+    ///     assert!(s.strict_equals(zero, minus_zero));
+    ///     let nan = s.number(f64::NAN);
+    ///     assert!(!s.strict_equals(nan, nan));
+    /// });
     /// ```
-    pub fn strict_equals(&self, a: Value, b: Value) -> bool {
+    pub(crate) fn strict_equals(&self, a: Value, b: Value) -> bool {
         if let (Some(x), Some(y)) = (a.as_number(), b.as_number()) {
             return x == y;
         }
@@ -622,15 +651,8 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
-    ///
-    /// let mut cx = Context::new();
-    /// let one = cx.new_string("1");
-    /// assert!(cx.loose_equals(one, Value::number(1.0)).unwrap());
-    /// assert!(cx.loose_equals(Value::NULL, Value::UNDEFINED).unwrap());
-    /// ```
-    pub fn loose_equals(&mut self, a: Value, b: Value) -> JsResult<bool> {
+    /// The example is the unit test `tests::doc_context_loose_equals`.
+    pub(crate) fn loose_equals(&mut self, a: Value, b: Value) -> JsResult<bool> {
         let (ta, tb) = (type_of_value(a), type_of_value(b));
         if ta == tb {
             return Ok(self.strict_equals(a, b));
@@ -670,15 +692,8 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
-    ///
-    /// let mut cx = Context::new();
-    /// assert_eq!(cx.type_of(Value::NULL), "object");
-    /// let o = Value::object(cx.new_object());
-    /// assert_eq!(cx.type_of(o), "object");
-    /// ```
-    pub fn type_of(&self, v: Value) -> &'static str {
+    /// The example is the unit test `tests::doc_context_type_of`.
+    pub(crate) fn type_of(&self, v: Value) -> &'static str {
         match type_of_value(v) {
             Type::Undefined => "undefined",
             Type::Null => "object",
@@ -984,5 +999,56 @@ mod tests {
         assert_eq!(cx.type_of(o), "object");
         assert_eq!(cx.type_of(f), "function");
         assert_eq!(cx.type_of(big), "bigint");
+    }
+
+    /// Moved from the doc example of `Hint`.
+    #[test]
+    fn doc_hint() {
+        use crate::machine::{Context, Hint, Value};
+
+        let mut cx = Context::new();
+        assert_eq!(
+            cx.to_primitive(Value::TRUE, Hint::Number).unwrap(),
+            Value::TRUE
+        );
+    }
+
+    /// Moved from the doc example of `Context::to_primitive`.
+    #[test]
+    fn doc_context_to_primitive() {
+        use crate::machine::{Context, Hint, Value};
+
+        let mut cx = Context::new();
+        assert_eq!(
+            cx.to_primitive(Value::NULL, Hint::Default).unwrap(),
+            Value::NULL
+        );
+        // An object without `valueOf` and `toString` cannot be converted.
+        let o = cx.new_object();
+        o.set_prototype(None);
+        assert!(cx.to_primitive(Value::object(o), Hint::Default).is_err());
+        cx.take_exception();
+    }
+
+    /// Moved from the doc example of `Context::loose_equals`.
+    #[test]
+    fn doc_context_loose_equals() {
+        use crate::machine::{Context, Value};
+
+        let mut cx = Context::new();
+        let one = cx.new_string("1");
+        assert!(cx.loose_equals(one, Value::number(1.0)).unwrap());
+        assert!(cx.loose_equals(Value::NULL, Value::UNDEFINED).unwrap());
+    }
+
+    /// Moved from the doc example of `Context::type_of`.
+    #[test]
+    fn doc_context_type_of() {
+        use crate::machine::{Context, Value};
+
+        let mut cx = Context::new();
+        assert_eq!(cx.type_of(Value::NULL), "object");
+        let o = Value::object(cx.new_object());
+        assert_eq!(cx.type_of(o), "object");
     }
 }

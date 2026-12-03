@@ -84,7 +84,7 @@ impl SpaceyServo {
     ///
     /// let servo = SpaceyServo::new();
     /// let v = servo.engine().borrow_mut().eval("1 + 1;").unwrap();
-    /// assert_eq!(v.as_number(), Some(2.0));
+    /// assert_eq!(v, spacey_spidermonkey::OwnedValue::Number(2.0));
     /// ```
     pub fn engine(&self) -> Rc<RefCell<Engine>> {
         Rc::clone(&self.engine)
@@ -96,7 +96,7 @@ impl SpaceyServo {
     }
 
     /// Execute JavaScript code in the Servo context, returning the
-    /// completion value as a string (see `Engine::display`).
+    /// completion value as a string (see `OwnedValue`).
     ///
     /// # Example
     ///
@@ -110,7 +110,7 @@ impl SpaceyServo {
     pub fn eval(&self, source: &str) -> Result<String, String> {
         let mut engine = self.engine.borrow_mut();
         let value = engine.eval(source).map_err(|e| format!("{:?}", e))?;
-        Ok(engine.display(value))
+        Ok(value.to_string())
     }
 
     /// Execute a script file.

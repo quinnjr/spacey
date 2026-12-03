@@ -41,69 +41,40 @@ const TAG_BIGINT: u64 = 0xFFFF_0000_0000_0000;
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::Value;
+/// The example is the unit test `tests::doc_value`.
 ///
-/// let v = Value::number(1.5);
-/// assert!(v.is_number());
-/// assert_eq!(v.as_number(), Some(1.5));
-/// assert_eq!(std::mem::size_of::<Value>(), 8);
-/// ```
-///
-/// `Value` cannot cross threads:
-///
-/// ```compile_fail
-/// use spacey_spidermonkey::machine::Value;
-///
-/// fn assert_send<T: Send>() {}
-/// assert_send::<Value>();
-/// ```
+/// `Value` cannot cross threads; the unit test `tests::test_value_is_not_send`
+/// checks this at compile time.
 #[derive(Clone, Copy, PartialEq)]
-pub struct Value(u64, PhantomData<*const ()>);
+pub(crate) struct Value(u64, PhantomData<*const ()>);
 
 impl Value {
     /// The `undefined` value.
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert!(Value::UNDEFINED.is_undefined());
-    /// ```
+    /// The example is the unit test `tests::doc_value_undefined`.
     pub const UNDEFINED: Value = Value::from_bits(TAG_UNDEFINED);
 
     /// The `null` value.
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert!(Value::NULL.is_null());
-    /// ```
+    /// The example is the unit test `tests::doc_value_null`.
     pub const NULL: Value = Value::from_bits(TAG_NULL);
 
     /// The boolean `true`.
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert_eq!(Value::TRUE.as_boolean(), Some(true));
-    /// ```
+    /// The example is the unit test `tests::doc_value_true`.
     pub const TRUE: Value = Value::from_bits(TAG_BOOLEAN | 1);
 
     /// The boolean `false`.
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert_eq!(Value::FALSE.as_boolean(), Some(false));
-    /// ```
+    /// The example is the unit test `tests::doc_value_false`.
     pub const FALSE: Value = Value::from_bits(TAG_BOOLEAN);
 
     const fn from_bits(bits: u64) -> Value {
@@ -134,12 +105,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert_eq!(Value::number(-0.0).as_number().unwrap().to_bits(), (-0.0f64).to_bits());
-    /// assert!(Value::number(f64::NAN).as_number().unwrap().is_nan());
-    /// ```
+    /// The example is the unit test `tests::doc_value_number`.
     pub fn number(n: f64) -> Value {
         if n.is_nan() {
             Value::from_bits(CANONICAL_NAN)
@@ -152,11 +118,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert_eq!(Value::boolean(true), Value::TRUE);
-    /// ```
+    /// The example is the unit test `tests::doc_value_boolean`.
     pub fn boolean(b: bool) -> Value {
         if b { Value::TRUE } else { Value::FALSE }
     }
@@ -165,13 +127,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
-    ///
-    /// let mut cx = Context::new();
-    /// let o = cx.new_object();
-    /// assert!(Value::object(o).as_object() == Some(o));
-    /// ```
+    /// The example is the unit test `tests::doc_value_object`.
     pub fn object(o: Gc<Object>) -> Value {
         Value::from_gc(TAG_OBJECT, o)
     }
@@ -180,13 +136,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
-    ///
-    /// let mut cx = Context::new();
-    /// let s = cx.intern("");
-    /// assert!(Value::string(s).is_string());
-    /// ```
+    /// The example is the unit test `tests::doc_value_string`.
     pub fn string(s: Gc<JsString>) -> Value {
         Value::from_gc(TAG_STRING, s)
     }
@@ -195,14 +145,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
-    ///
-    /// let mut cx = Context::new();
-    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// let s = cx.evaluate("Symbol();", &origin).unwrap().as_symbol().unwrap();
-    /// assert!(Value::symbol(s).is_symbol());
-    /// ```
+    /// The example is the unit test `tests::doc_value_symbol`.
     pub fn symbol(s: Gc<Symbol>) -> Value {
         Value::from_gc(TAG_SYMBOL, s)
     }
@@ -211,17 +154,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{BigInt, Gc, Value};
-    ///
-    /// // The engine hands out the `Gc` handles of BigInts.
-    /// fn wrap(b: Gc<BigInt>) -> Value {
-    ///     let v = Value::bigint(b);
-    ///     assert!(v.is_bigint());
-    ///     v
-    /// }
-    /// assert!(!Value::number(5.0).is_bigint());
-    /// ```
+    /// The example is the unit test `tests::doc_value_bigint`.
     pub fn bigint(b: Gc<BigInt>) -> Value {
         Value::from_gc(TAG_BIGINT, b)
     }
@@ -230,11 +163,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert!(Value::UNDEFINED.is_undefined() && !Value::NULL.is_undefined());
-    /// ```
+    /// The example is the unit test `tests::doc_value_is_undefined`.
     pub fn is_undefined(self) -> bool {
         self.0 == TAG_UNDEFINED
     }
@@ -243,11 +172,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert!(Value::NULL.is_null() && !Value::UNDEFINED.is_null());
-    /// ```
+    /// The example is the unit test `tests::doc_value_is_null`.
     pub fn is_null(self) -> bool {
         self.0 == TAG_NULL
     }
@@ -256,12 +181,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert!(Value::NULL.is_nullish() && Value::UNDEFINED.is_nullish());
-    /// assert!(!Value::FALSE.is_nullish());
-    /// ```
+    /// The example is the unit test `tests::doc_value_is_nullish`.
     pub fn is_nullish(self) -> bool {
         self.is_undefined() || self.is_null()
     }
@@ -270,11 +190,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert!(Value::FALSE.is_boolean() && !Value::number(0.0).is_boolean());
-    /// ```
+    /// The example is the unit test `tests::doc_value_is_boolean`.
     pub fn is_boolean(self) -> bool {
         self.tag() == TAG_BOOLEAN
     }
@@ -283,12 +199,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert!(Value::number(f64::NEG_INFINITY).is_number());
-    /// assert!(!Value::UNDEFINED.is_number());
-    /// ```
+    /// The example is the unit test `tests::doc_value_is_number`.
     pub fn is_number(self) -> bool {
         self.0 < TAG_UNDEFINED
     }
@@ -297,11 +208,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert!(!Value::NULL.is_string());
-    /// ```
+    /// The example is the unit test `tests::doc_value_is_string`.
     pub fn is_string(self) -> bool {
         self.tag() == TAG_STRING
     }
@@ -310,11 +217,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert!(!Value::NULL.is_symbol());
-    /// ```
+    /// The example is the unit test `tests::doc_value_is_symbol`.
     pub fn is_symbol(self) -> bool {
         self.tag() == TAG_SYMBOL
     }
@@ -323,11 +226,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert!(!Value::number(1.0).is_bigint());
-    /// ```
+    /// The example is the unit test `tests::doc_value_is_bigint`.
     pub fn is_bigint(self) -> bool {
         self.tag() == TAG_BIGINT
     }
@@ -336,11 +235,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert!(!Value::NULL.is_object());
-    /// ```
+    /// The example is the unit test `tests::doc_value_is_object`.
     pub fn is_object(self) -> bool {
         self.tag() == TAG_OBJECT
     }
@@ -349,12 +244,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert_eq!(Value::number(2.0).as_number(), Some(2.0));
-    /// assert_eq!(Value::NULL.as_number(), None);
-    /// ```
+    /// The example is the unit test `tests::doc_value_as_number`.
     pub fn as_number(self) -> Option<f64> {
         self.is_number().then(|| f64::from_bits(self.0))
     }
@@ -363,12 +253,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Value;
-    ///
-    /// assert_eq!(Value::TRUE.as_boolean(), Some(true));
-    /// assert_eq!(Value::UNDEFINED.as_boolean(), None);
-    /// ```
+    /// The example is the unit test `tests::doc_value_as_boolean`.
     pub fn as_boolean(self) -> Option<bool> {
         self.is_boolean().then_some(self.0 & 1 == 1)
     }
@@ -377,14 +262,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
-    ///
-    /// let mut cx = Context::new();
-    /// let o = cx.new_object();
-    /// assert!(Value::object(o).as_object() == Some(o));
-    /// assert!(Value::NULL.as_object().is_none());
-    /// ```
+    /// The example is the unit test `tests::doc_value_as_object`.
     pub fn as_object(self) -> Option<Gc<Object>> {
         self.gc_with_tag(TAG_OBJECT)
     }
@@ -393,13 +271,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
-    ///
-    /// let mut cx = Context::new();
-    /// let s = cx.intern("");
-    /// assert!(Value::string(s).as_string() == Some(s));
-    /// ```
+    /// The example is the unit test `tests::doc_value_as_string`.
     pub fn as_string(self) -> Option<Gc<JsString>> {
         self.gc_with_tag(TAG_STRING)
     }
@@ -408,14 +280,7 @@ impl Value {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
-    ///
-    /// let mut cx = Context::new();
-    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// let s = cx.evaluate("Symbol();", &origin).unwrap().as_symbol().unwrap();
-    /// assert!(Value::symbol(s).as_symbol() == Some(s));
-    /// ```
+    /// The example is the unit test `tests::doc_value_as_symbol`.
     pub fn as_symbol(self) -> Option<Gc<Symbol>> {
         self.gc_with_tag(TAG_SYMBOL)
     }
@@ -450,18 +315,8 @@ impl fmt::Debug for Value {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{same_value, Context, Value};
-///
-/// let mut cx = Context::new();
-/// let a = cx.new_string("hi");
-/// let b = cx.new_string("hi");
-/// assert_ne!(a, b); // different cells
-/// assert!(same_value(a, b));
-/// assert!(same_value(Value::number(f64::NAN), Value::number(f64::NAN)));
-/// assert!(!same_value(Value::number(0.0), Value::number(-0.0)));
-/// ```
-pub fn same_value(a: Value, b: Value) -> bool {
+/// The example is the unit test `tests::doc_same_value`.
+pub(crate) fn same_value(a: Value, b: Value) -> bool {
     if let (Some(x), Some(y)) = (a.as_string(), b.as_string()) {
         return x == y || x.code_units() == y.code_units();
     }
@@ -649,5 +504,275 @@ mod tests {
         assert!(format!("{:?}", Value::string(s)).starts_with("string@"));
         assert!(format!("{:?}", Value::symbol(y)).starts_with("symbol@"));
         assert!(format!("{:?}", Value::bigint(b)).starts_with("bigint@"));
+    }
+
+    /// Moved from the doc example of `Value`.
+    #[test]
+    fn doc_value() {
+        use crate::machine::Value;
+
+        let v = Value::number(1.5);
+        assert!(v.is_number());
+        assert_eq!(v.as_number(), Some(1.5));
+        assert_eq!(std::mem::size_of::<Value>(), 8);
+    }
+
+    /// Moved from the doc example of `Value::UNDEFINED`.
+    #[test]
+    fn doc_value_undefined() {
+        use crate::machine::Value;
+
+        assert!(Value::UNDEFINED.is_undefined());
+    }
+
+    /// Moved from the doc example of `Value::NULL`.
+    #[test]
+    fn doc_value_null() {
+        use crate::machine::Value;
+
+        assert!(Value::NULL.is_null());
+    }
+
+    /// Moved from the doc example of `Value::TRUE`.
+    #[test]
+    fn doc_value_true() {
+        use crate::machine::Value;
+
+        assert_eq!(Value::TRUE.as_boolean(), Some(true));
+    }
+
+    /// Moved from the doc example of `Value::FALSE`.
+    #[test]
+    fn doc_value_false() {
+        use crate::machine::Value;
+
+        assert_eq!(Value::FALSE.as_boolean(), Some(false));
+    }
+
+    /// Moved from the doc example of `Value::number`.
+    #[test]
+    fn doc_value_number() {
+        use crate::machine::Value;
+
+        assert_eq!(
+            Value::number(-0.0).as_number().unwrap().to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert!(Value::number(f64::NAN).as_number().unwrap().is_nan());
+    }
+
+    /// Moved from the doc example of `Value::boolean`.
+    #[test]
+    fn doc_value_boolean() {
+        use crate::machine::Value;
+
+        assert_eq!(Value::boolean(true), Value::TRUE);
+    }
+
+    /// Moved from the doc example of `Value::object`.
+    #[test]
+    fn doc_value_object() {
+        use crate::machine::{Context, Value};
+
+        let mut cx = Context::new();
+        let o = cx.new_object();
+        assert!(Value::object(o).as_object() == Some(o));
+    }
+
+    /// Moved from the doc example of `Value::string`.
+    #[test]
+    fn doc_value_string() {
+        use crate::machine::{Context, Value};
+
+        let mut cx = Context::new();
+        let s = cx.intern("");
+        assert!(Value::string(s).is_string());
+    }
+
+    /// Moved from the doc example of `Value::symbol`.
+    #[test]
+    fn doc_value_symbol() {
+        use crate::machine::{Context, ScriptOrigin, Value};
+
+        let mut cx = Context::new();
+        let origin = ScriptOrigin {
+            name: "a.js",
+            line: 1,
+        };
+        let s = cx
+            .evaluate("Symbol();", &origin)
+            .unwrap()
+            .as_symbol()
+            .unwrap();
+        assert!(Value::symbol(s).is_symbol());
+    }
+
+    /// Moved from the doc example of `Value::bigint`.
+    #[test]
+    fn doc_value_bigint() {
+        use crate::machine::{Context, Value};
+
+        // `new_bigint_for_test` wraps its BigInt with `Value::bigint`.
+        let v = Context::new().new_bigint_for_test(5);
+        assert!(v.is_bigint());
+        assert!(!Value::number(5.0).is_bigint());
+    }
+
+    /// Moved from the doc example of `Value::is_undefined`.
+    #[test]
+    fn doc_value_is_undefined() {
+        use crate::machine::Value;
+
+        assert!(Value::UNDEFINED.is_undefined() && !Value::NULL.is_undefined());
+    }
+
+    /// Moved from the doc example of `Value::is_null`.
+    #[test]
+    fn doc_value_is_null() {
+        use crate::machine::Value;
+
+        assert!(Value::NULL.is_null() && !Value::UNDEFINED.is_null());
+    }
+
+    /// Moved from the doc example of `Value::is_nullish`.
+    #[test]
+    fn doc_value_is_nullish() {
+        use crate::machine::Value;
+
+        assert!(Value::NULL.is_nullish() && Value::UNDEFINED.is_nullish());
+        assert!(!Value::FALSE.is_nullish());
+    }
+
+    /// Moved from the doc example of `Value::is_boolean`.
+    #[test]
+    fn doc_value_is_boolean() {
+        use crate::machine::Value;
+
+        assert!(Value::FALSE.is_boolean() && !Value::number(0.0).is_boolean());
+    }
+
+    /// Moved from the doc example of `Value::is_number`.
+    #[test]
+    fn doc_value_is_number() {
+        use crate::machine::Value;
+
+        assert!(Value::number(f64::NEG_INFINITY).is_number());
+        assert!(!Value::UNDEFINED.is_number());
+    }
+
+    /// Moved from the doc example of `Value::is_string`.
+    #[test]
+    fn doc_value_is_string() {
+        use crate::machine::Value;
+
+        assert!(!Value::NULL.is_string());
+    }
+
+    /// Moved from the doc example of `Value::is_symbol`.
+    #[test]
+    fn doc_value_is_symbol() {
+        use crate::machine::Value;
+
+        assert!(!Value::NULL.is_symbol());
+    }
+
+    /// Moved from the doc example of `Value::is_bigint`.
+    #[test]
+    fn doc_value_is_bigint() {
+        use crate::machine::Value;
+
+        assert!(!Value::number(1.0).is_bigint());
+    }
+
+    /// Moved from the doc example of `Value::is_object`.
+    #[test]
+    fn doc_value_is_object() {
+        use crate::machine::Value;
+
+        assert!(!Value::NULL.is_object());
+    }
+
+    /// Moved from the doc example of `Value::as_number`.
+    #[test]
+    fn doc_value_as_number() {
+        use crate::machine::Value;
+
+        assert_eq!(Value::number(2.0).as_number(), Some(2.0));
+        assert_eq!(Value::NULL.as_number(), None);
+    }
+
+    /// Moved from the doc example of `Value::as_boolean`.
+    #[test]
+    fn doc_value_as_boolean() {
+        use crate::machine::Value;
+
+        assert_eq!(Value::TRUE.as_boolean(), Some(true));
+        assert_eq!(Value::UNDEFINED.as_boolean(), None);
+    }
+
+    /// Moved from the doc example of `Value::as_object`.
+    #[test]
+    fn doc_value_as_object() {
+        use crate::machine::{Context, Value};
+
+        let mut cx = Context::new();
+        let o = cx.new_object();
+        assert!(Value::object(o).as_object() == Some(o));
+        assert!(Value::NULL.as_object().is_none());
+    }
+
+    /// Moved from the doc example of `Value::as_string`.
+    #[test]
+    fn doc_value_as_string() {
+        use crate::machine::{Context, Value};
+
+        let mut cx = Context::new();
+        let s = cx.intern("");
+        assert!(Value::string(s).as_string() == Some(s));
+    }
+
+    /// Moved from the doc example of `Value::as_symbol`.
+    #[test]
+    fn doc_value_as_symbol() {
+        use crate::machine::{Context, ScriptOrigin, Value};
+
+        let mut cx = Context::new();
+        let origin = ScriptOrigin {
+            name: "a.js",
+            line: 1,
+        };
+        let s = cx
+            .evaluate("Symbol();", &origin)
+            .unwrap()
+            .as_symbol()
+            .unwrap();
+        assert!(Value::symbol(s).as_symbol() == Some(s));
+    }
+
+    /// Moved from the doc example of `same_value`.
+    #[test]
+    fn doc_same_value() {
+        use crate::machine::{Context, Value, same_value};
+
+        let mut cx = Context::new();
+        let a = cx.new_string("hi");
+        let b = cx.new_string("hi");
+        assert_ne!(a, b); // different cells
+        assert!(same_value(a, b));
+        assert!(same_value(Value::number(f64::NAN), Value::number(f64::NAN)));
+        assert!(!same_value(Value::number(0.0), Value::number(-0.0)));
+    }
+
+    /// Fails to compile if `T` is `Send`: both impls then apply, and the
+    /// `_` in the call below is ambiguous.
+    trait AmbiguousIfSend<A> {
+        fn some_item() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+
+    #[test]
+    fn test_value_is_not_send() {
+        let _ = <Value as AmbiguousIfSend<_>>::some_item;
     }
 }

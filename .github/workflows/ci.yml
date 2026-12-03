@@ -152,16 +152,122 @@ jobs:
       - name: Generate coverage report
         run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
 
+      - name: Report coverage totals
+        run: cargo llvm-cov report --summary-only
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4
         with:
           files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
+
+  miri:
+    name: Miri (${{ matrix.group.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # One entry per group of modules with unsafe code or the scoped
+        # API's tests, so the groups run in parallel. `machine::scope::tests`
+        # selects only scope.rs's own tests.
+        group:
+          - name: heap
+            filters: machine::heap machine::roots machine::string machine::host
+          - name: scope
+            filters: machine::scope::tests
+          - name: object
+            filters: machine::scope::object
+          - name: global
+            filters: machine::scope::global
+          - name: class
+            filters: machine::scope::class
+          - name: embedder
+            filters: machine::scope::embedder
+          - name: function and interface
+            filters: machine::scope::function machine::scope::interface
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly
+          components: miri
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-miri-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-miri-
+
+      - name: Set up Miri
+        run: cargo +nightly miri setup
+
+      - name: Run tests under Miri
+        run: >-
+          cargo +nightly miri test -p spacey-spidermonkey --lib --
+          ${{ matrix.group.filters }}
+        env:
+          # Context::new seeds Math.random from the system clock, which
+          # Miri's isolation forbids.
+          MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-disable-isolation
+
+  zeal:
+    name: Test under GC zeal
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-zeal-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-zeal-
+
+      - name: Run tests collecting at every collection point
+        # Every context collects at every collection point, boundary
+        # points included, so a value some Rust code forgot to root is
+        # freed at once. `--cfg spacey_gc_zeal` ignores the few tests
+        # marked too slow under zeal.
+        run: cargo test --workspace --release --all-features
+        env:
+          SPACEY_GC_ZEAL: 1
+          RUSTFLAGS: --cfg spacey_gc_zeal
+
+      - name: Run debug-build tests under zeal
+        # A debug build quarantines and poisons freed cells, so a use of
+        # a collected value panics naming the hazard instead of reading
+        # reused memory. The engine's own tests, the scoped API's
+        # integration tests and the Servo realm glue.
+        run: |
+          cargo test -p spacey-spidermonkey --lib --all-features
+          cargo test -p spacey-spidermonkey --test scope_api --all-features
+          cargo test -p spacey-servo --all-features
+        env:
+          SPACEY_GC_ZEAL: 1
+          RUSTFLAGS: --cfg spacey_gc_zeal
 
   # Ensure all jobs pass before merging
   ci-success:
     name: CI Success
-    needs: [check, fmt, clippy, test, docs]
+    needs: [check, fmt, clippy, test, docs, miri, zeal]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -171,7 +277,9 @@ jobs:
              [[ "${{ needs.fmt.result }}" != "success" ]] || \
              [[ "${{ needs.clippy.result }}" != "success" ]] || \
              [[ "${{ needs.test.result }}" != "success" ]] || \
-             [[ "${{ needs.docs.result }}" != "success" ]]; then
+             [[ "${{ needs.docs.result }}" != "success" ]] || \
+             [[ "${{ needs.miri.result }}" != "success" ]] || \
+             [[ "${{ needs.zeal.result }}" != "success" ]]; then
             echo "One or more jobs failed"
             exit 1
           fi

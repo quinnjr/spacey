@@ -39,7 +39,7 @@ use crate::machine::{
 };
 
 /// The most elements an array keeps in dense storage.
-pub const MAX_DENSE_ELEMENTS: usize = 1_048_576;
+pub(crate) const MAX_DENSE_ELEMENTS: usize = 1_048_576;
 
 /// The internals of a regular-expression object: its compiled pattern and
 /// flags, shared (and never changed) so that a native can keep using them
@@ -47,16 +47,9 @@ pub const MAX_DENSE_ELEMENTS: usize = 1_048_576;
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, ObjectKind, ScriptOrigin};
-///
-/// let mut cx = Context::new();
-/// let origin = ScriptOrigin { name: "a.js", line: 1 };
-/// let r = cx.evaluate("/a/g;", &origin).unwrap().as_object().unwrap();
-/// assert!(matches!(*r.kind(), ObjectKind::RegExp(_)));
-/// ```
+/// The example is the unit test `tests::doc_regexpdata`.
 #[derive(Clone, Debug)]
-pub struct RegExpData {
+pub(crate) struct RegExpData {
     pub(crate) regex: Rc<Regex>,
 }
 
@@ -64,15 +57,10 @@ pub struct RegExpData {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Object, ObjectKind};
-///
-/// let o = Object::new(None, ObjectKind::Number(1.0));
-/// assert!(matches!(*o.kind(), ObjectKind::Number(_)));
-/// ```
+/// The example is the unit test `tests::doc_objectkind`.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum ObjectKind {
+pub(crate) enum ObjectKind {
     /// A plain object.
     Ordinary,
     /// An array, with the `length` rules of ES5 15.4.5.1.
@@ -333,17 +321,8 @@ impl Props {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, PropertyDescriptor, PropertyKey, Value};
-///
-/// let mut cx = Context::new();
-/// let o = cx.new_object();
-/// let key = PropertyKey::String(cx.intern("x"));
-/// let desc = PropertyDescriptor::data(Value::number(1.0), true, true, true);
-/// assert!(o.define_own_property(key, desc));
-/// assert_eq!(o.get_own_property(key).unwrap().value, Some(Value::number(1.0)));
-/// ```
-pub struct Object {
+/// The example is the unit test `tests::doc_object`.
+pub(crate) struct Object {
     proto: Cell<Option<Gc<Object>>>,
     extensible: Cell<bool>,
     kind: RefCell<ObjectKind>,
@@ -367,11 +346,7 @@ impl Default for Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Object;
-    ///
-    /// assert!(Object::default().prototype().is_none());
-    /// ```
+    /// The example is the unit test `tests::doc_object_default`.
     fn default() -> Object {
         Object::new(None, ObjectKind::Ordinary)
     }
@@ -411,12 +386,7 @@ impl Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Object, ObjectKind};
-    ///
-    /// let o = Object::new(None, ObjectKind::Array);
-    /// assert!(o.is_extensible());
-    /// ```
+    /// The example is the unit test `tests::doc_object_new`.
     pub fn new(proto: Option<Gc<Object>>, kind: ObjectKind) -> Object {
         Object {
             proto: Cell::new(proto),
@@ -436,11 +406,7 @@ impl Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Object, ObjectKind};
-    ///
-    /// assert!(matches!(*Object::default().kind(), ObjectKind::Ordinary));
-    /// ```
+    /// The example is the unit test `tests::doc_object_kind`.
     pub fn kind(&self) -> Ref<'_, ObjectKind> {
         self.kind.borrow()
     }
@@ -466,14 +432,7 @@ impl Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Object, ObjectKind};
-    ///
-    /// let mut cx = Context::new();
-    /// let proto = cx.new_object();
-    /// let o = Object::new(Some(proto), ObjectKind::Ordinary);
-    /// assert_eq!(o.prototype(), Some(proto));
-    /// ```
+    /// The example is the unit test `tests::doc_object_prototype`.
     pub fn prototype(&self) -> Option<Gc<Object>> {
         self.proto.get()
     }
@@ -483,15 +442,7 @@ impl Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Context;
-    ///
-    /// let mut cx = Context::new();
-    /// let a = cx.new_object();
-    /// let b = cx.new_object();
-    /// assert!(b.set_prototype(Some(a)));
-    /// assert!(!a.set_prototype(Some(b)));
-    /// ```
+    /// The example is the unit test `tests::doc_object_set_prototype`.
     pub fn set_prototype(&self, proto: Option<Gc<Object>>) -> bool {
         if proto == self.proto.get() {
             return true;
@@ -514,11 +465,7 @@ impl Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Object;
-    ///
-    /// assert!(Object::default().is_extensible());
-    /// ```
+    /// The example is the unit test `tests::doc_object_is_extensible`.
     pub fn is_extensible(&self) -> bool {
         self.extensible.get()
     }
@@ -527,13 +474,7 @@ impl Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Object;
-    ///
-    /// let o = Object::default();
-    /// o.prevent_extensions();
-    /// assert!(!o.is_extensible());
-    /// ```
+    /// The example is the unit test `tests::doc_object_prevent_extensions`.
     pub fn prevent_extensions(&self) {
         self.extensible.set(false);
     }
@@ -653,11 +594,7 @@ impl Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Object, PropertyKey};
-    ///
-    /// assert!(Object::default().get_own_property(PropertyKey::Index(0)).is_none());
-    /// ```
+    /// The example is the unit test `tests::doc_object_get_own_property`.
     pub fn get_own_property(&self, key: PropertyKey) -> Option<PropertyDescriptor> {
         self.lookup(key).map(Property::to_descriptor)
     }
@@ -668,15 +605,7 @@ impl Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Object, PropertyDescriptor, PropertyKey, Value};
-    ///
-    /// let o = Object::default();
-    /// let key = PropertyKey::Index(0);
-    /// assert!(o.define_own_property(key, PropertyDescriptor::data(Value::TRUE, false, false, false)));
-    /// let other = PropertyDescriptor::data(Value::FALSE, false, false, false);
-    /// assert!(!o.define_own_property(key, other));
-    /// ```
+    /// The example is the unit test `tests::doc_object_define_own_property`.
     pub fn define_own_property(&self, key: PropertyKey, mut desc: PropertyDescriptor) -> bool {
         if let Some(cell) = self.mapped_cell(key) {
             // ES5 10.6 [[DefineOwnProperty]], with the ES2015 fix that keeps
@@ -801,15 +730,7 @@ impl Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Object, PropertyDescriptor, PropertyKey, Value};
-    ///
-    /// let o = Object::default();
-    /// let key = PropertyKey::Index(0);
-    /// o.define_own_property(key, PropertyDescriptor::data(Value::TRUE, true, true, true));
-    /// assert!(o.delete_own(key));
-    /// assert!(o.get_own_property(key).is_none());
-    /// ```
+    /// The example is the unit test `tests::doc_object_delete_own`.
     pub fn delete_own(&self, key: PropertyKey) -> bool {
         if self.string_unit(key).is_some() {
             return false;
@@ -848,18 +769,7 @@ impl Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Object, PropertyDescriptor, PropertyKey, Value};
-    ///
-    /// let o = Object::default();
-    /// for i in [2, 1] {
-    ///     o.define_own_property(
-    ///         PropertyKey::Index(i),
-    ///         PropertyDescriptor::data(Value::TRUE, true, true, true),
-    ///     );
-    /// }
-    /// assert_eq!(o.own_keys(), vec![PropertyKey::Index(1), PropertyKey::Index(2)]);
-    /// ```
+    /// The example is the unit test `tests::doc_object_own_keys`.
     ///
     /// A `String` wrapper lists the indices of its code units first; its
     /// virtual `length`, like an array's, is left to the caller.
@@ -898,16 +808,7 @@ impl Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Object, ObjectKind, PropertyKey};
-    ///
-    /// let mut cx = Context::new();
-    /// let s = cx.new_string("ab").as_string().unwrap();
-    /// let o = Object::new(None, ObjectKind::String(s));
-    /// assert_eq!(o.string_unit(PropertyKey::Index(1)), Some(u16::from(b'b')));
-    /// assert_eq!(o.string_unit(PropertyKey::Index(2)), None);
-    /// assert!(!o.delete_own(PropertyKey::Index(0)));
-    /// ```
+    /// The example is the unit test `tests::doc_object_string_unit`.
     pub fn string_unit(&self, key: PropertyKey) -> Option<u16> {
         let PropertyKey::Index(i) = key else {
             return None;
@@ -924,15 +825,7 @@ impl Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Object, PropertyDescriptor, PropertyKey, Value};
-    ///
-    /// let o = Object::default();
-    /// let desc = PropertyDescriptor::data(Value::TRUE, true, true, true);
-    /// o.define_own_property(PropertyKey::Index(4_000_000_000), desc);
-    /// assert_eq!(o.next_own_index(5), Some(4_000_000_000));
-    /// assert_eq!(o.next_own_index(4_000_000_001), None);
-    /// ```
+    /// The example is the unit test `tests::doc_object_next_own_index`.
     pub fn next_own_index(&self, from: u32) -> Option<u32> {
         let props = self.props.borrow();
         let dense = (props.elements.len() + self.string_len()) as u64;
@@ -946,15 +839,7 @@ impl Object {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Object, PropertyDescriptor, PropertyKey, Value};
-    ///
-    /// let o = Object::default();
-    /// let desc = PropertyDescriptor::data(Value::TRUE, true, true, true);
-    /// o.define_own_property(PropertyKey::Index(7), desc);
-    /// assert_eq!(o.prev_own_index(1_000), Some(7));
-    /// assert_eq!(o.prev_own_index(6), None);
-    /// ```
+    /// The example is the unit test `tests::doc_object_prev_own_index`.
     pub fn prev_own_index(&self, to: u32) -> Option<u32> {
         let props = self.props.borrow();
         if let Some(&i) = props.map.indices.range(..=to).next_back() {
@@ -1609,5 +1494,204 @@ mod tests {
         assert_eq!(val.to_rust_string_lossy(), "val");
         assert_eq!(wrapped.to_rust_string_lossy(), "w");
         assert_eq!(proto.own_keys().len(), 0);
+    }
+
+    /// Moved from the doc example of `RegExpData`.
+    #[test]
+    fn doc_regexpdata() {
+        use crate::machine::{Context, ObjectKind, ScriptOrigin};
+
+        let mut cx = Context::new();
+        let origin = ScriptOrigin {
+            name: "a.js",
+            line: 1,
+        };
+        let r = cx.evaluate("/a/g;", &origin).unwrap().as_object().unwrap();
+        assert!(matches!(*r.kind(), ObjectKind::RegExp(_)));
+    }
+
+    /// Moved from the doc example of `ObjectKind`.
+    #[test]
+    fn doc_objectkind() {
+        use crate::machine::{Object, ObjectKind};
+
+        let o = Object::new(None, ObjectKind::Number(1.0));
+        assert!(matches!(*o.kind(), ObjectKind::Number(_)));
+    }
+
+    /// Moved from the doc example of `Object`.
+    #[test]
+    fn doc_object() {
+        use crate::machine::{Context, PropertyDescriptor, PropertyKey, Value};
+
+        let mut cx = Context::new();
+        let o = cx.new_object();
+        let key = PropertyKey::String(cx.intern("x"));
+        let desc = PropertyDescriptor::data(Value::number(1.0), true, true, true);
+        assert!(o.define_own_property(key, desc));
+        assert_eq!(
+            o.get_own_property(key).unwrap().value,
+            Some(Value::number(1.0))
+        );
+    }
+
+    /// Moved from the doc example of `Object::default`.
+    #[test]
+    fn doc_object_default() {
+        use crate::machine::Object;
+
+        assert!(Object::default().prototype().is_none());
+    }
+
+    /// Moved from the doc example of `Object::new`.
+    #[test]
+    fn doc_object_new() {
+        use crate::machine::{Object, ObjectKind};
+
+        let o = Object::new(None, ObjectKind::Array);
+        assert!(o.is_extensible());
+    }
+
+    /// Moved from the doc example of `Object::kind`.
+    #[test]
+    fn doc_object_kind() {
+        use crate::machine::{Object, ObjectKind};
+
+        assert!(matches!(*Object::default().kind(), ObjectKind::Ordinary));
+    }
+
+    /// Moved from the doc example of `Object::prototype`.
+    #[test]
+    fn doc_object_prototype() {
+        use crate::machine::{Context, Object, ObjectKind};
+
+        let mut cx = Context::new();
+        let proto = cx.new_object();
+        let o = Object::new(Some(proto), ObjectKind::Ordinary);
+        assert_eq!(o.prototype(), Some(proto));
+    }
+
+    /// Moved from the doc example of `Object::set_prototype`.
+    #[test]
+    fn doc_object_set_prototype() {
+        use crate::machine::Context;
+
+        let mut cx = Context::new();
+        let a = cx.new_object();
+        let b = cx.new_object();
+        assert!(b.set_prototype(Some(a)));
+        assert!(!a.set_prototype(Some(b)));
+    }
+
+    /// Moved from the doc example of `Object::is_extensible`.
+    #[test]
+    fn doc_object_is_extensible() {
+        use crate::machine::Object;
+
+        assert!(Object::default().is_extensible());
+    }
+
+    /// Moved from the doc example of `Object::prevent_extensions`.
+    #[test]
+    fn doc_object_prevent_extensions() {
+        use crate::machine::Object;
+
+        let o = Object::default();
+        o.prevent_extensions();
+        assert!(!o.is_extensible());
+    }
+
+    /// Moved from the doc example of `Object::get_own_property`.
+    #[test]
+    fn doc_object_get_own_property() {
+        use crate::machine::{Object, PropertyKey};
+
+        assert!(
+            Object::default()
+                .get_own_property(PropertyKey::Index(0))
+                .is_none()
+        );
+    }
+
+    /// Moved from the doc example of `Object::define_own_property`.
+    #[test]
+    fn doc_object_define_own_property() {
+        use crate::machine::{Object, PropertyDescriptor, PropertyKey, Value};
+
+        let o = Object::default();
+        let key = PropertyKey::Index(0);
+        assert!(o.define_own_property(
+            key,
+            PropertyDescriptor::data(Value::TRUE, false, false, false)
+        ));
+        let other = PropertyDescriptor::data(Value::FALSE, false, false, false);
+        assert!(!o.define_own_property(key, other));
+    }
+
+    /// Moved from the doc example of `Object::delete_own`.
+    #[test]
+    fn doc_object_delete_own() {
+        use crate::machine::{Object, PropertyDescriptor, PropertyKey, Value};
+
+        let o = Object::default();
+        let key = PropertyKey::Index(0);
+        o.define_own_property(key, PropertyDescriptor::data(Value::TRUE, true, true, true));
+        assert!(o.delete_own(key));
+        assert!(o.get_own_property(key).is_none());
+    }
+
+    /// Moved from the doc example of `Object::own_keys`.
+    #[test]
+    fn doc_object_own_keys() {
+        use crate::machine::{Object, PropertyDescriptor, PropertyKey, Value};
+
+        let o = Object::default();
+        for i in [2, 1] {
+            o.define_own_property(
+                PropertyKey::Index(i),
+                PropertyDescriptor::data(Value::TRUE, true, true, true),
+            );
+        }
+        assert_eq!(
+            o.own_keys(),
+            vec![PropertyKey::Index(1), PropertyKey::Index(2)]
+        );
+    }
+
+    /// Moved from the doc example of `Object::string_unit`.
+    #[test]
+    fn doc_object_string_unit() {
+        use crate::machine::{Context, Object, ObjectKind, PropertyKey};
+
+        let mut cx = Context::new();
+        let s = cx.new_string("ab").as_string().unwrap();
+        let o = Object::new(None, ObjectKind::String(s));
+        assert_eq!(o.string_unit(PropertyKey::Index(1)), Some(u16::from(b'b')));
+        assert_eq!(o.string_unit(PropertyKey::Index(2)), None);
+        assert!(!o.delete_own(PropertyKey::Index(0)));
+    }
+
+    /// Moved from the doc example of `Object::next_own_index`.
+    #[test]
+    fn doc_object_next_own_index() {
+        use crate::machine::{Object, PropertyDescriptor, PropertyKey, Value};
+
+        let o = Object::default();
+        let desc = PropertyDescriptor::data(Value::TRUE, true, true, true);
+        o.define_own_property(PropertyKey::Index(4_000_000_000), desc);
+        assert_eq!(o.next_own_index(5), Some(4_000_000_000));
+        assert_eq!(o.next_own_index(4_000_000_001), None);
+    }
+
+    /// Moved from the doc example of `Object::prev_own_index`.
+    #[test]
+    fn doc_object_prev_own_index() {
+        use crate::machine::{Object, PropertyDescriptor, PropertyKey, Value};
+
+        let o = Object::default();
+        let desc = PropertyDescriptor::data(Value::TRUE, true, true, true);
+        o.define_own_property(PropertyKey::Index(7), desc);
+        assert_eq!(o.prev_own_index(1_000), Some(7));
+        assert_eq!(o.prev_own_index(6), None);
     }
 }

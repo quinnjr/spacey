@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 
-use spacey_spidermonkey::{Engine, Error, Value};
+use spacey_spidermonkey::{Engine, Error, OwnedValue};
 
 thread_local! {
     /// The Spacey engines owned by the current script thread.
@@ -52,22 +52,17 @@ pub enum Completion {
 }
 
 impl Completion {
-    /// Copies `value`, the completion value of the last script `engine`
-    /// ran; strings and non-primitives through [`Engine::display`].
-    fn new(engine: &mut Engine, value: Value) -> Self {
-        if value.is_undefined() {
-            Completion::Undefined
-        } else if value.is_null() {
-            Completion::Null
-        } else if let Some(boolean) = value.as_boolean() {
-            Completion::Boolean(boolean)
-        } else if let Some(number) = value.as_number() {
-            Completion::Number(number)
-        } else if value.is_string() {
-            Completion::String(engine.display(value))
-        } else {
+    /// The completion for a value copied out of an engine: primitives as
+    /// they are, anything else by its string form.
+    fn new(value: OwnedValue) -> Self {
+        match value {
+            OwnedValue::Undefined => Completion::Undefined,
+            OwnedValue::Null => Completion::Null,
+            OwnedValue::Boolean(b) => Completion::Boolean(b),
+            OwnedValue::Number(n) => Completion::Number(n),
+            OwnedValue::String(s) => Completion::String(s),
             // Symbols, BigInts and objects.
-            Completion::Object(engine.display(value))
+            OwnedValue::Object(s) => Completion::Object(s),
         }
     }
 }
@@ -193,7 +188,7 @@ pub fn evaluate_in_realm(realm: RealmId, source: &str) -> Result<Completion, Scr
         .unwrap_or_default();
     let result = engine
         .eval(source)
-        .map(|value| Completion::new(&mut engine, value))
+        .map(Completion::new)
         .map_err(ScriptError::from);
     REALMS.with_borrow_mut(|realms| realms.insert(realm, engine));
     result

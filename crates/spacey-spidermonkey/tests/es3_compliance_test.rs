@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::rc::Rc;
 
-use spacey_spidermonkey::Engine;
+use spacey_spidermonkey::{Engine, OwnedValue};
 
 /// Runs a JavaScript file with a console sink and returns the engine and
 /// every line the script logged.
@@ -30,8 +30,7 @@ fn run_js_file(path: &str) -> Result<(Engine, Vec<String>), String> {
 
 /// Evaluates `source` and returns its completion value as a string.
 fn eval(engine: &mut Engine, source: &str) -> String {
-    let v = engine.eval(source).unwrap();
-    engine.display(v)
+    engine.eval(source).unwrap().to_string()
 }
 
 /// The number of assertions in `tests/es3_compliance.js`. Update it when the
@@ -51,12 +50,16 @@ fn test_es3_compliance_full() {
         Err(e) => panic!("ES3 compliance tests failed: {}", e),
     };
     let failures: Vec<&String> = lines.iter().filter(|l| l.starts_with("FAIL:")).collect();
-    let failed = engine.eval("testsFailed;").unwrap().as_number();
-    let passed = engine.eval("testsPassed;").unwrap().as_number();
+    let failed = engine.eval("testsFailed;").unwrap();
+    let passed = engine.eval("testsPassed;").unwrap();
     println!("ES3 compliance: testsPassed {passed:?}, testsFailed {failed:?}");
-    assert_eq!(failed, Some(0.0), "failures:\n{failures:#?}");
+    assert_eq!(failed, OwnedValue::Number(0.0), "failures:\n{failures:#?}");
     assert!(failures.is_empty(), "failures:\n{failures:#?}");
-    assert_eq!(passed, Some(ES3_COMPLIANCE_TESTS), "testsPassed");
+    assert_eq!(
+        passed,
+        OwnedValue::Number(ES3_COMPLIANCE_TESTS),
+        "testsPassed"
+    );
 }
 
 // Individual feature tests that can run with current engine state
@@ -294,7 +297,7 @@ testsPassed;
 
     let result = engine.eval(code);
     println!("Result: {:?}", result);
-    assert_eq!(engine.display(result.unwrap()), "1");
+    assert_eq!(result.unwrap().to_string(), "1");
 }
 
 #[test]
@@ -311,7 +314,7 @@ checkArg(true);
 
     let result = engine.eval(code).unwrap();
     println!("checkArg(true) = {:?}", result);
-    assert_eq!(engine.display(result), "true");
+    assert_eq!(result.to_string(), "true");
 }
 
 #[test]
@@ -332,7 +335,7 @@ counter;
 
     let result = engine.eval(code).unwrap();
     println!("counter after increment() = {:?}", result);
-    assert_eq!(engine.display(result), "1");
+    assert_eq!(result.to_string(), "1");
 }
 
 #[test]
@@ -352,7 +355,7 @@ read_x();
 
     let result = engine.eval(code).unwrap();
     println!("read_x() = {:?}", result);
-    assert_eq!(engine.display(result), "10");
+    assert_eq!(result.to_string(), "10");
 }
 
 #[test]

@@ -18,17 +18,20 @@
 
 use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
 
-#[cfg(doc)]
 use crate::machine::HostClass;
 use crate::machine::builtins::console::ConsoleSink;
 use crate::machine::builtins::regexp::LiteralTable;
-use crate::machine::exception::{ErrorKind, JsResult, Thrown};
+use crate::machine::exception::{ErrorKind, ErrorReport, JsResult, Thrown};
 use crate::machine::function::FunctionImpl;
+use crate::machine::host::{host_class_of, is_host_global};
 use crate::machine::interp::VmState;
 use crate::machine::interrupt::InterruptState;
-use crate::machine::realm::{Intrinsic, Realm};
-use crate::machine::roots::{Handle, Persistent, PersistentRoots, RootStack};
+use crate::machine::realm::{EmbedderData, Intrinsic, Realm};
+use crate::machine::roots::{
+    ContextId, Handle, HandleTable, Persistent, PersistentRoots, RootStack,
+};
 use crate::machine::{
     FunctionData, Gc, Heap, Interner, JsString, Object, ObjectKind, PropertyDescriptor,
     PropertyKey, Symbol, Tracer, Value,
@@ -107,25 +110,22 @@ fn random_seed() -> u64 {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::context::EmbedderTracer;
-///
-/// let tracer: EmbedderTracer = Box::new(|_t| {});
-/// # drop(tracer);
-/// ```
-pub type EmbedderTracer = Box<dyn FnMut(&mut Tracer)>;
+/// The example is the unit test `tests::doc_embeddertracer`.
+pub(crate) type EmbedderTracer = Box<dyn FnMut(&mut Tracer)>;
 
 /// The well-known symbols a [`Context`] creates once; every realm of the
-/// runtime shares them (see [`Context::well_known`]).
+/// runtime shares them (see [`Scope::well_known`](crate::machine::Scope::well_known)).
 ///
 /// # Examples
 ///
 /// ```
 /// use spacey_spidermonkey::machine::{Context, WellKnown};
 ///
-/// let cx = Context::new();
-/// let a = cx.well_known(WellKnown::Iterator);
-/// assert_eq!(a.description.unwrap().to_rust_string_lossy(), "Symbol.iterator");
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let it = s.well_known(WellKnown::Iterator);
+///     assert_eq!(s.display(it.value()), "Symbol(Symbol.iterator)");
+/// });
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WellKnown {
@@ -166,19 +166,27 @@ impl WellKnown {
     }
 }
 
-/// A JavaScript runtime: one heap, one or more realms (see [`Realm`]) and
-/// the interpreter.
+/// A JavaScript runtime: one heap, one or more realms (see
+/// [`RealmHandle`](crate::machine::RealmHandle)) and the interpreter. Its
+/// values are reached through [`Context::scope`].
 ///
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{Context, Value};
+/// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
 ///
-/// let mut ctx = Context::new();
-/// let o = ctx.new_object();
-/// let x = ctx.key("x");
-/// assert!(ctx.set(o, x, Value::number(1.0)).unwrap());
-/// assert_eq!(ctx.get(o, x).unwrap(), Value::number(1.0));
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// let x = cx.scope(|s| {
+///     let o = s.new_object();
+///     let one = s.number(1.0);
+///     assert!(s.set(o, "x", one).unwrap());
+///     let global = s.global_object();
+///     s.set(global, "o", o).unwrap();
+///     let x = s.evaluate("o.x + 1;", &origin).unwrap();
+///     s.as_number(x)
+/// });
+/// assert_eq!(x, Some(2.0));
 /// ```
 ///
 /// A context belongs to one thread:
@@ -208,6 +216,11 @@ pub struct Context {
     pub(crate) vm: VmState,
     root_stack: RootStack,
     persistent: PersistentRoots,
+    /// The identity every handle of this context carries.
+    id: ContextId,
+    /// The slots of the context's `GlobalHandle`, `WeakHandle` and `PinnedKey` handles,
+    /// shared with the handles so that they can release them on drop.
+    handles: Rc<HandleTable>,
     pending_exception: Option<Value>,
     embedder_tracer: Option<EmbedderTracer>,
     /// The state of `Math.random`'s generator (xorshift64*), never zero.
@@ -235,23 +248,46 @@ pub struct Context {
     /// The most code units a string built from script-controlled sizes may
     /// have: `MAX_STRING_LENGTH`, lowered only by tests.
     pub(crate) max_string_length: usize,
+    /// The embedder's data slots (see `Scope::set_context_data`). Not
+    /// traced: they hold no engine values.
+    pub(crate) embedder_data: EmbedderData,
+    /// Called by `Scope::report_exception`; gets no context.
+    pub(crate) uncaught_error_hook: Option<UncaughtErrorHook>,
+    /// Called when the heap is over its limit after a collection; gets no
+    /// context (see `Scope::set_out_of_memory_hook`).
+    pub(crate) out_of_memory_hook: Option<OutOfMemoryHook>,
 }
+
+/// The hook `Scope::report_exception` calls.
+pub(crate) type UncaughtErrorHook = Box<dyn FnMut(&ErrorReport)>;
+
+/// The hook called when the heap is still over its limit after a
+/// collection.
+pub(crate) type OutOfMemoryHook = Box<dyn FnMut(usize) -> Option<usize>>;
 
 impl Context {
     /// Creates a runtime with a fresh realm, its first, current until
     /// another is entered and alive as long as the context. The global
     /// object has its value properties `NaN`, `Infinity` and `undefined`.
     ///
+    /// The `SPACEY_GC_ZEAL` environment variable is honoured in every
+    /// build, release builds included: when it holds a number `n`, the
+    /// context collects at every `n`th collection point (see
+    /// [`Context::set_gc_zeal`]). That makes scripts much slower and is
+    /// meant for test runs only; leave it unset in production.
+    ///
     /// # Examples
     ///
     /// ```
     /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let ctx = Context::new();
-    /// assert!(!ctx.has_pending_exception());
+    /// let mut cx = Context::new();
+    /// assert!(!cx.scope(|s| s.has_pending_exception()));
     /// ```
     pub fn new() -> Context {
+        let id = ContextId::fresh();
         let mut heap = Heap::new();
+        heap.set_owner(id);
         let realm = Realm::new(&mut heap);
         let well_known = WellKnown::ALL.map(|which| {
             let description = heap.alloc(JsString::from_str(&which.description()));
@@ -267,8 +303,10 @@ impl Context {
             default_realm: realm,
             realm_stack: Vec::new(),
             vm: VmState::new(),
-            root_stack: RootStack::default(),
+            root_stack: RootStack::new(id),
             persistent: PersistentRoots::default(),
+            id,
+            handles: Rc::new(HandleTable::new(id)),
             pending_exception: None,
             embedder_tracer: None,
             random_state: random_seed(),
@@ -280,12 +318,14 @@ impl Context {
             regexp_literals: LiteralTable::default(),
             interrupt: InterruptState::default(),
             max_string_length: crate::machine::string::MAX_STRING_LENGTH,
+            embedder_data: Default::default(),
+            uncaught_error_hook: None,
+            out_of_memory_hook: None,
         };
         cx.define_global_values();
         crate::machine::builtins::install(&mut cx);
-        // The unit tests run with `SPACEY_GC_ZEAL=n` set collect at every
-        // nth collection point (see `Context::set_gc_zeal`).
-        #[cfg(test)]
+        // With `SPACEY_GC_ZEAL=n` set, collect at every nth collection
+        // point (see `Context::set_gc_zeal`).
         if let Some(n) = std::env::var("SPACEY_GC_ZEAL")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -318,10 +358,13 @@ impl Context {
     /// ```
     /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let ctx = Context::new();
-    /// assert!(ctx.global().prototype().is_some());
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let global = s.global_object();
+    ///     assert!(s.prototype_of(global).is_some());
+    /// });
     /// ```
-    pub fn global(&self) -> Gc<Object> {
+    pub(crate) fn global(&self) -> Gc<Object> {
         self.realm.global()
     }
 
@@ -334,35 +377,71 @@ impl Context {
     /// realm with [`Context::realm_of`]:
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
     /// let mut cx = Context::new();
-    /// let realm = cx.create_realm();
-    /// let kept = cx.persist(Value::object(realm.global()));
-    /// cx.collect_garbage();
-    /// let global = cx.persisted(kept).as_object().unwrap();
-    /// assert_eq!(cx.realm_of(global).global(), global);
+    /// let realm = cx.scope(|s| s.create_realm());
+    /// cx.scope(|s| {
+    ///     s.collect_garbage();
+    ///     let global = s.realm_global(&realm);
+    ///     assert!(s.realm_of_object(global) == realm);
+    /// });
     /// ```
     ///
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
-    /// let other = cx.create_realm();
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// cx.evaluate("var x = 1;", &origin).unwrap();
-    /// let t = cx.enter_realm(other, |cx| cx.evaluate("typeof x;", &origin)).unwrap();
-    /// assert_eq!(t.as_string().unwrap().to_rust_string_lossy(), "undefined");
+    /// let t = cx.scope(|s| {
+    ///     let other = s.create_realm();
+    ///     s.evaluate("var x = 1;", &origin).unwrap();
+    ///     s.enter_realm(&other, |s| {
+    ///         let t = s.evaluate("typeof x;", &origin).unwrap();
+    ///         s.to_rust_string(t).unwrap()
+    ///     })
+    /// });
+    /// assert_eq!(t, "undefined");
     /// ```
-    pub fn create_realm(&mut self) -> Gc<Realm> {
+    pub(crate) fn create_realm(&mut self) -> Gc<Realm> {
         let realm = Realm::new(&mut self.heap);
+        self.install_realm(realm);
+        realm
+    }
+
+    /// Creates a realm as [`Context::create_realm`] does, but whose global
+    /// object is a host object of `class`, owning `typed` if given and
+    /// recording the new realm as its realm. Its prototype is the realm's
+    /// `Object.prototype`. Its ordinary own properties come before its
+    /// hooks (see `Scope::create_realm_with_global`).
+    ///
+    /// # Safety
+    ///
+    /// As [`Context::new_host_object`] for `class` and `private`.
+    pub(crate) unsafe fn create_realm_with_host_global(
+        &mut self,
+        class: &'static HostClass,
+        private: *mut std::ffi::c_void,
+        typed: Option<crate::machine::scope::TypedHost>,
+    ) -> Gc<Realm> {
+        let realm = Realm::new(&mut self.heap);
+        // SAFETY: the caller upholds this function's contract.
+        let data = unsafe { crate::machine::HostData::new(class, private, realm, typed) };
+        // The fresh global has no properties yet; only its kind changes.
+        *realm.global().kind_mut() = ObjectKind::Host(data);
+        self.install_realm(realm);
+        realm
+    }
+
+    /// Gives the fresh `realm`'s global object its value properties and
+    /// the built-ins.
+    fn install_realm(&mut self, realm: Gc<Realm>) {
         self.enter_realm(realm, |cx| {
             cx.define_global_values();
             crate::machine::builtins::install(cx);
         });
-        realm
     }
 
     /// The current realm: the realm of the running function, or the realm
@@ -376,12 +455,14 @@ impl Context {
     /// use spacey_spidermonkey::machine::Context;
     ///
     /// let mut cx = Context::new();
-    /// let first = cx.current_realm();
-    /// let other = cx.create_realm();
-    /// assert_eq!(cx.current_realm(), first);
-    /// cx.enter_realm(other, |cx| assert_eq!(cx.current_realm(), other));
+    /// cx.scope(|s| {
+    ///     let first = s.current_realm();
+    ///     let other = s.create_realm();
+    ///     assert!(s.current_realm() == first);
+    ///     s.enter_realm(&other, |s| assert!(s.current_realm() == other));
+    /// });
     /// ```
-    pub fn current_realm(&self) -> Gc<Realm> {
+    pub(crate) fn current_realm(&self) -> Gc<Realm> {
         self.realm
     }
 
@@ -396,13 +477,23 @@ impl Context {
     /// use spacey_spidermonkey::machine::Context;
     ///
     /// let mut cx = Context::new();
-    /// let (a, b) = (cx.create_realm(), cx.create_realm());
-    /// cx.enter_realm(a, |cx| {
-    ///     cx.enter_realm(b, |cx| assert_eq!(cx.global(), b.global()));
-    ///     assert_eq!(cx.global(), a.global());
+    /// cx.scope(|s| {
+    ///     let (a, b) = (s.create_realm(), s.create_realm());
+    ///     s.enter_realm(&a, |s| {
+    ///         s.enter_realm(&b, |s| {
+    ///             let (g, bg) = (s.global_object(), s.realm_global(&b));
+    ///             assert!(s.strict_equals(g.value(), bg.value()));
+    ///         });
+    ///         let (g, ag) = (s.global_object(), s.realm_global(&a));
+    ///         assert!(s.strict_equals(g.value(), ag.value()));
+    ///     });
     /// });
     /// ```
-    pub fn enter_realm<R>(&mut self, realm: Gc<Realm>, f: impl FnOnce(&mut Context) -> R) -> R {
+    pub(crate) fn enter_realm<R>(
+        &mut self,
+        realm: Gc<Realm>,
+        f: impl FnOnce(&mut Context) -> R,
+    ) -> R {
         let entry = self.capture_entry();
         self.realm_stack.push(self.realm);
         self.realm = realm;
@@ -422,12 +513,10 @@ impl Context {
     }
 
     /// The realm `function` runs in: the realm a script or native function,
-    /// or a host object whose class has a `call` or `construct` hook, was
-    /// created in; for a bound function, its target's realm (as ES2015
-    /// 7.3.22 GetFunctionRealm). A realm's global object gives that realm,
-    /// so an embedder that keeps a global can get its realm back. Any other
-    /// object (including a host object without those hooks, which records
-    /// no realm) gives the current realm.
+    /// or a host object, was created in; for a bound function, its
+    /// target's realm (as ES2015 7.3.22 GetFunctionRealm). A realm's global
+    /// object gives that realm, so an embedder that keeps a global can get
+    /// its realm back. Any other object gives the current realm.
     ///
     /// # Examples
     ///
@@ -435,12 +524,19 @@ impl Context {
     /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
-    /// let other = cx.create_realm();
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// let f = cx.enter_realm(other, |cx| cx.evaluate("(function () {});", &origin)).unwrap();
-    /// assert_eq!(cx.realm_of(f.as_object().unwrap()), other);
+    /// cx.scope(|s| {
+    ///     let other = s.create_realm();
+    ///     let f = s.enter_realm(&other, |n| {
+    ///         let f = n.evaluate("(function () {});", &origin).unwrap();
+    ///         let f = n.to_object_local(f).unwrap();
+    ///         n.global(f)
+    ///     });
+    ///     let f = s.local(&f);
+    ///     assert!(s.realm_of_object(f) == other);
+    /// });
     /// ```
-    pub fn realm_of(&self, function: Gc<Object>) -> Gc<Realm> {
+    pub(crate) fn realm_of(&self, function: Gc<Object>) -> Gc<Realm> {
         let mut f = function;
         loop {
             let next = match &*f.kind() {
@@ -449,7 +545,7 @@ impl Context {
                     ..
                 }) => *target,
                 ObjectKind::Function(data) => return data.realm,
-                ObjectKind::Host(data) => return data.realm().unwrap_or(self.realm),
+                ObjectKind::Host(data) => return data.realm(),
                 ObjectKind::Global(realm) => return *realm,
                 _ => return self.realm,
             };
@@ -472,13 +568,8 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Context;
-    ///
-    /// let mut ctx = Context::new();
-    /// assert!(ctx.intern("a") == ctx.intern("a"));
-    /// ```
-    pub fn intern(&mut self, s: &str) -> Gc<JsString> {
+    /// The example is the unit test `tests::doc_context_intern`.
+    pub(crate) fn intern(&mut self, s: &str) -> Gc<JsString> {
         self.interner.intern(&mut self.heap, s)
     }
 
@@ -494,11 +585,13 @@ impl Context {
     /// ```
     /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let mut ctx = Context::new();
-    /// let s = ctx.new_string("hi");
-    /// assert_eq!(s.as_string().unwrap().to_rust_string_lossy(), "hi");
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let st = s.string("hi");
+    ///     assert_eq!(s.to_rust_string(st.value()).unwrap(), "hi");
+    /// });
     /// ```
-    pub fn new_string(&mut self, s: &str) -> Value {
+    pub(crate) fn new_string(&mut self, s: &str) -> Value {
         Value::string(self.heap.alloc(JsString::from_str(s)))
     }
 
@@ -521,11 +614,14 @@ impl Context {
     /// ```
     /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let mut ctx = Context::new();
-    /// let o = ctx.new_object();
-    /// assert_eq!(o.prototype(), ctx.global().prototype());
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let (a, b) = (s.new_object(), s.new_object());
+    ///     let (pa, pb) = (s.prototype_of(a).unwrap(), s.prototype_of(b).unwrap());
+    ///     assert!(s.strict_equals(pa.value(), pb.value()));
+    /// });
     /// ```
-    pub fn new_object(&mut self) -> Gc<Object> {
+    pub(crate) fn new_object(&mut self) -> Gc<Object> {
         let proto = Some(self.realm.object_prototype());
         self.heap.alloc(Object::new(proto, ObjectKind::Ordinary))
     }
@@ -535,15 +631,19 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, PropertyKey, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let mut ctx = Context::new();
-    /// let arr = ctx.new_array(&[Value::TRUE]);
-    /// let length = ctx.key("length");
-    /// assert_eq!(ctx.get(arr, length).unwrap(), Value::number(1.0));
-    /// assert_eq!(ctx.get(arr, PropertyKey::Index(0)).unwrap(), Value::TRUE);
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let t = s.boolean(true);
+    ///     let arr = s.new_array(&[t]);
+    ///     let length = s.get(arr, "length").unwrap();
+    ///     assert_eq!(s.as_number(length), Some(1.0));
+    ///     let first = s.get(arr, 0u32).unwrap();
+    ///     assert_eq!(s.as_boolean(first), Some(true));
+    /// });
     /// ```
-    pub fn new_array(&mut self, elements: &[Value]) -> Gc<Object> {
+    pub(crate) fn new_array(&mut self, elements: &[Value]) -> Gc<Object> {
         let proto = Some(self.realm.intrinsic(Intrinsic::ArrayPrototype));
         let arr = self.heap.alloc(Object::new(proto, ObjectKind::Array));
         for (i, &v) in elements.iter().enumerate() {
@@ -568,17 +668,19 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let mut ctx = Context::new();
-    /// let proto = ctx.new_object();
-    /// let child = ctx.new_object();
-    /// child.set_prototype(Some(proto));
-    /// let x = ctx.key("x");
-    /// ctx.set(proto, x, Value::number(1.0)).unwrap();
-    /// assert_eq!(ctx.get(child, x).unwrap(), Value::number(1.0));
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let proto = s.new_object();
+    ///     let child = s.new_object_with_prototype(Some(proto));
+    ///     let one = s.number(1.0);
+    ///     s.set(proto, "x", one).unwrap();
+    ///     let x = s.get(child, "x").unwrap();
+    ///     assert_eq!(s.as_number(x), Some(1.0));
+    /// });
     /// ```
-    pub fn get(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<Value> {
+    pub(crate) fn get(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<Value> {
         self.get_with_receiver(obj, key, Value::object(obj))
     }
 
@@ -594,7 +696,9 @@ impl Context {
     ) -> JsResult<Value> {
         let mut cursor = Some(start);
         while let Some(o) = cursor {
-            if let Some(v) = self.host_get(o, key, receiver)? {
+            // A host global's own properties come before its hook.
+            let own_first = is_host_global(o);
+            if !own_first && let Some(v) = self.host_get(o, key, receiver)? {
                 return Ok(v);
             }
             if let Some(desc) = self.ordinary_own_property(o, key) {
@@ -606,6 +710,9 @@ impl Context {
                     return Ok(Value::UNDEFINED);
                 }
                 return self.call(getter, receiver, &[]);
+            }
+            if own_first && let Some(v) = self.host_get(o, key, receiver)? {
+                return Ok(v);
             }
             cursor = o.prototype();
         }
@@ -624,22 +731,28 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, PropertyKey};
+    /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let mut ctx = Context::new();
-    /// let s = ctx.new_string("ab");
-    /// let wrapper = ctx.to_object(s).unwrap();
-    /// let desc = ctx.get_own_property(wrapper, PropertyKey::Index(1)).unwrap().unwrap();
-    /// let b = desc.value.unwrap().as_string().unwrap();
-    /// assert_eq!(b.to_rust_string_lossy(), "b");
-    /// assert_eq!((desc.writable, desc.enumerable, desc.configurable),
-    ///            (Some(false), Some(true), Some(false)));
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let st = s.string("ab");
+    ///     let wrapper = s.to_object(st.value()).unwrap();
+    ///     let desc = s.get_own_descriptor(wrapper, 1u32).unwrap().unwrap();
+    ///     assert_eq!(s.to_rust_string(desc.value.unwrap()).unwrap(), "b");
+    ///     assert_eq!((desc.writable, desc.enumerable, desc.configurable),
+    ///                (Some(false), Some(true), Some(false)));
+    /// });
     /// ```
-    pub fn get_own_property(
+    pub(crate) fn get_own_property(
         &mut self,
         obj: Gc<Object>,
         key: PropertyKey,
     ) -> JsResult<Option<PropertyDescriptor>> {
+        if is_host_global(obj)
+            && let Some(desc) = self.ordinary_own_property(obj, key)
+        {
+            return Ok(Some(desc));
+        }
         if let Some(desc) = self.host_own_property(obj, key, None)? {
             return Ok(Some(desc));
         }
@@ -655,6 +768,11 @@ impl Context {
         key: PropertyKey,
         listed: &HashSet<PropertyKey>,
     ) -> JsResult<Option<PropertyDescriptor>> {
+        if is_host_global(obj)
+            && let Some(desc) = self.ordinary_own_property(obj, key)
+        {
+            return Ok(Some(desc));
+        }
         if let Some(desc) = self.host_own_property(obj, key, Some(listed))? {
             return Ok(Some(desc));
         }
@@ -700,17 +818,25 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, PropertyDescriptor, Value};
+    /// use spacey_spidermonkey::machine::{Context, Descriptor};
     ///
-    /// let mut ctx = Context::new();
-    /// let o = ctx.new_object();
-    /// let x = ctx.key("x");
-    /// assert!(ctx.set(o, x, Value::number(1.0)).unwrap());
-    /// let read_only = PropertyDescriptor { writable: Some(false), ..Default::default() };
-    /// ctx.define_property(o, x, read_only).unwrap();
-    /// assert!(!ctx.set(o, x, Value::number(2.0)).unwrap());
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let o = s.new_object();
+    ///     let one = s.number(1.0);
+    ///     assert!(s.set(o, "x", one).unwrap());
+    ///     let read_only = Descriptor { writable: Some(false), ..Default::default() };
+    ///     s.define(o, "x", read_only).unwrap();
+    ///     let two = s.number(2.0);
+    ///     assert!(!s.set(o, "x", two).unwrap());
+    /// });
     /// ```
-    pub fn set(&mut self, obj: Gc<Object>, key: PropertyKey, value: Value) -> JsResult<bool> {
+    pub(crate) fn set(
+        &mut self,
+        obj: Gc<Object>,
+        key: PropertyKey,
+        value: Value,
+    ) -> JsResult<bool> {
         self.put(obj, key, value, Value::object(obj))
     }
 
@@ -733,6 +859,13 @@ impl Context {
             if o.string_unit(key).is_some() {
                 // A `String` wrapper's index is read-only.
                 return Ok(false);
+            }
+            // A host global's own properties come before its hook.
+            if is_host_global(o)
+                && let Some(desc) = o.get_own_property(key)
+            {
+                found = Some((o, desc));
+                break;
             }
             if let Some(stored) = self.host_set(o, key, value, receiver)? {
                 return Ok(stored);
@@ -779,24 +912,45 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let mut ctx = Context::new();
-    /// let o = ctx.new_object();
-    /// let x = ctx.key("x");
-    /// assert!(!ctx.has(o, x).unwrap());
-    /// ctx.set(o, x, Value::NULL).unwrap();
-    /// assert!(ctx.has(o, x).unwrap());
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let o = s.new_object();
+    ///     assert!(!s.has(o, "x").unwrap());
+    ///     let null = s.null();
+    ///     s.set(o, "x", null).unwrap();
+    ///     assert!(s.has(o, "x").unwrap());
+    /// });
     /// ```
-    pub fn has(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
+    pub(crate) fn has(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
+        let depth = self.root_depth();
+        let result = self.has_from(obj, key);
+        self.truncate_roots(depth);
+        result
+    }
+
+    /// [`Context::has`]'s walk. A host object's `get` hook is given `obj`,
+    /// where the lookup started, as the receiver; `obj` is rooted (until
+    /// `has` returns) before the first hook of a prototype can collect.
+    fn has_from(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
         let mut cursor = Some(obj);
+        let mut receiver_rooted = false;
         while let Some(o) = cursor {
+            // A host global's own properties come before its hooks.
+            if is_host_global(o) && o.get_own_property(key).is_some() {
+                return Ok(true);
+            }
+            if !receiver_rooted && o != obj && host_class_of(o).is_some() {
+                self.root(Value::object(obj));
+                receiver_rooted = true;
+            }
             if let Some(found) = self.host_has(o, key)? {
                 return Ok(found);
             }
             if o.string_unit(key).is_some()
                 || o.get_own_property(key).is_some()
-                || self.host_get(o, key, Value::object(o))?.is_some()
+                || self.host_get(o, key, Value::object(obj))?.is_some()
             {
                 return Ok(true);
             }
@@ -816,17 +970,21 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let mut ctx = Context::new();
-    /// let o = ctx.new_object();
-    /// let x = ctx.key("x");
-    /// ctx.set(o, x, Value::NULL).unwrap();
-    /// assert!(ctx.delete(o, x).unwrap());
-    /// assert!(!ctx.has(o, x).unwrap());
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let o = s.new_object();
+    ///     let null = s.null();
+    ///     s.set(o, "x", null).unwrap();
+    ///     assert!(s.delete(o, "x").unwrap());
+    ///     assert!(!s.has(o, "x").unwrap());
+    /// });
     /// ```
-    pub fn delete(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
-        if let Some(deleted) = self.host_delete(obj, key)? {
+    pub(crate) fn delete(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
+        // A host global's own properties come before its hook.
+        let own_first = is_host_global(obj) && obj.get_own_property(key).is_some();
+        if !own_first && let Some(deleted) = self.host_delete(obj, key)? {
             return Ok(deleted);
         }
         Ok(obj.delete_own(key))
@@ -849,16 +1007,17 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, PropertyDescriptor, Value};
+    /// use spacey_spidermonkey::machine::{Context, Descriptor};
     ///
-    /// let mut ctx = Context::new();
-    /// let arr = ctx.new_array(&[]);
-    /// let length = ctx.key("length");
-    /// let bad = PropertyDescriptor { value: Some(Value::number(-1.0)), ..Default::default() };
-    /// assert!(ctx.define_property(arr, length, bad).is_err());
-    /// assert!(ctx.take_exception().is_some());
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let arr = s.new_array(&[]);
+    ///     let bad = Descriptor { value: Some(s.number(-1.0)), ..Default::default() };
+    ///     assert!(s.define(arr, "length", bad).is_err());
+    ///     assert!(s.take_exception().is_some());
+    /// });
     /// ```
-    pub fn define_property(
+    pub(crate) fn define_property(
         &mut self,
         obj: Gc<Object>,
         key: PropertyKey,
@@ -920,14 +1079,20 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, PropertyKey, Value};
+    /// use spacey_spidermonkey::machine::{Context, Key};
     ///
-    /// let mut ctx = Context::new();
-    /// let arr = ctx.new_array(&[Value::NULL]);
-    /// let length = ctx.key("length");
-    /// assert_eq!(ctx.own_keys(arr).unwrap(), vec![PropertyKey::Index(0), length]);
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let null = s.null();
+    ///     let arr = s.new_array(&[null]);
+    ///     let keys = s.own_keys(arr).unwrap();
+    ///     assert!(matches!(keys[0], Key::Index(0)));
+    ///     let Key::Str(length) = keys[1] else { panic!("a string key") };
+    ///     assert_eq!(s.to_rust_string(length.value()).unwrap(), "length");
+    ///     assert_eq!(keys.len(), 2);
+    /// });
     /// ```
-    pub fn own_keys(&mut self, obj: Gc<Object>) -> JsResult<Vec<PropertyKey>> {
+    pub(crate) fn own_keys(&mut self, obj: Gc<Object>) -> JsResult<Vec<PropertyKey>> {
         Ok(self.own_keys_listed(obj)?.0)
     }
 
@@ -970,14 +1135,8 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, PropertyKey};
-    ///
-    /// let mut ctx = Context::new();
-    /// assert_eq!(ctx.key("12"), PropertyKey::Index(12));
-    /// assert!(matches!(ctx.key("012"), PropertyKey::String(_)));
-    /// ```
-    pub fn key(&mut self, name: &str) -> PropertyKey {
+    /// The example is the unit test `tests::doc_context_key`.
+    pub(crate) fn key(&mut self, name: &str) -> PropertyKey {
         match parse_array_index(name) {
             Some(i) => PropertyKey::Index(i),
             None => PropertyKey::String(self.intern(name)),
@@ -1002,13 +1161,17 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let mut ctx = Context::new();
-    /// let _ = ctx.throw(Value::NULL);
-    /// assert!(ctx.has_pending_exception());
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let null = s.null();
+    ///     let _ = s.throw(null);
+    ///     assert!(s.has_pending_exception());
+    ///     s.take_exception();
+    /// });
     /// ```
-    pub fn throw(&mut self, value: Value) -> Thrown {
+    pub(crate) fn throw(&mut self, value: Value) -> Thrown {
         self.pending_exception = Some(value);
         Thrown
     }
@@ -1022,14 +1185,16 @@ impl Context {
     /// ```
     /// use spacey_spidermonkey::machine::{Context, ErrorKind};
     ///
-    /// let mut ctx = Context::new();
-    /// let _ = ctx.throw_error(ErrorKind::Type, "nope");
-    /// let e = ctx.take_exception().unwrap().as_object().unwrap();
-    /// let message = ctx.key("message");
-    /// let m = ctx.get(e, message).unwrap();
-    /// assert_eq!(m.as_string().unwrap().to_rust_string_lossy(), "nope");
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let _ = s.throw_error(ErrorKind::Type, "nope");
+    ///     let e = s.take_exception().unwrap();
+    ///     let e = s.to_object_local(e).unwrap();
+    ///     let m = s.get(e, "message").unwrap();
+    ///     assert_eq!(s.to_rust_string(m).unwrap(), "nope");
+    /// });
     /// ```
-    pub fn throw_error(&mut self, kind: ErrorKind, message: &str) -> Thrown {
+    pub(crate) fn throw_error(&mut self, kind: ErrorKind, message: &str) -> Thrown {
         let error = self.new_error(kind, message);
         self.throw(Value::object(error))
     }
@@ -1064,9 +1229,9 @@ impl Context {
     /// ```
     /// use spacey_spidermonkey::machine::Context;
     ///
-    /// assert!(!Context::new().has_pending_exception());
+    /// assert!(!Context::new().scope(|s| s.has_pending_exception()));
     /// ```
-    pub fn has_pending_exception(&self) -> bool {
+    pub(crate) fn has_pending_exception(&self) -> bool {
         self.pending_exception.is_some()
     }
 
@@ -1075,14 +1240,18 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
+    /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let mut ctx = Context::new();
-    /// let _ = ctx.throw(Value::TRUE);
-    /// assert_eq!(ctx.take_exception(), Some(Value::TRUE));
-    /// assert_eq!(ctx.take_exception(), None);
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let t = s.boolean(true);
+    ///     let _ = s.throw(t);
+    ///     let e = s.take_exception().unwrap();
+    ///     assert_eq!(s.as_boolean(e), Some(true));
+    ///     assert!(s.take_exception().is_none());
+    /// });
     /// ```
-    pub fn take_exception(&mut self) -> Option<Value> {
+    pub(crate) fn take_exception(&mut self) -> Option<Value> {
         self.pending_exception.take()
     }
 
@@ -1093,18 +1262,8 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
-    ///
-    /// let mut ctx = Context::new();
-    /// ctx.root_scope(|ctx| {
-    ///     let o = ctx.new_object();
-    ///     ctx.root(Value::object(o));
-    ///     ctx.collect_garbage();
-    ///     assert!(o.is_extensible());
-    /// });
-    /// ```
-    pub fn root_scope<R>(&mut self, f: impl FnOnce(&mut Context) -> R) -> R {
+    /// The example is the unit test `tests::doc_context_root_scope`.
+    pub(crate) fn root_scope<R>(&mut self, f: impl FnOnce(&mut Context) -> R) -> R {
         let depth = self.root_stack.len();
         // A drop guard cannot reach the root stack while `f` holds `&mut self`,
         // so catch the unwind, truncate, and resume it.
@@ -1120,16 +1279,8 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
-    ///
-    /// let mut ctx = Context::new();
-    /// ctx.root_scope(|ctx| {
-    ///     let h = ctx.root(Value::NULL);
-    ///     assert_eq!(ctx.rooted(h), Value::NULL);
-    /// });
-    /// ```
-    pub fn root(&mut self, value: Value) -> Handle {
+    /// The example is the unit test `tests::doc_context_root`.
+    pub(crate) fn root(&mut self, value: Value) -> Handle {
         self.root_stack.push(value)
     }
 
@@ -1158,14 +1309,8 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
-    ///
-    /// let mut ctx = Context::new();
-    /// let h = ctx.root(Value::TRUE);
-    /// assert_eq!(ctx.rooted(h), Value::TRUE);
-    /// ```
-    pub fn rooted(&self, handle: Handle) -> Value {
+    /// The example is the unit test `tests::doc_context_rooted`.
+    pub(crate) fn rooted(&self, handle: Handle) -> Value {
         self.root_stack.get(handle)
     }
 
@@ -1173,16 +1318,9 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
-    ///
-    /// let mut ctx = Context::new();
-    /// let o = Value::object(ctx.new_object());
-    /// let p = ctx.persist(o);
-    /// ctx.collect_garbage();
-    /// assert_eq!(ctx.persisted(p), o);
-    /// ```
-    pub fn persist(&mut self, value: Value) -> Persistent {
+    /// The example is the unit test `tests::doc_context_persist`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
+    pub(crate) fn persist(&mut self, value: Value) -> Persistent {
         self.persistent.insert(value)
     }
 
@@ -1194,14 +1332,9 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
-    ///
-    /// let mut ctx = Context::new();
-    /// let p = ctx.persist(Value::FALSE);
-    /// assert_eq!(ctx.persisted(p), Value::FALSE);
-    /// ```
-    pub fn persisted(&self, p: Persistent) -> Value {
+    /// The example is the unit test `tests::doc_context_persisted`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
+    pub(crate) fn persisted(&self, p: Persistent) -> Value {
         self.persistent.get(p)
     }
 
@@ -1215,18 +1348,9 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::{Context, Value};
-    ///
-    /// let mut ctx = Context::new();
-    /// let before = ctx.heap_live_count();
-    /// let o = Value::object(ctx.new_object());
-    /// let p = ctx.persist(o);
-    /// ctx.unpersist(p);
-    /// ctx.collect_garbage();
-    /// assert_eq!(ctx.heap_live_count(), before);
-    /// ```
-    pub fn unpersist(&mut self, p: Persistent) {
+    /// The example is the unit test `tests::doc_context_unpersist`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
+    pub(crate) fn unpersist(&mut self, p: Persistent) {
         self.persistent.remove(p);
     }
 
@@ -1236,21 +1360,31 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::Context;
+    /// use std::rc::Rc;
     ///
-    /// let mut ctx = Context::new();
-    /// let before = ctx.heap_live_count();
-    /// let o = ctx.new_object();
-    /// ctx.set_embedder_tracer(Some(Box::new(move |t| t.mark(o))));
-    /// ctx.collect_garbage();
-    /// assert_eq!(ctx.heap_live_count(), before + 1);
+    /// use spacey_spidermonkey::machine::{Context, Tracer};
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let w = Rc::new(s.nested(|n| {
+    ///         let o = n.new_object();
+    ///         n.weak(o)
+    ///     }));
+    ///     let owner = Rc::clone(&w);
+    ///     s.set_embedder_tracer(Some(Box::new(move |t: &mut Tracer| t.mark_weak(&*owner))));
+    ///     s.collect_garbage();
+    ///     assert!(!w.is_cleared());
+    /// });
     /// ```
-    pub fn set_embedder_tracer(&mut self, f: Option<EmbedderTracer>) {
+    pub(crate) fn set_embedder_tracer(&mut self, f: Option<EmbedderTracer>) {
         self.embedder_tracer = f;
     }
 
     /// Frees everything unreachable from the roots and drops dead entries
-    /// from the intern table.
+    /// from the intern table. Weak handles whose targets were unreachable
+    /// are cleared, and once the collection has finished their callbacks
+    /// run (see [`Scope::weak_with_callback`](crate::machine::Scope::weak_with_callback));
+    /// a panicking callback's panic comes out of this call.
     ///
     /// While an interrupt handler runs on behalf of a built-in that was
     /// paused in one of its loops (see [`Context::set_interrupt_handler`]),
@@ -1265,13 +1399,17 @@ impl Context {
     /// ```
     /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let mut ctx = Context::new();
-    /// let before = ctx.heap_live_count();
-    /// ctx.new_object();
-    /// ctx.collect_garbage();
-    /// assert_eq!(ctx.heap_live_count(), before);
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     s.nested(|n| {
+    ///         n.new_object();
+    ///     });
+    ///     let before = s.heap_bytes();
+    ///     s.collect_garbage();
+    ///     assert!(s.heap_bytes() < before);
+    /// });
     /// ```
-    pub fn collect_garbage(&mut self) {
+    pub(crate) fn collect_garbage(&mut self) {
         if self.interrupt.gc_deferred > 0 {
             // A built-in paused for the interrupt handler holds values in
             // Rust locals; the next safepoint collects instead.
@@ -1287,6 +1425,8 @@ impl Context {
             vm,
             root_stack,
             persistent,
+            id: _,
+            handles,
             pending_exception,
             embedder_tracer,
             random_state: _,
@@ -1300,6 +1440,11 @@ impl Context {
             // Holds no GC values.
             interrupt: _,
             max_string_length: _,
+            // Embedder data holds no GC values.
+            embedder_data: _,
+            // The hooks hold no GC values.
+            uncaught_error_hook: _,
+            out_of_memory_hook: _,
         } = self;
         heap.collect_with(
             &mut |t| {
@@ -1314,6 +1459,7 @@ impl Context {
                 vm.trace(t);
                 root_stack.trace(t);
                 persistent.trace(t);
+                handles.trace(t);
                 if let Some(v) = *pending_exception {
                     t.mark_value(v);
                 }
@@ -1321,9 +1467,25 @@ impl Context {
                     f(t);
                 }
             },
-            &mut |marks| interner.trace_weak(&|s| marks.is_marked(s)),
+            &mut |marks| {
+                handles.clear_unmarked(marks);
+                interner.trace_weak(&|s| marks.is_marked(s));
+            },
         );
         vm.collected(heap.total_bytes());
+        // The collection has finished and nothing of it is borrowed; the
+        // callbacks get no scope, so they cannot reach the context.
+        handles.run_callbacks();
+    }
+
+    /// The identity every handle of this context carries.
+    pub(crate) fn id(&self) -> ContextId {
+        self.id
+    }
+
+    /// The table of the context's `GlobalHandle`, `WeakHandle` and `PinnedKey` slots.
+    pub(crate) fn handles(&self) -> &Rc<HandleTable> {
+        &self.handles
     }
 
     /// The bytes of memory the heap accounts for: its cells and the
@@ -1336,14 +1498,18 @@ impl Context {
     /// ```
     /// use spacey_spidermonkey::machine::Context;
     ///
-    /// let mut ctx = Context::new();
-    /// let before = ctx.heap_bytes();
-    /// ctx.new_string(&"x".repeat(1000));
-    /// assert!(ctx.heap_bytes() >= before + 2000);
-    /// ctx.collect_garbage();
-    /// assert!(ctx.heap_bytes() < before + 2000);
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let before = s.heap_bytes();
+    ///     s.nested(|n| {
+    ///         n.string(&"x".repeat(1000));
+    ///         assert!(n.heap_bytes() >= before + 2000);
+    ///     });
+    ///     s.collect_garbage();
+    ///     assert!(s.heap_bytes() < before + 2000);
+    /// });
     /// ```
-    pub fn heap_bytes(&self) -> usize {
+    pub(crate) fn heap_bytes(&self) -> usize {
         self.heap.total_bytes()
     }
 
@@ -1351,15 +1517,9 @@ impl Context {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Context;
-    ///
-    /// let mut ctx = Context::new();
-    /// let before = ctx.heap_live_count();
-    /// ctx.new_object();
-    /// assert_eq!(ctx.heap_live_count(), before + 1);
-    /// ```
-    pub fn heap_live_count(&self) -> usize {
+    /// The example is the unit test `tests::doc_context_heap_live_count`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the crate's tests use it"))]
+    pub(crate) fn heap_live_count(&self) -> usize {
         self.heap.live_count()
     }
 }
@@ -1837,5 +1997,116 @@ mod tests {
         ctx.collect_garbage();
         assert_eq!(ctx.key("kept"), k);
         assert_eq!(ctx.get(g, k).unwrap(), num(1.0));
+    }
+
+    /// Moved from the doc example of `EmbedderTracer`.
+    #[test]
+    fn doc_embeddertracer() {
+        use crate::machine::context::EmbedderTracer;
+
+        let tracer: EmbedderTracer = Box::new(|_t| {});
+        drop(tracer);
+    }
+
+    /// Moved from the doc example of `Context::intern`.
+    #[test]
+    fn doc_context_intern() {
+        use crate::machine::Context;
+
+        let mut ctx = Context::new();
+        assert!(ctx.intern("a") == ctx.intern("a"));
+    }
+
+    /// Moved from the doc example of `Context::key`.
+    #[test]
+    fn doc_context_key() {
+        use crate::machine::{Context, PropertyKey};
+
+        let mut ctx = Context::new();
+        assert_eq!(ctx.key("12"), PropertyKey::Index(12));
+        assert!(matches!(ctx.key("012"), PropertyKey::String(_)));
+    }
+
+    /// Moved from the doc example of `Context::root_scope`.
+    #[test]
+    fn doc_context_root_scope() {
+        use crate::machine::{Context, Value};
+
+        let mut ctx = Context::new();
+        ctx.root_scope(|ctx| {
+            let o = ctx.new_object();
+            ctx.root(Value::object(o));
+            ctx.collect_garbage();
+            assert!(o.is_extensible());
+        });
+    }
+
+    /// Moved from the doc example of `Context::root`.
+    #[test]
+    fn doc_context_root() {
+        use crate::machine::{Context, Value};
+
+        let mut ctx = Context::new();
+        ctx.root_scope(|ctx| {
+            let h = ctx.root(Value::NULL);
+            assert_eq!(ctx.rooted(h), Value::NULL);
+        });
+    }
+
+    /// Moved from the doc example of `Context::rooted`.
+    #[test]
+    fn doc_context_rooted() {
+        use crate::machine::{Context, Value};
+
+        let mut ctx = Context::new();
+        let h = ctx.root(Value::TRUE);
+        assert_eq!(ctx.rooted(h), Value::TRUE);
+    }
+
+    /// Moved from the doc example of `Context::persist`.
+    #[test]
+    fn doc_context_persist() {
+        use crate::machine::{Context, Value};
+
+        let mut ctx = Context::new();
+        let o = Value::object(ctx.new_object());
+        let p = ctx.persist(o);
+        ctx.collect_garbage();
+        assert_eq!(ctx.persisted(p), o);
+    }
+
+    /// Moved from the doc example of `Context::persisted`.
+    #[test]
+    fn doc_context_persisted() {
+        use crate::machine::{Context, Value};
+
+        let mut ctx = Context::new();
+        let p = ctx.persist(Value::FALSE);
+        assert_eq!(ctx.persisted(p), Value::FALSE);
+    }
+
+    /// Moved from the doc example of `Context::unpersist`.
+    #[test]
+    fn doc_context_unpersist() {
+        use crate::machine::{Context, Value};
+
+        let mut ctx = Context::new();
+        let before = ctx.heap_live_count();
+        let o = Value::object(ctx.new_object());
+        let p = ctx.persist(o);
+        ctx.unpersist(p);
+        ctx.collect_garbage();
+        assert_eq!(ctx.heap_live_count(), before);
+    }
+
+    /// Moved from the doc example of `Context::heap_live_count`.
+    #[test]
+    fn doc_context_heap_live_count() {
+        use crate::machine::Context;
+
+        let mut ctx = Context::new();
+        let before = ctx.heap_live_count();
+        ctx.new_object();
+        assert_eq!(ctx.heap_live_count(), before + 1);
     }
 }

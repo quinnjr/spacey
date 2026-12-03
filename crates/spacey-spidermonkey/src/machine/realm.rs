@@ -13,13 +13,15 @@
 //! (see `machine::builtins`) give them their properties and record their
 //! constructors with [`Realm::set_intrinsic`].
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 #[cfg(doc)]
 use crate::machine::Context;
-use crate::machine::function::{FunctionImpl, NativeFn};
+use crate::machine::function::{FunctionImpl, NativeCode, NativeFn};
 use crate::machine::regex::Regex;
+use crate::machine::scope::{EMBEDDER_DATA_SLOTS, RegistrySlot};
 use crate::machine::{
     ErrorData, ErrorKind, FunctionData, Gc, Heap, JsString, Object, ObjectKind, RegExpData, Trace,
     Tracer, Value,
@@ -173,7 +175,7 @@ fn function_prototype_call(
 /// realm. A realm is a heap cell: it lives while something reaches it,
 /// namely the context (its first realm, the current realm and the realms
 /// entered with [`Context::enter_realm`]), a function created in it (see
-/// [`Context::realm_of`]), a callable host object created in it, or its
+/// [`Context::realm_of`]), a host object created in it, or its
 /// global object, which refers back to it. A `Gc<Realm>` held in a Rust
 /// variable is not a root: if nothing else reaches the realm, it dangles
 /// after the next collection. To keep a realm across collections, keep its
@@ -183,33 +185,78 @@ fn function_prototype_call(
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
-///
-/// let mut cx = Context::new();
-/// let realm = cx.create_realm();
-/// let origin = ScriptOrigin { name: "a.js", line: 1 };
-/// let v = cx.enter_realm(realm, |cx| cx.evaluate("var x = 1; x;", &origin));
-/// assert_eq!(v.unwrap(), Value::number(1.0));
-/// assert_ne!(realm.global(), cx.global());
-///
-/// // Keep it across collections through its global object.
-/// let kept = cx.persist(Value::object(realm.global()));
-/// cx.collect_garbage();
-/// let global = cx.persisted(kept).as_object().unwrap();
-/// let realm = cx.realm_of(global);
-/// let v = cx.enter_realm(realm, |cx| cx.evaluate("x + 1;", &origin));
-/// assert_eq!(v.unwrap(), Value::number(2.0));
-/// cx.unpersist(kept);
-/// ```
-pub struct Realm {
+/// The example is the unit test `tests::doc_realm`.
+pub(crate) struct Realm {
     /// The global object, whose prototype is `Object.prototype`.
     global: Gc<Object>,
     /// The intrinsics, indexed by [`Intrinsic`]; `None` until installed.
     intrinsics: [Cell<Option<Gc<Object>>>; Intrinsic::COUNT],
+    /// The embedder's per-class objects, keyed by the address of the
+    /// class and the slot (see `Scope::registry_set`). Traced with the realm.
+    registry: RefCell<HashMap<(usize, RegistrySlot), Gc<Object>>>,
+    /// The embedder's data slots (see `Scope::set_realm_data`), dropped
+    /// with the realm. Not traced: they hold no engine values.
+    embedder_data: RefCell<EmbedderData>,
+}
+
+/// The embedder data slots of a context or a realm.
+pub(crate) type EmbedderData = [Option<Box<dyn std::any::Any>>; EMBEDDER_DATA_SLOTS];
+
+/// Panics unless `slot` is an embedder data slot.
+pub(crate) fn check_data_slot(slot: usize) -> usize {
+    assert!(
+        slot < EMBEDDER_DATA_SLOTS,
+        "embedder data slot {slot} is out of range: there are {EMBEDDER_DATA_SLOTS}"
+    );
+    slot
 }
 
 impl Realm {
+    /// The registry entry for the class at `class` and `slot`.
+    pub(crate) fn registry_get(&self, class: usize, slot: RegistrySlot) -> Option<Gc<Object>> {
+        self.registry.borrow().get(&(class, slot)).copied()
+    }
+
+    /// Records `obj` as the registry entry for the class at `class` and `slot`.
+    pub(crate) fn registry_set(&self, class: usize, slot: RegistrySlot, obj: Gc<Object>) {
+        self.registry.borrow_mut().insert((class, slot), obj);
+    }
+
+    /// Stores `data` in the embedder data slot `slot` and returns what it
+    /// held, for the caller to drop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is out of range.
+    pub(crate) fn replace_embedder_data(
+        &self,
+        slot: usize,
+        data: Option<Box<dyn std::any::Any>>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        let slot = check_data_slot(slot);
+        std::mem::replace(&mut self.embedder_data.borrow_mut()[slot], data)
+    }
+
+    /// The value in the embedder data slot `slot`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is out of range.
+    ///
+    /// # Safety
+    ///
+    /// The slot must not be replaced (with
+    /// [`Realm::replace_embedder_data`]) while the result is alive.
+    pub(crate) unsafe fn embedder_data(&self, slot: usize) -> Option<&dyn std::any::Any> {
+        let slot = check_data_slot(slot);
+        // SAFETY: the only mutable borrow is in `replace_embedder_data`,
+        // which the caller does not call while the result lives; that
+        // borrow never escapes it, so none is active now.
+        let slots = unsafe { self.embedder_data.try_borrow_unguarded() }
+            .expect("embedder data is not borrowed mutably outside replace_embedder_data");
+        slots[slot].as_deref()
+    }
+
     /// Allocates a fresh realm on `heap`, with the global object and every
     /// built-in prototype. `Error.prototype` inherits from
     /// `Object.prototype`, the other error prototypes from it; like ES3
@@ -221,6 +268,8 @@ impl Realm {
         let realm = heap.alloc(Realm {
             global,
             intrinsics: std::array::from_fn(|_| Cell::new(None)),
+            registry: RefCell::new(HashMap::new()),
+            embedder_data: RefCell::new(Default::default()),
         });
         *global.kind_mut() = ObjectKind::Global(realm);
         let call: NativeFn = function_prototype_call;
@@ -228,7 +277,7 @@ impl Realm {
             Some(object_prototype),
             ObjectKind::Function(FunctionData {
                 imp: FunctionImpl::Native {
-                    f: call,
+                    f: NativeCode::Raw(call),
                     slots: Box::new([]),
                 },
                 realm,
@@ -281,13 +330,7 @@ impl Realm {
     ///
     /// # Examples
     ///
-    /// ```
-    /// use spacey_spidermonkey::machine::Context;
-    ///
-    /// let mut cx = Context::new();
-    /// let realm = cx.current_realm();
-    /// assert_eq!(realm.global(), cx.global());
-    /// ```
+    /// The example is the unit test `tests::doc_realm_global`.
     pub fn global(&self) -> Gc<Object> {
         self.global
     }
@@ -327,6 +370,9 @@ impl Trace for Realm {
             if let Some(o) = intrinsic.get() {
                 tracer.mark(o);
             }
+        }
+        for &o in self.registry.borrow().values() {
+            tracer.mark(o);
         }
     }
 }
@@ -873,7 +919,7 @@ mod tests {
     };
 
     #[test]
-    fn test_non_callable_host_object_does_not_keep_its_realm() {
+    fn test_non_callable_host_object_keeps_its_realm() {
         use crate::machine::HostClass;
         static PLAIN: HostClass = HostClass {
             name: "Plain",
@@ -898,13 +944,14 @@ mod tests {
         });
         let p = cx.persist(Value::object(h));
         cx.collect_garbage();
-        assert_eq!(
-            cx.heap_live_count(),
-            base + 1,
-            "only the host object is left"
+        assert!(
+            cx.heap_live_count() > base + 1,
+            "the host object keeps its realm alive"
         );
-        assert_eq!(cx.realm_of(h), cx.current_realm());
+        assert_eq!(cx.realm_of(h), transient);
         cx.unpersist(p);
+        cx.collect_garbage();
+        assert_eq!(cx.heap_live_count(), base, "both are freed together");
     }
 
     #[test]
@@ -914,5 +961,40 @@ mod tests {
         assert_eq!(cx.realm_of(realm.global()), realm);
         let first = cx.current_realm();
         assert_eq!(cx.realm_of(cx.global()), first);
+    }
+
+    /// Moved from the doc example of `Realm`.
+    #[test]
+    fn doc_realm() {
+        use crate::machine::{Context, ScriptOrigin, Value};
+
+        let mut cx = Context::new();
+        let realm = cx.create_realm();
+        let origin = ScriptOrigin {
+            name: "a.js",
+            line: 1,
+        };
+        let v = cx.enter_realm(realm, |cx| cx.evaluate("var x = 1; x;", &origin));
+        assert_eq!(v.unwrap(), Value::number(1.0));
+        assert_ne!(realm.global(), cx.global());
+
+        // Keep it across collections through its global object.
+        let kept = cx.persist(Value::object(realm.global()));
+        cx.collect_garbage();
+        let global = cx.persisted(kept).as_object().unwrap();
+        let realm = cx.realm_of(global);
+        let v = cx.enter_realm(realm, |cx| cx.evaluate("x + 1;", &origin));
+        assert_eq!(v.unwrap(), Value::number(2.0));
+        cx.unpersist(kept);
+    }
+
+    /// Moved from the doc example of `Realm::global`.
+    #[test]
+    fn doc_realm_global() {
+        use crate::machine::Context;
+
+        let cx = Context::new();
+        let realm = cx.current_realm();
+        assert_eq!(realm.global(), cx.global());
     }
 }

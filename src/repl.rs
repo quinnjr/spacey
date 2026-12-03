@@ -14,7 +14,7 @@ use rustyline::hint::Hinter;
 use rustyline::history::DefaultHistory;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Config, Editor, Helper};
-use spacey_spidermonkey::{Engine, Value};
+use spacey_spidermonkey::{Engine, Error, Local, Scope, ValueType};
 use std::borrow::Cow;
 use std::path::PathBuf;
 
@@ -606,26 +606,23 @@ impl Repl {
     }
 
     fn load_file(&mut self, path: &str) {
-        let path = std::path::Path::new(path.trim());
-
-        match self.engine.eval_file(path) {
-            Ok(value) => {
-                println!("{}", format_value(&mut self.engine, value));
-            }
-            Err(e) => {
-                print_error(&e);
-            }
+        let path = path.trim();
+        match std::fs::read_to_string(path) {
+            Ok(source) => self.run_and_print(&source, path),
+            Err(e) => print_error(&Error::Io(e.to_string())),
         }
     }
 
     fn eval_and_print(&mut self, input: &str) {
-        match self.engine.eval(input) {
-            Ok(value) => {
-                println!("{}", format_value(&mut self.engine, value));
-            }
-            Err(e) => {
-                print_error(&e);
-            }
+        self.run_and_print(input, "<repl>");
+    }
+
+    /// Runs `source` as global code named `name` and prints its formatted
+    /// completion value or its error.
+    fn run_and_print(&mut self, source: &str, name: &str) {
+        match eval_formatted(&mut self.engine, source, name) {
+            Ok(text) => println!("{text}"),
+            Err(e) => print_error(&e),
         }
     }
 }
@@ -642,22 +639,23 @@ enum CommandResult {
     Exit,
 }
 
-/// Format a JavaScript value for display with syntax coloring. `value` is
-/// the completion value of the engine's last script.
-fn format_value(engine: &mut Engine, value: Value) -> String {
-    if value.is_undefined() {
-        return "undefined".blue().dimmed().to_string();
-    }
-    if value.is_null() {
-        return "null".blue().to_string();
-    }
-    match engine.context().type_of(value) {
-        "boolean" | "number" => engine.display(value).yellow().to_string(),
-        "string" => format!("'{}'", engine.display(value)).green().to_string(),
-        "symbol" => engine.display(value).magenta().to_string(),
-        "bigint" => format!("{}n", engine.display(value)).yellow().to_string(),
-        "function" => "[Function]".magenta().to_string(),
-        _ => "[object Object]".cyan().to_string(),
+/// Runs `source` as global code named `name` and formats its completion
+/// value, or gives the error [`Engine::eval`] would give.
+fn eval_formatted(engine: &mut Engine, source: &str, name: &str) -> Result<String, Error> {
+    engine.eval_with(source, name, format_value)
+}
+
+/// Format a JavaScript value for display with syntax coloring.
+fn format_value(s: &mut Scope<'_>, value: Local<'_>) -> String {
+    match s.type_of(value) {
+        ValueType::Undefined => "undefined".blue().dimmed().to_string(),
+        ValueType::Null => "null".blue().to_string(),
+        ValueType::Boolean | ValueType::Number => s.display(value).yellow().to_string(),
+        ValueType::String => format!("'{}'", s.display(value)).green().to_string(),
+        ValueType::Symbol => s.display(value).magenta().to_string(),
+        ValueType::BigInt => format!("{}n", s.display(value)).yellow().to_string(),
+        ValueType::Object if s.is_callable(value) => "[Function]".magenta().to_string(),
+        ValueType::Object => "[object Object]".cyan().to_string(),
     }
 }
 
@@ -698,6 +696,10 @@ mod tests {
     #[test]
     fn test_format_value_of_each_type() {
         let mut engine = Engine::new();
+        let origin = spacey_spidermonkey::ScriptOrigin {
+            name: "test",
+            line: 1,
+        };
         for (src, plain) in [
             ("undefined;", "undefined"),
             ("null;", "null"),
@@ -708,10 +710,73 @@ mod tests {
             ("(function () {});", "[Function]"),
             ("[1, 2];", "[object Object]"),
         ] {
-            let v = engine.eval(src).unwrap();
-            let shown = format_value(&mut engine, v);
+            let shown = engine.scope(|s| {
+                let v = s.evaluate(src, &origin).unwrap();
+                format_value(s, v)
+            });
             assert!(shown.contains(plain), "{src}: {shown}");
         }
+    }
+
+    #[test]
+    fn test_eval_formatted_maps_errors_as_engine_does() {
+        let mut engine = Engine::new();
+        for src in [
+            "var = ;",
+            "null.x;",
+            "nope;",
+            "throw new RangeError('r');",
+            "var e = new Error('i'); e.name = 'InternalError'; throw e;",
+            "throw 5;",
+            "throw new URIError('u');",
+            "throw new Error();",
+        ] {
+            let got = eval_formatted(&mut engine, src, "test");
+            assert_eq!(got, Err(engine.eval(src).unwrap_err()), "{src}");
+        }
+        let got = eval_formatted(&mut engine, "1 + 1;", "test");
+        assert!(got.unwrap().contains('2'));
+    }
+
+    thread_local! {
+        static STOP: std::cell::RefCell<Option<spacey_spidermonkey::InterruptHandle>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Requests an interrupt of the engine whose handle is in `STOP`.
+    fn stop<'s>(
+        s: &mut Scope<'s>,
+        _args: &spacey_spidermonkey::Args<'s>,
+    ) -> spacey_spidermonkey::JsResult<Local<'s>> {
+        STOP.with(|h| h.borrow().as_ref().expect("a handle").request());
+        Ok(s.undefined())
+    }
+
+    #[test]
+    fn test_eval_formatted_terminations_are_terminated() {
+        let mut engine = Engine::new();
+        STOP.with(|h| *h.borrow_mut() = Some(engine.context().interrupt_handle()));
+        engine.scope(|s| {
+            let f = s.new_function("stop", 0, stop, &[]);
+            let global = s.global_object();
+            s.set(global, "stop", f).unwrap();
+        });
+        // Terminated while the script runs.
+        let got = eval_formatted(&mut engine, "stop(); for (;;) {}", "test");
+        assert_eq!(got, Err(Error::Terminated));
+        // Terminated while the error's `message` getter runs as the
+        // error is reported.
+        let src = "var e = new Error('x');
+            Object.defineProperty(e, 'message', { get: function () { stop(); for (;;) {} } });
+            throw e;";
+        let got = eval_formatted(&mut engine, src, "test");
+        assert_eq!(got, Err(Error::Terminated));
+        // The engine stays usable.
+        assert!(
+            eval_formatted(&mut engine, "2;", "test")
+                .unwrap()
+                .contains('2')
+        );
     }
 
     #[test]

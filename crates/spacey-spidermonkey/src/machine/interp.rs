@@ -472,17 +472,19 @@ impl Context {
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
     /// let origin = ScriptOrigin { name: "demo.js", line: 1 };
-    /// let v = cx.evaluate("var x = 6; x * 7;", &origin).unwrap();
-    /// assert_eq!(v, Value::number(42.0));
+    /// cx.scope(|s| {
+    ///     let v = s.evaluate("var x = 6; x * 7;", &origin).unwrap();
+    ///     assert_eq!(s.as_number(v), Some(42.0));
     ///
-    /// assert!(cx.evaluate("var = ;", &origin).is_err());
-    /// assert!(cx.take_exception().is_some());
+    ///     assert!(s.evaluate("var = ;", &origin).is_err());
+    ///     assert!(s.take_exception().is_some());
+    /// });
     /// ```
-    pub fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
+    pub(crate) fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
         self.evaluate_with(source, origin, false)
     }
 
@@ -650,14 +652,14 @@ impl Context {
             let flow = match self.step(&template, instruction) {
                 // Backward jumps and entries into functions are safepoints:
                 // everything live is in a frame, a local or on the stack.
-                Ok(Flow::Jump(target)) if target <= pc => {
-                    self.safepoint();
-                    self.poll_interrupt().map(|()| Flow::Jump(target))
-                }
-                Ok(Flow::Enter) => {
-                    self.safepoint();
-                    self.poll_interrupt().map(|()| Flow::Enter)
-                }
+                Ok(Flow::Jump(target)) if target <= pc => self
+                    .safepoint()
+                    .and_then(|()| self.poll_interrupt())
+                    .map(|()| Flow::Jump(target)),
+                Ok(Flow::Enter) => self
+                    .safepoint()
+                    .and_then(|()| self.poll_interrupt())
+                    .map(|()| Flow::Enter),
                 other => other,
             };
             match flow {
@@ -860,14 +862,53 @@ impl Context {
     }
 
     /// Collects if the heap (its cells and the buffers they own) has
-    /// doubled since the last collection. Called
-    /// only where every live value is on the stack or in a local.
-    fn safepoint(&mut self) {
-        if self.zeal_point() {
-            return;
-        }
-        if self.heap.total_bytes() >= self.vm.gc_threshold {
+    /// doubled since the last collection, then enforces the heap limit
+    /// (see [`Context::check_heap_limit`]). Called only where every live
+    /// value is on the stack or in a local.
+    fn safepoint(&mut self) -> JsResult<()> {
+        if !self.zeal_point() && self.heap.total_bytes() >= self.vm.gc_threshold {
             self.collect_garbage();
+        }
+        self.check_heap_limit()
+    }
+
+    /// Enforces the heap limit at a collection point, where every live
+    /// value is rooted: if the heap is over its limit, collects; if it is
+    /// still over, asks the out-of-memory hook for a new limit, and
+    /// without one at or above the heap's size terminates the running
+    /// script for running out of memory.
+    ///
+    /// Allocation never collects nor checks the limit, so one allocation
+    /// may take the heap past it; that is caught here, at the next
+    /// collection point. While collection is deferred (an interrupt
+    /// handler running inside a built-in's loop) the limit is not
+    /// enforced, since nothing could be freed.
+    #[inline]
+    pub(crate) fn check_heap_limit(&mut self) -> JsResult<()> {
+        if !self.heap.over_limit() {
+            return Ok(());
+        }
+        self.heap_over_limit()
+    }
+
+    /// [`Context::check_heap_limit`] once the heap is over its limit.
+    #[cold]
+    fn heap_over_limit(&mut self) -> JsResult<()> {
+        if self.interrupt.gc_deferred > 0 || self.interrupt.terminating {
+            return Ok(());
+        }
+        self.collect_garbage();
+        if !self.heap.over_limit() {
+            return Ok(());
+        }
+        let size = self.heap.total_bytes();
+        let raised = self.out_of_memory_hook.as_mut().and_then(|hook| hook(size));
+        match raised {
+            Some(limit) if limit >= size => {
+                self.heap.set_limit(Some(limit));
+                Ok(())
+            }
+            _ => Err(self.terminate_out_of_memory()),
         }
     }
 
@@ -891,25 +932,38 @@ impl Context {
     /// Makes the engine collect garbage at every `n`th collection point (0,
     /// the default, turns this off): every `n`th backward jump or entry
     /// into a script function in the interpreter, and every `n`th call
-    /// from Rust into a function ([`Context::call`], accessors,
+    /// from Rust into a function
+    /// ([`Scope::call`](crate::machine::Scope::call), accessors,
     /// conversions, callbacks of built-ins), the points where the engine
-    /// may already collect. It adds no collection points.
+    /// may already collect. Under zeal only, it also counts boundary
+    /// points: entry into every host function and class hook, once its
+    /// arguments are rooted, and the return of every
+    /// [`Scope`](crate::machine::Scope) method that ran script or a hook,
+    /// once its result is rooted.
     ///
     /// A testing aid: with `n = 1`, a value some Rust code forgot to root
     /// is freed at the first chance, so the bug shows up at once (in a
-    /// debug build, as a panic; see [`crate::machine::heap`]) instead of
+    /// debug build, as a panic naming the hazard) instead of
     /// when a collection happens to run. It makes scripts much slower.
+    ///
+    /// A new context starts with the zeal the `SPACEY_GC_ZEAL` environment
+    /// variable gives, if it holds a number, so a whole test suite can run
+    /// under zeal without changing its code.
     ///
     /// # Examples
     ///
     /// ```
-    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin, Value};
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
     /// cx.set_gc_zeal(1);
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
     /// let src = "var a = []; for (var i = 0; i < 10; i++) a.push({ i: i }); a[9].i;";
-    /// assert_eq!(cx.evaluate(src, &origin).unwrap(), Value::number(9.0));
+    /// let v = cx.scope(|s| {
+    ///     let v = s.evaluate(src, &origin).unwrap();
+    ///     s.as_number(v)
+    /// });
+    /// assert_eq!(v, Some(9.0));
     /// cx.set_gc_zeal(0);
     /// ```
     pub fn set_gc_zeal(&mut self, n: u32) {
@@ -1061,10 +1115,9 @@ impl Context {
             OpCode::DeclareGlobalVar => {
                 let key = self.key(property_name(template, instruction));
                 let global = self.global();
-                // TODO(host-global): this reads the global object's ordinary
-                // properties directly; a host-object global needs its hooks
-                // consulted here.
-                if global.get_own_property(key).is_none() {
+                // A name a host global's `get` hook answers is an own
+                // property already, and the declaration leaves it alone.
+                if !self.has_own_property(global, key)? {
                     let desc = PropertyDescriptor::data(Value::UNDEFINED, true, true, false);
                     self.define_property(global, key, desc)?;
                 }

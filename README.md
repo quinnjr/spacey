@@ -103,10 +103,60 @@ use spacey_spidermonkey::Engine;
 fn main() {
     let mut engine = Engine::new();
 
+    // `eval` copies the completion value out of the engine as an `OwnedValue`.
     match engine.eval("1 + 2 * 3") {
-        Ok(result) => println!("Result: {}", engine.display(result)),
+        Ok(result) => println!("Result: {}", result),
         Err(e) => eprintln!("Error: {}", e),
     }
+}
+```
+
+To work with JavaScript values themselves, open a scope. Every value it hands
+out is a `Local` that cannot outlive the scope, so no value can be used after
+the garbage collector has freed it:
+
+```rust
+use spacey_spidermonkey::{Args, Engine, JsResult, Local, Scope};
+
+fn double<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+    let n = s.to_number(args.get(0))?;
+    Ok(s.number(n * 2.0))
+}
+
+fn main() {
+    let mut engine = Engine::new();
+    engine.scope(|s| {
+        let f = s.new_function("double", 1, double, &[]);
+        let global = s.global_object();
+        s.set(global, "double", f).unwrap();
+    });
+    println!("{}", engine.eval("double(21)").unwrap()); // 42
+}
+```
+
+To keep a value between scopes, turn the `Local` into a `GlobalHandle`. A
+`GlobalHandle` roots its value until it is dropped, and `Scope::local` turns it
+back into a `Local` in a later scope:
+
+```rust
+use spacey_spidermonkey::{Engine, GlobalHandle, Obj};
+
+fn main() {
+    let mut engine = Engine::new();
+    let config: GlobalHandle<Obj> = engine.scope(|s| {
+        let o = s.new_object();
+        let debug = s.boolean(true);
+        s.set(o, "debug", debug).unwrap();
+        s.global(o)
+    });
+
+    engine.scope(|s| s.collect_garbage()); // `config` survives collection
+
+    engine.scope(|s| {
+        let o = s.local(&config);
+        let debug = s.get(o, "debug").unwrap();
+        assert_eq!(s.as_boolean(debug), Some(true));
+    });
 }
 ```
 

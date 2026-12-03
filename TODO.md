@@ -339,6 +339,51 @@ Found while reviewing the embedding core; not yet scheduled in a phase.
   `SyntaxError`
 - [ ] Direct `eval` runs in the global scope instead of the caller's
 
+## Embedding API (Stage B, done)
+
+Stage B of `docs/specs/2026-12-02-spacey-only-servo-design.md` made the public
+embedding API memory-safe. Safe code can no longer hold a value across a
+collection and read a freed cell.
+
+- [x] `Engine::scope` / `Context::scope` hand out a `Scope`; values are `Local`
+  handles tied to the scope's lifetime, backed by the root stack
+- [x] `GlobalHandle` (rooting), `WeakHandle` (cleared on death, optional
+  callback, traced by an owning host object) and `PinnedKey` handles; a stale
+  or foreign handle panics with a message instead of reading memory
+- [x] Raw `Value`, `Gc<T>` and `PropertyKey` are crate-private; `Engine::eval`
+  returns an `OwnedValue`
+- [x] Scoped host functions and typed host objects (`Class`, `HostObject`,
+  checked downcast along the class's parent chain, hooks receive the receiver)
+- [x] Interface tables (methods, accessors, constants) and a per-realm
+  interface registry
+- [x] Host objects as realm globals, per-context and per-realm embedder data
+  slots
+- [x] Uncaught-error hook, heap limit with an out-of-memory callback
+- [x] Boundary collection points (entry into host functions and hooks, return
+  to the embedder) under `SPACEY_GC_ZEAL`, tested in CI in a release and a
+  debug (quarantine and poison) build
+- [x] Miri with Tree Borrows in CI, one parallel job per group, covering the
+  lib tests of `machine::heap`, `machine::roots`, `machine::string`,
+  `machine::host` and every scoped-API module (`machine::scope` itself and
+  its `object`, `global`, `class`, `embedder`, `function` and `interface`
+  submodules). The interpreter, compiler, built-ins, `machine::interrupt`
+  and the integration tests do not run under Miri, nor do the three embedder
+  heap-limit tests that depend on a 10 s wall-clock safety net
+- [x] Criterion benchmarks (`cargo bench -p spacey-spidermonkey --bench engine`)
+
+Known limits of stage B:
+
+- The heap limit is enforced only at collection points (interpreter
+  safepoints and calls from Rust): allocation never collects nor checks it,
+  so one large allocation, or straight-line code between two collection
+  points, can take the heap past the limit before the check terminates the
+  script.
+- Values are NaN-boxed: a heap pointer is stored as an integer and rebuilt
+  with exposed provenance (`Gc::from_addr`). Miri warns about that
+  integer-to-pointer cast (`machine/heap.rs:290`), and Tree Borrows checks
+  accesses through such pointers only loosely, so Miri can miss aliasing
+  bugs on that path.
+
 ---
 
 ## Notes

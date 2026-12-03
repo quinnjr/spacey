@@ -9,6 +9,9 @@ description = "Servo browser integration with Spacey JavaScript engine"
 keywords = ["servo", "browser", "javascript", "engine", "dom"]
 categories = ["web-programming", "gui"]
 
+[lib]
+bench = false
+
 [dependencies]
 # Spacey JavaScript engine
 spacey-spidermonkey = { workspace = true }

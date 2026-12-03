@@ -68,11 +68,11 @@ impl SpaceyRuntime {
     }
 
     /// Execute JavaScript in the runtime, returning the completion value
-    /// as a string (see `Engine::display`).
+    /// as a string (see `OwnedValue`).
     pub fn execute(&self, source: &str) -> Result<String, String> {
         let mut engine = self.engine.borrow_mut();
         let value = engine.eval(source).map_err(|e| format!("{:?}", e))?;
-        Ok(engine.display(value))
+        Ok(value.to_string())
     }
 
     /// Get the engine instance.

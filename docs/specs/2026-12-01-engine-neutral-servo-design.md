@@ -1,6 +1,6 @@
 # Engine-neutral Servo and a Spacey-only browser
 
-Status: draft for approval
+Status: stage A done; superseded after stage A by `2026-12-02-spacey-only-servo-design.md`
 Date: 2026-12-01
 
 ## Intent

@@ -27,15 +27,19 @@
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{Context, JsResult, Value};
+/// use spacey_spidermonkey::machine::{Context, JsResult, Scope};
 ///
-/// fn fails(ctx: &mut Context) -> JsResult<()> {
-///     Err(ctx.throw(Value::number(1.0)))
+/// fn fails(s: &mut Scope<'_>) -> JsResult<()> {
+///     let one = s.number(1.0);
+///     Err(s.throw(one))
 /// }
 ///
-/// let mut ctx = Context::new();
-/// assert!(fails(&mut ctx).is_err());
-/// assert_eq!(ctx.take_exception(), Some(Value::number(1.0)));
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     assert!(fails(s).is_err());
+///     let e = s.take_exception().unwrap();
+///     assert_eq!(s.as_number(e), Some(1.0));
+/// });
 /// ```
 #[must_use = "a Thrown marks a pending exception that must be propagated"]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,10 +50,13 @@ pub struct Thrown;
 /// # Examples
 ///
 /// ```
-/// use spacey_spidermonkey::machine::{JsResult, Value};
+/// use spacey_spidermonkey::machine::{Context, JsResult};
 ///
-/// let ok: JsResult<Value> = Ok(Value::NULL);
-/// assert!(ok.is_ok());
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let ok: JsResult<_> = Ok(s.null());
+///     assert!(ok.is_ok());
+/// });
 /// ```
 pub type JsResult<T> = Result<T, Thrown>;
 
@@ -112,15 +119,9 @@ impl ErrorKind {
 ///
 /// # Examples
 ///
-/// ```
-/// use spacey_spidermonkey::machine::{Context, ErrorKind, ObjectKind};
-///
-/// let mut cx = Context::new();
-/// let e = cx.new_error(ErrorKind::Type, "m");
-/// assert!(matches!(*e.kind(), ObjectKind::Error(_)));
-/// ```
+/// The example is the unit test `tests::doc_errordata`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ErrorData {
+pub(crate) struct ErrorData {
     /// The origin name of the script that was running, `""` if none was.
     pub(crate) origin: String,
     /// The line, `0` if no script was running.
@@ -136,7 +137,7 @@ pub struct ErrorData {
 /// properties converted to strings, and `origin`, `line` and `stack` say
 /// where it was created. For any other value, `name` is empty, `message` is
 /// the value converted to a string, `origin` and `stack` are empty and
-/// `line` is 0. See [`Context::error_report`](crate::machine::Context::error_report).
+/// `line` is 0. See [`Scope::error_report`](crate::machine::Scope::error_report).
 ///
 /// # Examples
 ///
@@ -145,12 +146,14 @@ pub struct ErrorData {
 ///
 /// let mut cx = Context::new();
 /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-/// assert!(cx.evaluate("null.x;", &origin).is_err());
-/// let e = cx.take_exception().unwrap();
-/// let report = cx.error_report(e);
-/// assert_eq!(report.name, "TypeError");
-/// assert_eq!((report.origin.as_str(), report.line), ("a.js", 1));
-/// assert_eq!(report.stack, "@a.js:1");
+/// cx.scope(|s| {
+///     assert!(s.evaluate("null.x;", &origin).is_err());
+///     let e = s.take_exception().unwrap();
+///     let report = s.error_report(e);
+///     assert_eq!(report.name, "TypeError");
+///     assert_eq!((report.origin.as_str(), report.line), ("a.js", 1));
+///     assert_eq!(report.stack, "@a.js:1");
+/// });
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ErrorReport {
@@ -165,6 +168,19 @@ pub struct ErrorReport {
     /// The script stack when the error was created, innermost first, one
     /// `function@origin:line` per line.
     pub stack: String,
+}
+
+impl ErrorReport {
+    /// The report as text: `name: message`, `name` alone when the message
+    /// is empty, or the message alone for a thrown value that is not an
+    /// error.
+    pub(crate) fn text(&self) -> String {
+        match (self.name.is_empty(), self.message.is_empty()) {
+            (true, _) => self.message.clone(),
+            (false, true) => self.name.clone(),
+            (false, false) => format!("{}: {}", self.name, self.message),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -625,5 +641,15 @@ mod tests {
             eval_in(&mut cx, "String(e) + \",\" + (e instanceof Error);"),
             Ok("InternalError: m,true".to_owned())
         );
+    }
+
+    /// Moved from the doc example of `ErrorData`.
+    #[test]
+    fn doc_errordata() {
+        use crate::machine::{Context, ErrorKind, ObjectKind};
+
+        let mut cx = Context::new();
+        let e = cx.new_error(ErrorKind::Type, "m");
+        assert!(matches!(*e.kind(), ObjectKind::Error(_)));
     }
 }

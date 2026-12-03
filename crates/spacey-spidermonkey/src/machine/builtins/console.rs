@@ -112,7 +112,8 @@ impl Context {
     /// text. The garbage collector does not trace it, so it must not hold
     /// `Gc` handles or values. A panic in the sink is not caught: it
     /// unwinds out of the `console` call and the script running it, out of
-    /// [`Context::evaluate`] (or whichever call ran the script) to the
+    /// [`Scope::evaluate`](crate::machine::Scope::evaluate) (or whichever
+    /// call ran the script) to the
     /// embedder, and the context may be left in the middle of that call,
     /// so it should be dropped rather than used again.
     ///
@@ -130,7 +131,7 @@ impl Context {
     ///     sink.borrow_mut().push((level, text.to_owned()));
     /// })));
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
-    /// cx.evaluate("console.warn('low', 2);", &origin).unwrap();
+    /// cx.scope(|s| s.evaluate("console.warn('low', 2);", &origin).map(|_| ())).unwrap();
     /// assert_eq!(*seen.borrow(), [(ConsoleLevel::Warn, "low 2".to_owned())]);
     /// ```
     pub fn set_console_sink(&mut self, sink: Option<ConsoleSink>) {
