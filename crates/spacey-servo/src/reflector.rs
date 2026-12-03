@@ -76,6 +76,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::fmt;
 use std::marker::PhantomData;
+use std::ptr;
 use std::rc::Rc;
 
 use spacey_spidermonkey::machine::{
@@ -230,7 +231,8 @@ impl Reflector {
 /// # Panics
 ///
 /// Panics if `object`'s reflector link is already set (it holds a clone
-/// of another object's link).
+/// of another object's link). In debug builds, also panics if `T::CLASS`
+/// is not `T::INTERFACE.class`.
 ///
 /// # Examples
 ///
@@ -270,14 +272,21 @@ pub fn reflect_dom_object<'s, T: DomObject>(
         !object.reflector().is_set(),
         "reflect_dom_object called with an object that already has a reflector"
     );
+    debug_assert!(
+        ptr::eq(T::CLASS, T::INTERFACE.class),
+        "a DomObject's class must be its interface's class"
+    );
     let proto = interface_prototype(s, T::INTERFACE)?;
     let obj = s.new_host_object(Some(proto), object);
     let weak = Rc::new(s.weak(obj));
     let object = s
         .downcast::<T>(obj)
         .expect("the reflector was just made from a T");
-    // Cannot fail: the link was checked empty above.
-    let _ = object.reflector().0.set(weak);
+    object
+        .reflector()
+        .0
+        .set(weak)
+        .expect("a DomObject is reflected once");
     Ok(obj)
 }
 
@@ -695,6 +704,38 @@ mod tests {
         fn reflector(&self) -> &Reflector {
             &self.reflector
         }
+    }
+
+    static MISMATCHED_CLASS: Class = Class::new("Mismatched");
+
+    /// A DOM object whose class is not its interface's class.
+    struct Mismatched {
+        reflector: Reflector,
+    }
+
+    impl HostObject for Mismatched {
+        const CLASS: &'static Class = &MISMATCHED_CLASS;
+    }
+
+    impl DomObject for Mismatched {
+        const INTERFACE: &'static InterfaceSpec = &THING;
+
+        fn reflector(&self) -> &Reflector {
+            &self.reflector
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "its interface's class")]
+    fn test_reflect_dom_object_checks_class_matches_interface() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let object = Box::new(Mismatched {
+                reflector: Reflector::new(),
+            });
+            let _ = reflect_dom_object(s, object);
+        });
     }
 
     static THING2_CLASS: Class = Class::new("Thing2");
