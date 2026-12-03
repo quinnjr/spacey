@@ -89,7 +89,7 @@
 //! cx.scope(|s| {
 //!     let element = Element { node: Node { reflector: Reflector::new() }, tag: "p" };
 //!     let element = reflect_dom_object(s, Box::new(element)).unwrap();
-//!     let node: &Node = (*element).upcast::<Node>();
+//!     let node: &Node = element.upcast::<Node>();
 //!     assert!(node.is::<Element>());
 //!     assert_eq!(node.downcast::<Element>().unwrap().tag, "p");
 //! });
@@ -386,11 +386,11 @@ pub trait Castable: DomObject + Sized {
     ///     let node: &Node = element.as_parent();
     ///     assert_eq!(node.downcast::<Element>().unwrap().tag, "a");
     ///     let plain = reflect_dom_object(s, Box::new(Node { reflector: Reflector::new() })).unwrap();
-    ///     assert!(Castable::downcast::<Element>(&*plain).is_none());
+    ///     assert!(plain.downcast::<Element>().is_none());
     /// });
     /// ```
     fn downcast<T: DerivedFrom<Self>>(&self) -> Option<DomRoot<T>> {
-        DomRoot::from_ref(self).downcast::<T>().ok()
+        DomRoot::downcast::<T>(DomRoot::from_ref(self))
     }
 }
 
@@ -639,8 +639,8 @@ mod tests {
         let root = cx.scope(|s| reflect_dom_object(s, new_element()).unwrap());
         let again = DomRoot::from_ref(&*root);
         assert!(again == root);
-        let node = DomRoot::from_ref((*root).upcast::<Node>());
-        assert!(node == root.clone().upcast::<Node>());
+        let node = DomRoot::from_ref(root.upcast::<Node>());
+        assert!(node == DomRoot::upcast::<Node>(root.clone()));
         assert!(ptr::eq(&*node, &root.node));
     }
 
@@ -648,18 +648,20 @@ mod tests {
     fn test_upcast_ref_and_root() {
         let mut cx = Context::new();
         let element = cx.scope(|s| reflect_dom_object(s, new_element()).unwrap());
-        assert!(ptr::eq((*element).upcast::<Node>(), &element.node));
+        assert!(ptr::eq(element.upcast::<Node>(), &element.node));
         assert!(ptr::eq(
-            (*element).upcast::<EventTarget>(),
+            element.upcast::<EventTarget>(),
             &element.node.event_target
         ));
-        let node: DomRoot<Node> = element.clone().upcast::<Node>();
+        let node: DomRoot<Node> = DomRoot::upcast(element.clone());
         assert!(ptr::eq(&*node, &element.node));
-        let target: DomRoot<EventTarget> = node.clone().upcast::<EventTarget>();
+        let target: DomRoot<EventTarget> = DomRoot::upcast(node.clone());
         assert!(ptr::eq(&*target, &element.node.event_target));
         cx.scope(|s| s.collect_garbage());
         assert!(target.is::<Element>() && target.is::<Node>());
         let back = target.downcast::<Element>().expect("an Element");
+        assert!(back == element);
+        let back = DomRoot::downcast::<Element>(target).expect("an Element");
         assert!(back == element);
     }
 
@@ -668,12 +670,12 @@ mod tests {
         let mut cx = Context::new();
         let dropped = Rc::new(Cell::new(false));
         let text = cx.scope(|s| reflect_dom_object(s, new_text(&dropped)).unwrap());
-        let node = text.clone().upcast::<Node>();
+        let node = DomRoot::upcast::<Node>(text.clone());
         assert!(!node.is::<Element>());
         assert!(node.is::<Text>() && node.is::<EventTarget>());
-        assert!(Castable::downcast::<Element>(&*node).is_none());
-        let node = node.downcast::<Element>().expect_err("not an Element");
-        let back = Castable::downcast::<Text>(&*node).expect("a Text");
+        assert!(node.downcast::<Element>().is_none());
+        assert!(DomRoot::downcast::<Element>(node.clone()).is_none());
+        let back = node.downcast::<Text>().expect("a Text");
         assert!(back == text);
     }
 
@@ -684,7 +686,7 @@ mod tests {
         let owner = cx.scope(|s| {
             let owner = reflect_dom_object(s, new_element()).unwrap();
             let text = reflect_dom_object(s, new_text(&dropped)).unwrap();
-            owner.node.first_child.set(Some((*text).upcast::<Node>()));
+            owner.node.first_child.set(Some(text.upcast::<Node>()));
             owner
         });
         // Only the owner is rooted; its traced member keeps the text alive.

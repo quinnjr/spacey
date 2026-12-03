@@ -196,7 +196,9 @@ pub(crate) fn new_dom_exception<'s>(
         message,
         location,
     };
-    Ok(reflect_dom_object(s, Box::new(exception))?.reflector(s))
+    Ok(reflect_dom_object(s, Box::new(exception))?
+        .reflector()
+        .get_jsobject(s))
 }
 
 /// The error info of `obj` if it is a `DOMException`: `"{name}: {message}"`

@@ -72,7 +72,7 @@
 //! let origin = ScriptOrigin { name: "a.js", line: 1 };
 //! cx.scope(|s| {
 //!     let bag = Box::new(Bag { reflector: Reflector::new(), items: vec!["x", "y"] });
-//!     let bag = reflect_dom_object(s, bag).unwrap().reflector(s);
+//!     let bag = reflect_dom_object(s, bag).unwrap().reflector().get_jsobject(s);
 //!     let proto = interface_prototype(s, &BAG).unwrap();
 //!     define_iterator_symbol::<Bag>(s, proto).unwrap();
 //!     let global = s.global_object();
@@ -1474,32 +1474,50 @@ mod tests {
             reflector: Reflector::new(),
             items: RefCell::new(vec!["x".into(), "y".into()]),
         });
-        let bag = reflect_dom_object(s, bag).unwrap().reflector(s);
+        let bag = reflect_dom_object(s, bag)
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
         let pairs = Box::new(Pairs {
             reflector: Reflector::new(),
             pairs: vec![("a", "1"), ("b", "2")],
         });
-        let pairs = reflect_dom_object(s, pairs).unwrap().reflector(s);
+        let pairs = reflect_dom_object(s, pairs)
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
         let m = Box::new(TestMap {
             reflector: Reflector::new(),
             entries: RefCell::new(Vec::new()),
         });
-        let m = reflect_dom_object(s, m).unwrap().reflector(s);
+        let m = reflect_dom_object(s, m)
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
         let ro = Box::new(RoMap {
             reflector: Reflector::new(),
             entries: RefCell::new(vec![("k".into(), Finite::<f64>::new(7.0).unwrap())]),
         });
-        let ro = reflect_dom_object(s, ro).unwrap().reflector(s);
+        let ro = reflect_dom_object(s, ro)
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
         let t = Box::new(TestSet {
             reflector: Reflector::new(),
             entries: RefCell::new(Vec::new()),
         });
-        let t = reflect_dom_object(s, t).unwrap().reflector(s);
+        let t = reflect_dom_object(s, t)
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
         let rs = Box::new(RoSet {
             reflector: Reflector::new(),
             entries: RefCell::new(vec!["q".into()]),
         });
-        let rs = reflect_dom_object(s, rs).unwrap().reflector(s);
+        let rs = reflect_dom_object(s, rs)
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
 
         let proto = interface_prototype(s, &BAG).unwrap();
         define_iterator_symbol::<Bag>(s, proto).unwrap();
@@ -1706,7 +1724,10 @@ mod tests {
                 reflector: Reflector::new(),
                 items: RefCell::new(vec!["x".into(), "y".into()]),
             });
-            let bag = reflect_dom_object(s, bag).unwrap().reflector(s);
+            let bag = reflect_dom_object(s, bag)
+                .unwrap()
+                .reflector()
+                .get_jsobject(s);
             let values = s.get(bag, "values").unwrap();
             let it = s.call(values, bag.value(), &[]).unwrap();
             let it = s.to_object_local(it).unwrap();

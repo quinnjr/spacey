@@ -992,7 +992,10 @@ mod tests {
             listener: RefCell::new(None),
             handler: RefCell::new(None),
         });
-        let owner = reflect_dom_object(s, owner).unwrap().reflector(s);
+        let owner = reflect_dom_object(s, owner)
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
         let make = object(s, "(function (o) { return function () { return o; }; });");
         let undefined = s.undefined();
         let f = s.call(make, undefined, &[owner.value()]).unwrap();

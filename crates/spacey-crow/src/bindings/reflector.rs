@@ -77,10 +77,11 @@ use std::cell::{OnceCell, RefCell};
 use std::fmt;
 use std::ops::Deref;
 use std::ptr;
+use std::rc::Rc;
 
 use crate::machine::{
     AnyHostRef, HostObject, HostRef, HostRoot, HostView, JsResult, Local, Obj, RealmHandle, Scope,
-    Tracer,
+    Tracer, WeakHandle,
 };
 
 use crate::bindings::inheritance::DerivedFrom;
@@ -143,7 +144,15 @@ pub trait DomObject: HostObject + HostView {
 /// assert!(!reflector.is_set());
 /// ```
 #[derive(Clone, Default)]
-pub struct Reflector(OnceCell<AnyHostRef>);
+pub struct Reflector(OnceCell<Link>);
+
+/// The link a [`Reflector`] holds: the reflector as a host reference (for
+/// roots) and as a weak handle (for locals).
+#[derive(Clone, Debug)]
+struct Link {
+    host: AnyHostRef,
+    object: Rc<WeakHandle<Obj>>,
+}
 
 impl fmt::Debug for Reflector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -219,10 +228,65 @@ impl Reflector {
     /// let mut cx = Context::new();
     /// cx.scope(|s| {
     ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
-    ///     assert_eq!((*text).reflector().host().concrete_type(), TypeId::of::<Text>());
+    ///     assert_eq!(text.reflector().host().concrete_type(), TypeId::of::<Text>());
     /// });
     /// ```
     pub fn host(&self) -> &AnyHostRef {
+        &self.link().host
+    }
+
+    /// The reflector, as a local of `s`: the same object every time.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the object has not been passed to [`reflect_dom_object`],
+    /// or if this is a clone that outlived the reflector.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, reflect_dom_object, with_dom};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static TEXT_CLASS: Class = Class::new("Text");
+    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+    ///
+    /// struct Text {
+    ///     reflector: Reflector,
+    /// }
+    /// impl HostObject for Text {
+    ///     const CLASS: &'static Class = &TEXT_CLASS;
+    /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
+    /// }
+    /// impl DomObject for Text {
+    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+    ///     fn reflector(&self) -> &Reflector {
+    ///         &self.reflector
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
+    ///     let a = text.reflector().get_jsobject(s);
+    ///     let b = text.reflector().get_jsobject(s);
+    ///     assert!(s.strict_equals(a.value(), b.value()));
+    ///     assert!(with_dom::<Text, _>(s, a, |_| ()).is_some());
+    /// });
+    /// ```
+    pub fn get_jsobject<'s>(&self, s: &mut Scope<'s>) -> Local<'s, Obj> {
+        s.upgrade(&self.link().object)
+            .expect("reflector link outlived its reflector")
+    }
+
+    /// The link, set by [`reflect_dom_object`].
+    fn link(&self) -> &Link {
         self.0
             .get()
             .expect("reflector used before reflect_dom_object")
@@ -232,7 +296,7 @@ impl Reflector {
 /// Makes the reflector of `object` in the current realm: a host object
 /// owning it, whose prototype is the interface prototype of
 /// `T::INTERFACE`. Sets the object's [`Reflector`] and returns a root of
-/// it; call [`DomRoot::reflector`] for the reflector as a local.
+/// it; call [`Reflector::get_jsobject`] for the reflector as a local.
 ///
 /// # Errors
 ///
@@ -277,7 +341,7 @@ impl Reflector {
 /// let mut cx = Context::new();
 /// cx.scope(|s| {
 ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
-///     let text = text.reflector(s);
+///     let text = text.reflector().get_jsobject(s);
 ///     let proto = interface_prototype(s, &TEXT).unwrap();
 ///     let actual = s.prototype_of(text).unwrap();
 ///     assert!(s.strict_equals(proto.value(), actual.value()));
@@ -294,15 +358,18 @@ pub fn reflect_dom_object<T: DomObject>(s: &mut Scope<'_>, object: Box<T>) -> Js
     );
     let proto = interface_prototype(s, T::INTERFACE)?;
     let obj = s.new_host_object(Some(proto), object);
-    let host = s
-        .any_host_ref(obj)
-        .expect("the reflector was just made as a typed host object");
+    let link = Link {
+        host: s
+            .any_host_ref(obj)
+            .expect("the reflector was just made as a typed host object"),
+        object: Rc::new(s.weak(obj)),
+    };
     let root = s
         .host_root::<T>(obj)
         .expect("a DomObject's HostView must accept the type itself");
     root.reflector()
         .0
-        .set(host)
+        .set(link)
         .expect("a DomObject is reflected once");
     Ok(DomRoot(root))
 }
@@ -352,7 +419,7 @@ pub fn reflect_dom_object<T: DomObject>(s: &mut Scope<'_>, object: Box<T>) -> Js
 ///     let realm = s.create_realm();
 ///     let text = Box::new(Text { reflector: Reflector::new() });
 ///     let text = reflect_dom_object_in_realm(s, &realm, text).unwrap();
-///     let text = text.reflector(s);
+///     let text = text.reflector().get_jsobject(s);
 ///     assert!(s.realm_of_object(text) == realm);
 /// });
 /// ```
@@ -400,7 +467,7 @@ pub fn reflect_dom_object_in_realm<T: DomObject>(
 /// let mut cx = Context::new();
 /// cx.scope(|s| {
 ///     let text = Box::new(Text { reflector: Reflector::new(), data: "hi".into() });
-///     let text = reflect_dom_object(s, text).unwrap().reflector(s);
+///     let text = reflect_dom_object(s, text).unwrap().reflector().get_jsobject(s);
 ///     assert_eq!(with_dom::<Text, _>(s, text, |t| t.data.len()), Some(2));
 ///     let plain = s.new_object();
 ///     assert_eq!(with_dom::<Text, _>(s, plain, |t| t.data.len()), None);
@@ -467,7 +534,8 @@ impl<T: DomObject> DomRoot<T> {
     /// # Panics
     ///
     /// Panics if `obj` has not been reflected, if its context was dropped,
-    /// or if called while the collector is marking (from a `trace` hook).
+    /// if `T`'s [`HostView`] does not accept the object's concrete type, or
+    /// if called while the collector is marking (from a `trace` hook).
     ///
     /// # Examples
     ///
@@ -506,59 +574,16 @@ impl<T: DomObject> DomRoot<T> {
     /// });
     /// ```
     pub fn from_ref(obj: &T) -> DomRoot<T> {
-        let root = obj.reflector().host().root_as::<T>().expect(
-            "DomRoot::from_ref: the reflector's context is gone, \
-             or T's HostView does not accept its concrete type",
+        let host = obj.reflector().host();
+        assert!(
+            T::view_of(host.concrete_type()).is_some(),
+            "DomRoot::from_ref: {}'s HostView does not accept the object's concrete type",
+            T::INTERFACE.name
         );
+        let root = host
+            .root_as::<T>()
+            .expect("DomRoot::from_ref: the object was collected or its context dropped");
         DomRoot(root)
-    }
-
-    /// The reflector, as a local of `s`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `s` belongs to another context than the reflector.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::any::TypeId;
-    ///
-    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, reflect_dom_object, with_dom};
-    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
-    ///
-    /// static TEXT_CLASS: Class = Class::new("Text");
-    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
-    ///
-    /// struct Text {
-    ///     reflector: Reflector,
-    /// }
-    /// impl HostObject for Text {
-    ///     const CLASS: &'static Class = &TEXT_CLASS;
-    /// }
-    /// impl HostView for Text {
-    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
-    ///         exact_view::<Text>(concrete)
-    ///     }
-    /// }
-    /// impl DomObject for Text {
-    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
-    ///     fn reflector(&self) -> &Reflector {
-    ///         &self.reflector
-    ///     }
-    /// }
-    ///
-    /// let mut cx = Context::new();
-    /// cx.scope(|s| {
-    ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
-    ///     let a = text.reflector(s);
-    ///     let b = text.reflector(s);
-    ///     assert!(s.strict_equals(a.value(), b.value()));
-    ///     assert!(with_dom::<Text, _>(s, a, |_| ()).is_some());
-    /// });
-    /// ```
-    pub fn reflector<'s>(&self, s: &mut Scope<'s>) -> Local<'s, Obj> {
-        self.0.local(s)
     }
 
     /// A traced member pointing at this object.
@@ -603,7 +628,10 @@ impl<T: DomObject> DomRoot<T> {
         Dom(self.0.downgrade())
     }
 
-    /// This root as a root of `U`, an interface `T` inherits from.
+    /// `root` as a root of `U`, an interface `T` inherits from. An
+    /// associated function, so that `root.upcast()` reaches
+    /// [`Castable::upcast`](crate::bindings::Castable::upcast) through
+    /// `Deref`.
     ///
     /// # Panics
     ///
@@ -655,24 +683,26 @@ impl<T: DomObject> DomRoot<T> {
     /// cx.scope(|s| {
     ///     let element = Element { node: Node { reflector: Reflector::new() } };
     ///     let element = reflect_dom_object(s, Box::new(element)).unwrap();
-    ///     let node: DomRoot<Node> = element.clone().upcast::<Node>();
+    ///     let node: DomRoot<Node> = DomRoot::upcast::<Node>(element.clone());
     ///     assert!(std::ptr::eq(&*node, &element.node));
     /// });
     /// ```
-    pub fn upcast<U: DomObject>(self) -> DomRoot<U>
+    pub fn upcast<U: DomObject>(root: Self) -> DomRoot<U>
     where
         T: DerivedFrom<U>,
     {
-        let root = self
+        let root = root
             .0
             .cast::<U>()
             .expect("a base's HostView must accept every type derived from it");
         DomRoot(root)
     }
 
-    /// This root as a root of `U`, an interface inheriting from `T`, or
-    /// the root back if the object's concrete type is not `U` or derived
-    /// from it.
+    /// `root` as a root of `U`, an interface inheriting from `T`, or `None`
+    /// if the object's concrete type is not `U` or derived from it. An
+    /// associated function, so that `root.downcast()` reaches
+    /// [`Castable::downcast`](crate::bindings::Castable::downcast) through
+    /// `Deref`.
     ///
     /// # Examples
     ///
@@ -719,17 +749,14 @@ impl<T: DomObject> DomRoot<T> {
     /// cx.scope(|s| {
     ///     let element = Element { node: Node { reflector: Reflector::new() } };
     ///     let element = reflect_dom_object(s, Box::new(element)).unwrap();
-    ///     let node: DomRoot<Node> = element.clone().upcast();
-    ///     assert!(node.downcast::<Element>().unwrap() == element);
+    ///     let node: DomRoot<Node> = DomRoot::upcast(element.clone());
+    ///     assert!(DomRoot::downcast::<Element>(node).unwrap() == element);
     ///     let plain = reflect_dom_object(s, Box::new(Node { reflector: Reflector::new() })).unwrap();
-    ///     assert!(plain.downcast::<Element>().is_err());
+    ///     assert!(DomRoot::downcast::<Element>(plain).is_none());
     /// });
     /// ```
-    pub fn downcast<U: DerivedFrom<T>>(self) -> Result<DomRoot<U>, DomRoot<T>> {
-        match self.0.cast::<U>() {
-            Some(root) => Ok(DomRoot(root)),
-            None => Err(self),
-        }
+    pub fn downcast<U: DerivedFrom<T>>(root: Self) -> Option<DomRoot<U>> {
+        root.0.cast::<U>().map(DomRoot)
     }
 }
 
@@ -1401,14 +1428,11 @@ mod tests {
         let dropped = Rc::new(Cell::new(false));
         cx.scope(|s| {
             let t = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
-            let r1 = t.reflector(s);
-            let again = (*t).reflector().host().root_as::<Thing>().unwrap();
+            let r1 = t.reflector().get_jsobject(s);
+            let again = t.reflector().host().root_as::<Thing>().unwrap();
             let r2 = again.local(s);
             assert!(s.strict_equals(r1.value(), r2.value()));
-            assert_eq!(
-                (*t).reflector().host().concrete_type(),
-                TypeId::of::<Thing>()
-            );
+            assert_eq!(t.reflector().host().concrete_type(), TypeId::of::<Thing>());
         });
     }
 
@@ -1416,6 +1440,32 @@ mod tests {
     #[should_panic(expected = "reflector used before reflect_dom_object")]
     fn test_reflector_host_before_reflect_panics() {
         Reflector::new().host();
+    }
+
+    #[test]
+    #[should_panic(expected = "reflector used before reflect_dom_object")]
+    fn test_get_jsobject_before_reflect_panics() {
+        let mut cx = Context::new();
+        let reflector = Reflector::new();
+        cx.scope(|s| {
+            reflector.get_jsobject(s);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "reflector link outlived its reflector")]
+    fn test_get_jsobject_after_collection_panics() {
+        let mut cx = Context::new();
+        let dropped = Rc::new(Cell::new(false));
+        let link = cx.scope(|s| {
+            let t = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
+            t.reflector.clone()
+        });
+        cx.scope(|s| s.collect_garbage());
+        assert!(dropped.get());
+        cx.scope(|s| {
+            link.get_jsobject(s);
+        });
     }
 
     #[test]
@@ -1432,7 +1482,8 @@ mod tests {
         cx.scope(|s| {
             let t = reflect_dom_object(s, Thing::new(&dropped))
                 .unwrap()
-                .reflector(s);
+                .reflector()
+                .get_jsobject(s);
             let thing = interface_object(s, &THING).unwrap();
             let global = s.global_object();
             s.set(global, "Thing", thing).unwrap();
@@ -1460,11 +1511,13 @@ mod tests {
                 }),
             )
             .unwrap()
-            .reflector(s);
+            .reflector()
+            .get_jsobject(s);
             assert!(with_dom::<Thing, _>(s, t2, |_| ()).is_none());
             let t = reflect_dom_object(s, Thing::new(&dropped))
                 .unwrap()
-                .reflector(s);
+                .reflector()
+                .get_jsobject(s);
             assert_eq!(with_dom::<Thing, _>(s, t, |_| 7), Some(7));
         });
     }
@@ -1622,7 +1675,8 @@ mod tests {
             let realm = s.create_realm();
             let t = reflect_dom_object_in_realm(s, &realm, Thing::new(&dropped))
                 .unwrap()
-                .reflector(s);
+                .reflector()
+                .get_jsobject(s);
             let actual = s.prototype_of(t).unwrap();
             let theirs = s.enter_realm(&realm, |n| {
                 let p = interface_prototype(n, &THING).unwrap();

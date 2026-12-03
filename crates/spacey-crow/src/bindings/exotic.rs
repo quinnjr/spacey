@@ -128,7 +128,7 @@ use crate::bindings::reflector::DomObject;
 ///     let items = RefCell::new(vec!["hi".to_string(), "yo".to_string()]);
 ///     let words = reflect_dom_object(s, Box::new(Words { reflector: Reflector::new(), items }))
 ///         .unwrap()
-///         .reflector(s);
+///         .reflector().get_jsobject(s);
 ///     let global = s.global_object();
 ///     s.set(global, "w", words).unwrap();
 ///     let v = s.evaluate("w[1] + w.hi + ('yo' in w) + delete w[0];", &origin).unwrap();
@@ -375,7 +375,7 @@ fn data_property(value: Local<'_>, writable: bool) -> Descriptor<'_> {
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -463,7 +463,7 @@ pub fn legacy_get<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -578,7 +578,7 @@ pub fn legacy_set<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -662,7 +662,7 @@ pub fn legacy_has<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -755,7 +755,7 @@ pub fn legacy_delete<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -848,7 +848,7 @@ pub fn legacy_own_keys<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -938,7 +938,7 @@ pub fn legacy_get_own<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -1279,7 +1279,8 @@ mod tests {
         let items = items.iter().map(|i| (*i).to_string()).collect();
         let obj = reflect_dom_object(s, Box::new(T::new(items)))
             .unwrap()
-            .reflector(s);
+            .reflector()
+            .get_jsobject(s);
         let global = s.global_object();
         s.set(global, name, obj).unwrap();
         obj
