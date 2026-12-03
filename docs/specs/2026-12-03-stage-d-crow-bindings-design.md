@@ -194,11 +194,11 @@ profiles (designer's call).
 
 ## Web-platform-tests baseline
 
-Recorded once on Crow's `develop` before the first port commit, with the
-default build: SpiderMonkey through `mozjs`, without `js_spacey_enabled`,
+Recorded once before the first port commit, on the parent of Crow's
+`b20ab18b0ad` (the last commit with `mach` and servoshell; `develop` has no
+shell until stage H), with the default build: SpiderMonkey through `mozjs`, without `js_spacey_enabled`,
 because the baseline is the reference Spacey must match (designer's call).
-Build with `scripts/build.sh`, run the upstream runner in `tests/wpt/tests` against the
-built shell for `dom/nodes`, `dom/events`, `dom/collections`,
+Build there with `./mach build --release` and run `./mach test-wpt` for `dom/nodes`, `dom/events`, `dom/collections`,
 `html/dom` and `html/semantics/interfaces.html`, and commit the per-test
 results to `tests/wpt/spacey-baseline.json` in Crow. Stage G compares
 against this file.
