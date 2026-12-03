@@ -14,6 +14,9 @@
 //! - **Callbacks** ([`CallbackFunction`], [`CallbackInterface`]): script
 //!   functions and objects that Rust holds weakly and calls later, in their
 //!   own realm.
+//! - **Legacy platform objects** ([`LegacyPlatformObject`], [`legacy_get`]
+//!   and the other `legacy_*` hooks): indexed and named properties, as on
+//!   `HTMLCollection` and `Storage`.
 //!
 //! # Examples
 //!
@@ -33,6 +36,7 @@ mod callback;
 mod conversions;
 mod dom_exception;
 mod error;
+mod exotic;
 mod interface;
 mod realm;
 mod reflector;
@@ -46,6 +50,10 @@ pub use conversions::{
 pub use dom_exception::DOM_EXCEPTION;
 pub use error::{
     DomError, ErrorInfo, Fallible, error_info_from_exception, take_pending_error, throw_dom_error,
+};
+pub use exotic::{
+    LegacyPlatformObject, legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has,
+    legacy_own_keys, legacy_set,
 };
 pub use interface::{
     ConstructorSpec, INTERFACE_REALM_DATA_SLOT, InterfaceSpec, PrototypeParentHook,
