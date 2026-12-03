@@ -162,6 +162,29 @@ impl<K: Kind> GlobalHandle<K> {
         }
     }
 
+    /// A weak handle to the same value, without a callback. A weak handle
+    /// made from a handle whose context is gone is cleared.
+    pub(super) fn to_weak(&self) -> WeakHandle<K> {
+        let slot = match self.slot.table() {
+            Some(table) => {
+                let value = table
+                    .get(self.slot.slot)
+                    .expect("a global's slot holds its root");
+                table.insert_weak(value, None)
+            }
+            None => self.slot.slot,
+        };
+        WeakHandle {
+            slot: TableSlot {
+                table: self.slot.table.clone(),
+                context: self.slot.context,
+                slot,
+                _not_send: PhantomData,
+            },
+            marker: PhantomData,
+        }
+    }
+
     /// The context that made the handle.
     pub(super) fn context(&self) -> ContextId {
         self.slot.context

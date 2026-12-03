@@ -42,10 +42,11 @@
 
 use std::rc::Rc;
 
-use crate::machine::{ErrorKind, JsResult, Local, Obj, Scope, Thrown, Tracer, WeakHandle};
+use crate::machine::{
+    COLLECTED, ErrorKind, JsResult, Local, Obj, Scope, Thrown, Tracer, WeakHandle,
+};
 
 use crate::bindings::conversions::{ConversionResult, FromJsVal};
-use crate::bindings::reflector::COLLECTED;
 
 /// What a callback call does with an exception the callback throws.
 ///

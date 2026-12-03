@@ -79,15 +79,11 @@ use std::marker::PhantomData;
 use std::ptr;
 use std::rc::Rc;
 
-use crate::machine::{HostObject, JsResult, Local, Obj, RealmHandle, Scope, Tracer, WeakHandle};
+use crate::machine::{
+    COLLECTED, HostObject, JsResult, Local, Obj, RealmHandle, Scope, Tracer, WeakHandle,
+};
 
 use crate::bindings::interface::{InterfaceSpec, interface_prototype};
-
-/// The panic message when a traced member ([`Dom`], or a callback) is read
-/// after its target was collected: its owner did not report it from
-/// `trace`.
-pub(crate) const COLLECTED: &str =
-    "traced member read after its target was collected; is it reported from trace?";
 
 /// A Rust type that lives inside a reflector and implements a WebIDL
 /// interface.

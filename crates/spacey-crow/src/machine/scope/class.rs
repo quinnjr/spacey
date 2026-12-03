@@ -497,7 +497,7 @@ fn typed_class(obj: Gc<Object>) -> Option<&'static Class> {
 }
 
 /// Runs `f` on the typed value of `obj`, if it has one.
-fn with_typed<R>(obj: Gc<Object>, f: impl FnOnce(&TypedHost) -> Option<R>) -> Option<R> {
+pub(super) fn with_typed<R>(obj: Gc<Object>, f: impl FnOnce(&TypedHost) -> Option<R>) -> Option<R> {
     match &*obj.kind() {
         ObjectKind::Host(data) => data.typed().and_then(f),
         _ => None,
