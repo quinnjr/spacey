@@ -352,8 +352,8 @@ macro_rules! finite_float {
 
 finite_float!(f32, f64);
 
-/// The UTF-16 code units of `v` converted to a string, lone surrogates
-/// replaced by U+FFFD.
+/// The raw UTF-16 code units of `v` converted to a string. Lone surrogates
+/// are still present; callers that need scalar values replace them later.
 fn string_units_of<'s>(s: &mut Scope<'s>, v: Local<'s>) -> JsResult<Vec<u16>> {
     let st = s.to_js_string(v)?;
     Ok(s.string_units(st))
@@ -552,6 +552,13 @@ mod tests {
         })
     }
 
+    /// Asserts the pending exception is a `TypeError` and clears it.
+    fn assert_pending_type_error(s: &mut Scope<'_>) {
+        assert!(s.has_pending_exception());
+        let e = s.take_exception().expect("an exception is pending");
+        assert_eq!(s.error_report(e).name, "TypeError");
+    }
+
     #[derive(Debug, PartialEq)]
     enum Row<T> {
         Ok(T),
@@ -565,7 +572,7 @@ mod tests {
         with_js(src, |s, v| match convert::<T>(s, v, behavior) {
             Ok(t) => Row::Ok(t),
             Err(_) => {
-                assert!(s.has_pending_exception());
+                assert_pending_type_error(s);
                 Row::Fail
             }
         })
@@ -574,7 +581,11 @@ mod tests {
     #[test]
     fn test_i8_conversion_behaviors() {
         use ConversionBehavior::{Clamp, Default, EnforceRange};
-        let rows: [(&str, ConversionBehavior, Row<i8>); 10] = [
+        let rows: [(&str, ConversionBehavior, Row<i8>); 14] = [
+            ("-2.5", Clamp, Row::Ok(-2)),
+            ("-1.5", Clamp, Row::Ok(-2)),
+            ("-0", Clamp, Row::Ok(0)),
+            ("-0", Default, Row::Ok(0)),
             ("300", Default, Row::Ok(44)),
             ("-129", Default, Row::Ok(127)),
             ("NaN", Default, Row::Ok(0)),
@@ -598,6 +609,12 @@ mod tests {
     fn test_wide_integer_conversions() {
         use ConversionBehavior::{Clamp, Default, EnforceRange};
         assert_eq!(int_row::<u32>("-1", Default), Row::Ok(4294967295));
+        assert_eq!(int_row::<u8>("-0.9", EnforceRange), Row::Ok(0));
+        assert_eq!(
+            int_row::<i32>("Math.pow(2,31)", Default),
+            Row::Ok(-2147483648)
+        );
+        assert_eq!(int_row::<u32>("Math.pow(2,32)", Default), Row::Ok(0));
         assert_eq!(int_row::<u8>("256", Default), Row::Ok(0));
         assert_eq!(int_row::<i16>("40000", Default), Row::Ok(-25536));
         assert_eq!(int_row::<u16>("-1", Clamp), Row::Ok(0));
@@ -686,6 +703,14 @@ mod tests {
             string_of("({toString: function(){return 't'}})", Default),
             "t"
         );
+        with_js("'\\uD83D\\uDE00'", |s, v| {
+            assert_eq!(
+                convert::<String>(s, v, StringificationBehavior::Default).unwrap(),
+                "😀"
+            );
+            let r = UsvString::from_js(s, v, ()).unwrap();
+            assert_eq!(r, ConversionResult::Success(UsvString("😀".into())));
+        });
         with_js("'a\\uD800b'", |s, v| {
             let r = UsvString::from_js(s, v, ()).unwrap();
             assert_eq!(r, ConversionResult::Success(UsvString("a\u{FFFD}b".into())));
@@ -696,7 +721,13 @@ mod tests {
     fn test_byte_string_conversions() {
         with_js("'\u{101}'", |s, v| {
             assert!(convert::<ByteString>(s, v, ()).is_err());
-            assert!(s.has_pending_exception());
+            assert_pending_type_error(s);
+        });
+        with_js("'\u{e9}'", |s, v| {
+            assert_eq!(
+                convert::<ByteString>(s, v, ()).unwrap(),
+                ByteString(vec![0xE9])
+            );
         });
         with_js("'ab'", |s, v| {
             assert_eq!(
@@ -735,7 +766,7 @@ mod tests {
             let r = <Local<'_, Obj>>::from_js(s, v, ()).unwrap();
             assert!(matches!(r, ConversionResult::Failure(m) if m == "Value is not an object."));
             assert!(convert::<Local<'_, Obj>>(s, v, ()).is_err());
-            assert!(s.has_pending_exception());
+            assert_pending_type_error(s);
         });
         with_js("({})", |s, v| {
             assert!(convert::<Local<'_, Obj>>(s, v, ()).is_ok());
