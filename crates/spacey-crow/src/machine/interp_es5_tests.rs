@@ -368,3 +368,47 @@ fn test_json_deep_nesting_fails_cleanly() {
         "[[[[[[[[[[1]]]]]]]]]]"
     );
 }
+
+#[test]
+fn test_json_parse_accepts_comments() {
+    // Not ES5: JSON.parse takes `//` and `/* */` comments wherever JSON
+    // allows whitespace (the only JSON5 extension Spacey supports).
+    assert_eq!(
+        ok("JSON.parse('/* a */ [1, // b\\n 2] // end').join();"),
+        "1,2"
+    );
+    assert_eq!(ok("JSON.parse('{\"a\" /*x*/ : /*y*/ 1 /**/}').a;"), "1");
+    assert_eq!(ok("JSON.parse('// only\\r5');"), "5");
+    assert_eq!(ok("JSON.parse('/***/7/* multi\\nline */');"), "7");
+    // Comment syntax inside a string is part of the string.
+    assert_eq!(
+        ok("JSON.parse('\"// not /* a */ comment\"');"),
+        "// not /* a */ comment"
+    );
+    // Revivers see the parsed values only.
+    assert_eq!(
+        ok("JSON.parse('[1 /* c */]', function (k, v) { return v; })[0];"),
+        "1"
+    );
+}
+
+#[test]
+fn test_json_parse_rejects_bad_comments() {
+    for text in [
+        "[1] /* open",
+        "/",
+        "[1 / 2]",
+        "/* /* */ */ 1",
+        "1 /",
+        "/ / 1",
+        "// only",
+        // U+2028 does not end a comment: JSON has no such line terminator.
+        "// a\u{2028} 8",
+    ] {
+        let src = format!(
+            "try {{ JSON.parse('{}'); 'parsed' }} catch (e) {{ e.name; }}",
+            text.replace('\\', "\\\\").replace('\'', "\\'")
+        );
+        assert_eq!(ok(&src), "SyntaxError", "JSON.parse({text:?})");
+    }
+}

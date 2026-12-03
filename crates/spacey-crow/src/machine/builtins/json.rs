@@ -9,7 +9,12 @@
 //! Both recurse once per nesting level of their input and are guarded by
 //! the stack budget, so hostile nesting is a `RangeError` rather than a
 //! stack overflow. `JSON.stringify` escapes lone surrogates (ES2019's
-//! well-formed `JSON.stringify`); everything else follows ES5.
+//! well-formed `JSON.stringify`).
+//!
+//! Not ES5: `JSON.parse` accepts `//` and `/* */` comments wherever the
+//! JSON grammar allows whitespace, as JSON5 does, so it parses some text
+//! the standard rejects. Comments are the only JSON5 extension; trailing
+//! commas, unquoted keys, single quotes and the rest stay syntax errors.
 //!
 //! Script runs from both (`toJSON`, a replacer or reviver, getters and
 //! `toString`), and may collect garbage, so every value held across such a
@@ -180,9 +185,9 @@ struct JsonParser<'a> {
 impl JsonParser<'_> {
     /// JSONText: one value, with only JSON whitespace around it.
     fn parse_text(&mut self, cx: &mut Context) -> JsResult<Value> {
-        self.skip_whitespace();
+        self.skip_whitespace(cx)?;
         let value = self.parse_value(cx)?;
-        self.skip_whitespace();
+        self.skip_whitespace(cx)?;
         if self.pos < self.units.len() {
             return Err(self.unexpected(cx));
         }
@@ -193,10 +198,39 @@ impl JsonParser<'_> {
         self.units.get(self.pos).copied()
     }
 
-    /// JSONWhiteSpace: tab, line feed, carriage return and space only.
-    fn skip_whitespace(&mut self) {
-        while matches!(self.peek(), Some(0x09 | 0x0A | 0x0D | 0x20)) {
-            self.pos += 1;
+    /// JSONWhiteSpace (tab, line feed, carriage return and space) and,
+    /// beyond ES5, comments: `//` to the end of the line and `/* */`, which
+    /// do not nest.
+    fn skip_whitespace(&mut self, cx: &mut Context) -> JsResult<()> {
+        loop {
+            match self.peek() {
+                Some(0x09 | 0x0A | 0x0D | 0x20) => self.pos += 1,
+                Some(0x2F) => match self.units.get(self.pos + 1) {
+                    // A line comment ends at a line feed or carriage
+                    // return, JSON's only line terminators.
+                    Some(0x2F) => {
+                        self.pos += 2;
+                        while !matches!(self.peek(), None | Some(0x0A | 0x0D)) {
+                            self.pos += 1;
+                        }
+                    }
+                    Some(0x2A) => {
+                        let body = self.pos + 2;
+                        let Some(end) = self.units[body..]
+                            .windows(2)
+                            .position(|w| w == [0x2A, 0x2F])
+                        else {
+                            self.pos = self.units.len();
+                            return Err(
+                                cx.throw_error(ErrorKind::Syntax, "Unterminated comment in JSON")
+                            );
+                        };
+                        self.pos = body + end + 2;
+                    }
+                    _ => return Err(self.unexpected(cx)),
+                },
+                _ => return Ok(()),
+            }
         }
     }
 
@@ -263,23 +297,23 @@ impl JsonParser<'_> {
         check_depth(cx)?;
         self.pos += 1; // '{'
         let object = cx.new_object();
-        self.skip_whitespace();
+        self.skip_whitespace(cx)?;
         if self.peek() == Some(0x7D) {
             self.pos += 1;
             return Ok(Value::object(object));
         }
         loop {
             cx.check_interrupt()?;
-            self.skip_whitespace();
+            self.skip_whitespace(cx)?;
             if self.peek() != Some(0x22) {
                 return Err(self.unexpected(cx));
             }
             let name = self.parse_string(cx)?;
             let name = Value::string(cx.heap.alloc(JsString::from_vec(name)));
             let key = to_property_key(cx, name)?;
-            self.skip_whitespace();
+            self.skip_whitespace(cx)?;
             self.expect(cx, b':')?;
-            self.skip_whitespace();
+            self.skip_whitespace(cx)?;
             let value = self.parse_value(cx)?;
             // Parsing runs no script and allocation never collects, so the
             // object under construction needs no root.
@@ -288,7 +322,7 @@ impl JsonParser<'_> {
                 key,
                 PropertyDescriptor::data(value, true, true, true),
             )?;
-            self.skip_whitespace();
+            self.skip_whitespace(cx)?;
             match self.peek() {
                 Some(0x2C) => self.pos += 1,
                 Some(0x7D) => {
@@ -305,16 +339,16 @@ impl JsonParser<'_> {
         check_depth(cx)?;
         self.pos += 1; // '['
         let mut elements = Vec::new();
-        self.skip_whitespace();
+        self.skip_whitespace(cx)?;
         if self.peek() == Some(0x5D) {
             self.pos += 1;
             return Ok(Value::object(cx.new_array(&elements)));
         }
         loop {
             cx.check_interrupt()?;
-            self.skip_whitespace();
+            self.skip_whitespace(cx)?;
             elements.push(self.parse_value(cx)?);
-            self.skip_whitespace();
+            self.skip_whitespace(cx)?;
             match self.peek() {
                 Some(0x2C) => self.pos += 1,
                 Some(0x5D) => {
