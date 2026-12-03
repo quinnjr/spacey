@@ -891,7 +891,7 @@ coverage:
 
 ## Pre-commit Hook
 
-Add coverage check to `.husky/pre-push`:
+Add coverage check to `.cargo-husky/hooks/pre-push`:
 
 ```bash
 #!/bin/bash
