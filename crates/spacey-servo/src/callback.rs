@@ -86,20 +86,25 @@ pub enum CallbackError {
     /// The callback threw; the exception was reported and nothing is
     /// pending.
     Reported,
-    /// The callback threw and the exception is pending (under
-    /// [`ExceptionHandling::Rethrow`], or when script was terminated, which
-    /// leaves nothing to report).
+    /// The callback threw and the exception is pending, under
+    /// [`ExceptionHandling::Rethrow`]. Under either mode, also when script
+    /// was terminated ([`Scope::is_terminating`]), by an interrupt (nothing
+    /// pending) or by running out of memory (`RangeError: Out of memory`
+    /// pending, left as it is): a termination is not a script error to
+    /// report, and it must keep unwinding.
     Thrown(Thrown),
 }
 
 /// Applies `mode` to the exception pending after `thrown`.
 fn handle_exception(s: &mut Scope<'_>, thrown: Thrown, mode: ExceptionHandling) -> CallbackError {
-    if mode == ExceptionHandling::Rethrow {
+    // A termination keeps unwinding, whatever the mode. Running out of
+    // memory leaves `RangeError: Out of memory` pending, which is not the
+    // script's error to report: leave it for the embedder.
+    if mode == ExceptionHandling::Rethrow || s.is_terminating() {
         return CallbackError::Thrown(thrown);
     }
-    // A terminated script leaves nothing pending: nothing to report, and
-    // the termination must keep unwinding.
     let Some(exception) = s.take_exception() else {
+        // Defensive: outside a termination an `Err` has an exception pending.
         return CallbackError::Thrown(thrown);
     };
     s.report_exception(exception);
@@ -234,7 +239,8 @@ impl CallbackFunction {
     /// If the function throws, returns [`CallbackError::Reported`] with
     /// nothing pending under [`ExceptionHandling::Report`], or
     /// [`CallbackError::Thrown`] with the exception pending under
-    /// [`ExceptionHandling::Rethrow`].
+    /// [`ExceptionHandling::Rethrow`]. A termination always gives
+    /// [`CallbackError::Thrown`].
     ///
     /// # Panics
     ///
@@ -370,15 +376,18 @@ impl CallbackInterface {
     /// Calls the operation `operation`. A callable object is itself called,
     /// with `this`. Otherwise its `operation` property is called with the
     /// object as `this`; if that is not callable, a `TypeError`
-    /// "'{operation}' is not callable." is thrown. The function runs in its
-    /// own realm.
+    /// "'{operation}' is not callable." is thrown. The lookup and that
+    /// `TypeError` happen in the object's realm (see
+    /// [`Scope::realm_of_object`]: a plain object records none, and gives
+    /// the current realm); the function runs in its own realm.
     ///
     /// # Errors
     ///
     /// If reading the property, the check or the call throws, returns
     /// [`CallbackError::Reported`] with nothing pending under
     /// [`ExceptionHandling::Report`], or [`CallbackError::Thrown`] with the
-    /// exception pending under [`ExceptionHandling::Rethrow`].
+    /// exception pending under [`ExceptionHandling::Rethrow`]. A
+    /// termination always gives [`CallbackError::Thrown`].
     ///
     /// # Panics
     ///
@@ -413,15 +422,22 @@ impl CallbackInterface {
         if s.is_callable(object) {
             return invoke(s, object, this, args, mode);
         }
-        let f = match s.get(object, operation) {
-            Ok(v) => s.to_object_local(v).filter(|f| s.is_callable(*f)),
-            Err(thrown) => return Err(handle_exception(s, thrown, mode)),
-        };
-        let Some(f) = f else {
-            let message = format!("'{operation}' is not callable.");
-            let thrown = s.throw_error(ErrorKind::Type, &message);
-            return Err(handle_exception(s, thrown, mode));
-        };
+        // The lookup, and the `TypeError` when it finds no function, run in
+        // the object's realm.
+        let realm = s.realm_of_object(object);
+        let f = s.enter_realm(&realm, |n| {
+            let f = match n.get(object, operation) {
+                Ok(v) => n.to_object_local(v).filter(|f| n.is_callable(*f)),
+                Err(thrown) => return Err(handle_exception(n, thrown, mode)),
+            };
+            let Some(f) = f else {
+                let message = format!("'{operation}' is not callable.");
+                let thrown = n.throw_error(ErrorKind::Type, &message);
+                return Err(handle_exception(n, thrown, mode));
+            };
+            Ok(n.global(f))
+        })?;
+        let f = s.local(&f);
         invoke(s, f, object.value(), args, mode)
     }
 }
@@ -430,6 +446,8 @@ impl CallbackInterface {
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
 
     use spacey_spidermonkey::machine::{
         Class, Context, GlobalHandle, HostObject, Local, Obj, Scope, ScriptOrigin, Tracer,
@@ -520,6 +538,61 @@ mod tests {
             assert_eq!(s.as_number(e), Some(7.0));
             assert!(log.borrow().is_empty());
         });
+    }
+
+    #[test]
+    fn test_report_mode_does_not_report_interrupt_termination() {
+        let mut cx = Context::new();
+        // No interrupt handler is set, so the request terminates the script.
+        let interrupt = cx.interrupt_handle();
+        cx.scope(|s| {
+            let log = record_reports(s);
+            let f = object(s, "(function () { for (;;) {} });");
+            let callback = CallbackFunction::new(s, f).unwrap();
+            let this = s.undefined();
+            interrupt.request();
+            let r = callback.call(s, this, &[], ExceptionHandling::Report);
+            assert_eq!(r.err(), Some(CallbackError::Thrown(Thrown)));
+            assert!(s.is_terminating());
+            assert!(!s.has_pending_exception());
+            assert!(log.borrow().is_empty());
+        });
+        assert!(cx.was_terminated());
+    }
+
+    #[test]
+    fn test_report_mode_does_not_report_out_of_memory() {
+        let mut cx = Context::new();
+        // Safety net: an interrupt after ten seconds, so a heap limit that
+        // never fires fails the test instead of hanging it.
+        let interrupt = cx.interrupt_handle();
+        let (done, wait) = mpsc::channel::<()>();
+        let net = std::thread::spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_secs(10)) {
+                interrupt.request();
+            }
+        });
+        let (r, log, message) = cx.scope(|s| {
+            let log = record_reports(s);
+            let f = object(s, "(function () { var a = []; while (true) a.push({}); });");
+            let callback = CallbackFunction::new(s, f).unwrap();
+            let this = s.undefined();
+            let limit = s.heap_bytes() + (1 << 20);
+            s.set_heap_limit(Some(limit));
+            let r = callback.call(s, this, &[], ExceptionHandling::Report).err();
+            s.set_heap_limit(None);
+            let message = s.take_exception().map(|e| {
+                let report = s.error_report(e);
+                format!("{}: {}", report.name, report.message)
+            });
+            (r, log, message)
+        });
+        let _ = done.send(());
+        net.join().unwrap();
+        assert_eq!(r, Some(CallbackError::Thrown(Thrown)));
+        assert_eq!(message.as_deref(), Some("RangeError: Out of memory"));
+        assert!(log.borrow().is_empty());
+        assert!(cx.was_terminated());
     }
 
     #[test]
@@ -640,6 +713,76 @@ mod tests {
             assert!(matches!(r, Err(CallbackError::Reported)));
             assert!(!s.has_pending_exception());
             assert_eq!(*log.borrow(), ["TypeError: 'handleEvent' is not callable."]);
+        });
+    }
+
+    #[test]
+    fn test_callback_interface_runs_in_object_realm() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let realm_a = s.create_realm();
+            let realm_b = s.create_realm();
+            // A realm's global records its realm (a plain object does not),
+            // so it serves as a callback object living in realm B.
+            let global_b = s.realm_global(&realm_b);
+            s.enter_realm(&realm_b, |n| {
+                n.evaluate(
+                    "var listener = this; \
+                     listener.handleEvent = function () { return Object; };",
+                    &ORIGIN,
+                )
+                .unwrap();
+            });
+            let callback = CallbackInterface::new(s, global_b);
+            let object_b = s.get(global_b, "Object").unwrap();
+            let type_error_b = s.enter_realm(&realm_b, |n| {
+                let v = n.evaluate("TypeError.prototype;", &ORIGIN).unwrap();
+                n.global(v)
+            });
+            let type_error_b = s.local(&type_error_b);
+            let type_error_a = s.enter_realm(&realm_a, |n| {
+                let v = n.evaluate("TypeError.prototype;", &ORIGIN).unwrap();
+                n.global(v)
+            });
+            let type_error_a = s.local(&type_error_a);
+
+            // An operation found on the object runs in its function's realm.
+            let result = s.enter_realm(&realm_a, |n| {
+                let this = n.undefined();
+                let r = callback
+                    .call_operation(n, "handleEvent", this, &[], ExceptionHandling::Rethrow)
+                    .unwrap();
+                n.global(r)
+            });
+            let result = s.local(&result);
+            assert!(s.strict_equals(result, object_b));
+
+            // A non-callable operation throws a TypeError of the object's realm.
+            let one = s.number(1.0);
+            s.set(global_b, "handleEvent", one).unwrap();
+            let thrown = s.enter_realm(&realm_a, |n| {
+                let this = n.undefined();
+                let r = callback.call_operation(
+                    n,
+                    "handleEvent",
+                    this,
+                    &[],
+                    ExceptionHandling::Rethrow,
+                );
+                assert!(matches!(r, Err(CallbackError::Thrown(_))));
+                let e = n.take_exception().unwrap();
+                n.global(e)
+            });
+            let thrown = s.local(&thrown);
+            let thrown = s.to_object_local(thrown).unwrap();
+            let proto = s.prototype_of(thrown).unwrap();
+            assert!(s.strict_equals(proto.value(), type_error_b));
+            assert!(!s.strict_equals(proto.value(), type_error_a));
+            let message = s.get(thrown, "message").unwrap();
+            assert_eq!(
+                s.to_rust_string(message).unwrap(),
+                "'handleEvent' is not callable."
+            );
         });
     }
 
