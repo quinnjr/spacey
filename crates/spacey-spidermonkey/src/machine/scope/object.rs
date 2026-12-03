@@ -227,7 +227,10 @@ impl<'s> Scope<'s> {
     }
 
     /// A raw descriptor for `desc`; its locals keep the values alive.
-    fn raw_descriptor(&self, desc: Descriptor<'_>) -> PropertyDescriptor {
+    pub(in crate::machine::scope) fn raw_descriptor(
+        &self,
+        desc: Descriptor<'_>,
+    ) -> PropertyDescriptor {
         PropertyDescriptor {
             value: desc.value.map(|v| self.raw(v)),
             get: desc.get.map(|v| self.raw(v)),
@@ -492,20 +495,25 @@ impl<'s> Scope<'s> {
     ) -> JsResult<Option<Descriptor<'s>>> {
         let o = self.object(obj);
         let r = self.with_key(key, |cx, k| cx.get_own_property(o, k));
-        let r = r.map(|raw| {
-            raw.map(|raw| {
-                let mut root = |v: Option<Value>| v.map(|v| self.root_local(v));
-                Descriptor {
-                    value: root(raw.value),
-                    get: root(raw.get),
-                    set: root(raw.set),
-                    writable: raw.writable,
-                    enumerable: raw.enumerable,
-                    configurable: raw.configurable,
-                }
-            })
-        });
+        let r = r.map(|raw| raw.map(|raw| self.root_descriptor(raw)));
         self.boundary_then(r)
+    }
+
+    /// `desc` as a [`Descriptor`] of this scope, its values rooted. The
+    /// caller guarantees the values are live.
+    pub(in crate::machine::scope) fn root_descriptor(
+        &mut self,
+        desc: PropertyDescriptor,
+    ) -> Descriptor<'s> {
+        let mut root = |v: Option<Value>| v.map(|v| self.root_local(v));
+        Descriptor {
+            value: root(desc.value),
+            get: root(desc.get),
+            set: root(desc.set),
+            writable: desc.writable,
+            enumerable: desc.enumerable,
+            configurable: desc.configurable,
+        }
     }
 
     /// The own property keys of `obj`: indices in ascending order, then

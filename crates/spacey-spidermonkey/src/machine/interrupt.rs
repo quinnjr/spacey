@@ -707,6 +707,8 @@ mod tests {
             delete: None,
             has: Some(never_has),
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };
@@ -1050,6 +1052,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };
@@ -1155,6 +1159,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };

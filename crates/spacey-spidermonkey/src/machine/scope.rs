@@ -57,7 +57,7 @@ mod interface;
 mod object;
 
 pub(crate) use class::TypedHost;
-pub use class::{Class, HostObject};
+pub use class::{Class, DefineHook, HostObject, OwnPropertyHook};
 pub use embedder::{EMBEDDER_DATA_SLOTS, RealmHandle};
 pub(crate) use function::call_host;
 pub use function::{Args, HostFn};

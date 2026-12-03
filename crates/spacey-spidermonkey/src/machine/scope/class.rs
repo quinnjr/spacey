@@ -61,10 +61,11 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::machine::scope::function::call_host;
 use crate::machine::scope::object::sealed::Sealed;
-use crate::machine::scope::{HostFn, Key, Local, Obj, Scope};
+use crate::machine::scope::{Descriptor, HostFn, Key, Local, Obj, Scope};
 use crate::machine::{
-    CallArgs, Context, ErrorKind, Gc, HostClass, HostGetFn, HostOwnKeysFn, HostQueryFn, HostSetFn,
-    JsResult, NativeFn, Object, ObjectKind, PropertyKey, Tracer, Value,
+    CallArgs, Context, ErrorKind, Gc, HostClass, HostDefineFn, HostGetFn, HostGetOwnFn,
+    HostOwnKeysFn, HostQueryFn, HostSetFn, JsResult, NativeFn, Object, ObjectKind,
+    PropertyDescriptor, PropertyKey, Tracer, Value,
 };
 
 /// The `get` hook of a [`Class`]: `[[Get]]` of `key` at the host object
@@ -93,14 +94,105 @@ type QueryHook = for<'s> fn(&mut Scope<'s>, Local<'s, Obj>, Key<'s>) -> JsResult
 /// The `own_keys` hook of a [`Class`].
 type OwnKeysHook = for<'s> fn(&mut Scope<'s>, Local<'s, Obj>, &mut Vec<Key<'s>>) -> JsResult<()>;
 
+/// The `get_own` hook of a [`Class`]: `[[GetOwnProperty]]` of `key` at the
+/// host object. `Some(desc)` is the own property, with the ES defaults for
+/// the fields `desc` leaves out; it is what `Object.getOwnPropertyDescriptor`,
+/// `hasOwnProperty`, `propertyIsEnumerable`, `in`, [`Scope::get_own_descriptor`]
+/// and [`Scope::has_own`] see. `None` falls through to the `get` hook and the
+/// ordinary own properties.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{
+///     Class, Context, Descriptor, HostObject, JsResult, Key, Local, Obj, OwnPropertyHook,
+///     Scope, ScriptOrigin,
+/// };
+///
+/// fn get_own<'s>(
+///     s: &mut Scope<'s>,
+///     _holder: Local<'s, Obj>,
+///     key: Key<'s>,
+/// ) -> JsResult<Option<Descriptor<'s>>> {
+///     let Key::Index(i) = key else { return Ok(None) };
+///     let value = Some(s.number(f64::from(i)));
+///     Ok(Some(Descriptor { value, writable: Some(false), ..Descriptor::default() }))
+/// }
+///
+/// static HOOK: OwnPropertyHook = get_own;
+/// static NUMBERS: Class = Class { get_own: Some(HOOK), ..Class::new("Numbers") };
+///
+/// struct Numbers;
+/// impl HostObject for Numbers {
+///     const CLASS: &'static Class = &NUMBERS;
+/// }
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// cx.scope(|s| {
+///     let n = s.new_host_object(None, Box::new(Numbers));
+///     let d = s.get_own_descriptor(n, 4u32).unwrap().unwrap();
+///     assert_eq!(s.as_number(d.value.unwrap()), Some(4.0));
+///     assert_eq!(d.writable, Some(false));
+///     assert_eq!(d.configurable, Some(false));
+///     let global = s.global_object();
+///     s.set(global, "n", n).unwrap();
+///     let v = s.evaluate("Object.getOwnPropertyDescriptor(n, 2).value;", &origin).unwrap();
+///     assert_eq!(s.as_number(v), Some(2.0));
+/// });
+/// ```
+pub type OwnPropertyHook =
+    for<'s> fn(&mut Scope<'s>, Local<'s, Obj>, Key<'s>) -> JsResult<Option<Descriptor<'s>>>;
+
+/// The `define` hook of a [`Class`]: `[[DefineOwnProperty]]` of `key` with
+/// the descriptor given. `Some(true)` means the hook handled the definition,
+/// `Some(false)` that it rejected it (`Object.defineProperty` throws a
+/// `TypeError`, [`Scope::define`] returns `Ok(false)`), and `None` falls
+/// through to an ordinary define.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{
+///     Class, Context, DefineHook, Descriptor, HostObject, JsResult, Key, Local, Obj, Scope,
+/// };
+///
+/// fn define<'s>(
+///     _s: &mut Scope<'s>,
+///     _holder: Local<'s, Obj>,
+///     key: Key<'s>,
+///     _desc: Descriptor<'s>,
+/// ) -> JsResult<Option<bool>> {
+///     Ok(matches!(key, Key::Index(_)).then_some(false))
+/// }
+///
+/// static HOOK: DefineHook = define;
+/// static LOCKED: Class = Class { define: Some(HOOK), ..Class::new("Locked") };
+///
+/// struct Locked;
+/// impl HostObject for Locked {
+///     const CLASS: &'static Class = &LOCKED;
+/// }
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let l = s.new_host_object(None, Box::new(Locked));
+///     let d = Descriptor { value: Some(s.number(1.0)), ..Descriptor::default() };
+///     assert!(!s.define(l, 0u32, d).unwrap());
+///     assert!(s.define(l, "name", d).unwrap());
+/// });
+/// ```
+pub type DefineHook =
+    for<'s> fn(&mut Scope<'s>, Local<'s, Obj>, Key<'s>, Descriptor<'s>) -> JsResult<Option<bool>>;
+
 /// A kind of host object: its name, parent class, value slots and hooks.
 ///
 /// Make each class a `static`, not a `const`: a class is identified by its
 /// address ([`Scope::class_of`] and [`Scope::is_instance`] compare
 /// addresses), and each use of a `const` may have another. Every hook is
 /// optional; a missing hook, or one answering `Ok(None)`, falls through to
-/// the ordinary behaviour. In particular a key is an own
-/// property the hooks provide exactly when `get` answers `Some` for it,
+/// the ordinary behaviour. In particular, unless `get_own` describes it, a
+/// key is an own property the hooks provide exactly when `get` answers `Some` for it,
 /// and `own_keys` only says which of those are enumerable (it runs once per
 /// enumeration, never for a single-key test). A class's hooks are its own:
 /// a class does not inherit its parent's hooks.
@@ -169,6 +261,14 @@ pub struct Class {
     pub delete: Option<QueryHook>,
     /// Appends own keys, reported before the ordinary ones and enumerable.
     pub own_keys: Option<OwnKeysHook>,
+    /// `[[GetOwnProperty]]` of this object: `Some(desc)` is the own
+    /// property (absent fields take their ES defaults); `None` falls
+    /// through to the `get` hook and the ordinary own properties.
+    pub get_own: Option<OwnPropertyHook>,
+    /// `[[DefineOwnProperty]]` on this object: handled (`Some(true)`),
+    /// rejected (`Some(false)`, which makes `Object.defineProperty` throw a
+    /// `TypeError`), or `None` to define an ordinary own property.
+    pub define: Option<DefineHook>,
     /// `[[Call]]`: makes the objects callable. [`Args::callee`] is the
     /// object.
     ///
@@ -220,6 +320,8 @@ impl Class {
             has: None,
             delete: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         }
@@ -444,6 +546,8 @@ fn lower(class: &'static Class) -> &'static HostClass {
                 delete: class.delete.map(|_| delete_trampoline as HostQueryFn),
                 has: class.has.map(|_| has_trampoline as HostQueryFn),
                 own_keys: class.own_keys.map(|_| own_keys_trampoline as HostOwnKeysFn),
+                get_own: class.get_own.map(|_| get_own_trampoline as HostGetOwnFn),
+                define: class.define.map(|_| define_trampoline as HostDefineFn),
                 call: class.call.map(|_| call_trampoline as NativeFn),
                 construct: class.construct.map(|_| construct_trampoline as NativeFn),
             }))
@@ -557,6 +661,35 @@ fn own_keys_trampoline(
     // so the raw keys stay valid until the engine roots them.
     keys.extend(listed.into_iter().map(|k| k.resolve(&mut s)));
     Ok(())
+}
+
+fn get_own_trampoline(
+    cx: &mut Context,
+    holder: Gc<Object>,
+    key: PropertyKey,
+) -> JsResult<Option<PropertyDescriptor>> {
+    let get_own = hook_class(holder).get_own.expect("installed with the hook");
+    let mut s = Scope::enter(cx);
+    let holder = s.root_local(Value::object(holder));
+    let key = s.root_key(key);
+    s.cx().zeal_point();
+    let result = get_own(&mut s, holder, key)?;
+    Ok(result.map(|desc| s.raw_descriptor(desc)))
+}
+
+fn define_trampoline(
+    cx: &mut Context,
+    holder: Gc<Object>,
+    key: PropertyKey,
+    desc: PropertyDescriptor,
+) -> JsResult<Option<bool>> {
+    let define = hook_class(holder).define.expect("installed with the hook");
+    let mut s = Scope::enter(cx);
+    let holder = s.root_local(Value::object(holder));
+    let key = s.root_key(key);
+    let desc = s.root_descriptor(desc);
+    s.cx().zeal_point();
+    define(&mut s, holder, key, desc)
 }
 
 fn call_trampoline(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
@@ -1122,6 +1255,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };
@@ -1786,5 +1921,166 @@ mod tests {
             before,
             "no zeal, no boundary collection"
         );
+    }
+
+    /// Reports index 0 as a read-only data property with value 7 and
+    /// refuses every define of an index key.
+    static GUARDED: Class = Class {
+        get_own: Some(guarded_get_own),
+        define: Some(guarded_define),
+        ..plain("Guarded", None, 0)
+    };
+    struct Guarded;
+    impl HostObject for Guarded {
+        const CLASS: &'static Class = &GUARDED;
+    }
+
+    fn guarded_get_own<'s>(
+        s: &mut Scope<'s>,
+        holder: Local<'s, Obj>,
+        key: Key<'s>,
+    ) -> JsResult<Option<Descriptor<'s>>> {
+        assert!(s.downcast::<Guarded>(holder).is_some());
+        if key_is(s, key, "acc") {
+            // A partial accessor: the engine fills in the rest.
+            let get = s.new_function("acc", 0, guarded_acc, &[]);
+            return Ok(Some(Descriptor {
+                get: Some(get.value()),
+                ..Descriptor::default()
+            }));
+        }
+        Ok(matches!(key, Key::Index(0)).then(|| Descriptor {
+            value: Some(s.number(7.0)),
+            writable: Some(false),
+            enumerable: Some(true),
+            configurable: Some(true),
+            ..Descriptor::default()
+        }))
+    }
+
+    fn guarded_acc<'s>(s: &mut Scope<'s>, _: &Args<'s>) -> JsResult<Local<'s>> {
+        Ok(s.number(3.0))
+    }
+
+    fn guarded_define<'s>(
+        s: &mut Scope<'s>,
+        holder: Local<'s, Obj>,
+        key: Key<'s>,
+        _desc: Descriptor<'s>,
+    ) -> JsResult<Option<bool>> {
+        assert!(s.downcast::<Guarded>(holder).is_some());
+        Ok(matches!(key, Key::Index(_)).then_some(false))
+    }
+
+    /// A `Guarded` object, also installed as the global `o`.
+    fn guarded<'s>(s: &mut Scope<'s>) -> Local<'s, Obj> {
+        let o = s.new_host_object(None, Box::new(Guarded));
+        set_global(s, "o", o.value());
+        o
+    }
+
+    #[test]
+    fn test_get_own_hook_describes_property() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let o = guarded(s);
+            let got = eval_string(
+                s,
+                "var d = Object.getOwnPropertyDescriptor(o, 0);
+                 [d.value, d.writable, d.enumerable, d.configurable].join();",
+            );
+            assert_eq!(got, "7,false,true,true");
+            let has = eval_string(
+                s,
+                "var h = Object.prototype.hasOwnProperty;
+                 String(h.call(o, 0) === true && h.call(o, 1) === false);",
+            );
+            assert_eq!(has, "true");
+            let enumerable = eval_string(
+                s,
+                "var p = Object.prototype.propertyIsEnumerable;
+                 [p.call(o, 0), p.call(o, 1)].join();",
+            );
+            assert_eq!(enumerable, "true,false");
+            let acc = eval_string(
+                s,
+                "var a = Object.getOwnPropertyDescriptor(o, 'acc');
+                 [typeof a.get, a.set, a.enumerable, a.configurable, 'value' in a,
+                  'acc' in o, 0 in o, 1 in o].join();",
+            );
+            assert_eq!(acc, "function,,false,false,false,true,true,false");
+            let d = s.get_own_descriptor(o, 0u32).unwrap().unwrap();
+            assert_eq!(s.as_number(d.value.unwrap()), Some(7.0));
+            assert_eq!(d.writable, Some(false));
+            assert!(s.has_own(o, 0u32).unwrap());
+            assert!(!s.has_own(o, 1u32).unwrap());
+            assert!(s.get_own_descriptor(o, 1u32).unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn test_define_hook_rejects_define() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let o = guarded(s);
+            let got = eval_string(
+                s,
+                "try { Object.defineProperty(o, 0, {value: 1}); 'no'; } catch (e) { e.name; }",
+            );
+            assert_eq!(got, "TypeError");
+            let one = s.number(1.0);
+            let d = Descriptor {
+                value: Some(one),
+                ..Descriptor::default()
+            };
+            assert!(!s.define(o, 0u32, d).unwrap());
+            assert!(s.take_exception().is_none());
+        });
+    }
+
+    #[test]
+    fn test_define_hook_none_falls_through() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let o = guarded(s);
+            let got = eval_string(s, "Object.defineProperty(o, 'x', {value: 1}); String(o.x);");
+            assert_eq!(got, "1");
+            let d = s.get_own_descriptor(o, "x").unwrap().unwrap();
+            assert_eq!(d.writable, Some(false));
+        });
+    }
+
+    #[test]
+    fn test_hooks_collect_under_zeal() {
+        let mut cx = Context::new();
+        cx.set_gc_zeal(1);
+        cx.scope(|s| {
+            let o = guarded(s);
+            // Entry into the hook, then the return of the scope method.
+            let before = s.cx().heap.collections();
+            let d = s.get_own_descriptor(o, 0u32).unwrap().unwrap();
+            assert_eq!(s.cx().heap.collections() - before, 2);
+            assert_eq!(s.as_number(d.value.unwrap()), Some(7.0));
+            assert_eq!(d.enumerable, Some(true));
+            let one = s.number(1.0);
+            let d = Descriptor {
+                value: Some(one),
+                ..Descriptor::default()
+            };
+            let before = s.cx().heap.collections();
+            assert!(!s.define(o, 0u32, d).unwrap());
+            assert_eq!(s.cx().heap.collections() - before, 2);
+            // A string key falls through both hooks and stays rooted.
+            assert!(s.define(o, "x", d).unwrap());
+            let x = s.get(o, "x").unwrap();
+            assert_eq!(s.as_number(x), Some(1.0));
+            let got = eval_string(
+                s,
+                "var d = Object.getOwnPropertyDescriptor(o, 0);
+                 [d.value, d.writable, Object.prototype.hasOwnProperty.call(o, 0)].join();",
+            );
+            assert_eq!(got, "7,false,true");
+        });
+        cx.set_gc_zeal(0);
     }
 }
