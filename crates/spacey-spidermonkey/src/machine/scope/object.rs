@@ -933,6 +933,120 @@ mod tests {
         });
     }
 
+    /// A host object whose hooks claim every key: index and string keys
+    /// read as `0`, and `own_keys` lists the index `9`.
+    struct Claims;
+
+    fn claims_get_own<'s>(
+        s: &mut Scope<'s>,
+        _holder: Local<'s, Obj>,
+        key: Key<'s>,
+    ) -> JsResult<Option<Descriptor<'s>>> {
+        if matches!(key, Key::Sym(_)) {
+            return Ok(None);
+        }
+        let value = Some(s.number(0.0));
+        Ok(Some(Descriptor {
+            value,
+            ..Descriptor::default()
+        }))
+    }
+
+    fn claims_get<'s>(
+        s: &mut Scope<'s>,
+        _holder: Local<'s, Obj>,
+        key: Key<'s>,
+        _receiver: Local<'s>,
+    ) -> JsResult<Option<Local<'s>>> {
+        Ok((!matches!(key, Key::Sym(_))).then(|| s.number(0.0)))
+    }
+
+    fn claims_own_keys<'s>(
+        _s: &mut Scope<'s>,
+        _holder: Local<'s, Obj>,
+        keys: &mut Vec<Key<'s>>,
+    ) -> JsResult<()> {
+        keys.push(Key::Index(9));
+        Ok(())
+    }
+
+    fn claims_define<'s>(
+        _s: &mut Scope<'s>,
+        _holder: Local<'s, Obj>,
+        _key: Key<'s>,
+        _desc: Descriptor<'s>,
+    ) -> JsResult<Option<bool>> {
+        Ok(None)
+    }
+
+    static CLAIMS: Class = Class {
+        get: Some(claims_get),
+        get_own: Some(claims_get_own),
+        own_keys: Some(claims_own_keys),
+        define: Some(claims_define),
+        ..Class::new("Claims")
+    };
+
+    impl HostObject for Claims {
+        const CLASS: &'static Class = &CLAIMS;
+    }
+
+    #[test]
+    fn test_get_ordinary_own_descriptor_skips_host_hooks() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let c = s.new_host_object(None, Box::new(Claims));
+            assert!(s.get_own_descriptor(c, "x").unwrap().is_some());
+            assert!(s.get_ordinary_own_descriptor(c, "x").is_none());
+            assert!(s.get_ordinary_own_descriptor(c, 3u32).is_none());
+            let seven = s.number(7.0);
+            let d = Descriptor {
+                value: Some(seven),
+                writable: Some(true),
+                ..Descriptor::default()
+            };
+            assert!(s.define(c, "x", d).unwrap());
+            // The hooks still answer `0`; the ordinary property holds `7`.
+            let hooked = s.get_own_descriptor(c, "x").unwrap().unwrap();
+            assert_eq!(s.as_number(hooked.value.unwrap()), Some(0.0));
+            let own = s.get_ordinary_own_descriptor(c, "x").unwrap();
+            assert_eq!(s.as_number(own.value.unwrap()), Some(7.0));
+            assert_eq!(own.writable, Some(true));
+            // A `String` wrapper's index is an ordinary own property.
+            let st = s.string("ab");
+            let wrapper = s.to_object(st.value()).unwrap();
+            let unit = s.get_ordinary_own_descriptor(wrapper, 1u32).unwrap();
+            assert_eq!(s.to_rust_string(unit.value.unwrap()).unwrap(), "b");
+        });
+    }
+
+    #[test]
+    fn test_ordinary_own_keys_skips_host_hooks() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let c = s.new_host_object(None, Box::new(Claims));
+            assert!(s.ordinary_own_keys(c).is_empty());
+            assert_eq!(s.own_keys(c).unwrap().len(), 1);
+            let v = s.null();
+            let d = Descriptor {
+                value: Some(v),
+                ..Descriptor::default()
+            };
+            assert!(s.define(c, "y", d).unwrap());
+            assert!(s.define(c, 2u32, d).unwrap());
+            let keys = s.ordinary_own_keys(c);
+            assert_eq!(keys.len(), 2);
+            assert!(matches!(keys[0], Key::Index(2)));
+            let Key::Str(y) = keys[1] else {
+                panic!("a string key")
+            };
+            assert_eq!(s.to_rust_string(y.value()).unwrap(), "y");
+            // An array's virtual `length` is listed, as by `own_keys`.
+            let arr = s.new_array(&[v]);
+            assert_eq!(s.ordinary_own_keys(arr).len(), 2);
+        });
+    }
+
     #[test]
     fn test_integer_like_string_and_index_address_same_property() {
         let mut cx = Context::new();
