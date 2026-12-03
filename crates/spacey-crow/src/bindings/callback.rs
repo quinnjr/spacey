@@ -978,6 +978,11 @@ mod tests {
             &self.reflector
         }
     }
+    impl crate::machine::HostView for Owner {
+        fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Self>> {
+            crate::machine::exact_view::<Self>(concrete)
+        }
+    }
 
     /// Makes an owner whose listener and handler close over its reflector.
     fn owner_with_listener<'s>(s: &mut Scope<'s>, dropped: &Rc<Cell<bool>>) -> Local<'s, Obj> {
@@ -987,7 +992,7 @@ mod tests {
             listener: RefCell::new(None),
             handler: RefCell::new(None),
         });
-        let owner = reflect_dom_object(s, owner).unwrap();
+        let owner = reflect_dom_object(s, owner).unwrap().reflector(s);
         let make = object(s, "(function (o) { return function () { return o; }; });");
         let undefined = s.undefined();
         let f = s.call(make, undefined, &[owner.value()]).unwrap();

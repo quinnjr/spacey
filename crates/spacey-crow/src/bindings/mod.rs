@@ -17,9 +17,13 @@
 //! - **Arguments** ([`check_arguments`], [`convert`], [`InterfaceRoot`]):
 //!   the argument count check and the WebIDL conversions, including
 //!   arguments of interface types.
-//! - **Reflectors and traced members** ([`DomObject`], [`reflect_dom_object`],
-//!   [`with_dom`], [`Dom`], [`MutNullableDom`]): a DOM object lives inside
-//!   its reflector; Rust fields that point at other DOM objects are traced.
+//! - **Reflectors, roots and traced members** ([`DomObject`],
+//!   [`reflect_dom_object`], [`DomRoot`], [`Dom`], [`MutNullableDom`]): a
+//!   DOM object lives inside its reflector; a `DomRoot` keeps it alive and
+//!   dereferences to it; Rust fields that point at other DOM objects are
+//!   traced.
+//! - **Inheritance** ([`HasParent`], [`DerivedFrom`], [`Castable`]): safe
+//!   upcasts and checked downcasts between interface types.
 //! - **Callbacks** ([`CallbackFunction`], [`CallbackInterface`]): script
 //!   functions and objects that Rust holds weakly and calls later, in their
 //!   own realm.
@@ -49,6 +53,7 @@ mod conversions;
 mod dom_exception;
 mod error;
 mod exotic;
+mod inheritance;
 mod interface;
 mod iterable;
 mod realm;
@@ -68,6 +73,7 @@ pub use exotic::{
     LegacyPlatformObject, legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has,
     legacy_own_keys, legacy_set,
 };
+pub use inheritance::{Castable, DerivedFrom, HasParent};
 pub use interface::{
     ConstructorSpec, INTERFACE_REALM_DATA_SLOT, InterfaceRoot, InterfaceSpec, PrototypeParentHook,
     check_arguments, interface_object, interface_prototype, resolve_all_global_interfaces,
@@ -83,6 +89,6 @@ pub use realm::{
     realm_count,
 };
 pub use reflector::{
-    Dom, DomObject, MutNullableDom, Reflector, reflect_dom_object, reflect_dom_object_in_realm,
-    with_dom,
+    Dom, DomObject, DomRoot, MutNullableDom, Reflector, reflect_dom_object,
+    reflect_dom_object_in_realm, with_dom,
 };

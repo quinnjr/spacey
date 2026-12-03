@@ -4,29 +4,33 @@
 //
 // Copyright (c) 2025 Joseph R. Quinn
 
-//! Reflectors and traced members.
+//! Reflectors, roots and traced members.
 //!
 //! A DOM object is a `Box<T>` owned by its reflector: the host object
 //! [`reflect_dom_object`] makes, with the interface prototype of
 //! [`DomObject::INTERFACE`]. The collector drops `T` when it frees the
-//! reflector, so each DOM object has exactly one reflector. Script reaches
-//! `T` through the reflector with [`with_dom`].
+//! reflector, so each DOM object has exactly one reflector.
+//!
+//! Rust reaches `T` through a [`DomRoot`], which keeps the reflector alive
+//! and dereferences to `&T` for as long as it lives, across calls into
+//! script. [`DomRoot::from_ref`] makes one from any `&T`.
 //!
 //! A Rust field that points at another DOM object is a traced member, a
 //! [`Dom`] (or a [`MutNullableDom`] when it can change or be empty). The
 //! owner reports it from [`HostObject::trace`] with [`Dom::trace`], which
-//! keeps the target alive as long as the owner. Objects reachable only
+//! keeps the target alive as long as the owner. A `Dom` does not
+//! dereference: read it with [`Dom::as_rooted`]. Objects reachable only
 //! through Rust therefore live, unreachable ones are freed, and cycles
 //! between DOM objects are collected.
 //!
 //! # Examples
 //!
 //! ```
-//! use std::cell::RefCell;
+//! use std::any::TypeId;
 //!
-//! use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, MutNullableDom, Reflector,
-//!     reflect_dom_object, with_dom};
-//! use spacey_crow::machine::{Class, Context, HostObject, Tracer};
+//! use spacey_crow::bindings::{DomObject, InterfaceSpec, MutNullableDom, Reflector,
+//!     reflect_dom_object};
+//! use spacey_crow::machine::{Class, Context, HostObject, HostView, Tracer, ViewFn, exact_view};
 //!
 //! static NODE_CLASS: Class = Class::new("Node");
 //! static NODE: InterfaceSpec = InterfaceSpec::new("Node", &NODE_CLASS);
@@ -38,9 +42,12 @@
 //! impl HostObject for Node {
 //!     const CLASS: &'static Class = &NODE_CLASS;
 //!     fn trace(&self, tracer: &mut Tracer) {
-//!         if let Some(parent) = &*self.parent.borrow() {
-//!             parent.trace(tracer);
-//!         }
+//!         self.parent.trace(tracer);
+//!     }
+//! }
+//! impl HostView for Node {
+//!     fn view_of(concrete: TypeId) -> Option<ViewFn<Node>> {
+//!         exact_view::<Node>(concrete)
 //!     }
 //! }
 //! impl DomObject for Node {
@@ -50,49 +57,46 @@
 //!     }
 //! }
 //! fn new_node() -> Box<Node> {
-//!     Box::new(Node { reflector: Reflector::new(), parent: RefCell::new(None) })
+//!     Box::new(Node { reflector: Reflector::new(), parent: MutNullableDom::default() })
 //! }
 //!
 //! let mut cx = Context::new();
 //! let child = cx.scope(|s| {
 //!     let parent = reflect_dom_object(s, new_node()).unwrap();
 //!     let child = reflect_dom_object(s, new_node()).unwrap();
-//!     let member = Dom::<Node>::new(s, parent);
-//!     with_dom::<Node, _>(s, child, |c| *c.parent.borrow_mut() = Some(member));
-//!     s.global(child)
+//!     child.parent.set(Some(&*parent));
+//!     child
 //! });
 //! // Only the child is rooted; its traced member keeps the parent alive.
 //! cx.scope(|s| s.collect_garbage());
-//! cx.scope(|s| {
-//!     let child = s.local(&child);
-//!     let parent = with_dom::<Node, _>(s, child, |c| c.parent.borrow().clone())
-//!         .unwrap()
-//!         .unwrap();
-//!     let parent = parent.root(s);
-//!     assert!(with_dom::<Node, _>(s, parent, |p| p.parent.borrow().is_none()).unwrap());
-//! });
+//! let parent = child.parent.get().unwrap();
+//! assert!(parent.parent.get().is_none());
 //! ```
 
 use std::cell::{OnceCell, RefCell};
 use std::fmt;
-use std::marker::PhantomData;
+use std::ops::Deref;
 use std::ptr;
-use std::rc::Rc;
 
 use crate::machine::{
-    COLLECTED, HostObject, JsResult, Local, Obj, RealmHandle, Scope, Tracer, WeakHandle,
+    AnyHostRef, HostObject, HostRef, HostRoot, HostView, JsResult, Local, Obj, RealmHandle, Scope,
+    Tracer,
 };
 
+use crate::bindings::inheritance::DerivedFrom;
 use crate::bindings::interface::{InterfaceSpec, interface_prototype};
 
 /// A Rust type that lives inside a reflector and implements a WebIDL
-/// interface.
+/// interface. Its [`HostView`] must accept the type itself and every type
+/// derived from it.
 ///
 /// # Examples
 ///
 /// ```
+/// use std::any::TypeId;
+///
 /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector};
-/// use spacey_crow::machine::{Class, HostObject};
+/// use spacey_crow::machine::{Class, HostObject, HostView, ViewFn, exact_view};
 ///
 /// static TEXT_CLASS: Class = Class::new("Text");
 /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
@@ -103,6 +107,11 @@ use crate::bindings::interface::{InterfaceSpec, interface_prototype};
 /// impl HostObject for Text {
 ///     const CLASS: &'static Class = &TEXT_CLASS;
 /// }
+/// impl HostView for Text {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+///         exact_view::<Text>(concrete)
+///     }
+/// }
 /// impl DomObject for Text {
 ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
 ///     fn reflector(&self) -> &Reflector {
@@ -111,7 +120,7 @@ use crate::bindings::interface::{InterfaceSpec, interface_prototype};
 /// }
 /// assert_eq!(Text::INTERFACE.name, "Text");
 /// ```
-pub trait DomObject: HostObject {
+pub trait DomObject: HostObject + HostView {
     /// The interface whose prototype the reflector gets.
     const INTERFACE: &'static InterfaceSpec;
 
@@ -134,7 +143,7 @@ pub trait DomObject: HostObject {
 /// assert!(!reflector.is_set());
 /// ```
 #[derive(Clone, Default)]
-pub struct Reflector(OnceCell<Rc<WeakHandle<Obj>>>);
+pub struct Reflector(OnceCell<AnyHostRef>);
 
 impl fmt::Debug for Reflector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -172,18 +181,19 @@ impl Reflector {
         self.0.get().is_some()
     }
 
-    /// The reflector: the same object every time.
+    /// The reflector, as a reference that has not settled on a type.
     ///
     /// # Panics
     ///
-    /// Panics if the object has not been passed to [`reflect_dom_object`],
-    /// or if this is a clone that outlived the reflector.
+    /// Panics if the object has not been passed to [`reflect_dom_object`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, reflect_dom_object, with_dom};
-    /// use spacey_crow::machine::{Class, Context, HostObject};
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, reflect_dom_object};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
     ///
     /// static TEXT_CLASS: Class = Class::new("Text");
     /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
@@ -193,6 +203,11 @@ impl Reflector {
     /// }
     /// impl HostObject for Text {
     ///     const CLASS: &'static Class = &TEXT_CLASS;
+    /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
     /// }
     /// impl DomObject for Text {
     ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
@@ -204,25 +219,20 @@ impl Reflector {
     /// let mut cx = Context::new();
     /// cx.scope(|s| {
     ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
-    ///     // Copy the link out: the scope cannot be used while `&Text` is held.
-    ///     let reflector = with_dom::<Text, _>(s, text, |t| t.reflector().clone()).unwrap();
-    ///     let again = reflector.get(s);
-    ///     assert!(s.strict_equals(text.value(), again.value()));
+    ///     assert_eq!((*text).reflector().host().concrete_type(), TypeId::of::<Text>());
     /// });
     /// ```
-    pub fn get<'s>(&self, s: &mut Scope<'s>) -> Local<'s, Obj> {
-        let weak = self
-            .0
+    pub fn host(&self) -> &AnyHostRef {
+        self.0
             .get()
-            .expect("reflector used before reflect_dom_object");
-        s.upgrade(weak)
-            .expect("reflector link outlived its reflector")
+            .expect("reflector used before reflect_dom_object")
     }
 }
 
 /// Makes the reflector of `object` in the current realm: a host object
 /// owning it, whose prototype is the interface prototype of
-/// `T::INTERFACE`. Sets the object's [`Reflector`] before returning.
+/// `T::INTERFACE`. Sets the object's [`Reflector`] and returns a root of
+/// it; call [`DomRoot::reflector`] for the reflector as a local.
 ///
 /// # Errors
 ///
@@ -231,14 +241,17 @@ impl Reflector {
 /// # Panics
 ///
 /// Panics if `object`'s reflector link is already set (it holds a clone
-/// of another object's link). In debug builds, also panics if `T::CLASS`
-/// is not `T::INTERFACE.class`.
+/// of another object's link), or if `T`'s [`HostView`] does not accept
+/// `T` itself. In debug builds, also panics if `T::CLASS` is not
+/// `T::INTERFACE.class`.
 ///
 /// # Examples
 ///
 /// ```
+/// use std::any::TypeId;
+///
 /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, interface_prototype, reflect_dom_object};
-/// use spacey_crow::machine::{Class, Context, HostObject};
+/// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
 ///
 /// static TEXT_CLASS: Class = Class::new("Text");
 /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
@@ -248,6 +261,11 @@ impl Reflector {
 /// }
 /// impl HostObject for Text {
 ///     const CLASS: &'static Class = &TEXT_CLASS;
+/// }
+/// impl HostView for Text {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+///         exact_view::<Text>(concrete)
+///     }
 /// }
 /// impl DomObject for Text {
 ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
@@ -259,15 +277,13 @@ impl Reflector {
 /// let mut cx = Context::new();
 /// cx.scope(|s| {
 ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
+///     let text = text.reflector(s);
 ///     let proto = interface_prototype(s, &TEXT).unwrap();
 ///     let actual = s.prototype_of(text).unwrap();
 ///     assert!(s.strict_equals(proto.value(), actual.value()));
 /// });
 /// ```
-pub fn reflect_dom_object<'s, T: DomObject>(
-    s: &mut Scope<'s>,
-    object: Box<T>,
-) -> JsResult<Local<'s, Obj>> {
+pub fn reflect_dom_object<T: DomObject>(s: &mut Scope<'_>, object: Box<T>) -> JsResult<DomRoot<T>> {
     assert!(
         !object.reflector().is_set(),
         "reflect_dom_object called with an object that already has a reflector"
@@ -278,16 +294,17 @@ pub fn reflect_dom_object<'s, T: DomObject>(
     );
     let proto = interface_prototype(s, T::INTERFACE)?;
     let obj = s.new_host_object(Some(proto), object);
-    let weak = Rc::new(s.weak(obj));
-    let object = s
-        .downcast::<T>(obj)
-        .expect("the reflector was just made from a T");
-    object
-        .reflector()
+    let host = s
+        .any_host_ref(obj)
+        .expect("the reflector was just made as a typed host object");
+    let root = s
+        .host_root::<T>(obj)
+        .expect("a DomObject's HostView must accept the type itself");
+    root.reflector()
         .0
-        .set(weak)
+        .set(host)
         .expect("a DomObject is reflected once");
-    Ok(obj)
+    Ok(DomRoot(root))
 }
 
 /// [`reflect_dom_object`] in `realm`: the reflector gets that realm's
@@ -304,8 +321,10 @@ pub fn reflect_dom_object<'s, T: DomObject>(
 /// # Examples
 ///
 /// ```
+/// use std::any::TypeId;
+///
 /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, reflect_dom_object_in_realm};
-/// use spacey_crow::machine::{Class, Context, HostObject};
+/// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
 ///
 /// static TEXT_CLASS: Class = Class::new("Text");
 /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
@@ -315,6 +334,11 @@ pub fn reflect_dom_object<'s, T: DomObject>(
 /// }
 /// impl HostObject for Text {
 ///     const CLASS: &'static Class = &TEXT_CLASS;
+/// }
+/// impl HostView for Text {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+///         exact_view::<Text>(concrete)
+///     }
 /// }
 /// impl DomObject for Text {
 ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
@@ -328,19 +352,16 @@ pub fn reflect_dom_object<'s, T: DomObject>(
 ///     let realm = s.create_realm();
 ///     let text = Box::new(Text { reflector: Reflector::new() });
 ///     let text = reflect_dom_object_in_realm(s, &realm, text).unwrap();
+///     let text = text.reflector(s);
 ///     assert!(s.realm_of_object(text) == realm);
 /// });
 /// ```
-pub fn reflect_dom_object_in_realm<'s, T: DomObject>(
-    s: &mut Scope<'s>,
+pub fn reflect_dom_object_in_realm<T: DomObject>(
+    s: &mut Scope<'_>,
     realm: &RealmHandle,
     object: Box<T>,
-) -> JsResult<Local<'s, Obj>> {
-    let made = s.enter_realm(realm, |n| {
-        let obj = reflect_dom_object(n, object)?;
-        Ok(n.global(obj))
-    })?;
-    Ok(s.local(&made))
+) -> JsResult<DomRoot<T>> {
+    s.enter_realm(realm, |n| reflect_dom_object(n, object))
 }
 
 /// Runs `f` on the `T` that `obj` owns, if `obj` is the reflector of a
@@ -349,8 +370,10 @@ pub fn reflect_dom_object_in_realm<'s, T: DomObject>(
 /// # Examples
 ///
 /// ```
+/// use std::any::TypeId;
+///
 /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, reflect_dom_object, with_dom};
-/// use spacey_crow::machine::{Class, Context, HostObject};
+/// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
 ///
 /// static TEXT_CLASS: Class = Class::new("Text");
 /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
@@ -362,6 +385,11 @@ pub fn reflect_dom_object_in_realm<'s, T: DomObject>(
 /// impl HostObject for Text {
 ///     const CLASS: &'static Class = &TEXT_CLASS;
 /// }
+/// impl HostView for Text {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+///         exact_view::<Text>(concrete)
+///     }
+/// }
 /// impl DomObject for Text {
 ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
 ///     fn reflector(&self) -> &Reflector {
@@ -372,7 +400,7 @@ pub fn reflect_dom_object_in_realm<'s, T: DomObject>(
 /// let mut cx = Context::new();
 /// cx.scope(|s| {
 ///     let text = Box::new(Text { reflector: Reflector::new(), data: "hi".into() });
-///     let text = reflect_dom_object(s, text).unwrap();
+///     let text = reflect_dom_object(s, text).unwrap().reflector(s);
 ///     assert_eq!(with_dom::<Text, _>(s, text, |t| t.data.len()), Some(2));
 ///     let plain = s.new_object();
 ///     assert_eq!(with_dom::<Text, _>(s, plain, |t| t.data.len()), None);
@@ -386,27 +414,34 @@ pub fn with_dom<T: DomObject, R>(
     s.downcast::<T>(obj).map(f)
 }
 
-/// A traced member: a Rust field pointing at the reflector of a `T`. The
-/// owner must report it from [`HostObject::trace`] with [`Dom::trace`];
-/// otherwise the collector may free the target. A clone points at the
-/// same object, but only tracing keeps that object alive: a clone held
-/// outside a traced owner (a local variable, a Rust collection) does not,
-/// and [`Dom::root`] on it panics once the target is collected.
+/// A rooted DOM object: keeps its reflector alive and dereferences to the
+/// `T` inside it (or the `T` part of a derived object) for as long as it
+/// lives, across calls into script. A clone is another root of the same
+/// object; two roots are `==` when they root the same object. It is
+/// neither `Send` nor `Sync`.
 ///
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, Reflector, reflect_dom_object};
-/// use spacey_crow::machine::{Class, Context, HostObject};
+/// use std::any::TypeId;
+///
+/// use spacey_crow::bindings::{DomObject, DomRoot, InterfaceSpec, Reflector, reflect_dom_object};
+/// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
 ///
 /// static TEXT_CLASS: Class = Class::new("Text");
 /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
 ///
 /// struct Text {
 ///     reflector: Reflector,
+///     data: String,
 /// }
 /// impl HostObject for Text {
 ///     const CLASS: &'static Class = &TEXT_CLASS;
+/// }
+/// impl HostView for Text {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+///         exact_view::<Text>(concrete)
+///     }
 /// }
 /// impl DomObject for Text {
 ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
@@ -416,48 +451,31 @@ pub fn with_dom<T: DomObject, R>(
 /// }
 ///
 /// let mut cx = Context::new();
-/// cx.scope(|s| {
-///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
-///     let member = Dom::<Text>::new(s, text);
-///     let copy = member.clone();
-///     assert!(copy.is(s, text));
+/// let text: DomRoot<Text> = cx.scope(|s| {
+///     let text = Box::new(Text { reflector: Reflector::new(), data: "hi".into() });
+///     reflect_dom_object(s, text).unwrap()
 /// });
+/// cx.scope(|s| s.collect_garbage());
+/// assert_eq!(text.data, "hi");
+/// assert!(text.clone() == text);
 /// ```
-pub struct Dom<T: DomObject> {
-    target: Rc<WeakHandle<Obj>>,
-    marker: PhantomData<fn() -> T>,
-}
+pub struct DomRoot<T: DomObject>(HostRoot<T>);
 
-impl<T: DomObject> Clone for Dom<T> {
-    fn clone(&self) -> Self {
-        Dom {
-            target: Rc::clone(&self.target),
-            marker: PhantomData,
-        }
-    }
-}
-
-impl<T: DomObject> fmt::Debug for Dom<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Dom")
-            .field("interface", &T::INTERFACE.name)
-            .field("target", &self.target)
-            .finish()
-    }
-}
-
-impl<T: DomObject> Dom<T> {
-    /// A traced member pointing at `reflector`.
+impl<T: DomObject> DomRoot<T> {
+    /// A root of the object `obj` is (or is the `T` part of).
     ///
     /// # Panics
     ///
-    /// Panics if `reflector` is not the reflector of a `T`.
+    /// Panics if `obj` has not been reflected, if its context was dropped,
+    /// or if called while the collector is marking (from a `trace` hook).
     ///
     /// # Examples
     ///
-    /// ```should_panic
-    /// use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, Reflector};
-    /// use spacey_crow::machine::{Class, Context, HostObject};
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{DomObject, DomRoot, InterfaceSpec, Reflector, reflect_dom_object};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
     ///
     /// static TEXT_CLASS: Class = Class::new("Text");
     /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
@@ -468,52 +486,10 @@ impl<T: DomObject> Dom<T> {
     /// impl HostObject for Text {
     ///     const CLASS: &'static Class = &TEXT_CLASS;
     /// }
-    /// impl DomObject for Text {
-    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
-    ///     fn reflector(&self) -> &Reflector {
-    ///         &self.reflector
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
     ///     }
-    /// }
-    ///
-    /// let mut cx = Context::new();
-    /// cx.scope(|s| {
-    ///     let plain = s.new_object();
-    ///     Dom::<Text>::new(s, plain); // panics: not a Text
-    /// });
-    /// ```
-    pub fn new(s: &mut Scope<'_>, reflector: Local<'_, Obj>) -> Self {
-        assert!(
-            s.downcast::<T>(reflector).is_some(),
-            "Dom::new: the object is not a {}",
-            T::INTERFACE.name
-        );
-        Dom {
-            target: Rc::new(s.weak(reflector)),
-            marker: PhantomData,
-        }
-    }
-
-    /// The target's reflector, rooted in `s`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the target was collected, which happens only when the
-    /// owner did not report this member from its `trace`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, Reflector, reflect_dom_object};
-    /// use spacey_crow::machine::{Class, Context, HostObject};
-    ///
-    /// static TEXT_CLASS: Class = Class::new("Text");
-    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
-    ///
-    /// struct Text {
-    ///     reflector: Reflector,
-    /// }
-    /// impl HostObject for Text {
-    ///     const CLASS: &'static Class = &TEXT_CLASS;
     /// }
     /// impl DomObject for Text {
     ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
@@ -525,13 +501,423 @@ impl<T: DomObject> Dom<T> {
     /// let mut cx = Context::new();
     /// cx.scope(|s| {
     ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
-    ///     let member = Dom::<Text>::new(s, text);
-    ///     let back = member.root(s);
-    ///     assert!(s.strict_equals(text.value(), back.value()));
+    ///     let t: &Text = &text;
+    ///     assert!(DomRoot::from_ref(t) == text);
     /// });
     /// ```
-    pub fn root<'s>(&self, s: &mut Scope<'s>) -> Local<'s, Obj> {
-        s.upgrade(&self.target).expect(COLLECTED)
+    pub fn from_ref(obj: &T) -> DomRoot<T> {
+        let root = obj.reflector().host().root_as::<T>().expect(
+            "DomRoot::from_ref: the reflector's context is gone, \
+             or T's HostView does not accept its concrete type",
+        );
+        DomRoot(root)
+    }
+
+    /// The reflector, as a local of `s`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `s` belongs to another context than the reflector.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, reflect_dom_object, with_dom};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static TEXT_CLASS: Class = Class::new("Text");
+    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+    ///
+    /// struct Text {
+    ///     reflector: Reflector,
+    /// }
+    /// impl HostObject for Text {
+    ///     const CLASS: &'static Class = &TEXT_CLASS;
+    /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
+    /// }
+    /// impl DomObject for Text {
+    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+    ///     fn reflector(&self) -> &Reflector {
+    ///         &self.reflector
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
+    ///     let a = text.reflector(s);
+    ///     let b = text.reflector(s);
+    ///     assert!(s.strict_equals(a.value(), b.value()));
+    ///     assert!(with_dom::<Text, _>(s, a, |_| ()).is_some());
+    /// });
+    /// ```
+    pub fn reflector<'s>(&self, s: &mut Scope<'s>) -> Local<'s, Obj> {
+        self.0.local(s)
+    }
+
+    /// A traced member pointing at this object.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, reflect_dom_object};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static TEXT_CLASS: Class = Class::new("Text");
+    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+    ///
+    /// struct Text {
+    ///     reflector: Reflector,
+    /// }
+    /// impl HostObject for Text {
+    ///     const CLASS: &'static Class = &TEXT_CLASS;
+    /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
+    /// }
+    /// impl DomObject for Text {
+    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+    ///     fn reflector(&self) -> &Reflector {
+    ///         &self.reflector
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
+    ///     let member = text.as_traced();
+    ///     assert!(member.as_rooted() == text);
+    /// });
+    /// ```
+    pub fn as_traced(&self) -> Dom<T> {
+        Dom(self.0.downgrade())
+    }
+
+    /// This root as a root of `U`, an interface `T` inherits from.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `U`'s [`HostView`] does not accept the object's concrete
+    /// type (a missing case in its `view_of`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::any::TypeId;
+    /// # use spacey_crow::bindings::{DerivedFrom, DomObject, DomRoot, HasParent, InterfaceSpec,
+    /// #     Reflector, reflect_dom_object};
+    /// # use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    /// # static NODE_CLASS: Class = Class::new("Node");
+    /// # static NODE: InterfaceSpec = InterfaceSpec::new("Node", &NODE_CLASS);
+    /// # static ELEMENT_CLASS: Class = Class::new("Element");
+    /// # static ELEMENT: InterfaceSpec = InterfaceSpec::new("Element", &ELEMENT_CLASS);
+    /// # struct Node { reflector: Reflector }
+    /// # impl HostObject for Node { const CLASS: &'static Class = &NODE_CLASS; }
+    /// # impl HostView for Node {
+    /// #     fn view_of(concrete: TypeId) -> Option<ViewFn<Node>> {
+    /// #         if concrete == TypeId::of::<Element>() {
+    /// #             return Some(|v| v.downcast_ref::<Element>().expect("an Element").as_parent());
+    /// #         }
+    /// #         exact_view::<Node>(concrete)
+    /// #     }
+    /// # }
+    /// # impl DomObject for Node {
+    /// #     const INTERFACE: &'static InterfaceSpec = &NODE;
+    /// #     fn reflector(&self) -> &Reflector { &self.reflector }
+    /// # }
+    /// # struct Element { node: Node }
+    /// # impl HostObject for Element { const CLASS: &'static Class = &ELEMENT_CLASS; }
+    /// # impl HostView for Element {
+    /// #     fn view_of(concrete: TypeId) -> Option<ViewFn<Element>> { exact_view::<Element>(concrete) }
+    /// # }
+    /// # impl DomObject for Element {
+    /// #     const INTERFACE: &'static InterfaceSpec = &ELEMENT;
+    /// #     fn reflector(&self) -> &Reflector { self.node.reflector() }
+    /// # }
+    /// # impl HasParent for Element {
+    /// #     type Parent = Node;
+    /// #     fn as_parent(&self) -> &Node { &self.node }
+    /// # }
+    /// # impl DerivedFrom<Node> for Element {
+    /// #     fn as_base(&self) -> &Node { &self.node }
+    /// # }
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let element = Element { node: Node { reflector: Reflector::new() } };
+    ///     let element = reflect_dom_object(s, Box::new(element)).unwrap();
+    ///     let node: DomRoot<Node> = element.clone().upcast::<Node>();
+    ///     assert!(std::ptr::eq(&*node, &element.node));
+    /// });
+    /// ```
+    pub fn upcast<U: DomObject>(self) -> DomRoot<U>
+    where
+        T: DerivedFrom<U>,
+    {
+        let root = self
+            .0
+            .cast::<U>()
+            .expect("a base's HostView must accept every type derived from it");
+        DomRoot(root)
+    }
+
+    /// This root as a root of `U`, an interface inheriting from `T`, or
+    /// the root back if the object's concrete type is not `U` or derived
+    /// from it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::any::TypeId;
+    /// # use spacey_crow::bindings::{DerivedFrom, DomObject, DomRoot, HasParent, InterfaceSpec,
+    /// #     Reflector, reflect_dom_object};
+    /// # use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    /// # static NODE_CLASS: Class = Class::new("Node");
+    /// # static NODE: InterfaceSpec = InterfaceSpec::new("Node", &NODE_CLASS);
+    /// # static ELEMENT_CLASS: Class = Class::new("Element");
+    /// # static ELEMENT: InterfaceSpec = InterfaceSpec::new("Element", &ELEMENT_CLASS);
+    /// # struct Node { reflector: Reflector }
+    /// # impl HostObject for Node { const CLASS: &'static Class = &NODE_CLASS; }
+    /// # impl HostView for Node {
+    /// #     fn view_of(concrete: TypeId) -> Option<ViewFn<Node>> {
+    /// #         if concrete == TypeId::of::<Element>() {
+    /// #             return Some(|v| v.downcast_ref::<Element>().expect("an Element").as_parent());
+    /// #         }
+    /// #         exact_view::<Node>(concrete)
+    /// #     }
+    /// # }
+    /// # impl DomObject for Node {
+    /// #     const INTERFACE: &'static InterfaceSpec = &NODE;
+    /// #     fn reflector(&self) -> &Reflector { &self.reflector }
+    /// # }
+    /// # struct Element { node: Node }
+    /// # impl HostObject for Element { const CLASS: &'static Class = &ELEMENT_CLASS; }
+    /// # impl HostView for Element {
+    /// #     fn view_of(concrete: TypeId) -> Option<ViewFn<Element>> { exact_view::<Element>(concrete) }
+    /// # }
+    /// # impl DomObject for Element {
+    /// #     const INTERFACE: &'static InterfaceSpec = &ELEMENT;
+    /// #     fn reflector(&self) -> &Reflector { self.node.reflector() }
+    /// # }
+    /// # impl HasParent for Element {
+    /// #     type Parent = Node;
+    /// #     fn as_parent(&self) -> &Node { &self.node }
+    /// # }
+    /// # impl DerivedFrom<Node> for Element {
+    /// #     fn as_base(&self) -> &Node { &self.node }
+    /// # }
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let element = Element { node: Node { reflector: Reflector::new() } };
+    ///     let element = reflect_dom_object(s, Box::new(element)).unwrap();
+    ///     let node: DomRoot<Node> = element.clone().upcast();
+    ///     assert!(node.downcast::<Element>().unwrap() == element);
+    ///     let plain = reflect_dom_object(s, Box::new(Node { reflector: Reflector::new() })).unwrap();
+    ///     assert!(plain.downcast::<Element>().is_err());
+    /// });
+    /// ```
+    pub fn downcast<U: DerivedFrom<T>>(self) -> Result<DomRoot<U>, DomRoot<T>> {
+        match self.0.cast::<U>() {
+            Some(root) => Ok(DomRoot(root)),
+            None => Err(self),
+        }
+    }
+}
+
+impl<T: DomObject> Deref for DomRoot<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: DomObject> Clone for DomRoot<T> {
+    fn clone(&self) -> Self {
+        DomRoot(self.0.clone())
+    }
+}
+
+impl<T: DomObject> PartialEq for DomRoot<T> {
+    fn eq(&self, other: &Self) -> bool {
+        HostRoot::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T: DomObject> Eq for DomRoot<T> {}
+
+impl<T: DomObject> fmt::Debug for DomRoot<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DomRoot")
+            .field("interface", &T::INTERFACE.name)
+            .field("root", &self.0)
+            .finish()
+    }
+}
+
+/// A traced member: a Rust field pointing at a DOM object. The owner must
+/// report it from [`HostObject::trace`] with [`Dom::trace`]; otherwise the
+/// collector may free the target. It does not dereference: read it with
+/// [`Dom::as_rooted`]. A clone points at the same object, but only tracing
+/// keeps that object alive: a clone held outside a traced owner (a local
+/// variable, a Rust collection) does not, and [`Dom::as_rooted`] on it
+/// panics once the target is collected.
+///
+/// # Examples
+///
+/// ```
+/// use std::any::TypeId;
+///
+/// use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, Reflector, reflect_dom_object};
+/// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+///
+/// static TEXT_CLASS: Class = Class::new("Text");
+/// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+///
+/// struct Text {
+///     reflector: Reflector,
+/// }
+/// impl HostObject for Text {
+///     const CLASS: &'static Class = &TEXT_CLASS;
+/// }
+/// impl HostView for Text {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+///         exact_view::<Text>(concrete)
+///     }
+/// }
+/// impl DomObject for Text {
+///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+///     fn reflector(&self) -> &Reflector {
+///         &self.reflector
+///     }
+/// }
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
+///     let member = Dom::from_ref(&*text);
+///     let copy = member.clone();
+///     assert!(copy.as_rooted() == text);
+/// });
+/// ```
+pub struct Dom<T: DomObject>(HostRef<T>);
+
+impl<T: DomObject> Clone for Dom<T> {
+    fn clone(&self) -> Self {
+        Dom(self.0.clone())
+    }
+}
+
+impl<T: DomObject> fmt::Debug for Dom<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dom")
+            .field("interface", &T::INTERFACE.name)
+            .field("target", &self.0)
+            .finish()
+    }
+}
+
+impl<T: DomObject> Dom<T> {
+    /// A traced member pointing at the object `obj` is (or is the `T`
+    /// part of).
+    ///
+    /// # Panics
+    ///
+    /// As [`DomRoot::from_ref`].
+    ///
+    /// # Examples
+    ///
+    /// ```should_panic
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, Reflector};
+    /// use spacey_crow::machine::{Class, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static TEXT_CLASS: Class = Class::new("Text");
+    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+    ///
+    /// struct Text {
+    ///     reflector: Reflector,
+    /// }
+    /// impl HostObject for Text {
+    ///     const CLASS: &'static Class = &TEXT_CLASS;
+    /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
+    /// }
+    /// impl DomObject for Text {
+    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+    ///     fn reflector(&self) -> &Reflector {
+    ///         &self.reflector
+    ///     }
+    /// }
+    ///
+    /// let text = Text { reflector: Reflector::new() };
+    /// Dom::from_ref(&text); // panics: never reflected
+    /// ```
+    pub fn from_ref(obj: &T) -> Dom<T> {
+        DomRoot::from_ref(obj).as_traced()
+    }
+
+    /// A root of the target.
+    ///
+    /// # Panics
+    ///
+    /// Panics with [`COLLECTED`](crate::machine::COLLECTED) if the target
+    /// was collected, which happens only when the owner did not report
+    /// this member from its `trace`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, Reflector, reflect_dom_object};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static TEXT_CLASS: Class = Class::new("Text");
+    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+    ///
+    /// struct Text {
+    ///     reflector: Reflector,
+    ///     data: &'static str,
+    /// }
+    /// impl HostObject for Text {
+    ///     const CLASS: &'static Class = &TEXT_CLASS;
+    /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
+    /// }
+    /// impl DomObject for Text {
+    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+    ///     fn reflector(&self) -> &Reflector {
+    ///         &self.reflector
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let text = Box::new(Text { reflector: Reflector::new(), data: "x" });
+    ///     let text = reflect_dom_object(s, text).unwrap();
+    ///     let member = Dom::from_ref(&*text);
+    ///     assert_eq!(member.as_rooted().data, "x");
+    /// });
+    /// ```
+    pub fn as_rooted(&self) -> DomRoot<T> {
+        DomRoot(self.0.root())
     }
 
     /// Keeps the target alive for the collection in progress. Call it
@@ -540,8 +926,10 @@ impl<T: DomObject> Dom<T> {
     /// # Examples
     ///
     /// ```
+    /// use std::any::TypeId;
+    ///
     /// use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, Reflector};
-    /// use spacey_crow::machine::{Class, HostObject, Tracer};
+    /// use spacey_crow::machine::{Class, HostObject, HostView, Tracer, ViewFn, exact_view};
     ///
     /// static TEXT_CLASS: Class = Class::new("Text");
     /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
@@ -558,6 +946,11 @@ impl<T: DomObject> Dom<T> {
     ///         }
     ///     }
     /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
+    /// }
     /// impl DomObject for Text {
     ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
     ///     fn reflector(&self) -> &Reflector {
@@ -567,58 +960,20 @@ impl<T: DomObject> Dom<T> {
     /// # let _ = Text { reflector: Reflector::new(), sibling: None };
     /// ```
     pub fn trace(&self, tracer: &mut Tracer) {
-        tracer.mark_weak(&self.target);
-    }
-
-    /// Whether the target is `obj` (`false` once the target is collected).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, Reflector, reflect_dom_object};
-    /// use spacey_crow::machine::{Class, Context, HostObject};
-    ///
-    /// static TEXT_CLASS: Class = Class::new("Text");
-    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
-    ///
-    /// struct Text {
-    ///     reflector: Reflector,
-    /// }
-    /// impl HostObject for Text {
-    ///     const CLASS: &'static Class = &TEXT_CLASS;
-    /// }
-    /// impl DomObject for Text {
-    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
-    ///     fn reflector(&self) -> &Reflector {
-    ///         &self.reflector
-    ///     }
-    /// }
-    ///
-    /// let mut cx = Context::new();
-    /// cx.scope(|s| {
-    ///     let a = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
-    ///     let b = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
-    ///     let member = Dom::<Text>::new(s, a);
-    ///     assert!(member.is(s, a));
-    ///     assert!(!member.is(s, b));
-    /// });
-    /// ```
-    pub fn is<'s>(&self, s: &mut Scope<'s>, obj: Local<'_, Obj>) -> bool {
-        s.upgrade(&self.target)
-            .is_some_and(|target| s.strict_equals(target.value(), obj.value()))
+        self.0.trace(tracer);
     }
 }
 
-/// A traced member that can be empty or replaced. Report the `Dom` inside
-/// from [`HostObject::trace`] (borrow the cell there).
+/// A traced member that can be empty or replaced. Report it from
+/// [`HostObject::trace`] with [`MutNullableDom::trace`].
 ///
 /// # Examples
 ///
 /// ```
-/// use std::cell::RefCell;
+/// use std::any::TypeId;
 ///
 /// use spacey_crow::bindings::{DomObject, InterfaceSpec, MutNullableDom, Reflector};
-/// use spacey_crow::machine::{Class, HostObject, Tracer};
+/// use spacey_crow::machine::{Class, HostObject, HostView, Tracer, ViewFn, exact_view};
 ///
 /// static NODE_CLASS: Class = Class::new("Node");
 /// static NODE: InterfaceSpec = InterfaceSpec::new("Node", &NODE_CLASS);
@@ -630,9 +985,12 @@ impl<T: DomObject> Dom<T> {
 /// impl HostObject for Node {
 ///     const CLASS: &'static Class = &NODE_CLASS;
 ///     fn trace(&self, tracer: &mut Tracer) {
-///         if let Some(child) = &*self.first_child.borrow() {
-///             child.trace(tracer);
-///         }
+///         self.first_child.trace(tracer);
+///     }
+/// }
+/// impl HostView for Node {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Node>> {
+///         exact_view::<Node>(concrete)
 ///     }
 /// }
 /// impl DomObject for Node {
@@ -641,18 +999,241 @@ impl<T: DomObject> Dom<T> {
 ///         &self.reflector
 ///     }
 /// }
-/// let node = Node { reflector: Reflector::new(), first_child: RefCell::new(None) };
-/// assert!(node.first_child.borrow().is_none());
+/// let node = Node { reflector: Reflector::new(), first_child: MutNullableDom::default() };
+/// assert!(node.first_child.get().is_none());
 /// ```
-pub type MutNullableDom<T> = RefCell<Option<Dom<T>>>;
+pub struct MutNullableDom<T: DomObject> {
+    ptr: RefCell<Option<Dom<T>>>,
+}
+
+impl<T: DomObject> MutNullableDom<T> {
+    /// A member pointing at the object `initial` is, or empty.
+    ///
+    /// # Panics
+    ///
+    /// As [`DomRoot::from_ref`], when `initial` is `Some`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, MutNullableDom, Reflector,
+    ///     reflect_dom_object};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static TEXT_CLASS: Class = Class::new("Text");
+    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+    ///
+    /// struct Text {
+    ///     reflector: Reflector,
+    /// }
+    /// impl HostObject for Text {
+    ///     const CLASS: &'static Class = &TEXT_CLASS;
+    /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
+    /// }
+    /// impl DomObject for Text {
+    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+    ///     fn reflector(&self) -> &Reflector {
+    ///         &self.reflector
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
+    ///     let member = MutNullableDom::new(Some(&*text));
+    ///     assert!(member.get() == Some(text));
+    ///     assert!(MutNullableDom::<Text>::new(None).get().is_none());
+    /// });
+    /// ```
+    pub fn new(initial: Option<&T>) -> Self {
+        MutNullableDom {
+            ptr: RefCell::new(initial.map(Dom::from_ref)),
+        }
+    }
+
+    /// A root of the target, or `None` if empty.
+    ///
+    /// # Panics
+    ///
+    /// As [`Dom::as_rooted`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, MutNullableDom, Reflector,
+    ///     reflect_dom_object};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static TEXT_CLASS: Class = Class::new("Text");
+    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+    ///
+    /// struct Text {
+    ///     reflector: Reflector,
+    /// }
+    /// impl HostObject for Text {
+    ///     const CLASS: &'static Class = &TEXT_CLASS;
+    /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
+    /// }
+    /// impl DomObject for Text {
+    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+    ///     fn reflector(&self) -> &Reflector {
+    ///         &self.reflector
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
+    ///     let member = MutNullableDom::default();
+    ///     assert!(member.get().is_none());
+    ///     member.set(Some(&*text));
+    ///     assert!(member.get() == Some(text));
+    /// });
+    /// ```
+    pub fn get(&self) -> Option<DomRoot<T>> {
+        self.ptr.borrow().as_ref().map(Dom::as_rooted)
+    }
+
+    /// Points the member at the object `value` is, or empties it.
+    ///
+    /// # Panics
+    ///
+    /// As [`DomRoot::from_ref`], when `value` is `Some`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, MutNullableDom, Reflector,
+    ///     reflect_dom_object};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static TEXT_CLASS: Class = Class::new("Text");
+    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+    ///
+    /// struct Text {
+    ///     reflector: Reflector,
+    /// }
+    /// impl HostObject for Text {
+    ///     const CLASS: &'static Class = &TEXT_CLASS;
+    /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
+    /// }
+    /// impl DomObject for Text {
+    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+    ///     fn reflector(&self) -> &Reflector {
+    ///         &self.reflector
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
+    ///     let member = MutNullableDom::new(Some(&*text));
+    ///     member.set(None);
+    ///     assert!(member.get().is_none());
+    /// });
+    /// ```
+    pub fn set(&self, value: Option<&T>) {
+        let value = value.map(Dom::from_ref);
+        *self.ptr.borrow_mut() = value;
+    }
+
+    /// Keeps the target, if any, alive for the collection in progress.
+    /// Call it from the owner's [`HostObject::trace`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, MutNullableDom, Reflector,
+    ///     reflect_dom_object};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, Tracer, ViewFn, exact_view};
+    ///
+    /// static NODE_CLASS: Class = Class::new("Node");
+    /// static NODE: InterfaceSpec = InterfaceSpec::new("Node", &NODE_CLASS);
+    ///
+    /// struct Node {
+    ///     reflector: Reflector,
+    ///     next: MutNullableDom<Node>,
+    /// }
+    /// impl HostObject for Node {
+    ///     const CLASS: &'static Class = &NODE_CLASS;
+    ///     fn trace(&self, tracer: &mut Tracer) {
+    ///         self.next.trace(tracer);
+    ///     }
+    /// }
+    /// impl HostView for Node {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Node>> {
+    ///         exact_view::<Node>(concrete)
+    ///     }
+    /// }
+    /// impl DomObject for Node {
+    ///     const INTERFACE: &'static InterfaceSpec = &NODE;
+    ///     fn reflector(&self) -> &Reflector {
+    ///         &self.reflector
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// let head = cx.scope(|s| {
+    ///     let node = || Box::new(Node { reflector: Reflector::new(), next: MutNullableDom::default() });
+    ///     let head = reflect_dom_object(s, node()).unwrap();
+    ///     let tail = reflect_dom_object(s, node()).unwrap();
+    ///     head.next.set(Some(&*tail));
+    ///     head
+    /// });
+    /// cx.scope(|s| s.collect_garbage());
+    /// assert!(head.next.get().is_some());
+    /// ```
+    pub fn trace(&self, tracer: &mut Tracer) {
+        if let Some(target) = &*self.ptr.borrow() {
+            target.trace(tracer);
+        }
+    }
+}
+
+impl<T: DomObject> Default for MutNullableDom<T> {
+    fn default() -> Self {
+        MutNullableDom {
+            ptr: RefCell::new(None),
+        }
+    }
+}
+
+impl<T: DomObject> fmt::Debug for MutNullableDom<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MutNullableDom")
+            .field("ptr", &self.ptr)
+            .finish()
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
+    use std::any::TypeId;
+    use std::cell::Cell;
     use std::rc::Rc;
 
     use crate::machine::{
-        Class, Context, GlobalHandle, HostObject, Obj, Scope, ScriptOrigin, Tracer,
+        COLLECTED, Class, Context, HostObject, HostView, ScriptOrigin, Tracer, ViewFn, exact_view,
     };
 
     use super::*;
@@ -678,7 +1259,7 @@ mod tests {
             Box::new(Thing {
                 reflector: Reflector::new(),
                 dropped: Rc::clone(dropped),
-                next: RefCell::new(None),
+                next: MutNullableDom::default(),
             })
         }
     }
@@ -693,9 +1274,13 @@ mod tests {
         const CLASS: &'static Class = &THING_CLASS;
 
         fn trace(&self, tracer: &mut Tracer) {
-            if let Some(next) = &*self.next.borrow() {
-                next.trace(tracer);
-            }
+            self.next.trace(tracer);
+        }
+    }
+
+    impl HostView for Thing {
+        fn view_of(concrete: TypeId) -> Option<ViewFn<Thing>> {
+            exact_view::<Thing>(concrete)
         }
     }
 
@@ -716,6 +1301,12 @@ mod tests {
 
     impl HostObject for Mismatched {
         const CLASS: &'static Class = &MISMATCHED_CLASS;
+    }
+
+    impl HostView for Mismatched {
+        fn view_of(concrete: TypeId) -> Option<ViewFn<Mismatched>> {
+            exact_view::<Mismatched>(concrete)
+        }
     }
 
     impl DomObject for Mismatched {
@@ -739,6 +1330,44 @@ mod tests {
         });
     }
 
+    static BLIND_CLASS: Class = Class::new("Blind");
+    static BLIND: InterfaceSpec = InterfaceSpec::new("Blind", &BLIND_CLASS);
+
+    /// A DOM object whose `HostView` does not accept the type itself.
+    struct Blind {
+        reflector: Reflector,
+    }
+
+    impl HostObject for Blind {
+        const CLASS: &'static Class = &BLIND_CLASS;
+    }
+
+    impl HostView for Blind {
+        fn view_of(_: TypeId) -> Option<ViewFn<Blind>> {
+            None
+        }
+    }
+
+    impl DomObject for Blind {
+        const INTERFACE: &'static InterfaceSpec = &BLIND;
+
+        fn reflector(&self) -> &Reflector {
+            &self.reflector
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a DomObject's HostView must accept the type itself")]
+    fn test_reflect_dom_object_requires_self_view() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let object = Box::new(Blind {
+                reflector: Reflector::new(),
+            });
+            let _ = reflect_dom_object(s, object);
+        });
+    }
+
     static THING2_CLASS: Class = Class::new("Thing2");
     static THING2: InterfaceSpec = InterfaceSpec::new("Thing2", &THING2_CLASS);
 
@@ -752,6 +1381,12 @@ mod tests {
         const CLASS: &'static Class = &THING2_CLASS;
     }
 
+    impl HostView for Thing2 {
+        fn view_of(concrete: TypeId) -> Option<ViewFn<Thing2>> {
+            exact_view::<Thing2>(concrete)
+        }
+    }
+
     impl DomObject for Thing2 {
         const INTERFACE: &'static InterfaceSpec = &THING2;
 
@@ -760,41 +1395,34 @@ mod tests {
         }
     }
 
-    /// Sets `owner.next` to a traced member pointing at `target`.
-    fn link(s: &mut Scope<'_>, owner: Local<'_, Obj>, target: Local<'_, Obj>) {
-        let member = Dom::<Thing>::new(s, target);
-        with_dom::<Thing, _>(s, owner, |t| *t.next.borrow_mut() = Some(member)).unwrap();
-    }
-
-    /// The traced member in `owner.next`.
-    fn next_of(s: &Scope<'_>, owner: Local<'_, Obj>) -> Dom<Thing> {
-        with_dom::<Thing, _>(s, owner, |t| t.next.borrow().clone())
-            .unwrap()
-            .expect("next is set")
-    }
-
     #[test]
-    fn test_reflector_get_returns_same_object() {
+    fn test_reflector_host_is_the_reflector() {
         let mut cx = Context::new();
         let dropped = Rc::new(Cell::new(false));
         cx.scope(|s| {
-            let r1 = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
-            let reflector = with_dom::<Thing, _>(s, r1, |t| t.reflector().clone()).unwrap();
-            let r2 = reflector.get(s);
-            let r3 = reflector.get(s);
+            let t = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
+            let r1 = t.reflector(s);
+            let again = (*t).reflector().host().root_as::<Thing>().unwrap();
+            let r2 = again.local(s);
             assert!(s.strict_equals(r1.value(), r2.value()));
-            assert!(s.strict_equals(r2.value(), r3.value()));
+            assert_eq!(
+                (*t).reflector().host().concrete_type(),
+                TypeId::of::<Thing>()
+            );
         });
     }
 
     #[test]
     #[should_panic(expected = "reflector used before reflect_dom_object")]
-    fn test_reflector_get_before_reflect_panics() {
-        let mut cx = Context::new();
-        let reflector = Reflector::new();
-        cx.scope(|s| {
-            reflector.get(s);
-        });
+    fn test_reflector_host_before_reflect_panics() {
+        Reflector::new().host();
+    }
+
+    #[test]
+    #[should_panic(expected = "reflector used before reflect_dom_object")]
+    fn test_dom_root_from_unreflected_object_panics() {
+        let dropped = Rc::new(Cell::new(false));
+        DomRoot::from_ref(&*Thing::new(&dropped));
     }
 
     #[test]
@@ -802,7 +1430,9 @@ mod tests {
         let mut cx = Context::new();
         let dropped = Rc::new(Cell::new(false));
         cx.scope(|s| {
-            let t = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
+            let t = reflect_dom_object(s, Thing::new(&dropped))
+                .unwrap()
+                .reflector(s);
             let thing = interface_object(s, &THING).unwrap();
             let global = s.global_object();
             s.set(global, "Thing", thing).unwrap();
@@ -826,12 +1456,15 @@ mod tests {
                 s,
                 Box::new(Thing2 {
                     reflector: Reflector::new(),
-                    next: RefCell::new(None),
+                    next: MutNullableDom::default(),
                 }),
             )
-            .unwrap();
+            .unwrap()
+            .reflector(s);
             assert!(with_dom::<Thing, _>(s, t2, |_| ()).is_none());
-            let t = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
+            let t = reflect_dom_object(s, Thing::new(&dropped))
+                .unwrap()
+                .reflector(s);
             assert_eq!(with_dom::<Thing, _>(s, t, |_| 7), Some(7));
         });
     }
@@ -849,28 +1482,38 @@ mod tests {
     }
 
     #[test]
+    fn test_dom_root_keeps_object_alive() {
+        let mut cx = Context::new();
+        let dropped = Rc::new(Cell::new(false));
+        let t = cx.scope(|s| reflect_dom_object(s, Thing::new(&dropped)).unwrap());
+        let copy = t.clone();
+        drop(t);
+        cx.scope(|s| s.collect_garbage());
+        assert!(!dropped.get());
+        assert!(copy.next.get().is_none());
+        drop(copy);
+        cx.scope(|s| s.collect_garbage());
+        assert!(dropped.get());
+    }
+
+    #[test]
     fn test_traced_member_keeps_target_alive() {
         let mut cx = Context::new();
         let a_dropped = Rc::new(Cell::new(false));
         let b_dropped = Rc::new(Cell::new(false));
-        let (a, b_weak) = cx.scope(|s| {
+        let (a, b_ref) = cx.scope(|s| {
             let a = reflect_dom_object(s, Thing::new(&a_dropped)).unwrap();
             let b = reflect_dom_object(s, Thing::new(&b_dropped)).unwrap();
-            link(s, a, b);
-            (s.global(a), s.weak(b))
+            a.next.set(Some(&*b));
+            (a, b.as_traced())
         });
         cx.scope(|s| s.collect_garbage());
         assert!(!a_dropped.get());
         assert!(!b_dropped.get());
-        cx.scope(|s| {
-            let a = s.local(&a);
-            let member = next_of(s, a);
-            let b = member.root(s);
-            let expected = s.upgrade(&b_weak).unwrap();
-            assert!(s.strict_equals(b.value(), expected.value()));
-            assert!(member.is(s, b));
-            assert!(!member.is(s, a));
-        });
+        let b = a.next.get().expect("next is set");
+        assert!(b == b_ref.as_rooted());
+        assert!(b != a);
+        drop(b);
         drop(a);
         cx.scope(|s| s.collect_garbage());
         assert!(a_dropped.get());
@@ -882,30 +1525,43 @@ mod tests {
     fn test_untraced_member_panics_on_root() {
         let mut cx = Context::new();
         let b_dropped = Rc::new(Cell::new(false));
-        let a: GlobalHandle<Obj> = cx.scope(|s| {
+        let a = cx.scope(|s| {
             let a = reflect_dom_object(
                 s,
                 Box::new(Thing2 {
                     reflector: Reflector::new(),
-                    next: RefCell::new(None),
+                    next: MutNullableDom::default(),
                 }),
             )
             .unwrap();
             let b = reflect_dom_object(s, Thing::new(&b_dropped)).unwrap();
-            let member = Dom::<Thing>::new(s, b);
-            with_dom::<Thing2, _>(s, a, |t| *t.next.borrow_mut() = Some(member)).unwrap();
-            s.global(a)
+            a.next.set(Some(&*b));
+            a
         });
         cx.scope(|s| s.collect_garbage());
         assert!(b_dropped.get());
-        cx.scope(|s| {
-            let a = s.local(&a);
-            let member = with_dom::<Thing2, _>(s, a, |t| t.next.borrow().clone())
+        a.next.get();
+    }
+
+    #[test]
+    fn test_collected_panic_is_the_shared_message() {
+        let mut cx = Context::new();
+        let dropped = Rc::new(Cell::new(false));
+        let member = cx.scope(|s| {
+            reflect_dom_object(s, Thing::new(&dropped))
                 .unwrap()
-                .unwrap();
-            assert!(!member.is(s, a));
-            member.root(s);
+                .as_traced()
         });
+        cx.scope(|s| s.collect_garbage());
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            member.as_rooted();
+        }))
+        .expect_err("the target was collected");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied());
+        assert_eq!(message, Some(COLLECTED));
     }
 
     #[test]
@@ -916,8 +1572,8 @@ mod tests {
         cx.scope(|s| {
             let a = reflect_dom_object(s, Thing::new(&a_dropped)).unwrap();
             let b = reflect_dom_object(s, Thing::new(&b_dropped)).unwrap();
-            link(s, a, b);
-            link(s, b, a);
+            a.next.set(Some(&*b));
+            b.next.set(Some(&*a));
         });
         cx.scope(|s| s.collect_garbage());
         assert!(a_dropped.get());
@@ -933,9 +1589,8 @@ mod tests {
         let dropped = Rc::new(Cell::new(false));
         cx.scope(|s| {
             let t = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
-            let link = with_dom::<Thing, _>(s, t, |t| t.reflector().clone()).unwrap();
             let mut copy = Thing::new(&dropped);
-            copy.reflector = link;
+            copy.reflector = t.reflector.clone();
             let _ = reflect_dom_object(s, copy);
         });
     }
@@ -950,20 +1605,12 @@ mod tests {
         );
         cx.scope(|s| {
             let t = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
-            let link = with_dom::<Thing, _>(s, t, |t| t.reflector().clone()).unwrap();
-            assert_eq!(format!("{link:?}"), "Reflector { set: true }");
-            let member = Dom::<Thing>::new(s, t);
+            assert_eq!(format!("{:?}", t.reflector), "Reflector { set: true }");
+            assert!(format!("{t:?}").starts_with("DomRoot { interface: \"Thing\""));
+            let member = t.as_traced();
             assert!(format!("{member:?}").starts_with("Dom { interface: \"Thing\""));
-        });
-    }
-
-    #[test]
-    #[should_panic(expected = "Dom::new: the object is not a Thing")]
-    fn test_dom_new_rejects_other_objects() {
-        let mut cx = Context::new();
-        cx.scope(|s| {
-            let plain = s.new_object();
-            Dom::<Thing>::new(s, plain);
+            let nullable = MutNullableDom::new(Some(&*t));
+            assert!(format!("{nullable:?}").starts_with("MutNullableDom"));
         });
     }
 
@@ -973,7 +1620,9 @@ mod tests {
         let dropped = Rc::new(Cell::new(false));
         cx.scope(|s| {
             let realm = s.create_realm();
-            let t = reflect_dom_object_in_realm(s, &realm, Thing::new(&dropped)).unwrap();
+            let t = reflect_dom_object_in_realm(s, &realm, Thing::new(&dropped))
+                .unwrap()
+                .reflector(s);
             let actual = s.prototype_of(t).unwrap();
             let theirs = s.enter_realm(&realm, |n| {
                 let p = interface_prototype(n, &THING).unwrap();

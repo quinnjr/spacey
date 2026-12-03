@@ -24,12 +24,15 @@
 //! # Examples
 //!
 //! ```
+//! use std::any::TypeId;
+//!
 //! use spacey_crow::bindings::{
 //!     DomObject, InterfaceSpec, Iterable, Reflector, define_iterator_symbol,
 //!     interface_prototype, iterable_methods, reflect_dom_object, with_dom,
 //! };
 //! use spacey_crow::machine::{
-//!     Class, Context, HostObject, JsResult, Local, MethodSpec, Obj, Scope, ScriptOrigin,
+//!     Class, Context, HostObject, HostView, JsResult, Local, MethodSpec, Obj, Scope,
+//!     ScriptOrigin, ViewFn, exact_view,
 //! };
 //!
 //! static BAG_CLASS: Class = Class::new("Bag");
@@ -50,6 +53,11 @@
 //!         &self.reflector
 //!     }
 //! }
+//! impl HostView for Bag {
+//!     fn view_of(concrete: TypeId) -> Option<ViewFn<Bag>> {
+//!         exact_view::<Bag>(concrete)
+//!     }
+//! }
 //! impl Iterable for Bag {
 //!     fn iter_len(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
 //!         Ok(with_dom::<Bag, _>(s, this, |b| b.items.len() as u32).unwrap())
@@ -64,7 +72,7 @@
 //! let origin = ScriptOrigin { name: "a.js", line: 1 };
 //! cx.scope(|s| {
 //!     let bag = Box::new(Bag { reflector: Reflector::new(), items: vec!["x", "y"] });
-//!     let bag = reflect_dom_object(s, bag).unwrap();
+//!     let bag = reflect_dom_object(s, bag).unwrap().reflector(s);
 //!     let proto = interface_prototype(s, &BAG).unwrap();
 //!     define_iterator_symbol::<Bag>(s, proto).unwrap();
 //!     let global = s.global_object();
@@ -97,8 +105,12 @@ use crate::bindings::reflector::{DomObject, with_dom};
 /// # Examples
 ///
 /// ```
+/// use std::any::TypeId;
+///
 /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Iterable, Reflector, with_dom};
-/// use spacey_crow::machine::{Class, HostObject, JsResult, Local, Obj, Scope};
+/// use spacey_crow::machine::{
+///     Class, HostObject, HostView, JsResult, Local, Obj, Scope, ViewFn, exact_view,
+/// };
 ///
 /// static PAIRS_CLASS: Class = Class::new("Pairs");
 /// static PAIRS: InterfaceSpec = InterfaceSpec::new("Pairs", &PAIRS_CLASS);
@@ -114,6 +126,11 @@ use crate::bindings::reflector::{DomObject, with_dom};
 ///     const INTERFACE: &'static InterfaceSpec = &PAIRS;
 ///     fn reflector(&self) -> &Reflector {
 ///         &self.reflector
+///     }
+/// }
+/// impl HostView for Pairs {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Pairs>> {
+///         exact_view::<Pairs>(concrete)
 ///     }
 /// }
 /// impl Iterable for Pairs {
@@ -178,10 +195,11 @@ pub trait Iterable: DomObject {
 /// # Examples
 ///
 /// ```
+/// use std::any::TypeId;
 /// use std::cell::RefCell;
 ///
 /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Maplike, Reflector};
-/// use spacey_crow::machine::{Class, HostObject};
+/// use spacey_crow::machine::{Class, HostObject, HostView, ViewFn, exact_view};
 ///
 /// static SCORES_CLASS: Class = Class::new("Scores");
 /// static SCORES: InterfaceSpec = InterfaceSpec::new("Scores", &SCORES_CLASS);
@@ -197,6 +215,11 @@ pub trait Iterable: DomObject {
 ///     const INTERFACE: &'static InterfaceSpec = &SCORES;
 ///     fn reflector(&self) -> &Reflector {
 ///         &self.reflector
+///     }
+/// }
+/// impl HostView for Scores {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Scores>> {
+///         exact_view::<Scores>(concrete)
 ///     }
 /// }
 /// impl Maplike for Scores {
@@ -229,10 +252,11 @@ pub trait Maplike: DomObject {
 /// # Examples
 ///
 /// ```
+/// use std::any::TypeId;
 /// use std::cell::RefCell;
 ///
 /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, Setlike};
-/// use spacey_crow::machine::{Class, HostObject};
+/// use spacey_crow::machine::{Class, HostObject, HostView, ViewFn, exact_view};
 ///
 /// static TAGS_CLASS: Class = Class::new("Tags");
 /// static TAGS: InterfaceSpec = InterfaceSpec::new("Tags", &TAGS_CLASS);
@@ -248,6 +272,11 @@ pub trait Maplike: DomObject {
 ///     const INTERFACE: &'static InterfaceSpec = &TAGS;
 ///     fn reflector(&self) -> &Reflector {
 ///         &self.reflector
+///     }
+/// }
+/// impl HostView for Tags {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Tags>> {
+///         exact_view::<Tags>(concrete)
 ///     }
 /// }
 /// impl Setlike for Tags {
@@ -290,6 +319,11 @@ pub trait Setlike: DomObject {
 /// # impl DomObject for Bag {
 /// #     const INTERFACE: &'static InterfaceSpec = &BAG;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
+/// # }
+/// # impl spacey_crow::machine::HostView for Bag {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
 /// # }
 /// # impl Iterable for Bag {
 /// #     fn iter_len(_: &mut Scope<'_>, _: Local<'_, Obj>) -> JsResult<u32> { Ok(0) }
@@ -337,6 +371,11 @@ pub const fn iterable_methods<T: Iterable>() -> [MethodSpec; 4] {
 /// #     const INTERFACE: &'static InterfaceSpec = &BAG;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
 /// # }
+/// # impl spacey_crow::machine::HostView for Bag {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl Iterable for Bag {
 /// #     fn iter_len(_: &mut Scope<'_>, _: Local<'_, Obj>) -> JsResult<u32> { Ok(0) }
 /// #     fn iter_value<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, _: u32) -> JsResult<Local<'s>> {
@@ -381,6 +420,11 @@ pub fn define_iterator_symbol<T: Iterable>(
 /// #     const INTERFACE: &'static InterfaceSpec = &RO;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
 /// # }
+/// # impl spacey_crow::machine::HostView for Ro {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl Maplike for Ro {
 /// #     type Key = String;
 /// #     type Value = i32;
@@ -417,6 +461,11 @@ pub const fn maplike_methods<T: Maplike>() -> &'static [MethodSpec] {
 /// # impl DomObject for M {
 /// #     const INTERFACE: &'static InterfaceSpec = &M;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
+/// # }
+/// # impl spacey_crow::machine::HostView for M {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
 /// # }
 /// # impl Maplike for M {
 /// #     type Key = String;
@@ -455,6 +504,11 @@ pub const fn maplike_attributes<T: Maplike>() -> [AccessorSpec; 1] {
 /// # impl DomObject for Mp {
 /// #     const INTERFACE: &'static InterfaceSpec = &M;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
+/// # }
+/// # impl spacey_crow::machine::HostView for Mp {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
 /// # }
 /// # impl Maplike for Mp {
 /// #     type Key = String;
@@ -499,6 +553,11 @@ pub fn define_maplike_iterator_symbol<T: Maplike>(
 /// #     const INTERFACE: &'static InterfaceSpec = &TAGS;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
 /// # }
+/// # impl spacey_crow::machine::HostView for Tags {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl Setlike for Tags {
 /// #     type Key = String;
 /// #     const READONLY: bool = false;
@@ -534,6 +593,11 @@ pub const fn setlike_methods<T: Setlike>() -> &'static [MethodSpec] {
 /// # impl DomObject for Tags {
 /// #     const INTERFACE: &'static InterfaceSpec = &TAGS;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
+/// # }
+/// # impl spacey_crow::machine::HostView for Tags {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
 /// # }
 /// # impl Setlike for Tags {
 /// #     type Key = String;
@@ -571,6 +635,11 @@ pub const fn setlike_attributes<T: Setlike>() -> [AccessorSpec; 1] {
 /// # impl DomObject for Tags {
 /// #     const INTERFACE: &'static InterfaceSpec = &TAGS;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
+/// # }
+/// # impl spacey_crow::machine::HostView for Tags {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
 /// # }
 /// # impl Setlike for Tags {
 /// #     type Key = String;
@@ -1253,6 +1322,11 @@ mod tests {
             &self.reflector
         }
     }
+    impl crate::machine::HostView for Bag {
+        fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Self>> {
+            crate::machine::exact_view::<Self>(concrete)
+        }
+    }
     impl Iterable for Bag {
         fn iter_len(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
             Ok(with_dom::<Bag, _>(s, this, |b| b.items.borrow().len() as u32).unwrap())
@@ -1283,6 +1357,11 @@ mod tests {
         const INTERFACE: &'static InterfaceSpec = &PAIRS;
         fn reflector(&self) -> &Reflector {
             &self.reflector
+        }
+    }
+    impl crate::machine::HostView for Pairs {
+        fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Self>> {
+            crate::machine::exact_view::<Self>(concrete)
         }
     }
     impl Iterable for Pairs {
@@ -1328,6 +1407,11 @@ mod tests {
                     &self.reflector
                 }
             }
+            impl crate::machine::HostView for $ty {
+                fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Self>> {
+                    crate::machine::exact_view::<Self>(concrete)
+                }
+            }
             impl Maplike for $ty {
                 type Key = String;
                 type Value = Finite<f64>;
@@ -1365,6 +1449,11 @@ mod tests {
                     &self.reflector
                 }
             }
+            impl crate::machine::HostView for $ty {
+                fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Self>> {
+                    crate::machine::exact_view::<Self>(concrete)
+                }
+            }
             impl Setlike for $ty {
                 type Key = String;
                 const READONLY: bool = $readonly;
@@ -1385,32 +1474,32 @@ mod tests {
             reflector: Reflector::new(),
             items: RefCell::new(vec!["x".into(), "y".into()]),
         });
-        let bag = reflect_dom_object(s, bag).unwrap();
+        let bag = reflect_dom_object(s, bag).unwrap().reflector(s);
         let pairs = Box::new(Pairs {
             reflector: Reflector::new(),
             pairs: vec![("a", "1"), ("b", "2")],
         });
-        let pairs = reflect_dom_object(s, pairs).unwrap();
+        let pairs = reflect_dom_object(s, pairs).unwrap().reflector(s);
         let m = Box::new(TestMap {
             reflector: Reflector::new(),
             entries: RefCell::new(Vec::new()),
         });
-        let m = reflect_dom_object(s, m).unwrap();
+        let m = reflect_dom_object(s, m).unwrap().reflector(s);
         let ro = Box::new(RoMap {
             reflector: Reflector::new(),
             entries: RefCell::new(vec![("k".into(), Finite::<f64>::new(7.0).unwrap())]),
         });
-        let ro = reflect_dom_object(s, ro).unwrap();
+        let ro = reflect_dom_object(s, ro).unwrap().reflector(s);
         let t = Box::new(TestSet {
             reflector: Reflector::new(),
             entries: RefCell::new(Vec::new()),
         });
-        let t = reflect_dom_object(s, t).unwrap();
+        let t = reflect_dom_object(s, t).unwrap().reflector(s);
         let rs = Box::new(RoSet {
             reflector: Reflector::new(),
             entries: RefCell::new(vec!["q".into()]),
         });
-        let rs = reflect_dom_object(s, rs).unwrap();
+        let rs = reflect_dom_object(s, rs).unwrap().reflector(s);
 
         let proto = interface_prototype(s, &BAG).unwrap();
         define_iterator_symbol::<Bag>(s, proto).unwrap();
@@ -1617,7 +1706,7 @@ mod tests {
                 reflector: Reflector::new(),
                 items: RefCell::new(vec!["x".into(), "y".into()]),
             });
-            let bag = reflect_dom_object(s, bag).unwrap();
+            let bag = reflect_dom_object(s, bag).unwrap().reflector(s);
             let values = s.get(bag, "values").unwrap();
             let it = s.call(values, bag.value(), &[]).unwrap();
             let it = s.to_object_local(it).unwrap();

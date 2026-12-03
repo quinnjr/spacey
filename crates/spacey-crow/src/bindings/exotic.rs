@@ -52,6 +52,7 @@ use crate::bindings::reflector::DomObject;
 /// A read-only list whose items are also named by their own value:
 ///
 /// ```
+/// use std::any::TypeId;
 /// use std::cell::RefCell;
 ///
 /// use spacey_crow::bindings::{
@@ -60,7 +61,8 @@ use crate::bindings::reflector::DomObject;
 ///     with_dom,
 /// };
 /// use spacey_crow::machine::{
-///     Class, Context, HostObject, JsResult, Local, Obj, Scope, ScriptOrigin,
+///     Class, Context, HostObject, HostView, JsResult, Local, Obj, Scope, ScriptOrigin, ViewFn,
+///     exact_view,
 /// };
 ///
 /// static WORDS_CLASS: Class = Class {
@@ -86,6 +88,11 @@ use crate::bindings::reflector::DomObject;
 ///     const INTERFACE: &'static InterfaceSpec = &WORDS;
 ///     fn reflector(&self) -> &Reflector {
 ///         &self.reflector
+///     }
+/// }
+/// impl HostView for Words {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Words>> {
+///         exact_view::<Words>(concrete)
 ///     }
 /// }
 /// impl LegacyPlatformObject for Words {
@@ -120,7 +127,8 @@ use crate::bindings::reflector::DomObject;
 /// cx.scope(|s| {
 ///     let items = RefCell::new(vec!["hi".to_string(), "yo".to_string()]);
 ///     let words = reflect_dom_object(s, Box::new(Words { reflector: Reflector::new(), items }))
-///         .unwrap();
+///         .unwrap()
+///         .reflector(s);
 ///     let global = s.global_object();
 ///     s.set(global, "w", words).unwrap();
 ///     let v = s.evaluate("w[1] + w.hi + ('yo' in w) + delete w[0];", &origin).unwrap();
@@ -341,6 +349,11 @@ fn data_property(value: Local<'_>, writable: bool) -> Descriptor<'_> {
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -362,7 +375,7 @@ fn data_property(value: Local<'_>, writable: bool) -> Descriptor<'_> {
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -424,6 +437,11 @@ pub fn legacy_get<'s, T: LegacyPlatformObject>(
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -445,7 +463,7 @@ pub fn legacy_get<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -534,6 +552,11 @@ pub fn legacy_set<'s, T: LegacyPlatformObject>(
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -555,7 +578,7 @@ pub fn legacy_set<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -613,6 +636,11 @@ pub fn legacy_has<'s, T: LegacyPlatformObject>(
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -634,7 +662,7 @@ pub fn legacy_has<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -701,6 +729,11 @@ pub fn legacy_delete<'s, T: LegacyPlatformObject>(
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -722,7 +755,7 @@ pub fn legacy_delete<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -789,6 +822,11 @@ pub fn legacy_own_keys<'s, T: LegacyPlatformObject>(
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -810,7 +848,7 @@ pub fn legacy_own_keys<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -874,6 +912,11 @@ pub fn legacy_get_own<'s, T: LegacyPlatformObject>(
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -895,7 +938,7 @@ pub fn legacy_get_own<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -1044,6 +1087,11 @@ mod tests {
                 const INTERFACE: &'static InterfaceSpec = &$spec;
                 fn reflector(&self) -> &Reflector {
                     &self.reflector
+                }
+            }
+            impl crate::machine::HostView for $ty {
+                fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Self>> {
+                    crate::machine::exact_view::<Self>(concrete)
                 }
             }
             impl Backed for $ty {
@@ -1229,7 +1277,9 @@ mod tests {
     /// Makes a `T` holding `items` and binds it to the global `name`.
     fn bind<'s, T: Backed>(s: &mut Scope<'s>, name: &str, items: &[&str]) -> Local<'s, Obj> {
         let items = items.iter().map(|i| (*i).to_string()).collect();
-        let obj = reflect_dom_object(s, Box::new(T::new(items))).unwrap();
+        let obj = reflect_dom_object(s, Box::new(T::new(items)))
+            .unwrap()
+            .reflector(s);
         let global = s.global_object();
         s.set(global, name, obj).unwrap();
         obj
