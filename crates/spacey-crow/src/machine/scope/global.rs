@@ -270,8 +270,19 @@ impl<K: Kind> WeakHandle<K> {
     /// cx.scope(|s| s.collect_garbage());
     /// assert!(w.to_global().is_none());
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if called while the collector is marking (from an embedder
+    /// tracer or a [`HostObject::trace`](crate::machine::HostObject::trace)):
+    /// the target may be about to be cleared and swept, so rooting it then
+    /// would leave the root dangling.
     pub fn to_global(&self) -> Option<GlobalHandle<K>> {
         let table = self.slot.table()?;
+        assert!(
+            !table.is_marking(),
+            "WeakHandle::to_global called while the collector is marking"
+        );
         let value = table.get(self.slot.slot)?;
         Some(GlobalHandle {
             slot: TableSlot {
@@ -643,6 +654,53 @@ mod tests {
         assert!(w.to_global().is_none());
         drop(cx);
         assert!(w.to_global().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "WeakHandle::to_global called while the collector is marking")]
+    fn test_weak_to_global_while_marking_panics() {
+        let mut cx = Context::new();
+        let w = Rc::new(cx.scope(|s| {
+            let o = s.new_object();
+            s.weak(o)
+        }));
+        let traced = Rc::clone(&w);
+        let kept: Rc<RefCell<Vec<GlobalHandle<Obj>>>> = Rc::default();
+        let sink = Rc::clone(&kept);
+        cx.set_embedder_tracer(Some(Box::new(move |_: &mut Tracer| {
+            sink.borrow_mut().extend(traced.to_global());
+        })));
+        cx.collect_garbage();
+    }
+
+    static PROBE: crate::machine::Class = crate::machine::Class::new("Probe");
+
+    /// On drop, records whether `to_global` of `weak` gave `None`.
+    struct Probe {
+        weak: WeakHandle<Obj>,
+        none: Rc<Cell<Option<bool>>>,
+    }
+    impl crate::machine::HostObject for Probe {
+        const CLASS: &'static crate::machine::Class = &PROBE;
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.none.set(Some(self.weak.to_global().is_none()));
+        }
+    }
+
+    #[test]
+    fn test_weak_to_global_in_sweep_finalizer_is_none() {
+        let none = Rc::new(Cell::new(None));
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let target = s.new_object();
+            let weak = s.weak(target);
+            let none = Rc::clone(&none);
+            s.new_host_object(None, Box::new(Probe { weak, none }));
+        });
+        cx.collect_garbage();
+        assert_eq!(none.get(), Some(true), "the dying target is not rooted");
     }
 
     #[test]

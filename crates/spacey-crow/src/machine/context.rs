@@ -1455,6 +1455,11 @@ impl Context {
             uncaught_error_hook: _,
             out_of_memory_hook: _,
         } = self;
+        let handles: &HandleTable = handles;
+        // From before the roots are traced until the weak slots are
+        // cleared, `WeakHandle::to_global` refuses to root a weak target
+        // (which may be about to be swept); the guard ends it on unwind.
+        let marking = handles.begin_marking();
         heap.collect_with(
             &mut |t| {
                 t.mark(*realm);
@@ -1478,9 +1483,11 @@ impl Context {
             },
             &mut |marks| {
                 handles.clear_unmarked(marks);
+                handles.end_marking();
                 interner.trace_weak(&|s| marks.is_marked(s));
             },
         );
+        drop(marking);
         vm.collected(heap.total_bytes());
         // The collection has finished and nothing of it is borrowed; the
         // callbacks get no scope, so they cannot reach the context.

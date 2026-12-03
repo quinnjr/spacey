@@ -473,8 +473,7 @@ impl TypedHost {
 
     /// The value, untyped: the address of the `T`.
     fn data_ptr(&self) -> NonNull<c_void> {
-        NonNull::new(Rc::as_ptr(&self.value).cast::<c_void>().cast_mut())
-            .expect("an Rc's value is never at null")
+        NonNull::from(&*self.value).cast::<c_void>()
     }
 
     /// The value as a `T`, if that is its exact type.
@@ -1133,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn test_host_object_drops_box_when_unreachable() {
+    fn test_host_object_drops_value_when_unreachable() {
         let drops = Rc::new(Cell::new(0));
         let mut cx = Context::new();
         cx.collect_garbage();
@@ -1149,7 +1148,7 @@ mod tests {
         cx.collect_garbage();
         assert_eq!(drops.get(), 2);
         assert_eq!(cx.heap_live_count(), base);
-        // An object still alive when the context goes drops its box then.
+        // An object still alive when the context goes drops its value then.
         cx.scope(|s| {
             let a = s.new_host_object(None, Box::new(Counted(Rc::clone(&drops))));
             set_global(s, "a", a.value());

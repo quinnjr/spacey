@@ -24,7 +24,7 @@
 //! message saying it was used with a different context, instead of reading
 //! that context's slot.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -370,6 +370,20 @@ pub(crate) struct HandleTable {
     /// Callbacks of cleared weak handles, waiting for the end of the
     /// collection that cleared them.
     callbacks: RefCell<VecDeque<WeakCallback>>,
+    /// Whether a collection is marking: from before the roots are traced
+    /// until the weak slots are cleared. A weak slot's target read then
+    /// may be about to be cleared and swept, so it must not be rooted.
+    marking: Cell<bool>,
+}
+
+/// Keeps a [`HandleTable`] marked as marking until it is dropped (or
+/// [`HandleTable::end_marking`] is called), on return and unwind alike.
+pub(crate) struct MarkingGuard<'a>(&'a HandleTable);
+
+impl Drop for MarkingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.end_marking();
+    }
 }
 
 impl HandleTable {
@@ -380,12 +394,30 @@ impl HandleTable {
             slots: RefCell::default(),
             deferred: RefCell::default(),
             callbacks: RefCell::default(),
+            marking: Cell::new(false),
         }
     }
 
     /// The context the table belongs to.
     pub(crate) fn context(&self) -> ContextId {
         self.context
+    }
+
+    /// Marks the start of a collection's mark phase, which lasts until
+    /// [`HandleTable::end_marking`] or until the guard drops.
+    pub(crate) fn begin_marking(&self) -> MarkingGuard<'_> {
+        self.marking.set(true);
+        MarkingGuard(self)
+    }
+
+    /// Marks the end of the mark phase: the weak slots have been cleared.
+    pub(crate) fn end_marking(&self) {
+        self.marking.set(false);
+    }
+
+    /// Whether a collection is in its mark phase.
+    pub(crate) fn is_marking(&self) -> bool {
+        self.marking.get()
     }
 
     /// Stores `slot` and names it.
