@@ -55,6 +55,7 @@ mod function;
 mod global;
 mod interface;
 mod object;
+mod view;
 
 pub(crate) use class::TypedHost;
 pub use class::{Class, DefineHook, HostObject, OwnPropertyHook};
@@ -64,6 +65,7 @@ pub use function::{Args, HostFn};
 pub use global::{GlobalHandle, PinnedKey, WeakHandle};
 pub use interface::{AccessorSpec, ConstantSpec, ConstantValue, MethodSpec, RegistrySlot};
 pub use object::{Descriptor, IntoKey, Key};
+pub use view::{HostView, ViewFn, exact_view};
 
 mod sealed {
     use crate::machine::Value;

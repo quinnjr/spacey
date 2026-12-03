@@ -101,9 +101,9 @@ pub(crate) use realm::Realm;
 pub(crate) use roots::Handle;
 pub use scope::{
     AccessorSpec, AnyValue, Args, Class, ConstantSpec, ConstantValue, DefineHook, Descriptor,
-    EMBEDDER_DATA_SLOTS, GlobalHandle, HostFn, HostObject, IntoKey, Key, Kind, Local, MethodSpec,
-    Obj, OwnPropertyHook, PinnedKey, RealmHandle, RegistrySlot, Scope, ScriptLocation, Str, Sym,
-    ValueType, WeakHandle,
+    EMBEDDER_DATA_SLOTS, GlobalHandle, HostFn, HostObject, HostView, IntoKey, Key, Kind, Local,
+    MethodSpec, Obj, OwnPropertyHook, PinnedKey, RealmHandle, RegistrySlot, Scope, ScriptLocation,
+    Str, Sym, ValueType, ViewFn, WeakHandle, exact_view,
 };
 pub(crate) use string::Interner;
 pub(crate) use string::{JsString, Symbol};

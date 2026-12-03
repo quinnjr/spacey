@@ -248,6 +248,41 @@ impl<K: Kind> WeakHandle<K> {
             .table()
             .is_none_or(|table| table.get(self.slot.slot).is_none())
     }
+
+    /// A strong root of the target, made without a [`Scope`]: `None` once
+    /// the handle is cleared or its context is gone. The weak handle stays
+    /// as it was.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// let w = cx.scope(|s| {
+    ///     let o = s.new_object();
+    ///     s.weak(o)
+    /// });
+    /// let g = w.to_global().unwrap();
+    /// cx.scope(|s| s.collect_garbage());
+    /// assert!(!w.is_cleared());
+    /// drop(g);
+    /// cx.scope(|s| s.collect_garbage());
+    /// assert!(w.to_global().is_none());
+    /// ```
+    pub fn to_global(&self) -> Option<GlobalHandle<K>> {
+        let table = self.slot.table()?;
+        let value = table.get(self.slot.slot)?;
+        Some(GlobalHandle {
+            slot: TableSlot {
+                slot: table.insert_strong(value),
+                table: self.slot.table.clone(),
+                context: self.slot.context,
+                _not_send: PhantomData,
+            },
+            marker: PhantomData,
+        })
+    }
 }
 
 /// A property key interned once and kept interned (and alive) until it
@@ -579,6 +614,35 @@ mod tests {
         let v = s.number(n);
         s.set(o, "x", v).unwrap();
         o
+    }
+
+    #[test]
+    fn test_weak_to_global_roots_target() {
+        let mut cx = Context::new();
+        let w = cx.scope(|s| {
+            let o = s.new_object();
+            s.weak(o)
+        });
+        let g = w.to_global().expect("the target is live");
+        cx.collect_garbage();
+        assert!(!w.is_cleared());
+        drop(g);
+        cx.collect_garbage();
+        assert!(w.is_cleared());
+    }
+
+    #[test]
+    fn test_weak_to_global_after_clear_is_none() {
+        let mut cx = Context::new();
+        let w = cx.scope(|s| {
+            let o = s.new_object();
+            s.weak(o)
+        });
+        cx.collect_garbage();
+        assert!(w.is_cleared());
+        assert!(w.to_global().is_none());
+        drop(cx);
+        assert!(w.to_global().is_none());
     }
 
     #[test]
