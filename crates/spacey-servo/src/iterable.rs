@@ -82,12 +82,12 @@ use std::ptr;
 use std::rc::Rc;
 
 use spacey_spidermonkey::machine::{
-    AccessorSpec, Args, Class, Descriptor, ErrorKind, HostFn, HostObject, IntoKey, JsResult, Local,
+    AccessorSpec, Args, Class, Descriptor, ErrorKind, HostFn, HostObject, JsResult, Local,
     MethodSpec, Obj, RegistrySlot, Scope, Tracer, WeakHandle, WellKnown,
 };
 
 use crate::conversions::{FromJsVal, ToJsVal, convert};
-use crate::interface::{InterfaceSpec, throw_illegal_receiver};
+use crate::interface::{InterfaceSpec, define_or_throw, throw_illegal_receiver};
 use crate::reflector::{DomObject, with_dom};
 
 /// A DOM object whose interface declares `iterable<V>` (a value iterable)
@@ -698,27 +698,14 @@ where
     convert::<T>(s, args.get(index), Default::default(), &context)
 }
 
-/// Defines `key` on `obj` as a data property, throwing a `TypeError` if it
-/// is refused.
-fn define_data(
-    s: &mut Scope<'_>,
-    obj: Local<'_, Obj>,
-    key: impl IntoKey,
-    value: Local<'_>,
-    writable: bool,
-    enumerable: bool,
-) -> JsResult<()> {
-    let desc = Descriptor {
+/// A configurable data property holding `value`.
+fn data_property(value: Local<'_>, writable: bool, enumerable: bool) -> Descriptor<'_> {
+    Descriptor {
         value: Some(value),
         writable: Some(writable),
         enumerable: Some(enumerable),
         configurable: Some(true),
         ..Descriptor::default()
-    };
-    if s.define(obj, key, desc)? {
-        Ok(())
-    } else {
-        Err(s.throw_error(ErrorKind::Type, "cannot define an iteration property"))
     }
 }
 
@@ -735,7 +722,14 @@ fn alias_iterator_symbol(
         return Err(s.throw_error(ErrorKind::Type, &message));
     };
     let iterator = s.well_known(WellKnown::Iterator);
-    define_data(s, proto, iterator, value, true, false)
+    define_or_throw(
+        s,
+        spec,
+        proto,
+        iterator,
+        "@@iterator",
+        data_property(value, true, false),
+    )
 }
 
 // Iterator objects.
@@ -796,13 +790,22 @@ fn iterator_prototype<'s>(
     let proto = s.new_object();
     let data = s.new_host_object(None, Box::new(NextData(spec)));
     let next = s.new_function("next", 0, iterator_next, &[data.value()]);
-    define_data(s, proto, "next", next.value(), true, true)?;
+    define_or_throw(
+        s,
+        spec,
+        proto,
+        "next",
+        "next",
+        data_property(next.value(), true, true),
+    )?;
     let this_fn = s.new_function("[Symbol.iterator]", 0, iterator_this, &[]);
     let iterator = s.well_known(WellKnown::Iterator);
-    define_data(s, proto, iterator, this_fn.value(), true, false)?;
+    let desc = data_property(this_fn.value(), true, false);
+    define_or_throw(s, spec, proto, iterator, "@@iterator", desc)?;
     let tag = s.well_known(WellKnown::ToStringTag);
     let name = s.string(&format!("{} Iterator", spec.name));
-    define_data(s, proto, tag, name.value(), false, false)?;
+    let desc = data_property(name.value(), false, false);
+    define_or_throw(s, spec, proto, tag, "@@toStringTag", desc)?;
     s.registry_set(spec.class, RegistrySlot::IteratorPrototype, proto);
     Ok(proto)
 }
@@ -861,9 +864,17 @@ fn iterator_next<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> 
     }
     let value = item.unwrap_or_else(|| s.undefined());
     let result = s.new_object();
-    define_data(s, result, "value", value, true, true)?;
+    define_or_throw(
+        s,
+        spec,
+        result,
+        "value",
+        "value",
+        data_property(value, true, true),
+    )?;
     let done = s.boolean(done);
-    define_data(s, result, "done", done.value(), true, true)?;
+    let desc = data_property(done.value(), true, true);
+    define_or_throw(s, spec, result, "done", "done", desc)?;
     Ok(result.value())
 }
 
@@ -1643,6 +1654,25 @@ mod tests {
             type_error_message("t.forEach();"),
             "TestSet.forEach: Argument 1 is not a function."
         );
+    }
+
+    #[test]
+    fn test_refused_iteration_property_names_interface_and_key() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let proto = interface_prototype(s, &BAG).unwrap();
+            let global = s.global_object();
+            s.set(global, "P", proto).unwrap();
+            eval(s, "Object.freeze(P); 0;");
+            assert!(define_iterator_symbol::<Bag>(s, proto).is_err());
+            let e = s.take_exception().expect("an exception");
+            let report = s.error_report(e);
+            assert_eq!(report.name, "TypeError");
+            assert_eq!(
+                report.message,
+                "Cannot define '@@iterator' for interface Bag."
+            );
+        });
     }
 
     #[test]

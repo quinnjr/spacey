@@ -600,7 +600,10 @@ mod tests {
         });
         assert_eq!(
             *log.borrow(),
-            ["Error: boom", "TypeError: 'handleEvent' is not callable."]
+            [
+                "Error: boom",
+                "TypeError: Property 'handleEvent' is not callable."
+            ]
         );
     }
 

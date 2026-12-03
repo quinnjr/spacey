@@ -336,9 +336,11 @@ fn create_interface(s: &mut Scope<'_>, spec: &'static InterfaceSpec) -> JsResult
     Ok(())
 }
 
-/// Defines `key` (called `label` in the error) on `obj`, one of `spec`'s
-/// objects, throwing a `TypeError` if it is refused.
-fn define_or_throw(
+/// Defines `key` (called `label` in the error) on `obj`, an object made
+/// for `spec`: its interface object or prototype, its iterator prototype,
+/// or an iterator result. Throws a `TypeError` naming the label and the
+/// interface if the definition is refused.
+pub(crate) fn define_or_throw(
     s: &mut Scope<'_>,
     spec: &'static InterfaceSpec,
     obj: Local<'_, Obj>,
@@ -349,7 +351,7 @@ fn define_or_throw(
     if s.define(obj, key, desc)? {
         Ok(())
     } else {
-        let message = format!("cannot define '{label}' on interface {}", spec.name);
+        let message = format!("Cannot define '{label}' for interface {}.", spec.name);
         Err(s.throw_error(ErrorKind::Type, &message))
     }
 }
@@ -1208,7 +1210,7 @@ mod tests {
             let message = s.get(e, "message").unwrap();
             assert_eq!(
                 s.to_rust_string(message).unwrap(),
-                "cannot define 'constructor' on interface Clashing"
+                "Cannot define 'constructor' for interface Clashing."
             );
             assert!(
                 s.registry_get(&CLASHING_CLASS, RegistrySlot::Constructor)

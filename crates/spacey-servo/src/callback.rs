@@ -402,8 +402,8 @@ impl CallbackInterface {
     /// Calls the operation `operation`. A callable object is itself called,
     /// with `this`. Otherwise its `operation` property is called with the
     /// object as `this`; if that is not callable, a `TypeError`
-    /// "'{operation}' is not callable." is thrown. The lookup and that
-    /// `TypeError` happen in the object's realm (see
+    /// "Property '{operation}' is not callable." is thrown, as in browsers.
+    /// The lookup and that `TypeError` happen in the object's realm (see
     /// [`Scope::realm_of_object`]: a plain object records none, and gives
     /// the current realm); the function runs in its own realm.
     ///
@@ -457,7 +457,7 @@ impl CallbackInterface {
                 Err(thrown) => return Err(handle_exception(n, thrown, mode)),
             };
             let Some(f) = f else {
-                let message = format!("'{operation}' is not callable.");
+                let message = format!("Property '{operation}' is not callable.");
                 let thrown = n.throw_error(ErrorKind::Type, &message);
                 return Err(handle_exception(n, thrown, mode));
             };
@@ -834,13 +834,16 @@ mod tests {
             let message = s.get(e, "message").unwrap();
             assert_eq!(
                 s.to_rust_string(message).unwrap(),
-                "'handleEvent' is not callable."
+                "Property 'handleEvent' is not callable."
             );
 
             let r = callback.call_operation(s, "handleEvent", this, &[], ExceptionHandling::Report);
             assert!(matches!(r, Err(CallbackError::Reported)));
             assert!(!s.has_pending_exception());
-            assert_eq!(*log.borrow(), ["TypeError: 'handleEvent' is not callable."]);
+            assert_eq!(
+                *log.borrow(),
+                ["TypeError: Property 'handleEvent' is not callable."]
+            );
         });
     }
 
@@ -909,7 +912,7 @@ mod tests {
             let message = s.get(thrown, "message").unwrap();
             assert_eq!(
                 s.to_rust_string(message).unwrap(),
-                "'handleEvent' is not callable."
+                "Property 'handleEvent' is not callable."
             );
         });
     }
