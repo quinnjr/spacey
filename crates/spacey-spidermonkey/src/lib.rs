@@ -97,10 +97,10 @@ pub mod async_engine;
 
 pub use machine::{
     AccessorSpec, AnyValue, Args, Class, ConsoleLevel, ConsoleSink, ConstantSpec, ConstantValue,
-    Context, Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, ErrorReport, GlobalHandle, HostFn,
-    HostObject, InterruptHandle, InterruptHandler, IntoKey, JsResult, Key, Kind, Local, MethodSpec,
-    Obj, PinnedKey, RealmHandle, RegistrySlot, Scope, ScriptOrigin, Str, Sym, Thrown, Tracer,
-    ValueType, WeakHandle, WellKnown,
+    Context, DefineHook, Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, ErrorReport, GlobalHandle,
+    HostFn, HostObject, InterruptHandle, InterruptHandler, IntoKey, JsResult, Key, Kind, Local,
+    MethodSpec, Obj, OwnPropertyHook, PinnedKey, RealmHandle, RegistrySlot, Scope, ScriptLocation,
+    ScriptOrigin, Str, Sym, Thrown, Tracer, ValueType, WeakHandle, WellKnown,
 };
 
 #[cfg(feature = "async")]

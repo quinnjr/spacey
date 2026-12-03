@@ -142,6 +142,7 @@ pub struct ConstantSpec {
 /// use spacey_spidermonkey::machine::RegistrySlot;
 ///
 /// assert_ne!(RegistrySlot::Prototype, RegistrySlot::Constructor);
+/// assert_ne!(RegistrySlot::Prototype, RegistrySlot::IteratorPrototype);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RegistrySlot {
@@ -149,6 +150,9 @@ pub enum RegistrySlot {
     Prototype,
     /// The class's constructor object.
     Constructor,
+    /// The prototype of the class's iterators (WebIDL iterable
+    /// declarations), kept apart from its `Prototype`.
+    IteratorPrototype,
 }
 
 impl<'s> Scope<'s> {
@@ -584,6 +588,23 @@ mod tests {
             eval_string(s, "Object.freeze(o); 1;");
             assert!(s.define_constants(o, &CONSTANTS).is_err());
             assert!(s.take_exception().is_some());
+        });
+    }
+
+    #[test]
+    fn test_registry_iterator_prototype_slot_is_separate() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let proto = s.new_object();
+            s.registry_set(&CLASS, RegistrySlot::Prototype, proto);
+            let iter_proto = s.new_object();
+            s.registry_set(&CLASS, RegistrySlot::IteratorPrototype, iter_proto);
+            let got = s.registry_get(&CLASS, RegistrySlot::Prototype).unwrap();
+            assert!(s.strict_equals(got.value(), proto.value()));
+            let got = s
+                .registry_get(&CLASS, RegistrySlot::IteratorPrototype)
+                .unwrap();
+            assert!(s.strict_equals(got.value(), iter_proto.value()));
         });
     }
 

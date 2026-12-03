@@ -241,6 +241,13 @@ impl Context {
         std::mem::take(&mut self.interrupt.terminated)
     }
 
+    /// Whether a termination is unwinding, or the last outermost call was
+    /// terminated and [`Context::was_terminated`] has not been asked since.
+    /// Unlike `was_terminated`, it does not reset the flag.
+    pub(crate) fn is_terminating(&self) -> bool {
+        self.interrupt.terminating || self.interrupt.terminated
+    }
+
     /// Drops a pending interrupt request that has not fired yet.
     ///
     /// # Examples
@@ -707,6 +714,8 @@ mod tests {
             delete: None,
             has: Some(never_has),
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };
@@ -1050,6 +1059,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };
@@ -1155,6 +1166,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };

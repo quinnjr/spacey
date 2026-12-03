@@ -174,7 +174,27 @@ impl ErrorReport {
     /// The report as text: `name: message`, `name` alone when the message
     /// is empty, or the message alone for a thrown value that is not an
     /// error.
-    pub(crate) fn text(&self) -> String {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     assert!(s.evaluate("throw new TypeError('x');", &origin).is_err());
+    ///     let e = s.take_exception().unwrap();
+    ///     assert_eq!(s.error_report(e).text(), "TypeError: x");
+    ///     assert!(s.evaluate("throw new Error();", &origin).is_err());
+    ///     let e = s.take_exception().unwrap();
+    ///     assert_eq!(s.error_report(e).text(), "Error");
+    ///     assert!(s.evaluate("throw 'plain';", &origin).is_err());
+    ///     let e = s.take_exception().unwrap();
+    ///     assert_eq!(s.error_report(e).text(), "plain");
+    /// });
+    /// ```
+    pub fn text(&self) -> String {
         match (self.name.is_empty(), self.message.is_empty()) {
             (true, _) => self.message.clone(),
             (false, true) => self.name.clone(),

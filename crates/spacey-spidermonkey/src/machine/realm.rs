@@ -883,6 +883,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: Some(global_of_current_realm),
             construct: None,
         };
@@ -931,6 +933,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };

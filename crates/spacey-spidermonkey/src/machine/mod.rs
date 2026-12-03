@@ -89,7 +89,10 @@ pub(crate) use function::{ArgumentsData, CallArgs, FunctionData, NativeFn};
 pub(crate) use heap::Heap;
 pub use heap::Tracer;
 pub(crate) use heap::{Gc, Trace};
-pub(crate) use host::{HostClass, HostData, HostGetFn, HostOwnKeysFn, HostQueryFn, HostSetFn};
+pub(crate) use host::{
+    HostClass, HostData, HostDefineFn, HostGetFn, HostGetOwnFn, HostOwnKeysFn, HostQueryFn,
+    HostSetFn,
+};
 pub use interp::ScriptOrigin;
 pub use interrupt::{InterruptHandle, InterruptHandler};
 pub(crate) use object::{Object, ObjectKind, RegExpData};
@@ -97,9 +100,10 @@ pub(crate) use property::{PropertyDescriptor, PropertyKey};
 pub(crate) use realm::Realm;
 pub(crate) use roots::Handle;
 pub use scope::{
-    AccessorSpec, AnyValue, Args, Class, ConstantSpec, ConstantValue, Descriptor,
+    AccessorSpec, AnyValue, Args, Class, ConstantSpec, ConstantValue, DefineHook, Descriptor,
     EMBEDDER_DATA_SLOTS, GlobalHandle, HostFn, HostObject, IntoKey, Key, Kind, Local, MethodSpec,
-    Obj, PinnedKey, RealmHandle, RegistrySlot, Scope, Str, Sym, ValueType, WeakHandle,
+    Obj, OwnPropertyHook, PinnedKey, RealmHandle, RegistrySlot, Scope, ScriptLocation, Str, Sym,
+    ValueType, WeakHandle,
 };
 pub(crate) use string::Interner;
 pub(crate) use string::{JsString, Symbol};

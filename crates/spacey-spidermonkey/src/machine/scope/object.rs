@@ -227,7 +227,10 @@ impl<'s> Scope<'s> {
     }
 
     /// A raw descriptor for `desc`; its locals keep the values alive.
-    fn raw_descriptor(&self, desc: Descriptor<'_>) -> PropertyDescriptor {
+    pub(in crate::machine::scope) fn raw_descriptor(
+        &self,
+        desc: Descriptor<'_>,
+    ) -> PropertyDescriptor {
         PropertyDescriptor {
             value: desc.value.map(|v| self.raw(v)),
             get: desc.get.map(|v| self.raw(v)),
@@ -492,20 +495,25 @@ impl<'s> Scope<'s> {
     ) -> JsResult<Option<Descriptor<'s>>> {
         let o = self.object(obj);
         let r = self.with_key(key, |cx, k| cx.get_own_property(o, k));
-        let r = r.map(|raw| {
-            raw.map(|raw| {
-                let mut root = |v: Option<Value>| v.map(|v| self.root_local(v));
-                Descriptor {
-                    value: root(raw.value),
-                    get: root(raw.get),
-                    set: root(raw.set),
-                    writable: raw.writable,
-                    enumerable: raw.enumerable,
-                    configurable: raw.configurable,
-                }
-            })
-        });
+        let r = r.map(|raw| raw.map(|raw| self.root_descriptor(raw)));
         self.boundary_then(r)
+    }
+
+    /// `desc` as a [`Descriptor`] of this scope, its values rooted. The
+    /// caller guarantees the values are live.
+    pub(in crate::machine::scope) fn root_descriptor(
+        &mut self,
+        desc: PropertyDescriptor,
+    ) -> Descriptor<'s> {
+        let mut root = |v: Option<Value>| v.map(|v| self.root_local(v));
+        Descriptor {
+            value: root(desc.value),
+            get: root(desc.get),
+            set: root(desc.set),
+            writable: desc.writable,
+            enumerable: desc.enumerable,
+            configurable: desc.configurable,
+        }
     }
 
     /// The own property keys of `obj`: indices in ascending order, then
@@ -535,6 +543,123 @@ impl<'s> Scope<'s> {
         // No collection happens between here and the end of the loop.
         let r = r.map(|raw| raw.into_iter().map(|k| self.root_key(k)).collect());
         self.boundary_then(r)
+    }
+
+    /// The ordinary own property `key` of `obj`, as a descriptor: what
+    /// [`Scope::get_own_descriptor`] finds without asking a host object's
+    /// hooks. It runs no script and no hook and never collects, so a hook
+    /// can call it on its own holder without re-entering itself.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{
+    ///     Class, Context, Descriptor, HostObject, JsResult, Key, Local, Obj, Scope,
+    /// };
+    ///
+    /// fn get_own<'s>(
+    ///     s: &mut Scope<'s>,
+    ///     _holder: Local<'s, Obj>,
+    ///     _key: Key<'s>,
+    /// ) -> JsResult<Option<Descriptor<'s>>> {
+    ///     let value = Some(s.number(0.0));
+    ///     Ok(Some(Descriptor { value, ..Descriptor::default() }))
+    /// }
+    ///
+    /// static ZEROS: Class = Class { get_own: Some(get_own), ..Class::new("Zeros") };
+    /// struct Zeros;
+    /// impl HostObject for Zeros {
+    ///     const CLASS: &'static Class = &ZEROS;
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let z = s.new_host_object(None, Box::new(Zeros));
+    ///     assert!(s.get_own_descriptor(z, "x").unwrap().is_some());
+    ///     assert!(s.get_ordinary_own_descriptor(z, "x").is_none());
+    ///     let o = s.new_object();
+    ///     let one = s.number(1.0);
+    ///     s.set(o, "x", one).unwrap();
+    ///     let d = s.get_ordinary_own_descriptor(o, "x").unwrap();
+    ///     assert_eq!(s.as_number(d.value.unwrap()), Some(1.0));
+    /// });
+    /// ```
+    pub fn get_ordinary_own_descriptor(
+        &mut self,
+        obj: Local<'_, Obj>,
+        key: impl IntoKey,
+    ) -> Option<Descriptor<'s>> {
+        let o = self.object(obj);
+        let raw = self.with_key(key, |cx, k| cx.ordinary_own_property(o, k));
+        // Nothing collected since the lookup: its values are still live.
+        raw.map(|raw| self.root_descriptor(raw))
+    }
+
+    /// The ordinary own property keys of `obj`, in [`Scope::own_keys`]
+    /// order, without the keys a host object's `own_keys` hook reports. It
+    /// runs no script and no hook and never collects.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{
+    ///     Class, Context, HostObject, JsResult, Key, Local, Obj, Scope,
+    /// };
+    ///
+    /// fn own_keys<'s>(
+    ///     _s: &mut Scope<'s>,
+    ///     _holder: Local<'s, Obj>,
+    ///     keys: &mut Vec<Key<'s>>,
+    /// ) -> JsResult<()> {
+    ///     keys.push(Key::Index(9));
+    ///     Ok(())
+    /// }
+    ///
+    /// static NINES: Class = Class { own_keys: Some(own_keys), ..Class::new("Nines") };
+    /// struct Nines;
+    /// impl HostObject for Nines {
+    ///     const CLASS: &'static Class = &NINES;
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let n = s.new_host_object(None, Box::new(Nines));
+    ///     let v = s.null();
+    ///     s.set(n, 1u32, v).unwrap();
+    ///     assert_eq!(s.own_keys(n).unwrap().len(), 2);
+    ///     let keys = s.ordinary_own_keys(n);
+    ///     assert!(matches!(keys[..], [Key::Index(1)]));
+    /// });
+    /// ```
+    pub fn ordinary_own_keys(&mut self, obj: Local<'_, Obj>) -> Vec<Key<'s>> {
+        let o = self.object(obj);
+        let raw = self.cx().ordinary_own_keys(o);
+        // Nothing collected since the lookup: the keys are still live.
+        raw.into_iter().map(|k| self.root_key(k)).collect()
+    }
+
+    /// The property key for `name`, as the engine makes it for a string
+    /// key: a canonical array index such as `"12"` is [`Key::Index`], any
+    /// other string (`"012"`, `"4294967295"`) a [`Key::Str`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Key};
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     assert!(matches!(s.property_key("12"), Key::Index(12)));
+    ///     assert!(matches!(s.property_key("012"), Key::Str(_)));
+    ///     assert!(matches!(s.property_key("4294967295"), Key::Str(_)));
+    ///     let Key::Str(name) = s.property_key("x") else { panic!("a name") };
+    ///     assert_eq!(s.string_units(name), [u16::from(b'x')]);
+    /// });
+    /// ```
+    pub fn property_key(&mut self, name: &str) -> Key<'s> {
+        let key = self.cx().key(name);
+        // Just made (or interned): live until the next collection point.
+        self.root_key(key)
     }
 
     /// `key` as a [`Key`] of this scope, its string or symbol rooted. The
@@ -601,6 +726,26 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn is_callable(&self, v: Local<'_, impl Kind>) -> bool {
         self.cx.is_callable(self.raw(v))
+    }
+
+    /// Whether `obj` is an array: its internal class, so no script runs and
+    /// a proxy or an array-like is not one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let a = s.new_array(&[]);
+    ///     let o = s.new_object();
+    ///     assert!(s.is_array(a));
+    ///     assert!(!s.is_array(o));
+    /// });
+    /// ```
+    pub fn is_array(&self, obj: Local<'_, Obj>) -> bool {
+        matches!(*self.object(obj).kind(), ObjectKind::Array)
     }
 
     /// Calls `callee` with `this` and `args`.
@@ -809,6 +954,120 @@ mod tests {
             assert!(s.has_own(o, "str").unwrap());
             assert!(s.delete(o, "str").unwrap());
             assert!(!s.has(o, "str").unwrap());
+        });
+    }
+
+    /// A host object whose hooks claim every key: index and string keys
+    /// read as `0`, and `own_keys` lists the index `9`.
+    struct Claims;
+
+    fn claims_get_own<'s>(
+        s: &mut Scope<'s>,
+        _holder: Local<'s, Obj>,
+        key: Key<'s>,
+    ) -> JsResult<Option<Descriptor<'s>>> {
+        if matches!(key, Key::Sym(_)) {
+            return Ok(None);
+        }
+        let value = Some(s.number(0.0));
+        Ok(Some(Descriptor {
+            value,
+            ..Descriptor::default()
+        }))
+    }
+
+    fn claims_get<'s>(
+        s: &mut Scope<'s>,
+        _holder: Local<'s, Obj>,
+        key: Key<'s>,
+        _receiver: Local<'s>,
+    ) -> JsResult<Option<Local<'s>>> {
+        Ok((!matches!(key, Key::Sym(_))).then(|| s.number(0.0)))
+    }
+
+    fn claims_own_keys<'s>(
+        _s: &mut Scope<'s>,
+        _holder: Local<'s, Obj>,
+        keys: &mut Vec<Key<'s>>,
+    ) -> JsResult<()> {
+        keys.push(Key::Index(9));
+        Ok(())
+    }
+
+    fn claims_define<'s>(
+        _s: &mut Scope<'s>,
+        _holder: Local<'s, Obj>,
+        _key: Key<'s>,
+        _desc: Descriptor<'s>,
+    ) -> JsResult<Option<bool>> {
+        Ok(None)
+    }
+
+    static CLAIMS: Class = Class {
+        get: Some(claims_get),
+        get_own: Some(claims_get_own),
+        own_keys: Some(claims_own_keys),
+        define: Some(claims_define),
+        ..Class::new("Claims")
+    };
+
+    impl HostObject for Claims {
+        const CLASS: &'static Class = &CLAIMS;
+    }
+
+    #[test]
+    fn test_get_ordinary_own_descriptor_skips_host_hooks() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let c = s.new_host_object(None, Box::new(Claims));
+            assert!(s.get_own_descriptor(c, "x").unwrap().is_some());
+            assert!(s.get_ordinary_own_descriptor(c, "x").is_none());
+            assert!(s.get_ordinary_own_descriptor(c, 3u32).is_none());
+            let seven = s.number(7.0);
+            let d = Descriptor {
+                value: Some(seven),
+                writable: Some(true),
+                ..Descriptor::default()
+            };
+            assert!(s.define(c, "x", d).unwrap());
+            // The hooks still answer `0`; the ordinary property holds `7`.
+            let hooked = s.get_own_descriptor(c, "x").unwrap().unwrap();
+            assert_eq!(s.as_number(hooked.value.unwrap()), Some(0.0));
+            let own = s.get_ordinary_own_descriptor(c, "x").unwrap();
+            assert_eq!(s.as_number(own.value.unwrap()), Some(7.0));
+            assert_eq!(own.writable, Some(true));
+            // A `String` wrapper's index is an ordinary own property.
+            let st = s.string("ab");
+            let wrapper = s.to_object(st.value()).unwrap();
+            let unit = s.get_ordinary_own_descriptor(wrapper, 1u32).unwrap();
+            assert_eq!(s.to_rust_string(unit.value.unwrap()).unwrap(), "b");
+        });
+    }
+
+    #[test]
+    fn test_ordinary_own_keys_skips_host_hooks() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let c = s.new_host_object(None, Box::new(Claims));
+            assert!(s.ordinary_own_keys(c).is_empty());
+            assert_eq!(s.own_keys(c).unwrap().len(), 1);
+            let v = s.null();
+            let d = Descriptor {
+                value: Some(v),
+                ..Descriptor::default()
+            };
+            assert!(s.define(c, "y", d).unwrap());
+            assert!(s.define(c, 2u32, d).unwrap());
+            let keys = s.ordinary_own_keys(c);
+            assert_eq!(keys.len(), 2);
+            assert!(matches!(keys[0], Key::Index(2)));
+            let Key::Str(y) = keys[1] else {
+                panic!("a string key")
+            };
+            assert_eq!(s.to_rust_string(y.value()).unwrap(), "y");
+            // An array's virtual `length` is listed, as by `own_keys`.
+            let arr = s.new_array(&[v]);
+            assert_eq!(s.ordinary_own_keys(arr).len(), 2);
         });
     }
 

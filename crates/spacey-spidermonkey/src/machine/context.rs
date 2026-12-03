@@ -780,10 +780,11 @@ impl Context {
     }
 
     /// Whether `obj` has the own property `key` (`hasOwnProperty`): an
-    /// ordinary one, or one its `get` hook answers. Never calls an
-    /// `own_keys` hook.
+    /// ordinary one, or one its `get_own` or `get` hook answers. Never
+    /// calls an `own_keys` hook.
     pub(crate) fn has_own_property(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
-        if self.ordinary_own_property(obj, key).is_some() {
+        if self.ordinary_own_property(obj, key).is_some() || self.host_get_own(obj, key)?.is_some()
+        {
             return Ok(true);
         }
         Ok(self.host_get(obj, key, Value::object(obj))?.is_some())
@@ -903,7 +904,8 @@ impl Context {
 
     /// `[[HasProperty]]`: whether `key` is on `obj` or its prototype chain.
     /// A host object on the way is asked through its `has` hook first, then
-    /// whether its `get` hook answers `key` (see [`HostClass`]).
+    /// whether its `get_own` or `get` hook answers `key` (see
+    /// [`HostClass`]).
     ///
     /// # Errors
     ///
@@ -950,6 +952,7 @@ impl Context {
             }
             if o.string_unit(key).is_some()
                 || o.get_own_property(key).is_some()
+                || self.host_get_own(o, key)?.is_some()
                 || self.host_get(o, key, Value::object(obj))?.is_some()
             {
                 return Ok(true);
@@ -991,8 +994,9 @@ impl Context {
     }
 
     /// `[[DefineOwnProperty]]`: false when the definition is rejected. On a
-    /// host object it defines an ordinary own property; no hook is
-    /// consulted.
+    /// host object its `define` hook is asked first (except, on a host
+    /// global, for a key it already has as an ordinary own property); when
+    /// it falls through, an ordinary own property is defined.
     ///
     /// A value for an array's `length` is converted as ES5 15.4.5.1 step 3
     /// says: it must satisfy `ToUint32(v) == ToNumber(v)`, and the property
@@ -1023,6 +1027,11 @@ impl Context {
         key: PropertyKey,
         mut desc: PropertyDescriptor,
     ) -> JsResult<bool> {
+        // A host global's own properties come before its hook.
+        let own_first = is_host_global(obj) && obj.get_own_property(key).is_some();
+        if !own_first && let Some(defined) = self.host_define(obj, key, desc)? {
+            return Ok(defined);
+        }
         if let Some(v) = desc.value
             && is_length_key(key)
             && is_array(obj)

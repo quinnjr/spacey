@@ -46,7 +46,7 @@ use std::marker::PhantomData;
 use crate::OwnedValue;
 use crate::machine::convert::type_of_value;
 use crate::machine::{
-    Context, Handle, JsResult, JsString, ScriptOrigin, Value, WellKnown, same_value,
+    Context, ErrorKind, Handle, JsResult, JsString, ScriptOrigin, Value, WellKnown, same_value,
 };
 
 mod class;
@@ -57,7 +57,7 @@ mod interface;
 mod object;
 
 pub(crate) use class::TypedHost;
-pub use class::{Class, HostObject};
+pub use class::{Class, DefineHook, HostObject, OwnPropertyHook};
 pub use embedder::{EMBEDDER_DATA_SLOTS, RealmHandle};
 pub(crate) use function::call_host;
 pub use function::{Args, HostFn};
@@ -75,6 +75,37 @@ mod sealed {
         /// Whether `v` is a value of this kind.
         fn admits(v: Value) -> bool;
     }
+}
+
+/// A place in a running script, as [`Scope::script_location`] gives it.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_spidermonkey::machine::{Args, Context, JsResult, Local, Scope, ScriptOrigin};
+///
+/// fn line<'s>(s: &mut Scope<'s>, _: &Args<'s>) -> JsResult<Local<'s>> {
+///     let here = s.script_location().expect("called from script");
+///     assert_eq!(here.origin, "a.js");
+///     Ok(s.number(f64::from(here.line)))
+/// }
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 10 };
+/// cx.scope(|s| {
+///     let f = s.new_function("line", 0, line, &[]);
+///     let global = s.global_object();
+///     s.set(global, "line", f).unwrap();
+///     let v = s.evaluate("\nline();", &origin).unwrap();
+///     assert_eq!(s.as_number(v), Some(11.0));
+/// });
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptLocation {
+    /// The origin name the script was evaluated with.
+    pub origin: String,
+    /// The line, counted as the script's [`ScriptOrigin`] says.
+    pub line: u32,
 }
 
 /// What a [`Local`] is known to hold: any value ([`AnyValue`]), or an object
@@ -649,6 +680,31 @@ impl<'s> Scope<'s> {
         self.root_local(v)
     }
 
+    /// The current realm's intrinsic prototype of errors of `kind`, such
+    /// as `%Error.prototype%`. Script that reassigns the global `Error`
+    /// does not change it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ErrorKind, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     let original = s.evaluate("var E = Error.prototype; Error = 5; E;", &origin).unwrap();
+    ///     let proto = s.error_prototype(ErrorKind::Error);
+    ///     assert!(s.strict_equals(proto.value(), original));
+    ///     let range = s.error_prototype(ErrorKind::Range);
+    ///     let parent = s.prototype_of(range).unwrap();
+    ///     assert!(s.strict_equals(parent.value(), proto.value()));
+    /// });
+    /// ```
+    pub fn error_prototype(&mut self, kind: ErrorKind) -> Local<'s, Obj> {
+        let v = Value::object(self.cx.realm.error_prototype(kind));
+        self.root_local(v)
+    }
+
     /// The language type of `v`.
     ///
     /// # Panics
@@ -1079,6 +1135,26 @@ impl<'s> Scope<'s> {
         }
     }
 
+    /// Where the innermost running script is: the origin name and the line
+    /// of the code it is executing (for a host function, the line of the
+    /// call that reached it); `None` when no script is running.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptLocation};
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| assert_eq!(s.script_location(), None::<ScriptLocation>));
+    /// ```
+    pub fn script_location(&self) -> Option<ScriptLocation> {
+        let frame = self.cx.vm.frames.last()?;
+        Some(ScriptLocation {
+            origin: frame.script.name.clone(),
+            line: frame.line(),
+        })
+    }
+
     /// Passes a boundary collection point, then gives `result`. A scope
     /// method that ran script or a hook returns through here once its
     /// result is rooted (a pending exception is a root too): with
@@ -1353,5 +1429,47 @@ mod tests {
             assert_eq!(s.error_report(e).message, "x");
         });
         cx.set_gc_zeal(0);
+    }
+
+    thread_local! {
+        static SEEN: std::cell::RefCell<Option<ScriptLocation>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Records where the script calling it is.
+    fn record_location<'s>(s: &mut Scope<'s>, _: &crate::machine::Args<'s>) -> JsResult<Local<'s>> {
+        let here = s.script_location();
+        SEEN.with(|seen| *seen.borrow_mut() = here);
+        Ok(s.undefined())
+    }
+
+    #[test]
+    fn test_script_location_inside_host_function() {
+        let mut cx = Context::new();
+        let origin = ScriptOrigin {
+            name: "loc.js",
+            line: 1,
+        };
+        cx.scope(|s| {
+            let f = s.new_function("where", 0, record_location, &[]);
+            let global = s.global_object();
+            s.set(global, "where", f).unwrap();
+            s.evaluate("var a = 1;\nvar b = 2;\nwhere();\n", &origin)
+                .unwrap();
+        });
+        let seen = SEEN.with(|seen| seen.borrow_mut().take());
+        assert_eq!(
+            seen,
+            Some(ScriptLocation {
+                origin: "loc.js".into(),
+                line: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn test_script_location_outside_script_is_none() {
+        let mut cx = Context::new();
+        cx.scope(|s| assert_eq!(s.script_location(), None));
     }
 }

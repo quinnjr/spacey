@@ -1948,6 +1948,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: Some(native_root_leak),
             construct: Some(native_root_leak),
         };

@@ -25,16 +25,6 @@ spacey-spidermonkey = { workspace = true }
 # JS Runtime traits (for implementing the interface Servo expects)
 # js = { version = "0.4", package = "mozjs_sys", optional = true }
 
-# Async runtime
-tokio = { workspace = true }
-
-# Utilities
-parking_lot = "0.12"
-
 [features]
 default = []
 # servo-integration = ["servo", "servo-script", "servo-dom", "js"]
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
-tracing-subscriber = "0.3"

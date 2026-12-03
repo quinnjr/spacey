@@ -113,6 +113,18 @@ pub(crate) type HostQueryFn = fn(&mut Context, Gc<Object>, PropertyKey) -> JsRes
 /// The example is the unit test `tests::doc_hostownkeysfn`.
 pub(crate) type HostOwnKeysFn = fn(&mut Context, Gc<Object>, &mut Vec<PropertyKey>) -> JsResult<()>;
 
+/// A [`HostClass::get_own`] hook: the own property `key` of the host
+/// object, or `None` to fall through. The descriptor's values need not be
+/// rooted: nothing collects between the hook's return and the engine's use
+/// of them.
+pub(crate) type HostGetOwnFn =
+    fn(&mut Context, Gc<Object>, PropertyKey) -> JsResult<Option<PropertyDescriptor>>;
+
+/// A [`HostClass::define`] hook: whether the definition was accepted, or
+/// `None` to fall through to an ordinary define.
+pub(crate) type HostDefineFn =
+    fn(&mut Context, Gc<Object>, PropertyKey, PropertyDescriptor) -> JsResult<Option<bool>>;
+
 /// The hooks and layout shared by the host objects of one kind.
 ///
 /// Make each class a `static`, not a `const`: a class is identified by its
@@ -153,7 +165,13 @@ pub(crate) type HostOwnKeysFn = fn(&mut Context, Gc<Object>, &mut Vec<PropertyKe
 ///
 /// # Hook-provided own properties
 ///
-/// Whether a key is an own property the hooks provide is decided by the
+/// A [`get_own`](HostClass::get_own) hook that answers `Some(desc)` for a
+/// key makes `desc` (completed with the ES defaults for absent fields) the
+/// own property for `[[GetOwnProperty]]`, `hasOwnProperty`, `in` and
+/// `propertyIsEnumerable`. When it answers `None`, or there is none, the
+/// rules below apply.
+///
+/// Otherwise whether a key is an own property the hooks provide is decided by the
 /// `get` hook alone: it is one exactly when `get` answers `Ok(Some(v))`
 /// for it. `[[GetOwnProperty]]` (behind `Object.getOwnPropertyDescriptor`,
 /// `hasOwnProperty` and `propertyIsEnumerable`) reports it as a data
@@ -179,8 +197,10 @@ pub(crate) type HostOwnKeysFn = fn(&mut Context, Gc<Object>, &mut Vec<PropertyKe
 /// a class that provides keys through `get` should also supply `set` and
 /// `delete`: without them an assignment creates an ordinary expando that
 /// `get` keeps shadowing, and `delete` returns true while the key stays.
-/// `Object.defineProperty` on a host object defines an ordinary own
-/// property without consulting any hook, and `Object.freeze`,
+/// `[[DefineOwnProperty]]` on a host object (`Object.defineProperty`, and
+/// an assignment that creates a property) asks its
+/// [`define`](HostClass::define) hook first; without one, or when it
+/// answers `None`, it defines an ordinary own property. `Object.freeze`,
 /// `Object.seal` and their tests look at the ordinary own properties only.
 ///
 /// The keys an `own_keys` hook appends are not rooted until it returns: a
@@ -242,6 +262,12 @@ pub(crate) struct HostClass {
     pub has: Option<HostQueryFn>,
     /// Appends own keys reported before the ordinary ones.
     pub own_keys: Option<HostOwnKeysFn>,
+    /// `[[GetOwnProperty]]` of this object: the full descriptor, or `None`
+    /// to fall through to the `get` hook and the ordinary own properties.
+    pub get_own: Option<HostGetOwnFn>,
+    /// `[[DefineOwnProperty]]` on this object: accepted, rejected, or
+    /// `None` to define an ordinary own property.
+    pub define: Option<HostDefineFn>,
     /// `[[Call]]`: makes the objects callable.
     pub call: Option<NativeFn>,
     /// `[[Construct]]`: makes `new` apply to the objects.
@@ -642,7 +668,38 @@ impl Context {
         Ok(Some(keys))
     }
 
-    /// The own property `key` of `obj` that its hooks provide: a writable,
+    /// The `get_own` hook of `obj`: the own property `key`, completed with
+    /// the ES defaults for its absent fields (ES5 8.12.1 and 8.12.9 step
+    /// 4); `None` when there is no hook or it falls through.
+    pub(crate) fn host_get_own(
+        &mut self,
+        obj: Gc<Object>,
+        key: PropertyKey,
+    ) -> JsResult<Option<PropertyDescriptor>> {
+        let Some(get_own) = host_class_of(obj).and_then(|c| c.get_own) else {
+            return Ok(None);
+        };
+        let desc = self.run_hook(&[Value::object(obj)], Some(key), |cx| get_own(cx, obj, key))?;
+        Ok(desc.map(complete_descriptor))
+    }
+
+    /// The `define` hook of `obj`, given the descriptor being defined.
+    pub(crate) fn host_define(
+        &mut self,
+        obj: Gc<Object>,
+        key: PropertyKey,
+        desc: PropertyDescriptor,
+    ) -> JsResult<Option<bool>> {
+        let Some(define) = host_class_of(obj).and_then(|c| c.define) else {
+            return Ok(None);
+        };
+        let mut roots = vec![Value::object(obj)];
+        roots.extend([desc.value, desc.get, desc.set].into_iter().flatten());
+        self.run_hook(&roots, Some(key), |cx| define(cx, obj, key, desc))
+    }
+
+    /// The own property `key` of `obj` that its hooks provide: the
+    /// `get_own` hook's answer if it gives one, else a writable,
     /// configurable data property when the `get` hook answers `key`, or
     /// `None`. It is enumerable when the `own_keys` hook lists `key`: in
     /// `listed` if given (the hook's keys from an enumeration in progress),
@@ -653,6 +710,9 @@ impl Context {
         key: PropertyKey,
         listed: Option<&HashSet<PropertyKey>>,
     ) -> JsResult<Option<PropertyDescriptor>> {
+        if let Some(desc) = self.host_get_own(obj, key)? {
+            return Ok(Some(desc));
+        }
         let Some(v) = self.host_get(obj, key, Value::object(obj))? else {
             return Ok(None);
         };
@@ -667,6 +727,20 @@ impl Context {
             })?,
         };
         Ok(Some(PropertyDescriptor::data(v, true, enumerable, true)))
+    }
+}
+
+/// `desc` with every absent field given its default: an accessor when it
+/// has a getter or setter, a data property otherwise.
+fn complete_descriptor(desc: PropertyDescriptor) -> PropertyDescriptor {
+    let accessor = desc.is_accessor_descriptor();
+    PropertyDescriptor {
+        value: (!accessor).then(|| desc.value.unwrap_or(Value::UNDEFINED)),
+        writable: (!accessor).then(|| desc.writable.unwrap_or(false)),
+        get: accessor.then(|| desc.get.unwrap_or(Value::UNDEFINED)),
+        set: accessor.then(|| desc.set.unwrap_or(Value::UNDEFINED)),
+        enumerable: Some(desc.enumerable.unwrap_or(false)),
+        configurable: Some(desc.configurable.unwrap_or(false)),
     }
 }
 
@@ -743,6 +817,8 @@ mod tests {
         delete: None,
         has: None,
         own_keys: None,
+        get_own: None,
+        define: None,
         call: None,
         construct: None,
     };
@@ -1485,6 +1561,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: Some(ghost_own_keys),
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };
@@ -1671,6 +1749,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };
@@ -1705,6 +1785,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };
@@ -1741,6 +1823,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };
@@ -1772,6 +1856,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };
@@ -1802,6 +1888,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };
@@ -1815,6 +1903,8 @@ mod tests {
             delete: None,
             has: None,
             own_keys: None,
+            get_own: None,
+            define: None,
             call: None,
             construct: None,
         };
