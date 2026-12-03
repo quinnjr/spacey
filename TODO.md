@@ -369,7 +369,7 @@ collection and read a freed cell.
   submodules). The interpreter, compiler, built-ins, `machine::interrupt`
   and the integration tests do not run under Miri, nor do the three embedder
   heap-limit tests that depend on a 10 s wall-clock safety net
-- [x] Criterion benchmarks (`cargo bench -p spacey-spidermonkey --bench engine`)
+- [x] Criterion benchmarks (`cargo bench -p spacey-crow --bench engine`)
 
 Known limits of stage B:
 
@@ -387,7 +387,8 @@ Known limits of stage B:
 ## Binding Support (Stage C, done)
 
 Stage C of `docs/specs/2026-12-02-spacey-only-servo-design.md` rebuilt
-`spacey-servo` as the layer WebIDL bindings sit on. The placeholder
+`spacey-servo` (now the `bindings` module of `spacey-crow`) as the layer
+WebIDL bindings sit on. The placeholder
 `DomBindings`, `EventLoop` and `SpaceyRuntime` are gone; the per-realm
 evaluation API (`Completion`, `RealmId`, `evaluate_in_realm`,
 `discard_realm`) is unchanged.
@@ -416,7 +417,7 @@ evaluation API (`Completion`, `RealmId`, `evaluate_in_realm`,
   method tables (`keys`, `values`, `entries`, `forEach`, `get`, `has`,
   `set`, `add`, `delete`, `clear`), the `size` attribute and iterator
   objects
-- [x] Fake DOM integration suite (`crates/spacey-servo/tests/fake_dom/`):
+- [x] Fake DOM integration suite (`crates/spacey-crow/tests/bindings_fake_dom/`):
   document, element and text nodes with attributes, a live child
   collection and event listeners, passing in release and debug builds with
   forced collection
@@ -444,7 +445,7 @@ Known gaps of stage C:
   and iterator objects share a per-realm prototype that does not inherit
   from `%IteratorPrototype%`
 
-Deferred to stage D (the Servo port):
+Deferred to stage D (the Crow port):
 
 - [ ] `[LegacyUnenumerableNamedProperties]`
 - [ ] An indexed setter on a prototype of the receiver
@@ -452,7 +453,7 @@ Deferred to stage D (the Servo port):
 - [ ] Iterable methods that reject derived-interface receivers
 - [ ] `Maplike` keys of float type are compared with `==`, so a `NaN` key
   never matches itself as SameValueZero requires
-- [ ] The `DomError` variants Servo has that `spacey-servo` lacks:
+- [ ] The `DomError` variants Crow has that `spacey_crow::bindings` lacks:
   `QuotaExceeded`, `InUseAttribute`, `Operation`, `NotReadable`,
   `Encoding`, `Data`, `Constraint`, and an equivalent of `JSFailed`
 - [ ] The callback lifetime model: callbacks are weak and kept alive only by

@@ -1,0 +1,49 @@
+[package]
+name = "spacey-crow"
+description = "A JavaScript engine implemented in Rust, with the binding layer Crow's WebIDL bindings sit on"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["javascript", "engine", "ecmascript", "interpreter", "crow"]
+categories = ["compilers", "web-programming"]
+
+[features]
+default = ["async", "parallel"]
+async = ["tokio", "futures"]
+parallel = ["rayon"]
+
+[dependencies]
+# Unicode support for identifier parsing
+unicode-xid = "0.2"
+
+# Arbitrary precision integers for BigInt
+num-bigint = "0.4"
+num-traits = "0.2"
+
+# Fast hash maps
+rustc-hash = "2.0"
+
+# Async runtime
+tokio = { version = "1.42", features = ["rt-multi-thread", "fs", "sync", "macros"], optional = true }
+futures = { version = "0.3", optional = true }
+
+# Parallelization
+rayon = { version = "1.10", optional = true }
+
+[dev-dependencies]
+criterion = "0.5"
+tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "test-util"] }
+
+[lib]
+bench = false
+
+[[bench]]
+name = "engine"
+harness = false
+
+[lints.rust]
+# `--cfg spacey_gc_zeal` marks a build for the CI job that runs the tests
+# with `SPACEY_GC_ZEAL=1`; tests too slow under zeal are ignored there.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(spacey_gc_zeal)"] }

@@ -84,7 +84,7 @@ export class HomeComponent {
     { name: 'ES5 Compliance', description: 'Strict mode, getters/setters, JSON', status: 'in-progress' },
     { name: 'ES6+ Features', description: 'Classes, generators, async/await', status: 'planned' },
     { name: 'JIT Compiler', description: 'Just-in-time compilation for hot paths', status: 'planned' },
-    { name: 'Servo Integration', description: 'Direct integration with Servo browser', status: 'planned' },
+    { name: 'Crow Integration', description: 'Direct integration with Crow browser', status: 'planned' },
   ];
 
   constructor(library: FaIconLibrary) {
@@ -106,7 +106,7 @@ export class HomeComponent {
 cd spacey
 cargo build --release
 cargo run`,
-      rust: `use spacey_spidermonkey::Engine;
+      rust: `use spacey_crow::Engine;
 
 fn main() {
     let mut engine = Engine::new();
