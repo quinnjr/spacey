@@ -9,14 +9,13 @@
 use std::cell::{Cell, RefCell};
 
 use spacey_servo::{
-    Dom, DomObject, Fallible, InterfaceSpec, Reflector, StringificationBehavior, convert,
-    reflect_dom_object, this_object, throw_dom_error, with_dom,
+    Dom, DomObject, Fallible, InterfaceSpec, Reflector, StringificationBehavior, check_arguments,
+    convert, reflect_dom_object, this_object, throw_dom_error, with_dom,
 };
 use spacey_spidermonkey::machine::{
     AccessorSpec, Args, Class, HostObject, JsResult, Local, MethodSpec, Obj, Scope, Tracer,
 };
 
-use crate::check_arguments;
 use crate::collection::{Filter, HTMLCollection, new_html_collection};
 use crate::element::{Element, new_element};
 use crate::node::{NODE, NODE_CLASS, Node, NodeDom, children_of};

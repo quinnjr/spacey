@@ -9,16 +9,16 @@
 use std::cell::{Cell, RefCell};
 
 use spacey_servo::{
-    DomError, DomObject, Fallible, InterfaceSpec, Reflector, StringificationBehavior, ToJsVal,
-    convert, reflect_dom_object, this_object, throw_dom_error, with_dom,
+    ConversionResult, DomError, DomObject, Fallible, FromJsVal, InterfaceRoot, InterfaceSpec,
+    Reflector, StringificationBehavior, ToJsVal, check_arguments, convert, reflect_dom_object,
+    this_object, throw_dom_error, with_dom,
 };
 use spacey_spidermonkey::machine::{
     AccessorSpec, Args, Class, HostObject, JsResult, Local, MethodSpec, Obj, Scope, Tracer,
 };
 
-use crate::check_arguments;
 use crate::collection::{Filter, new_html_collection};
-use crate::node::{NODE, NODE_CLASS, Node, NodeRoot, append_all};
+use crate::node::{NODE, NODE_CLASS, Node, append_all};
 use crate::text::new_text;
 
 thread_local! {
@@ -133,7 +133,7 @@ impl Element {
 
 /// A member of `(Node or DOMString)`, in the shape the generator emits.
 enum NodeOrString<'s> {
-    Node(NodeRoot<'s>),
+    Node(InterfaceRoot<'s>),
     String(String),
 }
 
@@ -144,10 +144,8 @@ fn node_or_string<'s>(
     v: Local<'s>,
     context: &str,
 ) -> JsResult<NodeOrString<'s>> {
-    if let Some(obj) = s.to_object_local(v)
-        && s.is_instance(obj, &NODE_CLASS)
-    {
-        return Ok(NodeOrString::Node(NodeRoot(obj)));
+    if let ConversionResult::Success(node) = InterfaceRoot::from_js(s, v, &NODE)? {
+        return Ok(NodeOrString::Node(node));
     }
     convert::<String>(s, v, StringificationBehavior::Default, context).map(NodeOrString::String)
 }

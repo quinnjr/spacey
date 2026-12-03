@@ -16,7 +16,9 @@
 //! A global's class hooks expose interfaces as global properties on demand:
 //! its `get` and `has` hooks call [`resolve_global_interface`] and its
 //! `own_keys` hook calls [`resolve_all_global_interfaces`]. An operation or
-//! attribute checks its `this` with [`this_object`].
+//! attribute checks its `this` with [`this_object`] and its argument count
+//! with [`check_arguments`]; an argument of an interface type converts to an
+//! [`InterfaceRoot`].
 //!
 //! # Examples
 //!
@@ -46,6 +48,8 @@ use spacey_spidermonkey::machine::{
     HostObject, IntoKey, JsResult, Key, Local, MethodSpec, Obj, RealmHandle, RegistrySlot, Scope,
     Thrown, WellKnown,
 };
+
+use crate::conversions::{ConversionResult, FromJsVal};
 
 /// The realm embedder-data slot (see `Scope::set_realm_data`) this module
 /// uses to remember which interfaces a realm's global has exposed. Other
@@ -600,6 +604,132 @@ pub fn this_object<'s>(
     Err(throw_illegal_receiver(s, spec, member))
 }
 
+/// Throws the generated "Not enough arguments" `TypeError` when `args` has
+/// fewer than `required` arguments. `member` names the operation as
+/// `"Interface.member"`. Generated code calls it after the `this` check and
+/// before converting any argument.
+///
+/// # Errors
+///
+/// Throws `TypeError: Not enough arguments to {member}.` when too few
+/// arguments were passed.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::check_arguments;
+/// use spacey_spidermonkey::machine::{Args, Context, JsResult, Local, Scope};
+///
+/// fn append_child<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+///     check_arguments(s, args, 1, "Node.appendChild")?;
+///     Ok(s.undefined())
+/// }
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let f = s.new_function("appendChild", 1, append_child, &[]);
+///     let this = s.undefined();
+///     assert!(s.call(f, this, &[]).is_err());
+///     let e = s.take_exception().unwrap();
+///     assert_eq!(s.error_report(e).message, "Not enough arguments to Node.appendChild.");
+///     let one = s.number(1.0);
+///     assert!(s.call(f, this, &[one]).is_ok());
+/// });
+/// ```
+pub fn check_arguments(
+    s: &mut Scope<'_>,
+    args: &Args<'_>,
+    required: usize,
+    member: &str,
+) -> JsResult<()> {
+    if args.len() >= required {
+        return Ok(());
+    }
+    let message = format!("Not enough arguments to {member}.");
+    Err(s.throw_error(ErrorKind::Type, &message))
+}
+
+/// `v` as an object implementing `spec`: a host object of `spec.class` or
+/// of a class descending from it. This is the check an argument of an
+/// interface type gets; [`InterfaceRoot`] wraps it as a [`FromJsVal`].
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::{ConversionResult, InterfaceSpec, unwrap_interface};
+/// use spacey_spidermonkey::machine::{Class, Context};
+///
+/// static CLASS: Class = Class::new("Node");
+/// static NODE: InterfaceSpec = InterfaceSpec::new("Node", &CLASS);
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let plain = s.new_object().value();
+///     let r = unwrap_interface(s, plain, &NODE);
+///     let reason = "Value does not implement interface Node.";
+///     assert!(matches!(r, ConversionResult::Failure(m) if m == reason));
+/// });
+/// ```
+pub fn unwrap_interface<'s>(
+    s: &mut Scope<'s>,
+    v: Local<'s>,
+    spec: &'static InterfaceSpec,
+) -> ConversionResult<Local<'s, Obj>> {
+    match s.to_object_local(v) {
+        Some(obj) if s.is_instance(obj, spec.class) => ConversionResult::Success(obj),
+        _ => {
+            let reason = format!("Value does not implement interface {}.", spec.name);
+            ConversionResult::Failure(reason.into())
+        }
+    }
+}
+
+/// A converted argument of an interface type: the rooted reflector of an
+/// object implementing the interface given as the conversion's config
+/// (checked with [`unwrap_interface`]). The config is an [`InterfaceSpec`]
+/// rather than a Rust type, so abstract interfaces that no single Rust
+/// type implements, such as `Node`, convert too. `Option<InterfaceRoot>`
+/// is the nullable form.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_servo::{InterfaceRoot, InterfaceSpec, convert};
+/// use spacey_spidermonkey::machine::{Class, Context};
+///
+/// static CLASS: Class = Class::new("Node");
+/// static NODE: InterfaceSpec = InterfaceSpec::new("Node", &CLASS);
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let context = "Node.contains: Argument 1";
+///     let null = s.null();
+///     let other: Option<InterfaceRoot> = convert(s, null, &NODE, context).unwrap();
+///     assert!(other.is_none());
+///     let plain = s.new_object().value();
+///     assert!(convert::<InterfaceRoot>(s, plain, &NODE, context).is_err());
+///     let e = s.take_exception().unwrap();
+///     assert_eq!(
+///         s.error_report(e).message,
+///         "Node.contains: Argument 1: Value does not implement interface Node."
+///     );
+/// });
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct InterfaceRoot<'s>(pub Local<'s, Obj>);
+
+impl<'s> FromJsVal<'s> for InterfaceRoot<'s> {
+    type Config = &'static InterfaceSpec;
+
+    fn from_js(
+        s: &mut Scope<'s>,
+        v: Local<'s>,
+        spec: &'static InterfaceSpec,
+    ) -> JsResult<ConversionResult<Self>> {
+        Ok(unwrap_interface(s, v, spec).map(InterfaceRoot))
+    }
+}
+
 /// Throws the `TypeError` for `member` called on an object that does not
 /// implement `spec`.
 pub(crate) fn throw_illegal_receiver(
@@ -622,6 +752,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::conversions::convert;
 
     const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
         name: "interface.js",
@@ -867,6 +998,76 @@ mod tests {
             );
             assert_eq!(got, "true");
         });
+    }
+
+    #[test]
+    fn test_unwrap_interface_accepts_instances_and_descendants() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            let derived = eval_value(s, "new Derived(1);");
+            let ConversionResult::Success(obj) = unwrap_interface(s, derived, &BASE) else {
+                panic!("a Derived implements Base");
+            };
+            assert!(s.strict_equals(obj.value(), derived));
+            let r = InterfaceRoot::from_js(s, derived, &DERIVED).unwrap();
+            let ConversionResult::Success(InterfaceRoot(o)) = r else {
+                panic!("a Derived implements Derived");
+            };
+            assert!(s.strict_equals(o.value(), derived));
+        });
+    }
+
+    #[test]
+    fn test_unwrap_interface_rejects_other_values() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            let proto = interface_prototype(s, &BASE).unwrap();
+            let base = s.new_host_object(Some(proto), Box::new(TestBaseInstance));
+            let plain = s.new_object();
+            let number = s.number(1.0);
+            for v in [base.value(), plain.value(), number, s.null()] {
+                let r = unwrap_interface(s, v, &DERIVED);
+                let reason = "Value does not implement interface Derived.";
+                assert_eq!(r.map(|_| ()), ConversionResult::Failure(reason.into()));
+            }
+            let context = "Derived.twice: Argument 1";
+            let none = s.null();
+            assert!(
+                convert::<Option<InterfaceRoot>>(s, none, &DERIVED, context)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(convert::<InterfaceRoot>(s, plain.value(), &DERIVED, context).is_err());
+            let e = s.take_exception().unwrap();
+            assert_eq!(
+                s.error_report(e).message,
+                "Derived.twice: Argument 1: Value does not implement interface Derived."
+            );
+        });
+    }
+
+    fn needs_two<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+        check_arguments(s, args, 2, "Derived.needsTwo")?;
+        Ok(s.number(args.len() as f64))
+    }
+
+    #[test]
+    fn test_check_arguments_counts_arguments() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            let f = s.new_function("needsTwo", 2, needs_two, &[]);
+            let global = s.global_object();
+            s.set(global, "needsTwo", f).unwrap();
+            assert_eq!(eval(s, "needsTwo(1, 2) + needsTwo(1, 2, 3);"), "5");
+            assert_eq!(eval(s, "needsTwo(undefined, undefined);"), "2");
+            let src = "try { needsTwo(1); } catch (e) { e instanceof TypeError && e.message; }";
+            assert_eq!(eval(s, src), "Not enough arguments to Derived.needsTwo.");
+        });
+    }
+
+    /// Runs `src` in `s` and gives its completion.
+    fn eval_value<'s>(s: &mut Scope<'s>, src: &str) -> Local<'s> {
+        s.evaluate(src, &ORIGIN).expect("script evaluates")
     }
 
     /// The Rust side of a plain `Base` instance.

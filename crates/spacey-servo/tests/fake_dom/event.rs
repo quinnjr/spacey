@@ -15,15 +15,15 @@ use std::rc::Rc;
 
 use spacey_servo::{
     CallbackError, CallbackInterface, ConstructorSpec, ConversionResult, DomObject,
-    ExceptionHandling, FromJsVal, InterfaceSpec, Reflector, StringificationBehavior, ToJsVal,
-    convert, dictionary_object, get_dictionary_member, reflect_dom_object, this_object, with_dom,
+    ExceptionHandling, FromJsVal, InterfaceRoot, InterfaceSpec, Reflector, StringificationBehavior,
+    ToJsVal, check_arguments, convert, dictionary_object, get_dictionary_member,
+    reflect_dom_object, this_object, with_dom,
 };
 use spacey_spidermonkey::machine::{
     AccessorSpec, Args, Class, ErrorKind, HostObject, JsResult, Local, MethodSpec, Obj, Scope,
     Tracer,
 };
 
-use crate::check_arguments;
 use crate::node::{NodeDom, NodeKind, with_node};
 
 // --- Listener lists --------------------------------------------------------
@@ -268,25 +268,6 @@ pub fn fire(s: &mut Scope<'_>, target: Local<'_, Obj>, type_: &str) -> bool {
     })
 }
 
-// --- Event: conversions ----------------------------------------------------
-
-/// A converted `Event` argument.
-#[derive(Clone, Copy, Debug)]
-pub struct EventRoot<'s>(pub Local<'s, Obj>);
-
-impl<'s> FromJsVal<'s> for EventRoot<'s> {
-    type Config = ();
-
-    fn from_js(s: &mut Scope<'s>, v: Local<'s>, (): ()) -> JsResult<ConversionResult<Self>> {
-        Ok(match s.to_object_local(v) {
-            Some(obj) if s.is_instance(obj, &EVENT_CLASS) => {
-                ConversionResult::Success(EventRoot(obj))
-            }
-            _ => ConversionResult::Failure("Value does not implement interface Event.".into()),
-        })
-    }
-}
-
 // --- Event: bindings -------------------------------------------------------
 
 static EVENT_ATTRIBUTES: [AccessorSpec; 6] = [
@@ -490,8 +471,12 @@ fn remove_event_listener<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Loc
 fn dispatch_event<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_target(s, args, "dispatchEvent")?;
     check_arguments(s, args, 1, "EventTarget.dispatchEvent")?;
-    let event: EventRoot<'s> =
-        convert(s, args.get(0), (), "EventTarget.dispatchEvent: Argument 1")?;
+    let event: InterfaceRoot<'s> = convert(
+        s,
+        args.get(0),
+        &EVENT,
+        "EventTarget.dispatchEvent: Argument 1",
+    )?;
     let result = dispatch(s, this, event.0)?;
     Ok(result.to_js(s))
 }

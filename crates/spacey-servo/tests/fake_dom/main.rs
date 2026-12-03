@@ -24,9 +24,7 @@ mod text;
 mod window;
 
 use spacey_servo::error_info_from_exception;
-use spacey_spidermonkey::machine::{
-    Args, Context, ErrorKind, JsResult, RealmHandle, Scope, ScriptOrigin,
-};
+use spacey_spidermonkey::machine::{Context, RealmHandle, Scope, ScriptOrigin};
 
 pub use window::{new_window, new_window_in};
 
@@ -57,21 +55,6 @@ pub fn in_window<R>(
     f: impl for<'n> FnOnce(&mut Scope<'n>) -> R,
 ) -> R {
     cx.scope(|s| s.enter_realm(realm, f))
-}
-
-/// Throws the generated "Not enough arguments" `TypeError` when `args` has
-/// fewer than `required` arguments for `member` (as `Interface.member`).
-pub fn check_arguments(
-    s: &mut Scope<'_>,
-    args: &Args<'_>,
-    required: usize,
-    member: &str,
-) -> JsResult<()> {
-    if args.len() >= required {
-        return Ok(());
-    }
-    let message = format!("Not enough arguments to {member}.");
-    Err(s.throw_error(ErrorKind::Type, &message))
 }
 
 /// Runs `src` in a fresh window and gives [`run`]'s result.

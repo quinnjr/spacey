@@ -59,7 +59,7 @@ pub enum ConversionResult<T> {
 }
 
 impl<T> ConversionResult<T> {
-    fn map<U>(self, f: impl FnOnce(T) -> U) -> ConversionResult<U> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> ConversionResult<U> {
         match self {
             Self::Success(v) => ConversionResult::Success(f(v)),
             Self::Failure(m) => ConversionResult::Failure(m),

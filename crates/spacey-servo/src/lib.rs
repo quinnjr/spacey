@@ -8,6 +8,9 @@
 //! - **WebIDL interfaces** ([`InterfaceSpec`], [`interface_object`],
 //!   [`resolve_global_interface`], [`this_object`]): interface objects and
 //!   prototypes declared from static tables, made lazily per realm.
+//! - **Arguments** ([`check_arguments`], [`convert`], [`InterfaceRoot`]):
+//!   the argument count check and the WebIDL conversions, including
+//!   arguments of interface types.
 //! - **Reflectors and traced members** ([`DomObject`], [`reflect_dom_object`],
 //!   [`with_dom`], [`Dom`], [`MutNullableDom`]): a DOM object lives inside
 //!   its reflector; Rust fields that point at other DOM objects are traced.
@@ -60,9 +63,9 @@ pub use exotic::{
     legacy_own_keys, legacy_set,
 };
 pub use interface::{
-    ConstructorSpec, INTERFACE_REALM_DATA_SLOT, InterfaceSpec, PrototypeParentHook,
-    interface_object, interface_prototype, resolve_all_global_interfaces, resolve_global_interface,
-    this_object,
+    ConstructorSpec, INTERFACE_REALM_DATA_SLOT, InterfaceRoot, InterfaceSpec, PrototypeParentHook,
+    check_arguments, interface_object, interface_prototype, resolve_all_global_interfaces,
+    resolve_global_interface, this_object, unwrap_interface,
 };
 pub use iterable::{
     Iterable, Maplike, Setlike, define_iterator_symbol, define_maplike_iterator_symbol,

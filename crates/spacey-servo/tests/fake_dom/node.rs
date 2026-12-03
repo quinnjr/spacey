@@ -17,15 +17,14 @@
 use std::cell::RefCell;
 
 use spacey_servo::{
-    ConversionResult, Dom, DomError, Fallible, FromJsVal, InterfaceSpec, StringificationBehavior,
-    ToJsVal, convert, this_object, throw_dom_error, with_dom,
+    Dom, DomError, Fallible, InterfaceRoot, InterfaceSpec, StringificationBehavior, ToJsVal,
+    check_arguments, convert, this_object, throw_dom_error, with_dom,
 };
 use spacey_spidermonkey::machine::{
     AccessorSpec, Args, Class, ConstantSpec, ConstantValue, JsResult, Local, MethodSpec, Obj,
     Scope, Tracer,
 };
 
-use crate::check_arguments;
 use crate::collection::new_node_list;
 use crate::document::Document;
 use crate::element::Element;
@@ -359,26 +358,6 @@ fn next_sibling<'s>(s: &mut Scope<'s>, node: Local<'_, Obj>) -> Option<Local<'s,
     Some(siblings.get(index + 1)?.root(s))
 }
 
-// --- Node: conversions -----------------------------------------------------
-
-/// A converted `Node` argument: a rooted node reflector (Servo's
-/// `DomRoot<Node>`).
-#[derive(Clone, Copy, Debug)]
-pub struct NodeRoot<'s>(pub Local<'s, Obj>);
-
-impl<'s> FromJsVal<'s> for NodeRoot<'s> {
-    type Config = ();
-
-    fn from_js(s: &mut Scope<'s>, v: Local<'s>, (): ()) -> JsResult<ConversionResult<Self>> {
-        Ok(match s.to_object_local(v) {
-            Some(obj) if s.is_instance(obj, &NODE_CLASS) => {
-                ConversionResult::Success(NodeRoot(obj))
-            }
-            _ => ConversionResult::Failure("Value does not implement interface Node.".into()),
-        })
-    }
-}
-
 // --- Node: bindings --------------------------------------------------------
 
 const fn constant(name: &'static str, value: u16) -> ConstantSpec {
@@ -535,7 +514,7 @@ fn set_text_content_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<
 fn append_child<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &NODE, "appendChild")?;
     check_arguments(s, args, 1, "Node.appendChild")?;
-    let node: NodeRoot<'s> = convert(s, args.get(0), (), "Node.appendChild: Argument 1")?;
+    let node: InterfaceRoot<'s> = convert(s, args.get(0), &NODE, "Node.appendChild: Argument 1")?;
     match append(s, node.0, this) {
         Ok(()) => Ok(node.0.value()),
         Err(e) => Err(throw_dom_error(s, e)),
@@ -545,7 +524,7 @@ fn append_child<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
 fn remove_child_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &NODE, "removeChild")?;
     check_arguments(s, args, 1, "Node.removeChild")?;
-    let child: NodeRoot<'s> = convert(s, args.get(0), (), "Node.removeChild: Argument 1")?;
+    let child: InterfaceRoot<'s> = convert(s, args.get(0), &NODE, "Node.removeChild: Argument 1")?;
     match remove_child(s, this, child.0) {
         Ok(()) => Ok(child.0.value()),
         Err(e) => Err(throw_dom_error(s, e)),
@@ -555,7 +534,8 @@ fn remove_child_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Loca
 fn contains<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &NODE, "contains")?;
     check_arguments(s, args, 1, "Node.contains")?;
-    let other: Option<NodeRoot<'s>> = convert(s, args.get(0), (), "Node.contains: Argument 1")?;
+    let other: Option<InterfaceRoot<'s>> =
+        convert(s, args.get(0), &NODE, "Node.contains: Argument 1")?;
     let result = other.is_some_and(|o| is_inclusive_ancestor(s, this, o.0));
     Ok(result.to_js(s))
 }

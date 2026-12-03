@@ -11,15 +11,14 @@
 
 use spacey_servo::{
     ConversionBehavior, Dom, DomObject, InterfaceSpec, Iterable, LegacyPlatformObject, Reflector,
-    StringificationBehavior, convert, iterable_methods, legacy_define, legacy_delete, legacy_get,
-    legacy_get_own, legacy_has, legacy_own_keys, legacy_set, reflect_dom_object, this_object,
-    with_dom,
+    StringificationBehavior, check_arguments, convert, iterable_methods, legacy_define,
+    legacy_delete, legacy_get, legacy_get_own, legacy_has, legacy_own_keys, legacy_set,
+    reflect_dom_object, this_object, with_dom,
 };
 use spacey_spidermonkey::machine::{
     AccessorSpec, Args, Class, HostObject, JsResult, Local, MethodSpec, Obj, Scope, Tracer,
 };
 
-use crate::check_arguments;
 use crate::element::Element;
 use crate::node::{NodeDom, children_of};
 
