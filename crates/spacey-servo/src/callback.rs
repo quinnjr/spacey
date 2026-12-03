@@ -373,6 +373,32 @@ impl CallbackInterface {
         tracer.mark_weak(&self.object);
     }
 
+    /// The object, rooted in `s`: compare it to tell two callbacks apart,
+    /// as `removeEventListener` does.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the object was collected, which happens only when the
+    /// owner did not report this callback from its `trace`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_servo::CallbackInterface;
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let o = s.new_object();
+    ///     let listener = CallbackInterface::new(s, o);
+    ///     let back = listener.object(s);
+    ///     assert!(s.strict_equals(back.value(), o.value()));
+    /// });
+    /// ```
+    pub fn object<'s>(&self, s: &mut Scope<'s>) -> Local<'s, Obj> {
+        s.upgrade(&self.object).expect(COLLECTED)
+    }
+
     /// Calls the operation `operation`. A callable object is itself called,
     /// with `this`. Otherwise its `operation` property is called with the
     /// object as `this`; if that is not callable, a `TypeError`
@@ -439,6 +465,36 @@ impl CallbackInterface {
         })?;
         let f = s.local(&f);
         invoke(s, f, object.value(), args, mode)
+    }
+}
+
+impl<'s> FromJsVal<'s> for CallbackInterface {
+    type Config = ();
+
+    /// Converts any object (WebIDL's callback interface conversion);
+    /// anything else fails with "Value is not an object.".
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_servo::{CallbackInterface, ConversionResult, FromJsVal};
+    /// use spacey_spidermonkey::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let o = s.new_object();
+    ///     let r = CallbackInterface::from_js(s, o.value(), ()).unwrap();
+    ///     assert!(matches!(r, ConversionResult::Success(_)));
+    ///     let n = s.number(1.0);
+    ///     let r = CallbackInterface::from_js(s, n, ()).unwrap();
+    ///     assert!(matches!(r, ConversionResult::Failure(_)));
+    /// });
+    /// ```
+    fn from_js(s: &mut Scope<'s>, v: Local<'s>, (): ()) -> JsResult<ConversionResult<Self>> {
+        Ok(match s.to_object_local(v) {
+            Some(obj) => ConversionResult::Success(CallbackInterface::new(s, obj)),
+            None => ConversionResult::Failure("Value is not an object.".into()),
+        })
     }
 }
 
@@ -643,6 +699,77 @@ mod tests {
                     ConversionResult::Failure(m) if m == "Value is not callable."
                 ));
             }
+        });
+    }
+
+    #[test]
+    fn test_callback_interface_object_returns_held_object() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let o = object(s, "({});");
+            let other = object(s, "({});");
+            let a = CallbackInterface::new(s, o);
+            let b = CallbackInterface::new(s, o);
+            let (a, b) = (a.object(s), b.object(s));
+            assert!(s.strict_equals(a.value(), b.value()));
+            assert!(s.strict_equals(a.value(), o.value()));
+            assert!(!s.strict_equals(a.value(), other.value()));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "is it reported from trace?")]
+    fn test_untraced_callback_interface_panics_on_object() {
+        let mut cx = Context::new();
+        let callback = cx.scope(|s| {
+            let o = object(s, "({});");
+            CallbackInterface::new(s, o)
+        });
+        cx.scope(|s| s.collect_garbage());
+        cx.scope(|s| {
+            callback.object(s);
+        });
+    }
+
+    #[test]
+    fn test_callback_interface_from_js_converts_objects_only() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            for source in ["({});", "(function () {});"] {
+                let v = s.evaluate(source, &ORIGIN).unwrap();
+                let r = CallbackInterface::from_js(s, v, ()).unwrap();
+                let ConversionResult::Success(callback) = r else {
+                    panic!("an object converts");
+                };
+                let back = callback.object(s);
+                assert!(s.strict_equals(back.value(), v));
+            }
+            for source in ["5;", "'s';", "null;", "undefined;"] {
+                let v = s.evaluate(source, &ORIGIN).unwrap();
+                let r = CallbackInterface::from_js(s, v, ()).unwrap();
+                assert!(matches!(
+                    r,
+                    ConversionResult::Failure(m) if m == "Value is not an object."
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn test_callback_interface_convert_throws_type_error() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let v = s.number(1.0);
+            assert!(crate::conversions::convert::<CallbackInterface>(s, v, ()).is_err());
+            let e = s.take_exception().unwrap();
+            let e = s.to_object_local(e).unwrap();
+            let name = s.get(e, "name").unwrap();
+            assert_eq!(s.to_rust_string(name).unwrap(), "TypeError");
+            let message = s.get(e, "message").unwrap();
+            assert_eq!(
+                s.to_rust_string(message).unwrap(),
+                "Value is not an object."
+            );
         });
     }
 
