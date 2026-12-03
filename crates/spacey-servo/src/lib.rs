@@ -26,12 +26,17 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod conversions;
 mod dom_exception;
 mod error;
 mod interface;
 mod realm;
 mod reflector;
 
+pub use conversions::{
+    ByteString, ConversionBehavior, ConversionResult, Finite, FromJsVal, StringificationBehavior,
+    ToJsVal, UsvString, convert, find_enum_value,
+};
 pub use dom_exception::DOM_EXCEPTION;
 pub use error::{
     DomError, ErrorInfo, Fallible, error_info_from_exception, take_pending_error, throw_dom_error,
