@@ -638,6 +638,30 @@ impl<'s> Scope<'s> {
         raw.into_iter().map(|k| self.root_key(k)).collect()
     }
 
+    /// The property key for `name`, as the engine makes it for a string
+    /// key: a canonical array index such as `"12"` is [`Key::Index`], any
+    /// other string (`"012"`, `"4294967295"`) a [`Key::Str`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, Key};
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     assert!(matches!(s.property_key("12"), Key::Index(12)));
+    ///     assert!(matches!(s.property_key("012"), Key::Str(_)));
+    ///     assert!(matches!(s.property_key("4294967295"), Key::Str(_)));
+    ///     let Key::Str(name) = s.property_key("x") else { panic!("a name") };
+    ///     assert_eq!(s.string_units(name), [u16::from(b'x')]);
+    /// });
+    /// ```
+    pub fn property_key(&mut self, name: &str) -> Key<'s> {
+        let key = self.cx().key(name);
+        // Just made (or interned): live until the next collection point.
+        self.root_key(key)
+    }
+
     /// `key` as a [`Key`] of this scope, its string or symbol rooted. The
     /// caller guarantees the key is live: rooted, or made since the last
     /// collection point.
