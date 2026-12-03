@@ -85,6 +85,12 @@ use spacey_spidermonkey::machine::{
 
 use crate::interface::{InterfaceSpec, interface_prototype};
 
+/// The panic message when a traced member ([`Dom`], or a callback) is read
+/// after its target was collected: its owner did not report it from
+/// `trace`.
+pub(crate) const COLLECTED: &str =
+    "traced member read after its target was collected; is it reported from trace?";
+
 /// A Rust type that lives inside a reflector and implements a WebIDL
 /// interface.
 ///
@@ -529,8 +535,7 @@ impl<T: DomObject> Dom<T> {
     /// });
     /// ```
     pub fn root<'s>(&self, s: &mut Scope<'s>) -> Local<'s, Obj> {
-        s.upgrade(&self.target)
-            .expect("traced member read after its target was collected; is it reported from trace?")
+        s.upgrade(&self.target).expect(COLLECTED)
     }
 
     /// Keeps the target alive for the collection in progress. Call it

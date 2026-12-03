@@ -47,10 +47,7 @@ use spacey_spidermonkey::machine::{
 };
 
 use crate::conversions::{ConversionResult, FromJsVal};
-
-/// The panic message when a callback's target was collected.
-const COLLECTED: &str =
-    "traced member read after its target was collected; is it reported from trace?";
+use crate::reflector::COLLECTED;
 
 /// What a callback call does with an exception the callback throws.
 ///
