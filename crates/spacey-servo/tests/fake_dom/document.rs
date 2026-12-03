@@ -88,15 +88,21 @@ fn element_by_id<'s>(s: &mut Scope<'s>, node: Local<'_, Obj>, id: &str) -> Optio
         let NodeDom::Element(element) = child else {
             continue;
         };
-        let element = element.root(s);
-        let matches =
-            with_dom::<Element, _>(s, element, |e| e.attribute("id").as_deref() == Some(id))
-                .expect("an Element");
-        if matches {
-            return Some(element);
-        }
-        if let Some(found) = element_by_id(s, element, id) {
-            return Some(found);
+        // One inner scope per child, so the walk's locals do not pile up.
+        let found = s.nested(|n| {
+            let element = element.root(n);
+            let matches =
+                with_dom::<Element, _>(n, element, |e| e.attribute("id").as_deref() == Some(id))
+                    .expect("an Element");
+            let found = if matches {
+                Some(element)
+            } else {
+                element_by_id(n, element, id)
+            };
+            found.map(|f| n.global(f))
+        });
+        if let Some(found) = found {
+            return Some(s.local(&found));
         }
     }
     None

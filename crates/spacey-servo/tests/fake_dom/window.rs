@@ -131,7 +131,14 @@ fn get_document<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
 /// document holds an empty `html` element.
 pub fn new_window() -> (Context, RealmHandle) {
     let mut cx = Context::new();
-    let realm = cx.scope(|s| {
+    let realm = new_window_in(&mut cx);
+    (cx, realm)
+}
+
+/// A new window realm in `cx`, as [`new_window`] makes; several windows can
+/// share one context.
+pub fn new_window_in(cx: &mut Context) -> RealmHandle {
+    cx.scope(|s| {
         let window = Box::new(Window {
             document: RefCell::new(None),
         });
@@ -152,6 +159,5 @@ pub fn new_window() -> (Context, RealmHandle) {
                 .borrow_mut() = Some(member);
         });
         realm
-    });
-    (cx, realm)
+    })
 }

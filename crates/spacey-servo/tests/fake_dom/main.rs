@@ -26,7 +26,7 @@ use spacey_spidermonkey::machine::{
     Args, Context, ErrorKind, JsResult, RealmHandle, Scope, ScriptOrigin,
 };
 
-pub use window::new_window;
+pub use window::{new_window, new_window_in};
 
 const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
     name: "fake_dom.js",
@@ -483,4 +483,27 @@ fn test_document_kept_through_window() {
     drop(realm);
     collect(&mut cx);
     assert_eq!(document::drops(), before + 1);
+}
+
+#[test]
+fn test_two_windows_have_their_own_interfaces_and_documents() {
+    let (mut cx, a) = new_window();
+    let b = new_window_in(&mut cx);
+    let got = cx.scope(|s| {
+        let b_global = s.realm_global(&b);
+        s.enter_realm(&a, |n| {
+            let a_global = n.global_object();
+            n.set(a_global, "other", b_global).unwrap();
+            run(
+                n,
+                "var node = other.document.createElement('i'); \
+                 Node !== other.Node && Element !== other.Element \
+                 && document !== other.document \
+                 && node instanceof other.Node && !(node instanceof Node) \
+                 && Object.getPrototypeOf(node) === other.Element.prototype \
+                 && document.createElement('i') instanceof Node;",
+            )
+        })
+    });
+    assert_eq!(got, "true");
 }

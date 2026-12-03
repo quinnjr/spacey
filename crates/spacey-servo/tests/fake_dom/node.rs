@@ -184,6 +184,12 @@ pub fn parent_of<'s>(s: &mut Scope<'s>, node: Local<'_, Obj>) -> Option<Local<'s
 }
 
 /// The children of `node`, in tree order.
+///
+/// The returned members are copies that no `trace` reports: they stay valid
+/// only while `node` still holds the same children, so a caller must not
+/// mutate the tree, or do anything that may run script or collect after a
+/// child was removed, before it is done with them. Root a member (with
+/// [`NodeDom::root`]) to keep it beyond that.
 pub fn children_of(s: &Scope<'_>, node: Local<'_, Obj>) -> Vec<NodeDom> {
     with_node(s, node, |n| n.children.borrow().clone()).expect("a node")
 }
