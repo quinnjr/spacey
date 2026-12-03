@@ -576,6 +576,43 @@ impl<'s> Scope<'s> {
         self.cx.heap.set_limit(bytes);
     }
 
+    /// Whether script is being or has just been terminated, by an interrupt
+    /// or by running out of memory: a termination is unwinding through
+    /// nested calls, or the last outermost call from Rust into script was
+    /// terminated. It peeks the flag
+    /// [`Context::was_terminated`](crate::machine::Context::was_terminated)
+    /// reads without resetting it; the next outermost call resets it.
+    ///
+    /// An embedder that handles an `Err` from script checks it first: a
+    /// termination must keep unwinding, and the `RangeError: Out of memory`
+    /// pending after running out of memory is not a script error to report.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_spidermonkey::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     assert!(s.evaluate("throw 1;", &origin).is_err());
+    ///     assert!(!s.is_terminating());
+    ///     s.take_exception();
+    /// });
+    /// // No interrupt handler is set, so the request terminates the script.
+    /// cx.interrupt_handle().request();
+    /// cx.scope(|s| {
+    ///     assert!(s.evaluate("for (;;) {}", &origin).is_err());
+    ///     assert!(s.is_terminating());
+    ///     assert!(s.is_terminating(), "peeking does not reset it");
+    /// });
+    /// assert!(cx.was_terminated());
+    /// cx.scope(|s| assert!(!s.is_terminating()));
+    /// ```
+    pub fn is_terminating(&self) -> bool {
+        self.cx.is_terminating()
+    }
+
     /// Sets (or with `None`, removes) the hook called when the heap is
     /// still over its limit after a collection (see
     /// [`Scope::set_heap_limit`]). It gets the heap's size in bytes and
@@ -1308,6 +1345,66 @@ mod tests {
         cx.scope(|s| s.set_heap_limit(None));
         let src = "var c = []; for (var i = 0; i < 100000; i++) c.push({}); c.length;";
         assert_eq!(evaluate_guarded(&mut cx, src), Ok(Value::number(100000.0)));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "runs out of memory only after the 10 s wall-clock safety net fires under Miri"
+    )]
+    fn test_is_terminating_after_out_of_memory_peeks_flag() {
+        let mut cx = Context::new();
+        let limit = cx.heap_bytes() + (1 << 20);
+        cx.scope(|s| {
+            assert!(!s.is_terminating());
+            s.set_heap_limit(Some(limit));
+        });
+        let r = evaluate_guarded(&mut cx, "var a = []; while (true) a.push({});");
+        assert_eq!(r, Err(Thrown));
+        cx.scope(|s| {
+            assert!(s.is_terminating());
+            assert!(s.has_pending_exception(), "RangeError: Out of memory");
+            assert!(s.is_terminating(), "peeking keeps the flag");
+        });
+        assert_out_of_memory(&mut cx, r);
+        cx.scope(|s| assert!(!s.is_terminating()));
+    }
+
+    thread_local! {
+        static PROBE_INTERRUPT: RefCell<Option<crate::machine::InterruptHandle>> =
+            const { RefCell::new(None) };
+        static PROBE_SAW: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// Requests an interrupt, calls its argument and records whether
+    /// [`Scope::is_terminating`] answers `true` while the termination
+    /// unwinds through this nested call.
+    fn terminating_probe<'s>(
+        s: &mut Scope<'s>,
+        args: &crate::machine::Args<'s>,
+    ) -> JsResult<Local<'s>> {
+        PROBE_INTERRUPT.with(|h| h.borrow().as_ref().unwrap().request());
+        let this = s.undefined();
+        let r = s.call(args.get(0), this, &[]);
+        PROBE_SAW.set(Some(r.is_err() && s.is_terminating()));
+        r
+    }
+
+    #[test]
+    fn test_is_terminating_while_termination_unwinds() {
+        let mut cx = Context::new();
+        PROBE_INTERRUPT.with(|h| *h.borrow_mut() = Some(cx.interrupt_handle()));
+        cx.scope(|s| {
+            let probe = s.new_function("probe", 1, terminating_probe, &[]);
+            let global = s.global_object();
+            s.set(global, "probe", probe).unwrap();
+            let r = s.evaluate("probe(function () { for (;;) {} });", &ORIGIN);
+            assert!(r.is_err());
+            assert!(s.is_terminating());
+            assert!(!s.has_pending_exception());
+        });
+        assert_eq!(PROBE_SAW.get(), Some(true));
+        assert!(cx.was_terminated());
     }
 
     #[test]
