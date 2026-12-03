@@ -501,9 +501,9 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use spacey_spidermonkey::machine::{Local, Obj, Scope};
+    use spacey_spidermonkey::machine::{Local, Obj, Scope, Thrown};
 
-    use super::fire;
+    use super::{dispatch, fire, with_event};
     use crate::{assert_script, collect, element, in_window, new_window, run, run_fresh};
 
     /// The global variable `name`, an object.
@@ -617,6 +617,47 @@ mod tests {
             *log.borrow(),
             ["Error: boom", "TypeError: 'handleEvent' is not callable."]
         );
+    }
+
+    /// Defines `e` (a div), `ev` (an `Event` of type `x`) and `ran`, with a
+    /// first `x` listener that loops and a second that sets `ran`.
+    const LOOPING_LISTENER: &str = "var e = document.createElement('div'); \
+        var ev = new Event('x'); var ran = false; \
+        e.addEventListener('x', function () { for (;;) {} }); \
+        e.addEventListener('x', function () { ran = true; }); 0;";
+
+    #[test]
+    fn test_termination_in_listener_stops_dispatch() {
+        let (mut cx, realm) = new_window();
+        // No interrupt handler is set, so the request terminates the script.
+        let interrupt = cx.interrupt_handle();
+        in_window(&mut cx, &realm, |s| {
+            assert_eq!(run(s, LOOPING_LISTENER), "0");
+            let (e, ev) = (global_object(s, "e"), global_object(s, "ev"));
+            interrupt.request();
+            assert_eq!(dispatch(s, e, ev), Err(Thrown));
+            assert!(s.is_terminating());
+            assert!(!s.has_pending_exception());
+            assert!(with_event(s, ev, |v| v.current_target.borrow().is_none()));
+            // The next outermost call resets the termination.
+            let src = "ran === false && ev.currentTarget === null && ev.target === e;";
+            assert_eq!(run(s, src), "true");
+        });
+    }
+
+    #[test]
+    fn test_termination_in_listener_stops_fire() {
+        let (mut cx, realm) = new_window();
+        let interrupt = cx.interrupt_handle();
+        in_window(&mut cx, &realm, |s| {
+            assert_eq!(run(s, LOOPING_LISTENER), "0");
+            let e = global_object(s, "e");
+            interrupt.request();
+            assert!(fire(s, e, "x"));
+            assert!(s.is_terminating());
+            assert!(!s.has_pending_exception());
+            assert_eq!(run(s, "ran;"), "false");
+        });
     }
 
     #[test]

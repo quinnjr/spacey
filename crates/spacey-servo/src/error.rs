@@ -177,7 +177,7 @@ pub type Fallible<T> = Result<T, DomError>;
 /// A DOM variant throws a new `DOMException` of the current realm with the
 /// variant's name and standard message; `Type` and `Range` throw a native
 /// `TypeError` or `RangeError`; `Thrown` leaves the pending exception as it
-/// is.
+/// is, or nothing pending when script is being terminated.
 ///
 /// # Examples
 ///
@@ -208,9 +208,10 @@ pub fn throw_dom_error(s: &mut Scope<'_>, error: DomError) -> Thrown {
         DomError::Type(message) => s.throw_error(ErrorKind::Type, &message),
         DomError::Range(message) => s.throw_error(ErrorKind::Range, &message),
         DomError::Thrown(thrown) => {
+            // A termination unwinds with nothing pending.
             debug_assert!(
-                s.has_pending_exception(),
-                "DomError::Thrown with none pending"
+                s.has_pending_exception() || s.is_terminating(),
+                "DomError::Thrown with none pending outside a termination"
             );
             thrown
         }
@@ -394,6 +395,28 @@ mod tests {
             assert_eq!(got, "7");
             assert_eq!(eval(s, "f('2');"), "2");
         });
+    }
+
+    #[test]
+    fn test_thrown_variant_during_termination_does_not_panic() {
+        fn to_number(s: &mut Scope<'_>, v: Local<'_>) -> Fallible<f64> {
+            Ok(s.to_number(v)?)
+        }
+        let mut cx = Context::new();
+        // No interrupt handler is set, so the request terminates the script.
+        let interrupt = cx.interrupt_handle();
+        in_test_realm(&mut cx, |s| {
+            let src = "({ valueOf: function () { for (;;) {} } });";
+            let v = s.evaluate(src, &ORIGIN).unwrap();
+            interrupt.request();
+            let error = to_number(s, v).expect_err("the conversion is terminated");
+            assert_eq!(error, DomError::Thrown(Thrown));
+            assert!(s.is_terminating());
+            assert!(!s.has_pending_exception());
+            assert_eq!(throw_dom_error(s, error), Thrown);
+            assert!(!s.has_pending_exception());
+        });
+        assert!(cx.was_terminated());
     }
 
     #[test]
