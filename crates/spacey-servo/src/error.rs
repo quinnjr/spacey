@@ -33,7 +33,7 @@
 //! # let _ = item;
 //! ```
 
-use spacey_spidermonkey::machine::{ErrorKind, ErrorReport, Local, Scope, Thrown};
+use spacey_spidermonkey::machine::{ErrorKind, Local, Scope, Thrown};
 
 use crate::dom_exception::{dom_exception_info, new_dom_exception};
 
@@ -267,29 +267,12 @@ pub fn error_info_from_exception(s: &mut Scope<'_>, exception: Local<'_>) -> Err
     {
         return info;
     }
+    // Converts a value that is not an error to a string only once.
     let report = s.error_report(exception);
-    if report.name.is_empty() {
-        // Not an error object.
-        return ErrorInfo {
-            message: s.display(exception),
-            filename: String::new(),
-            lineno: 0,
-        };
-    }
     ErrorInfo {
-        message: report_text(&report),
+        message: report.text(),
         filename: report.origin,
         lineno: report.line,
-    }
-}
-
-/// `name: message`, or `name` alone when the message is empty (the text of
-/// an [`ErrorReport`] for an error object).
-fn report_text(report: &ErrorReport) -> String {
-    if report.message.is_empty() {
-        report.name.clone()
-    } else {
-        format!("{}: {}", report.name, report.message)
     }
 }
 
@@ -416,36 +399,118 @@ mod tests {
     #[test]
     fn test_dom_error_variants_map_to_names_and_messages() {
         let cases = [
-            (DomError::IndexSize, "IndexSizeError", 1),
-            (DomError::HierarchyRequest, "HierarchyRequestError", 3),
-            (DomError::WrongDocument, "WrongDocumentError", 4),
-            (DomError::InvalidCharacter, "InvalidCharacterError", 5),
+            (
+                DomError::IndexSize,
+                "IndexSizeError",
+                1,
+                "The index is not in the allowed range.",
+            ),
+            (
+                DomError::HierarchyRequest,
+                "HierarchyRequestError",
+                3,
+                "The operation would yield an incorrect node tree.",
+            ),
+            (
+                DomError::WrongDocument,
+                "WrongDocumentError",
+                4,
+                "The object is in the wrong document.",
+            ),
+            (
+                DomError::InvalidCharacter,
+                "InvalidCharacterError",
+                5,
+                "The string contains invalid characters.",
+            ),
             (
                 DomError::NoModificationAllowed,
                 "NoModificationAllowedError",
                 7,
+                "The object can not be modified.",
             ),
-            (DomError::NotFound, "NotFoundError", 8),
-            (DomError::NotSupported, "NotSupportedError", 9),
-            (DomError::InvalidState, "InvalidStateError", 11),
-            (DomError::Syntax, "SyntaxError", 12),
+            (
+                DomError::NotFound,
+                "NotFoundError",
+                8,
+                "The object can not be found here.",
+            ),
+            (
+                DomError::NotSupported,
+                "NotSupportedError",
+                9,
+                "The operation is not supported.",
+            ),
+            (
+                DomError::InvalidState,
+                "InvalidStateError",
+                11,
+                "The object is in an invalid state.",
+            ),
+            (
+                DomError::Syntax,
+                "SyntaxError",
+                12,
+                "The string did not match the expected pattern.",
+            ),
             (
                 DomError::InvalidModification,
                 "InvalidModificationError",
                 13,
+                "The object can not be modified in this way.",
             ),
-            (DomError::Namespace, "NamespaceError", 14),
-            (DomError::InvalidAccess, "InvalidAccessError", 15),
-            (DomError::Security, "SecurityError", 18),
-            (DomError::Network, "NetworkError", 19),
-            (DomError::Abort, "AbortError", 20),
-            (DomError::Timeout, "TimeoutError", 23),
-            (DomError::DataClone, "DataCloneError", 25),
-            (DomError::NotAllowed, "NotAllowedError", 0),
+            (
+                DomError::Namespace,
+                "NamespaceError",
+                14,
+                "The operation is not allowed by Namespaces in XML.",
+            ),
+            (
+                DomError::InvalidAccess,
+                "InvalidAccessError",
+                15,
+                "The object does not support the operation or argument.",
+            ),
+            (
+                DomError::Security,
+                "SecurityError",
+                18,
+                "The operation is insecure.",
+            ),
+            (
+                DomError::Network,
+                "NetworkError",
+                19,
+                "A network error occurred.",
+            ),
+            (
+                DomError::Abort,
+                "AbortError",
+                20,
+                "The operation was aborted.",
+            ),
+            (
+                DomError::Timeout,
+                "TimeoutError",
+                23,
+                "The operation timed out.",
+            ),
+            (
+                DomError::DataClone,
+                "DataCloneError",
+                25,
+                "The object can not be cloned.",
+            ),
+            (
+                DomError::NotAllowed,
+                "NotAllowedError",
+                0,
+                "The request is not allowed by the user agent or the platform in the current context, possibly because the user denied permission.",
+            ),
         ];
         let mut cx = Context::new();
         in_test_realm(&mut cx, |s| {
-            for (error, name, code) in cases {
+            for (error, name, code, message) in cases {
                 let _ = throw_dom_error(s, error);
                 let e = s.take_exception().unwrap();
                 let e = s.to_object_local(e).unwrap();
@@ -453,10 +518,75 @@ mod tests {
                 assert_eq!(s.to_rust_string(got_name).unwrap(), name);
                 let got_code = s.get(e, "code").unwrap();
                 assert_eq!(s.as_number(got_code), Some(f64::from(code)), "{name}");
-                let message = s.get(e, "message").unwrap();
-                assert!(!s.to_rust_string(message).unwrap().is_empty(), "{name}");
+                let got_message = s.get(e, "message").unwrap();
+                assert_eq!(s.to_rust_string(got_message).unwrap(), message, "{name}");
             }
         });
+    }
+
+    #[test]
+    fn test_error_info_runs_to_string_once() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            let src = "var calls = 0; \
+                       throw { toString: function () { calls++; return 'x'; } };";
+            assert!(s.evaluate(src, &ORIGIN).is_err());
+            let info = take_pending_error(s).unwrap();
+            assert_eq!(info.message, "x");
+            assert_eq!(eval(s, "calls;"), "1");
+        });
+    }
+
+    #[test]
+    fn test_error_info_from_error_with_empty_name() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            let origin = ScriptOrigin {
+                name: "n.js",
+                line: 1,
+            };
+            let src = "\nvar e = new Error('m'); e.name = ''; throw e;";
+            assert!(s.evaluate(src, &origin).is_err());
+            let info = take_pending_error(s).unwrap();
+            assert_eq!(
+                info,
+                ErrorInfo {
+                    message: "m".into(),
+                    filename: "n.js".into(),
+                    lineno: 2,
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn test_error_info_from_dom_exception_of_another_realm() {
+        let mut cx = Context::new();
+        let thrown = in_test_realm(&mut cx, |s| {
+            let origin = ScriptOrigin {
+                name: "a.js",
+                line: 1,
+            };
+            let src = "\nthrow new DOMException('m', 'AbortError');";
+            assert!(s.evaluate(src, &origin).is_err());
+            let e = s.take_exception().unwrap();
+            s.global(e)
+        });
+        let info = cx.scope(|s| {
+            let other = s.create_realm();
+            s.enter_realm(&other, |n| {
+                let e = n.local(&thrown);
+                error_info_from_exception(n, e)
+            })
+        });
+        assert_eq!(
+            info,
+            ErrorInfo {
+                message: "AbortError: m".into(),
+                filename: "a.js".into(),
+                lineno: 2,
+            }
+        );
     }
 
     #[test]

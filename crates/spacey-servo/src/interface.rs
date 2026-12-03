@@ -91,15 +91,15 @@ pub struct ConstructorSpec {
 ///
 /// ```
 /// use spacey_servo::PrototypeParentHook;
-/// use spacey_spidermonkey::machine::{JsResult, Local, Obj, Scope};
+/// use spacey_spidermonkey::machine::{Local, Obj, Scope};
 ///
-/// fn null_parent<'s>(s: &mut Scope<'s>) -> JsResult<Local<'s, Obj>> {
-///     Ok(s.new_object_with_prototype(None))
+/// fn null_parent<'s>(s: &mut Scope<'s>) -> Local<'s, Obj> {
+///     s.new_object_with_prototype(None)
 /// }
 /// let hook: PrototypeParentHook = null_parent;
 /// # let _ = hook;
 /// ```
-pub type PrototypeParentHook = for<'s> fn(&mut Scope<'s>) -> JsResult<Local<'s, Obj>>;
+pub type PrototypeParentHook = for<'s> fn(&mut Scope<'s>) -> Local<'s, Obj>;
 
 /// A WebIDL interface. Make each spec a `static`: specs are told apart by
 /// address.
@@ -277,7 +277,7 @@ fn create_interface(s: &mut Scope<'_>, spec: &'static InterfaceSpec) -> JsResult
         }
         None => match spec.prototype_parent {
             Some(hook) => {
-                let parent_proto = hook(s)?;
+                let parent_proto = hook(s);
                 s.new_object_with_prototype(Some(parent_proto))
             }
             // An ordinary object inherits the realm's `Object.prototype`.

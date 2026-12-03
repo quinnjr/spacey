@@ -208,19 +208,10 @@ pub(crate) fn dom_exception_info(s: &Scope<'_>, obj: Local<'_, Obj>) -> Option<E
     })
 }
 
-/// The realm's `Error.prototype`: the `[[Prototype]]` of the interface
-/// prototype object.
-fn error_prototype<'s>(s: &mut Scope<'s>) -> JsResult<Local<'s, Obj>> {
-    let global = s.global_object();
-    let error = s.get(global, "Error")?;
-    let prototype = match s.to_object_local(error) {
-        Some(error) => s.get(error, "prototype")?,
-        None => error,
-    };
-    match s.to_object_local(prototype) {
-        Some(prototype) => Ok(prototype),
-        None => Err(s.throw_error(ErrorKind::Type, "Error.prototype is not an object")),
-    }
+/// The realm's intrinsic `%Error.prototype%`: the `[[Prototype]]` of the
+/// interface prototype object.
+fn error_prototype<'s>(s: &mut Scope<'s>) -> Local<'s, Obj> {
+    s.error_prototype(ErrorKind::Error)
 }
 
 /// `new DOMException(message = "", name = "Error")`.
@@ -412,11 +403,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_dom_exception_without_error_prototype_throws() {
-        assert_script(
-            "Error = 5; try { DOMException; false; } catch (e) { \
-             e instanceof TypeError && e.message === 'Error.prototype is not an object'; }",
-        );
+    fn test_dom_exception_ignores_reassigned_error() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            // `DOMException` is not touched before `Error` is replaced.
+            eval(
+                s,
+                "var OriginalError = Error; Error = function () {}; true;",
+            );
+            let _ = crate::error::throw_dom_error(s, crate::error::DomError::NotFound);
+            let e = s.take_exception().unwrap();
+            let global = s.global_object();
+            s.set(global, "thrown", e).unwrap();
+            let got = eval(
+                s,
+                "thrown instanceof DOMException && thrown.name === 'NotFoundError' \
+                 && thrown instanceof OriginalError \
+                 && new DOMException() instanceof OriginalError \
+                 && !(new DOMException() instanceof Error) \
+                 && Object.getPrototypeOf(DOMException.prototype) === OriginalError.prototype;",
+            );
+            assert_eq!(got, "true");
+        });
     }
 
     #[test]
