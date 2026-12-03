@@ -8,6 +8,9 @@
 //! - **WebIDL interfaces** ([`InterfaceSpec`], [`interface_object`],
 //!   [`resolve_global_interface`], [`this_object`]): interface objects and
 //!   prototypes declared from static tables, made lazily per realm.
+//! - **Reflectors and traced members** ([`DomObject`], [`reflect_dom_object`],
+//!   [`with_dom`], [`Dom`], [`MutNullableDom`]): a DOM object lives inside
+//!   its reflector; Rust fields that point at other DOM objects are traced.
 //!
 //! # Examples
 //!
@@ -25,6 +28,7 @@
 
 mod interface;
 mod realm;
+mod reflector;
 
 pub use interface::{
     ConstructorSpec, INTERFACE_REALM_DATA_SLOT, InterfaceSpec, interface_object,
@@ -33,4 +37,8 @@ pub use interface::{
 pub use realm::{
     Completion, RealmId, ScriptError, ScriptErrorKind, discard_realm, evaluate_in_realm,
     realm_count,
+};
+pub use reflector::{
+    Dom, DomObject, MutNullableDom, Reflector, reflect_dom_object, reflect_dom_object_in_realm,
+    with_dom,
 };
