@@ -86,7 +86,7 @@ use spacey_spidermonkey::machine::{
     MethodSpec, Obj, RegistrySlot, Scope, Tracer, WeakHandle, WellKnown,
 };
 
-use crate::conversions::{FromJsVal, ToJsVal, convert};
+use crate::conversions::{ConversionResult, FromJsVal, ToJsVal};
 use crate::interface::{InterfaceSpec, define_or_throw, throw_illegal_receiver};
 use crate::reflector::{DomObject, with_dom};
 
@@ -694,8 +694,18 @@ fn convert_default<'s, D: DomObject, T>(
 where
     T: for<'a> FromJsVal<'a, Config: Default>,
 {
-    let context = format!("{}.{member}: Argument {}", D::INTERFACE.name, index + 1);
-    convert::<T>(s, args.get(index), Default::default(), &context)
+    // Match `from_js` directly so the context string is only built on failure.
+    match T::from_js(s, args.get(index), Default::default())? {
+        ConversionResult::Success(t) => Ok(t),
+        ConversionResult::Failure(reason) => {
+            let message = format!(
+                "{}.{member}: Argument {}: {reason}",
+                D::INTERFACE.name,
+                index + 1
+            );
+            Err(s.throw_error(ErrorKind::Type, &message))
+        }
+    }
 }
 
 /// A configurable data property holding `value`.
