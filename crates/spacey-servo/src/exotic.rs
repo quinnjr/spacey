@@ -664,7 +664,10 @@ pub fn legacy_delete<'s, T: LegacyPlatformObject>(
 }
 
 /// The `own_keys` hook: the supported indices ascending, then the visible
-/// supported names; the engine adds the ordinary keys after them.
+/// supported names; the engine adds the ordinary keys after them. A name
+/// that is an array index, such as `"1"`, is listed as that index, and not
+/// at all when the interface has an indexed getter (indices are never
+/// named properties there).
 ///
 /// # Errors
 ///
@@ -737,8 +740,14 @@ pub fn legacy_own_keys<'s, T: LegacyPlatformObject>(
         keys.extend((0..T::length(s, holder)?).map(Key::Index));
     }
     for name in T::supported_names(s, holder)? {
+        // The engine's key for the name: an index-like name is an index.
+        let key = s.property_key(&name);
+        // With an indexed getter, an index is never a named property.
+        if T::HAS_INDEXED_GETTER && matches!(key, Key::Index(_)) {
+            continue;
+        }
         if is_unshadowed(s, holder, &name)? {
-            keys.push(Key::Str(s.string(&name)));
+            keys.push(key);
         }
     }
     Ok(())
@@ -1281,6 +1290,30 @@ mod tests {
             "var k = []; for (var p in l) k.push(p); k.join().indexOf('0,1,a,b') === 0",
             "Object.getOwnPropertyNames(l).join() === '0,1,a,b'",
         ]);
+    }
+
+    #[test]
+    fn test_legacy_own_keys_lists_index_like_names_once_as_indices() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            // The name "1" is also the supported index 1: listed once.
+            let l = bind::<List>(s, "l", &["a", "1"]);
+            let mut keys = Vec::new();
+            legacy_own_keys::<List>(s, l, &mut keys).unwrap();
+            assert!(
+                matches!(keys[..], [Key::Index(0), Key::Index(1), Key::Str(_)]),
+                "{keys:?}"
+            );
+            let names = "Object.getOwnPropertyNames(l).join()";
+            assert_eq!(eval(s, names), "0,1,a");
+            // Without an indexed getter the name "0" is still an array
+            // index key, as the engine makes for the string "0".
+            let n = bind::<Names>(s, "n", &["0=z", "x=1"]);
+            let mut keys = Vec::new();
+            legacy_own_keys::<Names>(s, n, &mut keys).unwrap();
+            assert!(matches!(keys[..], [Key::Index(0), Key::Str(_)]), "{keys:?}");
+            assert_eq!(eval(s, "Object.getOwnPropertyNames(n).join()"), "0,x");
+        });
     }
 
     #[test]
