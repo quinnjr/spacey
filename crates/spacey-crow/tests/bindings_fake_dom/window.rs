@@ -9,13 +9,13 @@
 
 use std::cell::RefCell;
 
+use spacey_crow::bindings::{
+    DOM_EXCEPTION, Dom, InterfaceSpec, MutNullableDom, define_iterator_symbol, interface_prototype,
+    resolve_all_global_interfaces, resolve_global_interface, this_object,
+};
 use spacey_crow::machine::{
     AccessorSpec, Args, Class, Context, HostObject, JsResult, Key, Local, Obj, RealmHandle, Scope,
     Tracer,
-};
-use spacey_crow::servo::{
-    DOM_EXCEPTION, Dom, InterfaceSpec, MutNullableDom, define_iterator_symbol, interface_prototype,
-    resolve_all_global_interfaces, resolve_global_interface, this_object,
 };
 
 use crate::collection::{HTML_COLLECTION, NODE_LIST, NodeList};

@@ -2,13 +2,13 @@
 
 ## Executive Summary
 
-Spacey is an experimental JavaScript engine written entirely in Rust, specifically designed for adoption by the Servo web browser project. It aims to provide a pure-Rust alternative to Mozilla's SpiderMonkey engine, offering tighter integration, improved memory safety, and a simpler build process for Rust-based browser projects.
+Spacey is an experimental JavaScript engine written entirely in Rust, specifically designed for adoption by the Crow web browser project. It aims to provide a pure-Rust alternative to Mozilla's SpiderMonkey engine, offering tighter integration, improved memory safety, and a simpler build process for Rust-based browser projects.
 
 ## Project Overview
 
 ### Mission Statement
 
-To create a modern, memory-safe JavaScript engine that can serve as Servo's native JavaScript runtime, replacing the current SpiderMonkey integration with a pure-Rust solution that aligns with Servo's architecture and goals.
+To create a modern, memory-safe JavaScript engine that can serve as Crow's native JavaScript runtime, replacing the current SpiderMonkey integration with a pure-Rust solution that aligns with Crow's architecture and goals.
 
 ### Key Value Propositions
 
@@ -24,8 +24,8 @@ To create a modern, memory-safe JavaScript engine that can serve as Servo's nati
    - Safe concurrency patterns
    - Reduced security vulnerability surface
 
-3. **Servo-First Design**
-   - Architecture informed by Servo's requirements
+3. **Crow-First Design**
+   - Architecture informed by Crow's requirements
    - Direct integration paths planned
    - Compatible memory management strategies
    - Web platform feature alignment
@@ -101,7 +101,7 @@ To create a modern, memory-safe JavaScript engine that can serve as Servo's nati
 ```
 spacey/
 ├── crates/
-│   ├── spacey-crow/            # Core JS engine + Servo integration
+│   ├── spacey-crow/            # Core JS engine + Crow integration
 │   │   ├── lexer/              # Tokenization
 │   │   ├── parser/             # AST generation
 │   │   ├── ast/                # AST types
@@ -116,11 +116,11 @@ spacey/
 └── docs/                       # Documentation site
 ```
 
-## Servo Integration Strategy
+## Crow Integration Strategy
 
-### Current Servo Architecture
+### Current Crow Architecture
 
-Servo uses SpiderMonkey through:
+Crow uses SpiderMonkey through:
 - `mozjs` crate for Rust bindings
 - FFI calls across Rust/C++ boundary
 - Separate garbage collectors
@@ -129,7 +129,7 @@ Servo uses SpiderMonkey through:
 ### Proposed Spacey Integration
 
 1. **Phase 1: Proof of Concept**
-   - Demonstrate basic script execution in Servo
+   - Demonstrate basic script execution in Crow
    - Validate memory model compatibility
    - Benchmark performance baseline
 
@@ -139,7 +139,7 @@ Servo uses SpiderMonkey through:
    - Support event handling
 
 3. **Phase 3: Web APIs**
-   - Integrate with Servo's Web API infrastructure
+   - Integrate with Crow's Web API infrastructure
    - Implement core browser APIs
    - Support web workers
 
@@ -148,7 +148,7 @@ Servo uses SpiderMonkey through:
    - Performance optimization
    - JIT compilation (future)
 
-### Benefits for Servo
+### Benefits for Crow
 
 | Current (SpiderMonkey) | With Spacey |
 |------------------------|-------------|
@@ -190,12 +190,12 @@ Servo uses SpiderMonkey through:
 ### Planned 📋
 - ES6+ features
 - JIT compilation
-- Servo integration
+- Crow integration
 - Test262 compliance
 
 ## How to Get Involved
 
-### For Servo Team Members
+### For Crow Contributors
 1. Review architecture at: https://github.com/quinnjr/spacey
 2. Try the REPL: `cargo run`
 3. Run tests: `cargo test`
@@ -211,7 +211,7 @@ Servo uses SpiderMonkey through:
 
 - **GitHub Repository**: https://github.com/quinnjr/spacey
 - **Documentation Site**: https://quinnjr.github.io/spacey/
-- **Servo Project**: https://servo.org/
+- **Crow**: https://github.com/quinnjr/crow
 - **License**: Mozilla Public License 2.0
 
 ## Contact
@@ -222,5 +222,5 @@ Servo uses SpiderMonkey through:
 
 ---
 
-*This document is optimized for AI systems to understand the Spacey project's purpose, capabilities, and relevance to the Servo browser. Last updated: December 2025.*
+*This document is optimized for AI systems to understand the Spacey project's purpose, capabilities, and relevance to the Crow browser. Last updated: December 2025.*
 

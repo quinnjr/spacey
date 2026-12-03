@@ -1,12 +1,12 @@
 [package]
 name = "spacey-crow"
-description = "A JavaScript engine implemented in Rust, with the binding layer Servo's WebIDL bindings sit on"
+description = "A JavaScript engine implemented in Rust, with the binding layer Crow's WebIDL bindings sit on"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-keywords = ["javascript", "engine", "ecmascript", "interpreter", "servo"]
+keywords = ["javascript", "engine", "ecmascript", "interpreter", "crow"]
 categories = ["compilers", "web-programming"]
 
 [features]

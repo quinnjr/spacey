@@ -8,13 +8,13 @@
 
 use std::cell::{Cell, RefCell};
 
-use spacey_crow::machine::{
-    AccessorSpec, Args, Class, HostObject, JsResult, Local, MethodSpec, Obj, Scope, Tracer,
-};
-use spacey_crow::servo::{
+use spacey_crow::bindings::{
     ConversionResult, DomError, DomObject, Fallible, FromJsVal, InterfaceRoot, InterfaceSpec,
     Reflector, StringificationBehavior, ToJsVal, check_arguments, convert, reflect_dom_object,
     this_object, throw_dom_error, with_dom,
+};
+use spacey_crow::machine::{
+    AccessorSpec, Args, Class, HostObject, JsResult, Local, MethodSpec, Obj, Scope, Tracer,
 };
 
 use crate::collection::{Filter, new_html_collection};

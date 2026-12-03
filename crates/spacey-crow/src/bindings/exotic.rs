@@ -36,7 +36,7 @@
 
 use crate::machine::{Descriptor, JsResult, Key, Local, Obj, Scope};
 
-use crate::servo::reflector::DomObject;
+use crate::bindings::reflector::DomObject;
 
 /// A DOM type whose reflector has indexed or named properties.
 ///
@@ -54,7 +54,7 @@ use crate::servo::reflector::DomObject;
 /// ```
 /// use std::cell::RefCell;
 ///
-/// use spacey_crow::servo::{
+/// use spacey_crow::bindings::{
 ///     DomObject, InterfaceSpec, LegacyPlatformObject, Reflector, legacy_define, legacy_delete,
 ///     legacy_get, legacy_get_own, legacy_has, legacy_own_keys, legacy_set, reflect_dom_object,
 ///     with_dom,
@@ -318,9 +318,9 @@ fn data_property(value: Local<'_>, writable: bool) -> Descriptor<'_> {
 /// # Examples
 ///
 /// ```
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
-/// # use spacey_crow::servo::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
-/// # use spacey_crow::servo::{legacy_own_keys, legacy_set, reflect_dom_object};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
+/// # use spacey_crow::bindings::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
+/// # use spacey_crow::bindings::{legacy_own_keys, legacy_set, reflect_dom_object};
 /// # use spacey_crow::machine::{Class, Context, HostObject, JsResult, Local, Obj, Scope};
 /// # use spacey_crow::machine::ScriptOrigin;
 /// #
@@ -399,9 +399,9 @@ pub fn legacy_get<'s, T: LegacyPlatformObject>(
 /// # Examples
 ///
 /// ```
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
-/// # use spacey_crow::servo::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
-/// # use spacey_crow::servo::{legacy_own_keys, legacy_set, reflect_dom_object};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
+/// # use spacey_crow::bindings::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
+/// # use spacey_crow::bindings::{legacy_own_keys, legacy_set, reflect_dom_object};
 /// # use spacey_crow::machine::{Class, Context, HostObject, JsResult, Local, Obj, Scope};
 /// # use spacey_crow::machine::ScriptOrigin;
 /// #
@@ -510,9 +510,9 @@ pub fn legacy_set<'s, T: LegacyPlatformObject>(
 /// # Examples
 ///
 /// ```
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
-/// # use spacey_crow::servo::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
-/// # use spacey_crow::servo::{legacy_own_keys, legacy_set, reflect_dom_object};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
+/// # use spacey_crow::bindings::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
+/// # use spacey_crow::bindings::{legacy_own_keys, legacy_set, reflect_dom_object};
 /// # use spacey_crow::machine::{Class, Context, HostObject, JsResult, Local, Obj, Scope};
 /// # use spacey_crow::machine::ScriptOrigin;
 /// #
@@ -589,9 +589,9 @@ pub fn legacy_has<'s, T: LegacyPlatformObject>(
 /// # Examples
 ///
 /// ```
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
-/// # use spacey_crow::servo::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
-/// # use spacey_crow::servo::{legacy_own_keys, legacy_set, reflect_dom_object};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
+/// # use spacey_crow::bindings::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
+/// # use spacey_crow::bindings::{legacy_own_keys, legacy_set, reflect_dom_object};
 /// # use spacey_crow::machine::{Class, Context, HostObject, JsResult, Local, Obj, Scope};
 /// # use spacey_crow::machine::ScriptOrigin;
 /// #
@@ -676,9 +676,9 @@ pub fn legacy_delete<'s, T: LegacyPlatformObject>(
 /// # Examples
 ///
 /// ```
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
-/// # use spacey_crow::servo::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
-/// # use spacey_crow::servo::{legacy_own_keys, legacy_set, reflect_dom_object};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
+/// # use spacey_crow::bindings::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
+/// # use spacey_crow::bindings::{legacy_own_keys, legacy_set, reflect_dom_object};
 /// # use spacey_crow::machine::{Class, Context, HostObject, JsResult, Local, Obj, Scope};
 /// # use spacey_crow::machine::ScriptOrigin;
 /// #
@@ -765,9 +765,9 @@ pub fn legacy_own_keys<'s, T: LegacyPlatformObject>(
 /// # Examples
 ///
 /// ```
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
-/// # use spacey_crow::servo::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
-/// # use spacey_crow::servo::{legacy_own_keys, legacy_set, reflect_dom_object};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
+/// # use spacey_crow::bindings::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
+/// # use spacey_crow::bindings::{legacy_own_keys, legacy_set, reflect_dom_object};
 /// # use spacey_crow::machine::{Class, Context, HostObject, JsResult, Local, Obj, Scope};
 /// # use spacey_crow::machine::ScriptOrigin;
 /// #
@@ -850,9 +850,9 @@ pub fn legacy_get_own<'s, T: LegacyPlatformObject>(
 /// # Examples
 ///
 /// ```
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
-/// # use spacey_crow::servo::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
-/// # use spacey_crow::servo::{legacy_own_keys, legacy_set, reflect_dom_object};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, LegacyPlatformObject, Reflector};
+/// # use spacey_crow::bindings::{legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has};
+/// # use spacey_crow::bindings::{legacy_own_keys, legacy_set, reflect_dom_object};
 /// # use spacey_crow::machine::{Class, Context, HostObject, JsResult, Local, Obj, Scope};
 /// # use spacey_crow::machine::ScriptOrigin;
 /// #
@@ -961,8 +961,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::servo::interface::{InterfaceSpec, this_object};
-    use crate::servo::reflector::{Reflector, reflect_dom_object, with_dom};
+    use crate::bindings::interface::{InterfaceSpec, this_object};
+    use crate::bindings::reflector::{Reflector, reflect_dom_object, with_dom};
 
     const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
         name: "exotic.js",

@@ -1,18 +1,18 @@
 # spacey-crow
 
 The Spacey JavaScript engine, and the layer the
-[Servo browser engine](https://servo.org/)'s WebIDL bindings sit on.
+[Crow](https://github.com/quinnjr/crow) browser engine's WebIDL bindings sit on.
 
 ## Overview
 
 - **The engine** (crate root): lexer, parser, bytecode compiler, a tracing
   garbage-collected heap, the interpreter and the built-ins, reached through
   `Engine` or the scoped embedding API (`Scope`, `Local`, `GlobalHandle`).
-- **Servo integration** (`spacey_crow::servo`): per-realm evaluation
+- **Crow integration** (`spacey_crow::bindings`): per-realm evaluation
   (`evaluate_in_realm`, `discard_realm`), WebIDL interfaces, argument
   conversions, reflectors and traced members, callbacks, `DOMException`,
-  legacy platform objects and iterables, replacing Servo's default
-  SpiderMonkey integration.
+  legacy platform objects and iterables, replacing the SpiderMonkey
+  integration Crow inherited from Servo.
 
 ```rust
 use spacey_crow::{Engine, OwnedValue};
@@ -21,36 +21,32 @@ let mut engine = Engine::new();
 assert_eq!(engine.eval("6 * 7;")?, OwnedValue::Number(42.0));
 ```
 
-## Servo Integration
+## Crow Integration
 
-Servo's script crates name their JavaScript engine dependency `js`. In a Servo
-checkout that sits next to this repository, that name resolves to
-[`spacey-servo-js`](../spacey-servo-js), so this repository decides which
-engine the browser runs:
+Crow's script crates name their JavaScript engine dependency `js`. Crow
+includes this repository as a git submodule at `third_party/spacey`, and that
+name resolves to [`spacey-crow-js`](../spacey-crow-js), so this repository
+decides which engine the browser runs:
 
 ```toml
-# servo/Cargo.toml
-js = { package = "spacey-servo-js", path = "../spacey/crates/spacey-servo-js", default-features = false, features = ["intl", "libz-sys"] }
+# crow/Cargo.toml
+js = { package = "spacey-crow-js", path = "third_party/spacey/crates/spacey-crow-js", default-features = false, features = ["intl", "libz-sys"] }
 ```
 
-`spacey-servo-js` exposes two engines:
+`spacey-crow-js` exposes two engines:
 
-- **SpiderMonkey**, re-exported unchanged from `mozjs`. Servo's DOM bindings
+- **SpiderMonkey**, re-exported unchanged from `mozjs`. Crow's DOM bindings
   are written against the JSAPI, so the DOM still lives in SpiderMonkey's heap.
-- **Spacey**, as `js::spacey`, which re-exports `spacey_crow::servo` (and the
+- **Spacey**, as `js::spacey`, which re-exports `spacey_crow::bindings` (and the
   engine itself as `js::spacey::engine`).
 
-Servo evaluates classic scripts with Spacey when the `js_spacey_enabled`
-preference is set:
-
-```bash
-./mach run --dev --pref js_spacey_enabled=true page.html
-```
+Crow evaluates classic scripts with Spacey when the embedder sets the
+`js_spacey_enabled` preference.
 
 Each global gets its own engine through the realm API:
 
 ```rust
-use spacey_crow::servo::{Completion, RealmId, discard_realm, evaluate_in_realm};
+use spacey_crow::bindings::{Completion, RealmId, discard_realm, evaluate_in_realm};
 
 let realm = RealmId(1);
 evaluate_in_realm(realm, "var answer = 6 * 7;")?;
@@ -64,7 +60,7 @@ Known limits of the Spacey path:
   ECMAScript built-ins Spacey implements are available.
 - Module scripts, event handler attributes and devtools/WebDriver evaluation
   still run in SpiderMonkey.
-- `console` output goes to the process's stdout/stderr rather than to Servo's
+- `console` output goes to the process's stdout/stderr rather than to Crow's
   console.
 - A script cannot be interrupted, so an infinite loop hangs its script thread.
 
@@ -72,7 +68,7 @@ Known limits of the Spacey path:
 
 🚧 **Work in Progress**
 
-- ✅ Servo links its engine through `spacey-servo-js`
+- ✅ Crow links its engine through `spacey-crow-js`
 - ✅ Classic scripts run in Spacey behind `js_spacey_enabled`
 - 🚧 WebIDL binding support
 - 🚧 DOM access from Spacey realms
@@ -89,17 +85,17 @@ cargo build -p spacey-crow
 
 ```bash
 cargo test -p spacey-crow
-# only the Servo binding layer's fake DOM suite
-cargo test -p spacey-crow --test servo_fake_dom
+# only the Crow binding layer's fake DOM suite
+cargo test -p spacey-crow --test bindings_fake_dom
 ```
 
-### Inside Servo
+### Inside Crow
 
-`spacey-servo-js` is excluded from this workspace because it builds
-SpiderMonkey. Build it from the Servo checkout instead:
+`spacey-crow-js` is excluded from this workspace because it builds
+SpiderMonkey. Build it from the Crow checkout instead:
 
 ```bash
-cd ../servo && ./mach build --dev
+cd crow && scripts/build.sh
 ```
 
 ## License

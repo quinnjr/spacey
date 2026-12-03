@@ -21,7 +21,7 @@
 //! # Examples
 //!
 //! ```
-//! use spacey_crow::servo::{CallbackError, CallbackFunction, ExceptionHandling};
+//! use spacey_crow::bindings::{CallbackError, CallbackFunction, ExceptionHandling};
 //! use spacey_crow::machine::{Context, ScriptOrigin};
 //!
 //! let mut cx = Context::new();
@@ -44,15 +44,15 @@ use std::rc::Rc;
 
 use crate::machine::{ErrorKind, JsResult, Local, Obj, Scope, Thrown, Tracer, WeakHandle};
 
-use crate::servo::conversions::{ConversionResult, FromJsVal};
-use crate::servo::reflector::COLLECTED;
+use crate::bindings::conversions::{ConversionResult, FromJsVal};
+use crate::bindings::reflector::COLLECTED;
 
 /// What a callback call does with an exception the callback throws.
 ///
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::ExceptionHandling;
+/// use spacey_crow::bindings::ExceptionHandling;
 ///
 /// assert_ne!(ExceptionHandling::Report, ExceptionHandling::Rethrow);
 /// ```
@@ -71,7 +71,7 @@ pub enum ExceptionHandling {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::CallbackError;
+/// use spacey_crow::bindings::CallbackError;
 /// use spacey_crow::machine::Thrown;
 ///
 /// assert_ne!(CallbackError::Reported, CallbackError::Thrown(Thrown));
@@ -130,7 +130,7 @@ fn invoke<'s>(
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{CallbackFunction, ExceptionHandling};
+/// use spacey_crow::bindings::{CallbackFunction, ExceptionHandling};
 /// use spacey_crow::machine::{Context, ScriptOrigin};
 ///
 /// let mut cx = Context::new();
@@ -156,7 +156,7 @@ impl CallbackFunction {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::CallbackFunction;
+    /// use spacey_crow::bindings::CallbackFunction;
     /// use spacey_crow::machine::Context;
     ///
     /// let mut cx = Context::new();
@@ -178,7 +178,7 @@ impl CallbackFunction {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::CallbackFunction;
+    /// use spacey_crow::bindings::CallbackFunction;
     /// use spacey_crow::machine::{Class, HostObject, Tracer};
     ///
     /// static TARGET_CLASS: Class = Class::new("Target");
@@ -210,7 +210,7 @@ impl CallbackFunction {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::CallbackFunction;
+    /// use spacey_crow::bindings::CallbackFunction;
     /// use spacey_crow::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
@@ -244,7 +244,7 @@ impl CallbackFunction {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::{CallbackError, CallbackFunction, ExceptionHandling};
+    /// use spacey_crow::bindings::{CallbackError, CallbackFunction, ExceptionHandling};
     /// use spacey_crow::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
@@ -295,7 +295,7 @@ impl<'s> FromJsVal<'s> for CallbackFunction {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{CallbackInterface, ExceptionHandling};
+/// use spacey_crow::bindings::{CallbackInterface, ExceptionHandling};
 /// use spacey_crow::machine::{Context, ScriptOrigin};
 ///
 /// let mut cx = Context::new();
@@ -324,7 +324,7 @@ impl CallbackInterface {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::CallbackInterface;
+    /// use spacey_crow::bindings::CallbackInterface;
     /// use spacey_crow::machine::Context;
     ///
     /// let mut cx = Context::new();
@@ -346,7 +346,7 @@ impl CallbackInterface {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::CallbackInterface;
+    /// use spacey_crow::bindings::CallbackInterface;
     /// use spacey_crow::machine::{Class, HostObject, Tracer};
     ///
     /// static TARGET_CLASS: Class = Class::new("Target");
@@ -379,7 +379,7 @@ impl CallbackInterface {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::CallbackInterface;
+    /// use spacey_crow::bindings::CallbackInterface;
     /// use spacey_crow::machine::Context;
     ///
     /// let mut cx = Context::new();
@@ -418,7 +418,7 @@ impl CallbackInterface {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::{CallbackError, CallbackInterface, ExceptionHandling};
+    /// use spacey_crow::bindings::{CallbackError, CallbackInterface, ExceptionHandling};
     /// use spacey_crow::machine::Context;
     ///
     /// let mut cx = Context::new();
@@ -472,7 +472,7 @@ impl<'s> FromJsVal<'s> for CallbackInterface {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::{CallbackInterface, ConversionResult, FromJsVal};
+    /// use spacey_crow::bindings::{CallbackInterface, ConversionResult, FromJsVal};
     /// use spacey_crow::machine::Context;
     ///
     /// let mut cx = Context::new();
@@ -505,9 +505,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::servo::conversions::{ConversionResult, FromJsVal};
-    use crate::servo::interface::InterfaceSpec;
-    use crate::servo::reflector::{DomObject, Reflector, reflect_dom_object, with_dom};
+    use crate::bindings::conversions::{ConversionResult, FromJsVal};
+    use crate::bindings::interface::InterfaceSpec;
+    use crate::bindings::reflector::{DomObject, Reflector, reflect_dom_object, with_dom};
 
     const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
         name: "callback.js",
@@ -757,7 +757,8 @@ mod tests {
             let v = s.number(1.0);
             let context = "EventTarget.addEventListener: Argument 2";
             assert!(
-                crate::servo::conversions::convert::<CallbackInterface>(s, v, (), context).is_err()
+                crate::bindings::conversions::convert::<CallbackInterface>(s, v, (), context)
+                    .is_err()
             );
             let e = s.take_exception().unwrap();
             let e = s.to_object_local(e).unwrap();

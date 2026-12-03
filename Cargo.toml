@@ -4,8 +4,8 @@ members = [
     "crates/spacey-macros",
     "crates/spacey-crow",
 ]
-# Only built as part of a Servo checkout; depends on mozjs (SpiderMonkey).
-exclude = ["crates/spacey-servo-js"]
+# Only built as part of a Crow checkout; depends on mozjs (SpiderMonkey).
+exclude = ["crates/spacey-crow-js"]
 
 [workspace.package]
 version = "0.2.0"

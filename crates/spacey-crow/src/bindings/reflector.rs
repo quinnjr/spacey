@@ -24,7 +24,7 @@
 //! ```
 //! use std::cell::RefCell;
 //!
-//! use spacey_crow::servo::{Dom, DomObject, InterfaceSpec, MutNullableDom, Reflector,
+//! use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, MutNullableDom, Reflector,
 //!     reflect_dom_object, with_dom};
 //! use spacey_crow::machine::{Class, Context, HostObject, Tracer};
 //!
@@ -81,7 +81,7 @@ use std::rc::Rc;
 
 use crate::machine::{HostObject, JsResult, Local, Obj, RealmHandle, Scope, Tracer, WeakHandle};
 
-use crate::servo::interface::{InterfaceSpec, interface_prototype};
+use crate::bindings::interface::{InterfaceSpec, interface_prototype};
 
 /// The panic message when a traced member ([`Dom`], or a callback) is read
 /// after its target was collected: its owner did not report it from
@@ -95,7 +95,7 @@ pub(crate) const COLLECTED: &str =
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{DomObject, InterfaceSpec, Reflector};
+/// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector};
 /// use spacey_crow::machine::{Class, HostObject};
 ///
 /// static TEXT_CLASS: Class = Class::new("Text");
@@ -132,7 +132,7 @@ pub trait DomObject: HostObject {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::Reflector;
+/// use spacey_crow::bindings::Reflector;
 ///
 /// let reflector = Reflector::new();
 /// assert!(!reflector.is_set());
@@ -154,7 +154,7 @@ impl Reflector {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::Reflector;
+    /// use spacey_crow::bindings::Reflector;
     ///
     /// let reflector = Reflector::new();
     /// assert!(!reflector.is_set());
@@ -168,7 +168,7 @@ impl Reflector {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::Reflector;
+    /// use spacey_crow::bindings::Reflector;
     ///
     /// assert!(!Reflector::new().is_set());
     /// ```
@@ -186,7 +186,7 @@ impl Reflector {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::{DomObject, InterfaceSpec, Reflector, reflect_dom_object, with_dom};
+    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, reflect_dom_object, with_dom};
     /// use spacey_crow::machine::{Class, Context, HostObject};
     ///
     /// static TEXT_CLASS: Class = Class::new("Text");
@@ -241,7 +241,7 @@ impl Reflector {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{DomObject, InterfaceSpec, Reflector, interface_prototype, reflect_dom_object};
+/// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, interface_prototype, reflect_dom_object};
 /// use spacey_crow::machine::{Class, Context, HostObject};
 ///
 /// static TEXT_CLASS: Class = Class::new("Text");
@@ -308,7 +308,7 @@ pub fn reflect_dom_object<'s, T: DomObject>(
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{DomObject, InterfaceSpec, Reflector, reflect_dom_object_in_realm};
+/// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, reflect_dom_object_in_realm};
 /// use spacey_crow::machine::{Class, Context, HostObject};
 ///
 /// static TEXT_CLASS: Class = Class::new("Text");
@@ -353,7 +353,7 @@ pub fn reflect_dom_object_in_realm<'s, T: DomObject>(
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{DomObject, InterfaceSpec, Reflector, reflect_dom_object, with_dom};
+/// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, reflect_dom_object, with_dom};
 /// use spacey_crow::machine::{Class, Context, HostObject};
 ///
 /// static TEXT_CLASS: Class = Class::new("Text");
@@ -400,7 +400,7 @@ pub fn with_dom<T: DomObject, R>(
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{Dom, DomObject, InterfaceSpec, Reflector, reflect_dom_object};
+/// use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, Reflector, reflect_dom_object};
 /// use spacey_crow::machine::{Class, Context, HostObject};
 ///
 /// static TEXT_CLASS: Class = Class::new("Text");
@@ -460,7 +460,7 @@ impl<T: DomObject> Dom<T> {
     /// # Examples
     ///
     /// ```should_panic
-    /// use spacey_crow::servo::{Dom, DomObject, InterfaceSpec, Reflector};
+    /// use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, Reflector};
     /// use spacey_crow::machine::{Class, Context, HostObject};
     ///
     /// static TEXT_CLASS: Class = Class::new("Text");
@@ -507,7 +507,7 @@ impl<T: DomObject> Dom<T> {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::{Dom, DomObject, InterfaceSpec, Reflector, reflect_dom_object};
+    /// use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, Reflector, reflect_dom_object};
     /// use spacey_crow::machine::{Class, Context, HostObject};
     ///
     /// static TEXT_CLASS: Class = Class::new("Text");
@@ -544,7 +544,7 @@ impl<T: DomObject> Dom<T> {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::{Dom, DomObject, InterfaceSpec, Reflector};
+    /// use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, Reflector};
     /// use spacey_crow::machine::{Class, HostObject, Tracer};
     ///
     /// static TEXT_CLASS: Class = Class::new("Text");
@@ -579,7 +579,7 @@ impl<T: DomObject> Dom<T> {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::{Dom, DomObject, InterfaceSpec, Reflector, reflect_dom_object};
+    /// use spacey_crow::bindings::{Dom, DomObject, InterfaceSpec, Reflector, reflect_dom_object};
     /// use spacey_crow::machine::{Class, Context, HostObject};
     ///
     /// static TEXT_CLASS: Class = Class::new("Text");
@@ -621,7 +621,7 @@ impl<T: DomObject> Dom<T> {
 /// ```
 /// use std::cell::RefCell;
 ///
-/// use spacey_crow::servo::{DomObject, InterfaceSpec, MutNullableDom, Reflector};
+/// use spacey_crow::bindings::{DomObject, InterfaceSpec, MutNullableDom, Reflector};
 /// use spacey_crow::machine::{Class, HostObject, Tracer};
 ///
 /// static NODE_CLASS: Class = Class::new("Node");
@@ -660,7 +660,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::servo::interface::{InterfaceSpec, interface_object, interface_prototype};
+    use crate::bindings::interface::{InterfaceSpec, interface_object, interface_prototype};
 
     const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
         name: "reflector.js",

@@ -23,7 +23,7 @@
 //! # Examples
 //!
 //! ```
-//! use spacey_crow::servo::{InterfaceSpec, interface_object};
+//! use spacey_crow::bindings::{InterfaceSpec, interface_object};
 //! use spacey_crow::machine::{Class, Context, ScriptOrigin};
 //!
 //! static NODE_CLASS: Class = Class::new("Node");
@@ -49,7 +49,7 @@ use crate::machine::{
     Thrown, WellKnown,
 };
 
-use crate::servo::conversions::{ConversionResult, FromJsVal};
+use crate::bindings::conversions::{ConversionResult, FromJsVal};
 
 /// The realm embedder-data slot (see `Scope::set_realm_data`) this module
 /// uses to remember which interfaces a realm's global has exposed. Other
@@ -58,7 +58,7 @@ use crate::servo::conversions::{ConversionResult, FromJsVal};
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::INTERFACE_REALM_DATA_SLOT;
+/// use spacey_crow::bindings::INTERFACE_REALM_DATA_SLOT;
 /// use spacey_crow::machine::EMBEDDER_DATA_SLOTS;
 ///
 /// assert!(INTERFACE_REALM_DATA_SLOT < EMBEDDER_DATA_SLOTS);
@@ -70,7 +70,7 @@ pub const INTERFACE_REALM_DATA_SLOT: usize = EMBEDDER_DATA_SLOTS - 1;
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::ConstructorSpec;
+/// use spacey_crow::bindings::ConstructorSpec;
 /// use spacey_crow::machine::{Args, JsResult, Local, Scope};
 ///
 /// fn construct<'s>(s: &mut Scope<'s>, _: &Args<'s>) -> JsResult<Local<'s>> {
@@ -94,7 +94,7 @@ pub struct ConstructorSpec {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::PrototypeParentHook;
+/// use spacey_crow::bindings::PrototypeParentHook;
 /// use spacey_crow::machine::{Local, Obj, Scope};
 ///
 /// fn null_parent<'s>(s: &mut Scope<'s>) -> Local<'s, Obj> {
@@ -111,7 +111,7 @@ pub type PrototypeParentHook = for<'s> fn(&mut Scope<'s>) -> Local<'s, Obj>;
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::InterfaceSpec;
+/// use spacey_crow::bindings::InterfaceSpec;
 /// use spacey_crow::machine::Class;
 ///
 /// static NODE_CLASS: Class = Class::new("Node");
@@ -159,7 +159,7 @@ impl InterfaceSpec {
     /// # Examples
     ///
     /// ```
-    /// use spacey_crow::servo::InterfaceSpec;
+    /// use spacey_crow::bindings::InterfaceSpec;
     /// use spacey_crow::machine::Class;
     ///
     /// static CLASS: Class = Class::new("Thing");
@@ -209,7 +209,7 @@ struct Exposed(RefCell<HashSet<usize>>);
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{InterfaceSpec, interface_prototype};
+/// use spacey_crow::bindings::{InterfaceSpec, interface_prototype};
 /// use spacey_crow::machine::{Class, Context};
 ///
 /// static CLASS: Class = Class::new("Thing");
@@ -239,7 +239,7 @@ pub fn interface_prototype<'s>(
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{InterfaceSpec, interface_object};
+/// use spacey_crow::bindings::{InterfaceSpec, interface_object};
 /// use spacey_crow::machine::{Class, Context};
 ///
 /// static CLASS: Class = Class::new("Thing");
@@ -396,7 +396,7 @@ fn call_interface_object<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Loc
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{InterfaceSpec, resolve_global_interface};
+/// use spacey_crow::bindings::{InterfaceSpec, resolve_global_interface};
 /// use spacey_crow::machine::{Class, Context, Key};
 ///
 /// static CLASS: Class = Class::new("Thing");
@@ -445,7 +445,7 @@ pub fn resolve_global_interface(
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{InterfaceSpec, resolve_all_global_interfaces};
+/// use spacey_crow::bindings::{InterfaceSpec, resolve_all_global_interfaces};
 /// use spacey_crow::machine::{Class, Context};
 ///
 /// static CLASS: Class = Class::new("Thing");
@@ -569,7 +569,7 @@ fn set_exposed(
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{InterfaceSpec, this_object};
+/// use spacey_crow::bindings::{InterfaceSpec, this_object};
 /// use spacey_crow::machine::{Args, Class, Context, JsResult, Local, Scope};
 ///
 /// static CLASS: Class = Class::new("Thing");
@@ -621,7 +621,7 @@ pub fn this_object<'s>(
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::check_arguments;
+/// use spacey_crow::bindings::check_arguments;
 /// use spacey_crow::machine::{Args, Context, JsResult, Local, Scope};
 ///
 /// fn append_child<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
@@ -660,7 +660,7 @@ pub fn check_arguments(
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{ConversionResult, InterfaceSpec, unwrap_interface};
+/// use spacey_crow::bindings::{ConversionResult, InterfaceSpec, unwrap_interface};
 /// use spacey_crow::machine::{Class, Context, HostObject};
 ///
 /// static CLASS: Class = Class::new("Node");
@@ -709,7 +709,7 @@ pub fn unwrap_interface<'s>(
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{InterfaceRoot, InterfaceSpec, convert};
+/// use spacey_crow::bindings::{InterfaceRoot, InterfaceSpec, convert};
 /// use spacey_crow::machine::{Class, Context, HostObject};
 ///
 /// static CLASS: Class = Class::new("Node");
@@ -776,7 +776,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::servo::conversions::convert;
+    use crate::bindings::conversions::convert;
 
     const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
         name: "interface.js",

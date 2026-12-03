@@ -7,7 +7,7 @@
 //! # spacey-crow
 //!
 //! A JavaScript engine inspired by Mozilla's SpiderMonkey, implemented in
-//! Rust, together with the layer Servo's WebIDL bindings sit on.
+//! Rust, together with the layer Crow's WebIDL bindings sit on.
 //!
 //! ## Overview
 //!
@@ -21,7 +21,7 @@
 //! - [`Engine`], a convenience wrapper that owns a [`Context`], returns
 //!   completion values as [`OwnedValue`]s and maps uncaught exceptions to
 //!   [`Error`]; [`AsyncEngine`] runs one on its own thread for async code.
-//! - [`servo`], the Servo integration: per-realm evaluation, WebIDL
+//! - [`bindings`], the Crow integration: per-realm evaluation, WebIDL
 //!   interfaces, argument conversions, reflectors, callbacks, legacy
 //!   platform objects and iterables, all built on the scoped API.
 //!
@@ -89,11 +89,11 @@
 
 // Core modules
 pub mod ast;
+pub mod bindings;
 pub mod compiler;
 pub mod lexer;
 pub mod machine;
 pub mod parser;
-pub mod servo;
 pub mod stack_budget;
 
 // Async and parallel modules

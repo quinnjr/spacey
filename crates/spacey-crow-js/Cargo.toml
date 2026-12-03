@@ -1,19 +1,19 @@
-# The JavaScript engine crate that Servo links as `js`.
+# The JavaScript engine crate that Crow links as `js`.
 #
 # This crate is intentionally excluded from the Spacey workspace: it depends
 # on `mozjs`, which builds (or downloads) SpiderMonkey, and it is only ever
-# compiled as part of a Servo build. Servo consumes it with:
+# compiled as part of a Crow build. Crow consumes it with:
 #
-#     js = { package = "spacey-servo-js", path = "../spacey/crates/spacey-servo-js", ... }
+#     js = { package = "spacey-crow-js", path = "third_party/spacey/crates/spacey-crow-js", ... }
 [package]
-name = "spacey-servo-js"
+name = "spacey-crow-js"
 version = "0.1.0"
 edition = "2024"
 license = "MPL-2.0"
 authors = ["Joseph R. Quinn"]
 repository = "https://github.com/quinnjr/spacey"
-description = "The JavaScript engine entry point Servo links against, provided by Spacey"
-keywords = ["servo", "browser", "javascript", "engine", "spidermonkey"]
+description = "The JavaScript engine entry point Crow links against, provided by Spacey"
+keywords = ["crow", "browser", "javascript", "engine", "spidermonkey"]
 categories = ["web-programming"]
 publish = false
 
@@ -22,11 +22,11 @@ name = "js"
 doctest = false
 
 [dependencies]
-# Must match the version Servo's generated bindings were written against.
+# Must match the version Crow's generated bindings were written against.
 mozjs = { version = "=0.28.0", default-features = false }
 spacey-crow = { path = "../spacey-crow" }
 
-# These mirror the `mozjs` features one-to-one so that Servo's own feature
+# These mirror the `mozjs` features one-to-one so that Crow's own feature
 # plumbing (`js/jit`, `js/debugmozjs`, ...) keeps working unchanged.
 [features]
 default = ["jit", "libz-sys", "intl"]

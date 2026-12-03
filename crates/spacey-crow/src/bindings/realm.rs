@@ -4,21 +4,21 @@
 //
 // Copyright (c) 2025 Joseph R. Quinn
 
-//! Per-realm script evaluation for Servo's script thread.
+//! Per-realm script evaluation for Crow's script thread.
 //!
-//! Servo runs one script thread per event loop, and every global scope
+//! Crow runs one script thread per event loop, and every global scope
 //! (window, worker, ...) on that thread needs its own isolated JavaScript
 //! global state. This module keeps one Spacey [`Engine`] per realm in
 //! thread-local storage, keyed by an opaque [`RealmId`] chosen by the embedder.
 //!
 //! The values crossing this boundary are deliberately engine-neutral
-//! ([`Completion`] and [`ScriptError`]) so that Servo does not have to know
+//! ([`Completion`] and [`ScriptError`]) so that Crow does not have to know
 //! about Spacey's internal value representation.
 //!
 //! # Limitations
 //!
 //! Scripts evaluated here only see the ECMAScript built-ins that Spacey
-//! provides. Servo's DOM objects live in SpiderMonkey's heap and are not
+//! provides. Crow's DOM objects live in SpiderMonkey's heap and are not
 //! reachable from a Spacey realm.
 
 use std::cell::RefCell;
@@ -100,7 +100,7 @@ impl ScriptErrorKind {
     /// description.
     ///
     /// ```
-    /// use spacey_crow::servo::ScriptErrorKind;
+    /// use spacey_crow::bindings::ScriptErrorKind;
     ///
     /// assert_eq!(ScriptErrorKind::Syntax.name(), "SyntaxError");
     /// ```
@@ -163,7 +163,7 @@ impl From<Error> for ScriptError {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{Completion, RealmId, discard_realm, evaluate_in_realm};
+/// use spacey_crow::bindings::{Completion, RealmId, discard_realm, evaluate_in_realm};
 ///
 /// let realm = RealmId(1);
 /// evaluate_in_realm(realm, "var answer = 6 * 7;").unwrap();
@@ -179,7 +179,7 @@ impl From<Error> for ScriptError {
 /// Returns a [`ScriptError`] if the source does not parse or throws:
 ///
 /// ```
-/// use spacey_crow::servo::{RealmId, ScriptErrorKind, discard_realm, evaluate_in_realm};
+/// use spacey_crow::bindings::{RealmId, ScriptErrorKind, discard_realm, evaluate_in_realm};
 ///
 /// let realm = RealmId(2);
 /// let error = evaluate_in_realm(realm, "var = ;").unwrap_err();
@@ -204,7 +204,7 @@ pub fn evaluate_in_realm(realm: RealmId, source: &str) -> Result<Completion, Scr
 /// all of its global state. Returns whether the realm existed.
 ///
 /// ```
-/// use spacey_crow::servo::{RealmId, discard_realm, evaluate_in_realm};
+/// use spacey_crow::bindings::{RealmId, discard_realm, evaluate_in_realm};
 ///
 /// let realm = RealmId(3);
 /// assert!(!discard_realm(realm));
@@ -218,7 +218,7 @@ pub fn discard_realm(realm: RealmId) -> bool {
 /// Returns the number of live realms on the current thread.
 ///
 /// ```
-/// use spacey_crow::servo::{RealmId, discard_realm, evaluate_in_realm, realm_count};
+/// use spacey_crow::bindings::{RealmId, discard_realm, evaluate_in_realm, realm_count};
 ///
 /// let before = realm_count();
 /// evaluate_in_realm(RealmId(4), "1;").unwrap();

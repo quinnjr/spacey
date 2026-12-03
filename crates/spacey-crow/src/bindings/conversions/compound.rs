@@ -60,7 +60,7 @@ where
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{ConversionBehavior, convert};
+/// use spacey_crow::bindings::{ConversionBehavior, convert};
 /// use spacey_crow::machine::{Context, ScriptOrigin};
 ///
 /// let mut cx = Context::new();
@@ -121,7 +121,7 @@ impl<T: ToJsVal> ToJsVal for Vec<T> {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{ConversionBehavior, Record, convert};
+/// use spacey_crow::bindings::{ConversionBehavior, Record, convert};
 /// use spacey_crow::machine::{Context, ScriptOrigin};
 ///
 /// let mut cx = Context::new();
@@ -199,7 +199,7 @@ impl<V: ToJsVal> ToJsVal for Record<V> {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{ConversionResult, dictionary_object};
+/// use spacey_crow::bindings::{ConversionResult, dictionary_object};
 /// use spacey_crow::machine::Context;
 ///
 /// let mut cx = Context::new();
@@ -229,7 +229,7 @@ pub fn dictionary_object<'s>(
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{ConversionResult, dictionary_object, get_dictionary_member};
+/// use spacey_crow::bindings::{ConversionResult, dictionary_object, get_dictionary_member};
 /// use spacey_crow::machine::{Context, ScriptOrigin};
 ///
 /// let mut cx = Context::new();
@@ -260,7 +260,7 @@ mod tests {
     use crate::machine::{Context, ScriptOrigin};
 
     use super::*;
-    use crate::servo::conversions::{ConversionBehavior, StringificationBehavior, convert};
+    use crate::bindings::conversions::{ConversionBehavior, StringificationBehavior, convert};
 
     /// Evaluates `src` under forced collection and runs `f` on the result.
     fn with_js<R>(src: &str, f: impl for<'n> FnOnce(&mut Scope<'n>, Local<'n>) -> R) -> R {
@@ -350,11 +350,11 @@ mod tests {
     #[test]
     fn test_sequence_propagates_throws_and_element_failures() {
         with_js("[1, 2]", |s, v| {
-            let r = Vec::<crate::servo::conversions::ByteString>::from_js(s, v, ()).unwrap();
+            let r = Vec::<crate::bindings::conversions::ByteString>::from_js(s, v, ()).unwrap();
             assert!(matches!(r, ConversionResult::Success(_)));
         });
         with_js("['\\u0101']", |s, v| {
-            let r = Vec::<crate::servo::conversions::ByteString>::from_js(s, v, ()).unwrap();
+            let r = Vec::<crate::bindings::conversions::ByteString>::from_js(s, v, ()).unwrap();
             assert!(matches!(r, ConversionResult::Failure(_)));
         });
         with_js(

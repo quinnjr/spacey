@@ -24,7 +24,7 @@
 //! # Examples
 //!
 //! ```
-//! use spacey_crow::servo::{
+//! use spacey_crow::bindings::{
 //!     DomObject, InterfaceSpec, Iterable, Reflector, define_iterator_symbol,
 //!     interface_prototype, iterable_methods, reflect_dom_object, with_dom,
 //! };
@@ -86,9 +86,9 @@ use crate::machine::{
     MethodSpec, Obj, RegistrySlot, Scope, Tracer, WeakHandle, WellKnown,
 };
 
-use crate::servo::conversions::{ConversionResult, FromJsVal, ToJsVal};
-use crate::servo::interface::{InterfaceSpec, define_or_throw, throw_illegal_receiver};
-use crate::servo::reflector::{DomObject, with_dom};
+use crate::bindings::conversions::{ConversionResult, FromJsVal, ToJsVal};
+use crate::bindings::interface::{InterfaceSpec, define_or_throw, throw_illegal_receiver};
+use crate::bindings::reflector::{DomObject, with_dom};
 
 /// A DOM object whose interface declares `iterable<V>` (a value iterable)
 /// or `iterable<K, V>` (a pair iterable). The methods take the reflector
@@ -97,7 +97,7 @@ use crate::servo::reflector::{DomObject, with_dom};
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{DomObject, InterfaceSpec, Iterable, Reflector, with_dom};
+/// use spacey_crow::bindings::{DomObject, InterfaceSpec, Iterable, Reflector, with_dom};
 /// use spacey_crow::machine::{Class, HostObject, JsResult, Local, Obj, Scope};
 ///
 /// static PAIRS_CLASS: Class = Class::new("Pairs");
@@ -180,7 +180,7 @@ pub trait Iterable: DomObject {
 /// ```
 /// use std::cell::RefCell;
 ///
-/// use spacey_crow::servo::{DomObject, InterfaceSpec, Maplike, Reflector};
+/// use spacey_crow::bindings::{DomObject, InterfaceSpec, Maplike, Reflector};
 /// use spacey_crow::machine::{Class, HostObject};
 ///
 /// static SCORES_CLASS: Class = Class::new("Scores");
@@ -231,7 +231,7 @@ pub trait Maplike: DomObject {
 /// ```
 /// use std::cell::RefCell;
 ///
-/// use spacey_crow::servo::{DomObject, InterfaceSpec, Reflector, Setlike};
+/// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, Setlike};
 /// use spacey_crow::machine::{Class, HostObject};
 ///
 /// static TAGS_CLASS: Class = Class::new("Tags");
@@ -276,9 +276,9 @@ pub trait Setlike: DomObject {
 /// # Examples
 ///
 /// ```
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, Iterable, Reflector};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, Iterable, Reflector};
 /// # use spacey_crow::machine::{Class, HostObject, JsResult, Local, Obj, Scope};
-/// use spacey_crow::servo::iterable_methods;
+/// use spacey_crow::bindings::iterable_methods;
 /// use spacey_crow::machine::MethodSpec;
 ///
 /// # static BAG_CLASS: Class = Class::new("Bag");
@@ -323,7 +323,7 @@ pub const fn iterable_methods<T: Iterable>() -> [MethodSpec; 4] {
 /// # Examples
 ///
 /// ```
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, Iterable, Reflector, iterable_methods};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, Iterable, Reflector, iterable_methods};
 /// # use spacey_crow::machine::{
 /// #     Class, HostObject, JsResult, Local, MethodSpec, Obj, Scope,
 /// # };
@@ -343,7 +343,7 @@ pub const fn iterable_methods<T: Iterable>() -> [MethodSpec; 4] {
 /// #         Ok(s.undefined())
 /// #     }
 /// # }
-/// use spacey_crow::servo::{define_iterator_symbol, interface_prototype};
+/// use spacey_crow::bindings::{define_iterator_symbol, interface_prototype};
 /// use spacey_crow::machine::{Context, WellKnown};
 ///
 /// let mut cx = Context::new();
@@ -372,7 +372,7 @@ pub fn define_iterator_symbol<T: Iterable>(
 ///
 /// ```
 /// # use std::cell::RefCell;
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, Maplike, Reflector};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, Maplike, Reflector};
 /// # use spacey_crow::machine::{Class, HostObject};
 /// # static RO_CLASS: Class = Class::new("Ro");
 /// # struct Ro { reflector: Reflector, entries: RefCell<Vec<(String, i32)>> }
@@ -387,7 +387,7 @@ pub fn define_iterator_symbol<T: Iterable>(
 /// #     const READONLY: bool = true;
 /// #     fn entries(&self) -> &RefCell<Vec<(String, i32)>> { &self.entries }
 /// # }
-/// use spacey_crow::servo::{maplike_attributes, maplike_methods};
+/// use spacey_crow::bindings::{maplike_attributes, maplike_methods};
 ///
 /// static RO: InterfaceSpec = InterfaceSpec {
 ///     methods: maplike_methods::<Ro>(),
@@ -408,7 +408,7 @@ pub const fn maplike_methods<T: Maplike>() -> &'static [MethodSpec] {
 ///
 /// ```
 /// # use std::cell::RefCell;
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, Maplike, Reflector};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, Maplike, Reflector};
 /// # use spacey_crow::machine::{Class, HostObject};
 /// # static M_CLASS: Class = Class::new("M");
 /// # static M: InterfaceSpec = InterfaceSpec::new("M", &M_CLASS);
@@ -424,7 +424,7 @@ pub const fn maplike_methods<T: Maplike>() -> &'static [MethodSpec] {
 /// #     const READONLY: bool = false;
 /// #     fn entries(&self) -> &RefCell<Vec<(String, i32)>> { &self.entries }
 /// # }
-/// use spacey_crow::servo::maplike_attributes;
+/// use spacey_crow::bindings::maplike_attributes;
 ///
 /// let [size] = maplike_attributes::<M>();
 /// assert!(size.name == "size" && size.get.is_some() && size.set.is_none());
@@ -445,7 +445,7 @@ pub const fn maplike_attributes<T: Maplike>() -> [AccessorSpec; 1] {
 ///
 /// ```
 /// # use std::cell::RefCell;
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, Maplike, Reflector, maplike_methods};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, Maplike, Reflector, maplike_methods};
 /// # use spacey_crow::machine::{Class, HostObject};
 /// # static M_CLASS: Class = Class::new("M");
 /// # static M: InterfaceSpec =
@@ -462,7 +462,7 @@ pub const fn maplike_attributes<T: Maplike>() -> [AccessorSpec; 1] {
 /// #     const READONLY: bool = false;
 /// #     fn entries(&self) -> &RefCell<Vec<(String, i32)>> { &self.entries }
 /// # }
-/// use spacey_crow::servo::{define_maplike_iterator_symbol, interface_prototype};
+/// use spacey_crow::bindings::{define_maplike_iterator_symbol, interface_prototype};
 /// use spacey_crow::machine::{Context, WellKnown};
 ///
 /// let mut cx = Context::new();
@@ -490,7 +490,7 @@ pub fn define_maplike_iterator_symbol<T: Maplike>(
 ///
 /// ```
 /// # use std::cell::RefCell;
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, Reflector, Setlike};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, Setlike};
 /// # use spacey_crow::machine::{Class, HostObject};
 /// # static TAGS_CLASS: Class = Class::new("Tags");
 /// # struct Tags { reflector: Reflector, entries: RefCell<Vec<String>> }
@@ -504,7 +504,7 @@ pub fn define_maplike_iterator_symbol<T: Maplike>(
 /// #     const READONLY: bool = false;
 /// #     fn entries(&self) -> &RefCell<Vec<String>> { &self.entries }
 /// # }
-/// use spacey_crow::servo::{setlike_attributes, setlike_methods};
+/// use spacey_crow::bindings::{setlike_attributes, setlike_methods};
 ///
 /// static TAGS: InterfaceSpec = InterfaceSpec {
 ///     methods: setlike_methods::<Tags>(),
@@ -525,7 +525,7 @@ pub const fn setlike_methods<T: Setlike>() -> &'static [MethodSpec] {
 ///
 /// ```
 /// # use std::cell::RefCell;
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, Reflector, Setlike};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, Setlike};
 /// # use spacey_crow::machine::{Class, HostObject};
 /// # static TAGS_CLASS: Class = Class::new("Tags");
 /// # static TAGS: InterfaceSpec = InterfaceSpec::new("Tags", &TAGS_CLASS);
@@ -540,7 +540,7 @@ pub const fn setlike_methods<T: Setlike>() -> &'static [MethodSpec] {
 /// #     const READONLY: bool = false;
 /// #     fn entries(&self) -> &RefCell<Vec<String>> { &self.entries }
 /// # }
-/// use spacey_crow::servo::setlike_attributes;
+/// use spacey_crow::bindings::setlike_attributes;
 ///
 /// let [size] = setlike_attributes::<Tags>();
 /// assert!(size.name == "size" && size.get.is_some() && size.set.is_none());
@@ -561,7 +561,7 @@ pub const fn setlike_attributes<T: Setlike>() -> [AccessorSpec; 1] {
 ///
 /// ```
 /// # use std::cell::RefCell;
-/// # use spacey_crow::servo::{DomObject, InterfaceSpec, Reflector, Setlike, setlike_methods};
+/// # use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, Setlike, setlike_methods};
 /// # use spacey_crow::machine::{Class, HostObject};
 /// # static TAGS_CLASS: Class = Class::new("Tags");
 /// # static TAGS: InterfaceSpec =
@@ -577,7 +577,7 @@ pub const fn setlike_attributes<T: Setlike>() -> [AccessorSpec; 1] {
 /// #     const READONLY: bool = false;
 /// #     fn entries(&self) -> &RefCell<Vec<String>> { &self.entries }
 /// # }
-/// use spacey_crow::servo::{define_setlike_iterator_symbol, interface_prototype};
+/// use spacey_crow::bindings::{define_setlike_iterator_symbol, interface_prototype};
 /// use spacey_crow::machine::{Context, WellKnown};
 ///
 /// let mut cx = Context::new();
@@ -1213,9 +1213,9 @@ mod tests {
     use crate::machine::{Class, Context, HostObject, Local, MethodSpec, Obj, Scope, ScriptOrigin};
 
     use super::*;
-    use crate::servo::conversions::Finite;
-    use crate::servo::interface::{InterfaceSpec, interface_prototype};
-    use crate::servo::reflector::{DomObject, Reflector, reflect_dom_object, with_dom};
+    use crate::bindings::conversions::Finite;
+    use crate::bindings::interface::{InterfaceSpec, interface_prototype};
+    use crate::bindings::reflector::{DomObject, Reflector, reflect_dom_object, with_dom};
 
     const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
         name: "iterable.js",

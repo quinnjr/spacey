@@ -12,16 +12,16 @@
 //! `Error.prototype`. A `DOMException` records where script was running
 //! when it was made, for [`error_info_from_exception`].
 //!
-//! [`error_info_from_exception`]: crate::servo::error_info_from_exception
+//! [`error_info_from_exception`]: crate::bindings::error_info_from_exception
 
 use crate::machine::{
     AccessorSpec, Args, Class, ConstantSpec, ConstantValue, ErrorKind, HostObject, JsResult, Local,
     Obj, Scope, ScriptLocation, ValueType,
 };
 
-use crate::servo::error::ErrorInfo;
-use crate::servo::interface::{ConstructorSpec, InterfaceSpec, this_object};
-use crate::servo::reflector::{DomObject, Reflector, reflect_dom_object, with_dom};
+use crate::bindings::error::ErrorInfo;
+use crate::bindings::interface::{ConstructorSpec, InterfaceSpec, this_object};
+use crate::bindings::reflector::{DomObject, Reflector, reflect_dom_object, with_dom};
 
 static DOM_EXCEPTION_CLASS: Class = Class::new("DOMException");
 
@@ -118,12 +118,12 @@ static ATTRIBUTES: [AccessorSpec; 3] = [
 ];
 
 /// The WebIDL `DOMException` interface. Expose it on a global with
-/// [`resolve_global_interface`](crate::servo::resolve_global_interface).
+/// [`resolve_global_interface`](crate::bindings::resolve_global_interface).
 ///
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{DOM_EXCEPTION, interface_object};
+/// use spacey_crow::bindings::{DOM_EXCEPTION, interface_object};
 /// use spacey_crow::machine::{Context, ScriptOrigin};
 ///
 /// let mut cx = Context::new();
@@ -271,14 +271,14 @@ pub(crate) mod tests {
     };
 
     use super::*;
-    use crate::servo::interface::{resolve_all_global_interfaces, resolve_global_interface};
+    use crate::bindings::interface::{resolve_all_global_interfaces, resolve_global_interface};
 
     pub(crate) const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
         name: "dom_exception.js",
         line: 1,
     };
 
-    static INTERFACES: [&crate::servo::interface::InterfaceSpec; 1] = [&DOM_EXCEPTION];
+    static INTERFACES: [&crate::bindings::interface::InterfaceSpec; 1] = [&DOM_EXCEPTION];
 
     fn global_get<'s>(
         s: &mut Scope<'s>,
@@ -416,8 +416,10 @@ pub(crate) mod tests {
                 s,
                 "var OriginalError = Error; Error = function () {}; true;",
             );
-            let _ =
-                crate::servo::error::throw_dom_error(s, crate::servo::error::DomError::NotFound);
+            let _ = crate::bindings::error::throw_dom_error(
+                s,
+                crate::bindings::error::DomError::NotFound,
+            );
             let e = s.take_exception().unwrap();
             let global = s.global_object();
             s.set(global, "thrown", e).unwrap();
@@ -437,7 +439,7 @@ pub(crate) mod tests {
     fn test_dom_exception_prototype_uses_own_realm_error() {
         let mut cx = Context::new();
         let first = in_test_realm(&mut cx, |s| {
-            let proto = crate::servo::interface::interface_prototype(s, &DOM_EXCEPTION).unwrap();
+            let proto = crate::bindings::interface::interface_prototype(s, &DOM_EXCEPTION).unwrap();
             let parent = s.prototype_of(proto).unwrap();
             s.global(parent)
         });
@@ -450,7 +452,7 @@ pub(crate) mod tests {
                 ),
                 "true"
             );
-            let proto = crate::servo::interface::interface_prototype(s, &DOM_EXCEPTION).unwrap();
+            let proto = crate::bindings::interface::interface_prototype(s, &DOM_EXCEPTION).unwrap();
             let parent = s.prototype_of(proto).unwrap();
             assert!(!s.strict_equals(first.value(), parent.value()));
         });

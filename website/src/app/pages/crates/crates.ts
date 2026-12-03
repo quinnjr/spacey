@@ -91,8 +91,8 @@ spacey run script.js`,
     },
     {
       name: 'spacey-crow',
-      description: 'Core JavaScript engine and Servo integration',
-      longDescription: 'The heart of Spacey. A complete JavaScript engine written in pure Rust, inspired by Mozilla\'s SpiderMonkey. Includes lexer, parser, compiler, and virtual machine, plus the servo module that Servo\'s WebIDL bindings sit on.',
+      description: 'Core JavaScript engine and Crow integration',
+      longDescription: 'The heart of Spacey. A complete JavaScript engine written in pure Rust, inspired by Mozilla\'s SpiderMonkey. Includes lexer, parser, compiler, and virtual machine, plus the bindings module that Crow\'s WebIDL bindings sit on.',
       icon: this.faGear,
       color: '#9059ff',
       features: [
@@ -100,7 +100,7 @@ spacey run script.js`,
         'Native TypeScript parsing',
         'Bytecode compiler & VM',
         'Precise mark-and-sweep garbage collector',
-        'Servo WebIDL binding layer (spacey_crow::servo)'
+        'Crow WebIDL binding layer (spacey_crow::bindings)'
       ],
       dependencies: [],
       usage: `use spacey_crow::Engine;

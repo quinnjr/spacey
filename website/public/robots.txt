@@ -1,4 +1,4 @@
-# Spacey - JavaScript Engine for Servo Browser
+# Spacey - JavaScript Engine for Crow Browser
 # https://quinnjr.github.io/spacey/
 
 User-agent: *

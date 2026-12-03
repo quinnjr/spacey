@@ -16,13 +16,13 @@
 
 use std::cell::RefCell;
 
+use spacey_crow::bindings::{
+    Dom, DomError, Fallible, InterfaceRoot, InterfaceSpec, StringificationBehavior, ToJsVal,
+    check_arguments, convert, this_object, throw_dom_error, with_dom,
+};
 use spacey_crow::machine::{
     AccessorSpec, Args, Class, ConstantSpec, ConstantValue, JsResult, Local, MethodSpec, Obj,
     Scope, Tracer,
-};
-use spacey_crow::servo::{
-    Dom, DomError, Fallible, InterfaceRoot, InterfaceSpec, StringificationBehavior, ToJsVal,
-    check_arguments, convert, this_object, throw_dom_error, with_dom,
 };
 
 use crate::collection::new_node_list;

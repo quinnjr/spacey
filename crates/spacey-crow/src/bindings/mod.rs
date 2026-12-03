@@ -4,13 +4,13 @@
 //
 // Copyright (c) 2025 Joseph R. Quinn
 
-//! Servo browser integration: the layer Servo's WebIDL bindings sit on.
+//! Crow browser integration: the layer Crow's WebIDL bindings sit on.
 //!
-//! Servo reaches this module through `spacey-servo-js`, which re-exports it
+//! Crow reaches this module through `spacey-crow-js`, which re-exports it
 //! as `js::spacey`. It provides:
 //!
 //! - **Per-realm evaluation** ([`evaluate_in_realm`], [`discard_realm`]):
-//!   one isolated Spacey engine per Servo global, keyed by a [`RealmId`].
+//!   one isolated Spacey engine per Crow global, keyed by a [`RealmId`].
 //! - **WebIDL interfaces** ([`InterfaceSpec`], [`interface_object`],
 //!   [`resolve_global_interface`], [`this_object`]): interface objects and
 //!   prototypes declared from static tables, made lazily per realm.
@@ -33,7 +33,7 @@
 //! # Examples
 //!
 //! ```
-//! use spacey_crow::servo::{Completion, RealmId, discard_realm, evaluate_in_realm};
+//! use spacey_crow::bindings::{Completion, RealmId, discard_realm, evaluate_in_realm};
 //!
 //! let realm = RealmId(1);
 //! evaluate_in_realm(realm, "var answer = 6 * 7;").unwrap();

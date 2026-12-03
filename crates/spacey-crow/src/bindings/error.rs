@@ -16,7 +16,7 @@
 //! # Examples
 //!
 //! ```
-//! use spacey_crow::servo::{DomError, Fallible, throw_dom_error};
+//! use spacey_crow::bindings::{DomError, Fallible, throw_dom_error};
 //! use spacey_crow::machine::{Args, JsResult, Local, Scope};
 //!
 //! fn check_index(index: u32, len: u32) -> Fallible<()> {
@@ -35,14 +35,14 @@
 
 use crate::machine::{ErrorKind, Local, Scope, Thrown};
 
-use crate::servo::dom_exception::{dom_exception_info, new_dom_exception};
+use crate::bindings::dom_exception::{dom_exception_info, new_dom_exception};
 
 /// An error a DOM operation reports to script.
 ///
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::DomError;
+/// use spacey_crow::bindings::DomError;
 ///
 /// let e = DomError::Type("not a node".into());
 /// assert_eq!(e, DomError::Type("not a node".into()));
@@ -163,7 +163,7 @@ impl From<Thrown> for DomError {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{DomError, Fallible};
+/// use spacey_crow::bindings::{DomError, Fallible};
 ///
 /// fn parse(s: &str) -> Fallible<u32> {
 ///     s.parse().map_err(|_| DomError::Syntax)
@@ -182,7 +182,7 @@ pub type Fallible<T> = Result<T, DomError>;
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{DomError, error_info_from_exception, throw_dom_error};
+/// use spacey_crow::bindings::{DomError, error_info_from_exception, throw_dom_error};
 /// use spacey_crow::machine::Context;
 ///
 /// let mut cx = Context::new();
@@ -224,7 +224,7 @@ pub fn throw_dom_error(s: &mut Scope<'_>, error: DomError) -> Thrown {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::ErrorInfo;
+/// use spacey_crow::bindings::ErrorInfo;
 ///
 /// let info = ErrorInfo { message: "Error: x".into(), filename: "a.js".into(), lineno: 1 };
 /// assert_eq!(info.lineno, 1);
@@ -250,7 +250,7 @@ pub struct ErrorInfo {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{ErrorInfo, error_info_from_exception};
+/// use spacey_crow::bindings::{ErrorInfo, error_info_from_exception};
 /// use spacey_crow::machine::{Context, ScriptOrigin};
 ///
 /// let mut cx = Context::new();
@@ -284,7 +284,7 @@ pub fn error_info_from_exception(s: &mut Scope<'_>, exception: Local<'_>) -> Err
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::take_pending_error;
+/// use spacey_crow::bindings::take_pending_error;
 /// use spacey_crow::machine::{Context, ScriptOrigin};
 ///
 /// let mut cx = Context::new();
@@ -306,7 +306,7 @@ mod tests {
     use crate::machine::{Args, Context, JsResult, Local, Scope, ScriptOrigin};
 
     use super::*;
-    use crate::servo::dom_exception::tests::{eval, in_test_realm};
+    use crate::bindings::dom_exception::tests::{eval, in_test_realm};
 
     fn hierarchy<'s>(s: &mut Scope<'s>, _args: &Args<'s>) -> JsResult<Local<'s>> {
         Err(throw_dom_error(s, DomError::HierarchyRequest))

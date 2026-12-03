@@ -19,7 +19,7 @@
 //! # Examples
 //!
 //! ```
-//! use spacey_crow::servo::{ConversionBehavior, ToJsVal, convert};
+//! use spacey_crow::bindings::{ConversionBehavior, ToJsVal, convert};
 //! use spacey_crow::machine::Context;
 //!
 //! let mut cx = Context::new();
@@ -46,7 +46,7 @@ pub use compound::{Record, dictionary_object, get_dictionary_member};
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::ConversionResult;
+/// use spacey_crow::bindings::ConversionResult;
 ///
 /// let r: ConversionResult<i32> = ConversionResult::Success(1);
 /// assert_eq!(r, ConversionResult::Success(1));
@@ -74,7 +74,7 @@ impl<T> ConversionResult<T> {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::ConversionBehavior;
+/// use spacey_crow::bindings::ConversionBehavior;
 ///
 /// assert_eq!(ConversionBehavior::default(), ConversionBehavior::Default);
 /// ```
@@ -94,7 +94,7 @@ pub enum ConversionBehavior {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::StringificationBehavior;
+/// use spacey_crow::bindings::StringificationBehavior;
 ///
 /// assert_eq!(StringificationBehavior::default(), StringificationBehavior::Default);
 /// ```
@@ -112,7 +112,7 @@ pub enum StringificationBehavior {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{ConversionResult, FromJsVal};
+/// use spacey_crow::bindings::{ConversionResult, FromJsVal};
 /// use spacey_crow::machine::Context;
 ///
 /// let mut cx = Context::new();
@@ -140,7 +140,7 @@ pub trait FromJsVal<'s>: Sized {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::ToJsVal;
+/// use spacey_crow::bindings::ToJsVal;
 /// use spacey_crow::machine::{Context, ValueType};
 ///
 /// let mut cx = Context::new();
@@ -166,7 +166,7 @@ pub trait ToJsVal {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{ConversionBehavior, convert};
+/// use spacey_crow::bindings::{ConversionBehavior, convert};
 /// use spacey_crow::machine::Context;
 ///
 /// let mut cx = Context::new();
@@ -330,7 +330,7 @@ impl ToJsVal for f32 {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::Finite;
+/// use spacey_crow::bindings::Finite;
 ///
 /// assert_eq!(Finite::<f64>::new(1.5).unwrap().get(), 1.5);
 /// assert!(Finite::<f64>::new(f64::NAN).is_none());
@@ -346,7 +346,7 @@ macro_rules! finite_float {
             /// # Examples
             ///
             /// ```
-            /// use spacey_crow::servo::Finite;
+            /// use spacey_crow::bindings::Finite;
             ///
             #[doc = concat!("assert!(Finite::<", stringify!($t), ">::new(0.5).is_some());")]
             #[doc = concat!("assert!(Finite::<", stringify!($t), ">::new(", stringify!($t), "::INFINITY).is_none());")]
@@ -361,7 +361,7 @@ macro_rules! finite_float {
             /// # Examples
             ///
             /// ```
-            /// use spacey_crow::servo::Finite;
+            /// use spacey_crow::bindings::Finite;
             ///
             #[doc = concat!("let f = Finite::<", stringify!($t), ">::new(-2.5).unwrap();")]
             /// assert_eq!(f.get(), -2.5);
@@ -431,14 +431,14 @@ impl ToJsVal for String {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{FromJsVal, UsvString};
+/// use spacey_crow::bindings::{FromJsVal, UsvString};
 /// use spacey_crow::machine::Context;
 ///
 /// let mut cx = Context::new();
 /// cx.scope(|s| {
 ///     let v = s.string("a").value();
 ///     let r = UsvString::from_js(s, v, ()).unwrap();
-///     assert_eq!(r, spacey_crow::servo::ConversionResult::Success(UsvString("a".into())));
+///     assert_eq!(r, spacey_crow::bindings::ConversionResult::Success(UsvString("a".into())));
 /// });
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -466,7 +466,7 @@ impl ToJsVal for UsvString {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{ByteString, ConversionResult, FromJsVal};
+/// use spacey_crow::bindings::{ByteString, ConversionResult, FromJsVal};
 /// use spacey_crow::machine::Context;
 ///
 /// let mut cx = Context::new();
@@ -549,7 +549,7 @@ impl<'s> FromJsVal<'s> for Local<'s, Obj> {
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::servo::{ConversionResult, find_enum_value};
+/// use spacey_crow::bindings::{ConversionResult, find_enum_value};
 /// use spacey_crow::machine::Context;
 ///
 /// let mut cx = Context::new();

@@ -1,26 +1,26 @@
 # Spacey
 
-**An experimental JavaScript engine written in Rust, targeting adoption by the [Servo](https://servo.org/) web browser project.**
+**An experimental JavaScript engine written in Rust, built to be the JavaScript engine of the [Crow](https://github.com/quinnjr/crow) web browser.**
 
 > ⚠️ **Experimental Software**: Spacey is in early development and is not yet suitable for production use. APIs and internals are subject to change.
 
 ## Overview
 
-Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by Mozilla's SpiderMonkey. The project aims to provide a modern, memory-safe JavaScript runtime that can serve as Servo's JavaScript engine, replacing the current SpiderMonkey integration with a pure-Rust solution.
+Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by Mozilla's SpiderMonkey. The project aims to provide a modern, memory-safe JavaScript runtime that can serve as Crow's JavaScript engine, replacing the SpiderMonkey integration Crow inherited from Servo with a pure-Rust solution.
 
 ### Why Spacey?
 
-- **Pure Rust**: No C++ dependencies, enabling tighter integration with Servo's Rust codebase
+- **Pure Rust**: No C++ dependencies, enabling tighter integration with Crow's Rust codebase
 - **Memory Safety**: Leverages Rust's ownership model for a safer JavaScript runtime
 - **Modern Architecture**: Clean-slate design informed by decades of JS engine research
-- **Servo-First**: Designed with Servo's requirements and architecture in mind
+- **Crow-First**: Designed with Crow's requirements and architecture in mind
 
 ## Project Goals
 
 1. **ECMAScript Compliance**: Full ES2024+ specification compliance
 2. **Performance**: Competitive performance through bytecode compilation and JIT
-3. **Embeddability**: Clean, safe Rust API for embedding in Servo and other applications
-4. **Web Platform Integration**: Seamless integration with Servo's DOM and Web APIs
+3. **Embeddability**: Clean, safe Rust API for embedding in Crow and other applications
+4. **Web Platform Integration**: Seamless integration with Crow's DOM and Web APIs
 
 ## Architecture
 
@@ -39,7 +39,7 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 │  │  │  Runtime: Values, Objects, GC, Built-ins     │  │   │
 │  │  └──────────────────────────────────────────────┘  │   │
 │  │  ┌──────────────────────────────────────────────┐  │   │
-│  │  │  servo: Servo browser engine integration     │  │   │
+│  │  │  bindings: Crow browser engine integration   │  │   │
 │  │  └──────────────────────────────────────────────┘  │   │
 │  └─────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────┘
@@ -50,8 +50,8 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 | Crate | Description |
 |-------|-------------|
 | `spacey` | CLI and REPL interface |
-| `spacey-crow` | The JavaScript engine library, and in its `servo` module the WebIDL binding support for Servo (interfaces, reflectors, conversions, callbacks, exceptions, legacy platform objects, iterables) and per-realm evaluation, tested against a fake DOM |
-| `spacey-servo-js` | The engine crate Servo links as `js` (built from a Servo checkout) |
+| `spacey-crow` | The JavaScript engine library, and in its `bindings` module the WebIDL binding support for Crow (interfaces, reflectors, conversions, callbacks, exceptions, legacy platform objects, iterables) and per-realm evaluation, tested against a fake DOM |
+| `spacey-crow-js` | The engine crate Crow links as `js` (built from a Crow checkout) |
 | `spacey-macros` | Procedural macros shared by the workspace |
 
 ## Current Status
@@ -66,7 +66,7 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 | Built-in Objects | ✅ ES5 built-ins (no `JSON` yet), plus `Symbol`, `console` and `print` |
 | Garbage Collector | ✅ Precise, non-moving mark-and-sweep heap (single-threaded, stop-the-world) |
 | JIT Compiler | 📋 Planned |
-| Servo Integration | 🚧 Binding support done (stage C); porting Servo's DOM bindings next |
+| Crow Integration | 🚧 Binding support done (stage C); porting Crow's DOM bindings next |
 
 See [TODO.md](./TODO.md) for the detailed implementation roadmap.
 
@@ -157,16 +157,16 @@ fn main() {
 }
 ```
 
-## Servo Integration
+## Crow Integration
 
-Spacey is being developed with Servo integration as a primary goal. A Servo checkout placed next to this repository links its JavaScript engine through the `spacey-servo-js` crate, and runs classic scripts in Spacey when the `js_spacey_enabled` preference is set; see the [spacey-crow README](./crates/spacey-crow/README.md). The DOM still lives in SpiderMonkey.
+Spacey is being developed as the JavaScript engine of [Crow](https://github.com/quinnjr/crow), a fork of the [Servo](https://servo.org/) browser engine. Crow includes this repository as a git submodule at `third_party/spacey`, links its JavaScript engine through the `spacey-crow-js` crate, and runs classic scripts in Spacey when the `js_spacey_enabled` preference is set; see the [spacey-crow README](./crates/spacey-crow/README.md). The DOM still lives in SpiderMonkey.
 
-`spacey_crow::servo` is the layer Servo's WebIDL bindings will sit on (stage C, done): interface objects and prototypes from static tables, reflectors that own their DOM objects and trace their members, WebIDL conversions, callbacks, `DOMException` and the standard errors, legacy platform objects with indexed and named properties, and `iterable`, `maplike` and `setlike`. A fake DOM integration suite (`crates/spacey-crow/tests/servo_fake_dom/`) exercises it the way generated bindings would. Still to come:
+`spacey_crow::bindings` is the layer Crow's WebIDL bindings will sit on (stage C, done): interface objects and prototypes from static tables, reflectors that own their DOM objects and trace their members, WebIDL conversions, callbacks, `DOMException` and the standard errors, legacy platform objects with indexed and named properties, and `iterable`, `maplike` and `setlike`. A fake DOM integration suite (`crates/spacey-crow/tests/bindings_fake_dom/`) exercises it the way generated bindings would. Still to come:
 
-- **DOM Bindings**: porting Servo's DOM bindings onto `spacey_crow::servo` (stage D)
+- **DOM Bindings**: porting Crow's DOM bindings onto `spacey_crow::bindings` (stage D)
 - **Language**: `for…of`, array iterators and the other ES2015 features the bindings lean on (stage E)
-- **Web APIs**: Support for Web platform APIs through Servo's infrastructure
-- **Memory Management**: Coordination with Servo's memory management strategies
+- **Web APIs**: Support for Web platform APIs through Crow's infrastructure
+- **Memory Management**: Coordination with Crow's memory management strategies
 
 ### Comparison with Current SpiderMonkey Integration
 
@@ -174,7 +174,7 @@ Spacey is being developed with Servo integration as a primary goal. A Servo chec
 |--------|----------------------|------------------|
 | Language | C++ with Rust bindings | Pure Rust |
 | Integration | FFI boundary | Native Rust API |
-| Memory | Separate GC | Integrated with Servo |
+| Memory | Separate GC | Integrated with Crow |
 | Build | Complex C++ toolchain | Cargo-only |
 
 ## Contributing
@@ -190,7 +190,8 @@ Please see the [TODO.md](./TODO.md) for specific tasks and milestones.
 
 ## Related Projects
 
-- [Servo](https://servo.org/) - The browser engine Spacey targets
+- [Crow](https://github.com/quinnjr/crow) - The browser engine Spacey is built for
+- [Servo](https://servo.org/) - The browser engine Crow is forked from
 - [SpiderMonkey](https://spidermonkey.dev/) - Mozilla's JS engine (architectural inspiration)
 - [Boa](https://github.com/boa-dev/boa) - Another Rust JS engine
 - [Deno](https://deno.land/) - Rust-based JS/TS runtime using V8

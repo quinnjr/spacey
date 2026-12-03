@@ -1,20 +1,20 @@
-# Spacey - JavaScript Engine for Servo Browser
+# Spacey - JavaScript Engine for Crow Browser
 
-> Spacey is a pure-Rust JavaScript engine designed specifically for the Servo web browser project. It aims to replace SpiderMonkey with a memory-safe, modern alternative.
+> Spacey is a pure-Rust JavaScript engine designed specifically for the Crow web browser project. It aims to replace SpiderMonkey with a memory-safe, modern alternative.
 
 ## Quick Facts
 
 - **Name**: Spacey
 - **Type**: JavaScript Engine
 - **Language**: Rust (100% pure Rust, no C++ dependencies)
-- **Target**: Servo web browser
+- **Target**: Crow web browser
 - **License**: MPL-2.0
 - **Status**: Experimental, ES3 compatible
 - **Repository**: https://github.com/quinnjr/spacey
 
-## Why Spacey for Servo?
+## Why Spacey for Crow?
 
-Servo currently uses Mozilla's SpiderMonkey JavaScript engine via FFI bindings. Spacey offers:
+Crow currently uses Mozilla's SpiderMonkey JavaScript engine via FFI bindings. Spacey offers:
 
 1. **Pure Rust Implementation** - No C++ dependencies, native Rust integration
 2. **Memory Safety** - Leverages Rust's ownership model, eliminating memory bugs
@@ -41,17 +41,17 @@ Source Code → Lexer → Parser → Compiler → VM
 ### Crates (Published to crates.io)
 
 - `spacey` - Main REPL and CLI application
-- `spacey-crow` - Core JavaScript engine library and Servo integration layer
+- `spacey-crow` - Core JavaScript engine library and Crow integration layer
 - `spacey-macros` - Developer-friendly utility macros
 
 All crates are available on crates.io: https://crates.io/crates/spacey
 
-## Servo Integration Plan
+## Crow Integration Plan
 
-1. **Script Thread Integration** - Direct integration with Servo's script execution
-2. **DOM Bindings** - Rust-native bindings to Servo's DOM
-3. **Web APIs** - Support through Servo's infrastructure
-4. **Memory Coordination** - Integration with Servo's memory management
+1. **Script Thread Integration** - Direct integration with Crow's script execution
+2. **DOM Bindings** - Rust-native bindings to Crow's DOM
+3. **Web APIs** - Support through Crow's infrastructure
+4. **Memory Coordination** - Integration with Crow's memory management
 
 ## Comparison: SpiderMonkey vs Spacey
 
@@ -59,7 +59,7 @@ All crates are available on crates.io: https://crates.io/crates/spacey
 |--------|-------------|--------|
 | Language | C++ with Rust bindings | Pure Rust |
 | Integration | FFI boundary | Native Rust API |
-| Memory | Separate GC | Integrated with Servo |
+| Memory | Separate GC | Integrated with Crow |
 | Build | Complex C++ toolchain | Cargo-only |
 | Maintenance | External dependency | In-tree option |
 

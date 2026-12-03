@@ -5,11 +5,11 @@
 // Copyright (c) 2025 Joseph R. Quinn
 
 //! The fake DOM: a small WebIDL-shaped tree of Rust-owned nodes, built only
-//! on `spacey_crow`'s public items (its `servo` module and the engine), and the
+//! on `spacey_crow`'s public items (its `bindings` module and the engine), and the
 //! tests that drive it from script.
 //!
 //! Each interface's binding code sits next to its Rust type, written the
-//! way Servo's generator emits it: one host function per member, the `this`
+//! way Crow's generator emits it: one host function per member, the `this`
 //! check first, the arguments converted in order, and `Fallible` results
 //! thrown through `throw_dom_error`.
 
@@ -23,8 +23,8 @@ mod node;
 mod text;
 mod window;
 
+use spacey_crow::bindings::error_info_from_exception;
 use spacey_crow::machine::{Context, RealmHandle, Scope, ScriptOrigin};
-use spacey_crow::servo::error_info_from_exception;
 
 pub use window::{new_window, new_window_in};
 

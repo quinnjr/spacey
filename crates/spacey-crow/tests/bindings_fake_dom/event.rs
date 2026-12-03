@@ -13,15 +13,15 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use spacey_crow::machine::{
-    AccessorSpec, Args, Class, ErrorKind, HostObject, JsResult, Local, MethodSpec, Obj, Scope,
-    Tracer,
-};
-use spacey_crow::servo::{
+use spacey_crow::bindings::{
     CallbackError, CallbackInterface, ConstructorSpec, ConversionResult, DomObject,
     ExceptionHandling, FromJsVal, InterfaceRoot, InterfaceSpec, Reflector, StringificationBehavior,
     ToJsVal, check_arguments, convert, dictionary_object, get_dictionary_member,
     reflect_dom_object, this_object, with_dom,
+};
+use spacey_crow::machine::{
+    AccessorSpec, Args, Class, ErrorKind, HostObject, JsResult, Local, MethodSpec, Obj, Scope,
+    Tracer,
 };
 
 use crate::node::{NodeDom, NodeKind, with_node};
@@ -258,7 +258,7 @@ pub fn dispatch(
 }
 
 /// Fires a new, plain `Event` of type `type_` at the node `target`, as
-/// Servo's event loop does, and answers whether it was not canceled. A
+/// Crow's event loop does, and answers whether it was not canceled. A
 /// termination stops the dispatch; it stays pending on the scope.
 pub fn fire(s: &mut Scope<'_>, target: Local<'_, Obj>, type_: &str) -> bool {
     s.nested(|n| {

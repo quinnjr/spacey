@@ -9,14 +9,14 @@
 //! A collection keeps its root node and a filter, never a snapshot: every
 //! access walks the tree as it is now.
 
-use spacey_crow::machine::{
-    AccessorSpec, Args, Class, HostObject, JsResult, Local, MethodSpec, Obj, Scope, Tracer,
-};
-use spacey_crow::servo::{
+use spacey_crow::bindings::{
     ConversionBehavior, Dom, DomObject, InterfaceSpec, Iterable, LegacyPlatformObject, Reflector,
     StringificationBehavior, check_arguments, convert, iterable_methods, legacy_define,
     legacy_delete, legacy_get, legacy_get_own, legacy_has, legacy_own_keys, legacy_set,
     reflect_dom_object, this_object, with_dom,
+};
+use spacey_crow::machine::{
+    AccessorSpec, Args, Class, HostObject, JsResult, Local, MethodSpec, Obj, Scope, Tracer,
 };
 
 use crate::element::Element;
@@ -383,7 +383,7 @@ static NODE_LIST_METHODS: [MethodSpec; 5] = {
 };
 
 /// The `NodeList` interface. Its prototype's `@@iterator` is set when the
-/// window is made (see [`define_iterator_symbol`](spacey_crow::servo::define_iterator_symbol)).
+/// window is made (see [`define_iterator_symbol`](spacey_crow::bindings::define_iterator_symbol)).
 pub static NODE_LIST: InterfaceSpec = InterfaceSpec {
     methods: &NODE_LIST_METHODS,
     attributes: &NODE_LIST_ATTRIBUTES,

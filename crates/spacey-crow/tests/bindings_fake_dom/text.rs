@@ -8,12 +8,12 @@
 
 use std::cell::{Cell, RefCell};
 
-use spacey_crow::machine::{
-    AccessorSpec, Args, Class, HostObject, JsResult, Local, Obj, Scope, Tracer,
-};
-use spacey_crow::servo::{
+use spacey_crow::bindings::{
     DomObject, Fallible, InterfaceSpec, Reflector, StringificationBehavior, ToJsVal, convert,
     reflect_dom_object, this_object, with_dom,
+};
+use spacey_crow::machine::{
+    AccessorSpec, Args, Class, HostObject, JsResult, Local, Obj, Scope, Tracer,
 };
 
 use crate::node::{NODE, NODE_CLASS, Node};
