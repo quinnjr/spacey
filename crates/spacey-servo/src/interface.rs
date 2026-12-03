@@ -43,7 +43,8 @@ use std::collections::HashSet;
 
 use spacey_spidermonkey::machine::{
     AccessorSpec, Args, Class, ConstantSpec, Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, HostFn,
-    HostObject, IntoKey, JsResult, Key, Local, MethodSpec, Obj, RegistrySlot, Scope, WellKnown,
+    HostObject, IntoKey, JsResult, Key, Local, MethodSpec, Obj, RealmHandle, RegistrySlot, Scope,
+    WellKnown,
 };
 
 /// The realm embedder-data slot (see `Scope::set_realm_data`) this module
@@ -270,7 +271,7 @@ fn create_interface(s: &mut Scope<'_>, spec: &'static InterfaceSpec) -> JsResult
         configurable: Some(false),
         ..Descriptor::default()
     };
-    define_or_throw(s, object, "prototype", desc)?;
+    define_or_throw(s, spec, object, "prototype", "prototype", desc)?;
     s.define_methods(object, spec.static_methods)?;
     s.define_accessors(object, spec.static_attributes)?;
     s.define_constants(object, spec.constants)?;
@@ -285,7 +286,7 @@ fn create_interface(s: &mut Scope<'_>, spec: &'static InterfaceSpec) -> JsResult
         configurable: Some(true),
         ..Descriptor::default()
     };
-    define_or_throw(s, proto, "constructor", desc)?;
+    define_or_throw(s, spec, proto, "constructor", "constructor", desc)?;
     let tag = s.well_known(WellKnown::ToStringTag);
     let desc = Descriptor {
         value: Some(s.string(spec.name).value()),
@@ -294,24 +295,28 @@ fn create_interface(s: &mut Scope<'_>, spec: &'static InterfaceSpec) -> JsResult
         configurable: Some(true),
         ..Descriptor::default()
     };
-    define_or_throw(s, proto, tag, desc)?;
+    define_or_throw(s, spec, proto, tag, "@@toStringTag", desc)?;
 
     s.registry_set(spec.class, RegistrySlot::Prototype, proto);
     s.registry_set(spec.class, RegistrySlot::Constructor, object);
     Ok(())
 }
 
-/// Defines `key` on `obj`, throwing a `TypeError` if it is refused.
+/// Defines `key` (called `label` in the error) on `obj`, one of `spec`'s
+/// objects, throwing a `TypeError` if it is refused.
 fn define_or_throw(
     s: &mut Scope<'_>,
+    spec: &'static InterfaceSpec,
     obj: Local<'_, Obj>,
     key: impl IntoKey,
+    label: &str,
     desc: Descriptor<'_>,
 ) -> JsResult<()> {
     if s.define(obj, key, desc)? {
         Ok(())
     } else {
-        Err(s.throw_error(ErrorKind::Type, "cannot define an interface property"))
+        let message = format!("cannot define '{label}' on interface {}", spec.name);
+        Err(s.throw_error(ErrorKind::Type, &message))
     }
 }
 
@@ -339,7 +344,12 @@ fn call_interface_object<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Loc
 /// (so a script that deletes it does not get it back), and says whether it
 /// did. The objects are those of the global's realm. Call it from the
 /// global class's `get` and `has` hooks, then answer `None` so the lookup
-/// finds the new property.
+/// finds the new property. An own property of that name the global already
+/// has (a script stored it first) is left alone and counts as exposed; a
+/// global that refuses the definition leaves the interface unexposed.
+///
+/// Uses realm data slot [`INTERFACE_REALM_DATA_SLOT`]; anything stored
+/// there is replaced.
 ///
 /// # Errors
 ///
@@ -387,6 +397,9 @@ pub fn resolve_global_interface(
 /// [`resolve_global_interface`] does. Call it from the global class's
 /// `own_keys` hook, so enumeration lists them.
 ///
+/// Uses realm data slot [`INTERFACE_REALM_DATA_SLOT`]; anything stored
+/// there is replaced.
+///
 /// # Errors
 ///
 /// Propagates an exception thrown while creating or defining the objects.
@@ -428,25 +441,40 @@ fn expose(
     global: Local<'_, Obj>,
     spec: &'static InterfaceSpec,
 ) -> JsResult<bool> {
-    let id = spec as *const InterfaceSpec as usize;
     let realm = s.current_realm();
-    if s.realm_data::<Exposed>(&realm, INTERFACE_REALM_DATA_SLOT)
-        .is_none()
-    {
-        s.set_realm_data(
-            &realm,
-            INTERFACE_REALM_DATA_SLOT,
-            Some(Box::new(Exposed::default())),
-        );
-    }
-    let exposed = s
-        .realm_data::<Exposed>(&realm, INTERFACE_REALM_DATA_SLOT)
-        .expect("the exposed set was just installed")
-        .0
-        .borrow()
-        .contains(&id);
-    if exposed {
+    // Marked before anything can reach the global's hooks, so a hook that
+    // calls the resolver again sees it exposed instead of recursing.
+    if !set_exposed(s, &realm, spec, true) {
         return Ok(false);
+    }
+    let outcome = define_interface(s, global, spec);
+    if !matches!(outcome, Ok(Exposure::Defined | Exposure::Shadowed)) {
+        set_exposed(s, &realm, spec, false);
+    }
+    outcome.map(|o| o == Exposure::Defined)
+}
+
+/// What [`define_interface`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exposure {
+    /// Defined the global property.
+    Defined,
+    /// Left an own property the script made first in place.
+    Shadowed,
+    /// The global refused the definition.
+    Refused,
+}
+
+/// Defines `global[spec.name]` as the interface object, unless the global
+/// already has an own property of that name (a script stored it before the
+/// interface was looked up; under WebIDL the script's value is what stays).
+fn define_interface(
+    s: &mut Scope<'_>,
+    global: Local<'_, Obj>,
+    spec: &'static InterfaceSpec,
+) -> JsResult<Exposure> {
+    if s.get_own_descriptor(global, spec.name)?.is_some() {
+        return Ok(Exposure::Shadowed);
     }
     let object = interface_object(s, spec)?;
     let desc = Descriptor {
@@ -456,15 +484,41 @@ fn expose(
         configurable: Some(true),
         ..Descriptor::default()
     };
-    if !s.define(global, spec.name, desc)? {
-        return Ok(false);
+    Ok(if s.define(global, spec.name, desc)? {
+        Exposure::Defined
+    } else {
+        Exposure::Refused
+    })
+}
+
+/// Marks `spec` exposed (or not) in `realm`'s set; says whether that
+/// changed the set.
+fn set_exposed(
+    s: &mut Scope<'_>,
+    realm: &RealmHandle,
+    spec: &'static InterfaceSpec,
+    exposed: bool,
+) -> bool {
+    let id = spec as *const InterfaceSpec as usize;
+    if s.realm_data::<Exposed>(realm, INTERFACE_REALM_DATA_SLOT)
+        .is_none()
+    {
+        s.set_realm_data(
+            realm,
+            INTERFACE_REALM_DATA_SLOT,
+            Some(Box::new(Exposed::default())),
+        );
     }
-    s.realm_data::<Exposed>(&realm, INTERFACE_REALM_DATA_SLOT)
+    let mut set = s
+        .realm_data::<Exposed>(realm, INTERFACE_REALM_DATA_SLOT)
         .expect("the exposed set was just installed")
         .0
-        .borrow_mut()
-        .insert(id);
-    Ok(true)
+        .borrow_mut();
+    if exposed {
+        set.insert(id)
+    } else {
+        set.remove(&id)
+    }
 }
 
 /// `args.this()` as an object implementing `spec`: a host object of
@@ -523,8 +577,8 @@ pub fn this_object<'s>(
 #[cfg(test)]
 mod tests {
     use spacey_spidermonkey::machine::{
-        AccessorSpec, Args, Class, ConstantSpec, ConstantValue, Context, GlobalHandle, HostObject,
-        JsResult, Key, Local, MethodSpec, Obj, RegistrySlot, Scope, ScriptOrigin,
+        AccessorSpec, Args, Class, ConstantSpec, ConstantValue, Context, Descriptor, GlobalHandle,
+        HostObject, JsResult, Key, Local, MethodSpec, Obj, RegistrySlot, Scope, ScriptOrigin,
     };
 
     use super::*;
@@ -827,6 +881,98 @@ mod tests {
             let name = s.string("Base");
             assert!(resolve_global_interface(s, global, Key::Str(name), &INTERFACES).unwrap());
             assert!(!resolve_global_interface(s, global, Key::Str(name), &INTERFACES).unwrap());
+        });
+    }
+
+    #[test]
+    fn test_enumeration_keeps_value_assigned_before_resolution() {
+        assert_script(
+            "this.Derived = 5; Object.getOwnPropertyNames(this); \
+             for (var k in this) {} Derived === 5;",
+        );
+    }
+
+    #[test]
+    fn test_enumeration_keeps_property_defined_before_resolution() {
+        assert_script(
+            "Object.defineProperty(this, 'Derived', \
+                 { value: 7, writable: true, configurable: true }); \
+             Object.getOwnPropertyNames(this); Derived === 7;",
+        );
+    }
+
+    thread_local! {
+        static REFUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    }
+
+    fn refusing_define<'s>(
+        s: &mut Scope<'s>,
+        _global: Local<'s, Obj>,
+        key: Key<'s>,
+        _desc: Descriptor<'s>,
+    ) -> JsResult<Option<bool>> {
+        let Key::Str(name) = key else { return Ok(None) };
+        let derived = s.string_units(name) == "Derived".encode_utf16().collect::<Vec<_>>();
+        Ok((derived && REFUSE.with(|r| r.get())).then_some(false))
+    }
+
+    static REFUSING_GLOBAL_CLASS: Class = Class {
+        define: Some(refusing_define),
+        ..Class::new("RefusingGlobal")
+    };
+
+    /// A global whose `define` hook refuses `Derived` while `REFUSE` is set.
+    struct RefusingGlobal;
+    impl HostObject for RefusingGlobal {
+        const CLASS: &'static Class = &REFUSING_GLOBAL_CLASS;
+    }
+
+    #[test]
+    fn test_refused_definition_leaves_interface_unexposed() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let realm = s.create_realm_with_global(Box::new(RefusingGlobal));
+            s.enter_realm(&realm, |n| {
+                let global = n.global_object();
+                let name = Key::Str(n.string("Derived"));
+                REFUSE.with(|r| r.set(true));
+                assert!(!resolve_global_interface(n, global, name, &INTERFACES).unwrap());
+                assert!(!n.has_own(global, "Derived").unwrap());
+                REFUSE.with(|r| r.set(false));
+                assert!(resolve_global_interface(n, global, name, &INTERFACES).unwrap());
+                assert!(n.has_own(global, "Derived").unwrap());
+            });
+        });
+    }
+
+    static CLASHING_CLASS: Class = Class::new("Clashing");
+    static CLASHING_CONSTANTS: [ConstantSpec; 1] = [ConstantSpec {
+        name: "constructor",
+        value: ConstantValue::Null,
+    }];
+    /// A constant named `constructor` is read-only and non-configurable,
+    /// so the prototype then refuses the `constructor` property.
+    static CLASHING: InterfaceSpec = InterfaceSpec {
+        constants: &CLASHING_CONSTANTS,
+        ..InterfaceSpec::new("Clashing", &CLASHING_CLASS)
+    };
+
+    #[test]
+    fn test_refused_member_definition_names_key_and_interface() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            assert!(interface_object(s, &CLASHING).is_err());
+            let e = s.take_exception().unwrap();
+            let e = s.to_object_local(e).unwrap();
+            let message = s.get(e, "message").unwrap();
+            assert_eq!(
+                s.to_rust_string(message).unwrap(),
+                "cannot define 'constructor' on interface Clashing"
+            );
+            assert!(
+                s.registry_get(&CLASHING_CLASS, RegistrySlot::Constructor)
+                    .is_none()
+            );
         });
     }
 
