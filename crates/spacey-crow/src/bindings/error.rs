@@ -85,12 +85,46 @@ pub enum DomError {
     DataClone,
     /// `NotAllowedError`.
     NotAllowed,
+    /// `InUseAttributeError`.
+    InUseAttribute,
+    /// `InvalidNodeTypeError`.
+    InvalidNodeType,
+    /// `TransactionInactiveError`.
+    TransactionInactive,
+    /// `ReadOnlyError`.
+    ReadOnly,
+    /// `VersionError`.
+    Version,
+    /// `TypeMismatchError`.
+    TypeMismatch,
+    /// `NotReadableError`.
+    NotReadable,
+    /// `DataError`.
+    Data,
+    /// `OperationError`.
+    Operation,
+    /// `EncodingError`.
+    Encoding,
+    /// `ConstraintError`.
+    Constraint,
+    /// `QuotaExceededError`. The quota and the requested amount are carried
+    /// for the caller; the `DOMException` built from it has only a name,
+    /// message and code.
+    QuotaExceeded {
+        /// The quota that was exceeded, if known.
+        quota: Option<f64>,
+        /// The amount that was requested, if known.
+        requested: Option<f64>,
+    },
     /// A native `TypeError` with this message.
     Type(String),
     /// A native `RangeError` with this message.
     Range(String),
     /// An exception already pending, such as one script threw.
     Thrown(Thrown),
+    /// A script API call failed and left its exception pending; Crow's
+    /// spelling of [`DomError::Thrown`] with no payload.
+    JSFailed,
 }
 
 impl DomError {
@@ -143,7 +177,54 @@ impl DomError {
                 "The request is not allowed by the user agent or the platform in the current \
                  context, possibly because the user denied permission.",
             ),
-            DomError::Type(_) | DomError::Range(_) | DomError::Thrown(_) => return None,
+            DomError::InUseAttribute => (
+                "InUseAttributeError",
+                "The attribute is already in use by another element.",
+            ),
+            DomError::InvalidNodeType => (
+                "InvalidNodeTypeError",
+                "The supplied node is incorrect or has an incorrect ancestor for this operation.",
+            ),
+            DomError::TransactionInactive => {
+                ("TransactionInactiveError", "The transaction is not active.")
+            }
+            DomError::ReadOnly => (
+                "ReadOnlyError",
+                "The mutating operation was attempted in a read-only transaction.",
+            ),
+            DomError::Version => (
+                "VersionError",
+                "An attempt was made to open a database using a lower version than the existing \
+                 version.",
+            ),
+            DomError::TypeMismatch => (
+                "TypeMismatchError",
+                "The type of the object does not match the expected type.",
+            ),
+            DomError::NotReadable => (
+                "NotReadableError",
+                "The requested file or resource could not be read.",
+            ),
+            DomError::Data => ("DataError", "The provided data is inadequate."),
+            DomError::Operation => (
+                "OperationError",
+                "The operation failed for an operation-specific reason.",
+            ),
+            DomError::Encoding => (
+                "EncodingError",
+                "The encoding or decoding operation failed.",
+            ),
+            DomError::Constraint => (
+                "ConstraintError",
+                "A mutation operation in the transaction failed because a constraint was not \
+                 satisfied.",
+            ),
+            DomError::QuotaExceeded { .. } => {
+                ("QuotaExceededError", "The quota has been exceeded.")
+            }
+            DomError::Type(_) | DomError::Range(_) | DomError::Thrown(_) | DomError::JSFailed => {
+                return None;
+            }
         })
     }
 }
@@ -198,7 +279,33 @@ pub type Fallible<T> = Result<T, DomError>;
 /// });
 /// ```
 pub fn throw_dom_error(s: &mut Scope<'_>, error: DomError) -> Thrown {
-    if let Some((name, message)) = error.dom_exception() {
+    throw_with(s, error, None)
+}
+
+/// Like [`throw_dom_error`], but a DOM variant's `DOMException` carries
+/// `message` instead of the standard one. `Type`, `Range`, `Thrown` and
+/// `JSFailed` ignore `message`.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_crow::bindings::{DomError, error_info_from_exception, throw_dom_error_with_message};
+/// use spacey_crow::machine::Context;
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let _ = throw_dom_error_with_message(s, DomError::Data, "bad key");
+///     let e = s.take_exception().unwrap();
+///     assert_eq!(error_info_from_exception(s, e).message, "DataError: bad key");
+/// });
+/// ```
+pub fn throw_dom_error_with_message(s: &mut Scope<'_>, error: DomError, message: &str) -> Thrown {
+    throw_with(s, error, Some(message))
+}
+
+fn throw_with(s: &mut Scope<'_>, error: DomError, message: Option<&str>) -> Thrown {
+    if let Some((name, standard)) = error.dom_exception() {
+        let message = message.unwrap_or(standard);
         return match new_dom_exception(s, name.to_owned(), message.to_owned()) {
             Ok(exception) => s.throw(exception),
             Err(thrown) => thrown,
@@ -214,6 +321,13 @@ pub fn throw_dom_error(s: &mut Scope<'_>, error: DomError) -> Thrown {
                 "DomError::Thrown with none pending outside a termination"
             );
             thrown
+        }
+        DomError::JSFailed => {
+            debug_assert!(
+                s.has_pending_exception() || s.is_terminating(),
+                "DomError::JSFailed with none pending outside a termination"
+            );
+            Thrown
         }
         _ => unreachable!("every DOMException variant was handled above"),
     }
@@ -545,6 +659,76 @@ mod tests {
                 let got_message = s.get(e, "message").unwrap();
                 assert_eq!(s.to_rust_string(got_message).unwrap(), message, "{name}");
             }
+        });
+    }
+
+    #[test]
+    fn test_new_variants_throw_named_dom_exceptions() {
+        let cases = [
+            (DomError::InUseAttribute, "InUseAttributeError", 10),
+            (DomError::InvalidNodeType, "InvalidNodeTypeError", 24),
+            (DomError::TransactionInactive, "TransactionInactiveError", 0),
+            (DomError::ReadOnly, "ReadOnlyError", 0),
+            (DomError::Version, "VersionError", 0),
+            (DomError::TypeMismatch, "TypeMismatchError", 17),
+            (DomError::NotReadable, "NotReadableError", 0),
+            (DomError::Data, "DataError", 0),
+            (DomError::Operation, "OperationError", 0),
+            (DomError::Encoding, "EncodingError", 0),
+            (DomError::Constraint, "ConstraintError", 0),
+            (
+                DomError::QuotaExceeded {
+                    quota: Some(1.0),
+                    requested: None,
+                },
+                "QuotaExceededError",
+                22,
+            ),
+        ];
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            for (error, name, code) in cases {
+                let _ = throw_dom_error(s, error);
+                let e = s.take_exception().unwrap();
+                let e = s.to_object_local(e).unwrap();
+                let got_name = s.get(e, "name").unwrap();
+                assert_eq!(s.to_rust_string(got_name).unwrap(), name);
+                let got_code = s.get(e, "code").unwrap();
+                assert_eq!(s.as_number(got_code), Some(f64::from(code)), "{name}");
+                let got_message = s.get(e, "message").unwrap();
+                assert!(!s.to_rust_string(got_message).unwrap().is_empty(), "{name}");
+            }
+        });
+    }
+
+    #[test]
+    fn test_js_failed_keeps_pending_exception() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            assert!(s.evaluate("throw 'boom';", &ORIGIN).is_err());
+            assert_eq!(throw_dom_error(s, DomError::JSFailed), Thrown);
+            assert!(s.has_pending_exception());
+            let e = s.take_exception().unwrap();
+            assert_eq!(s.to_rust_string(e).unwrap(), "boom");
+        });
+    }
+
+    #[test]
+    fn test_throw_with_message() {
+        let mut cx = Context::new();
+        in_test_realm(&mut cx, |s| {
+            let _ = throw_dom_error_with_message(s, DomError::Data, "custom text");
+            let e = s.take_exception().unwrap();
+            let e = s.to_object_local(e).unwrap();
+            let name = s.get(e, "name").unwrap();
+            assert_eq!(s.to_rust_string(name).unwrap(), "DataError");
+            let message = s.get(e, "message").unwrap();
+            assert_eq!(s.to_rust_string(message).unwrap(), "custom text");
+
+            // Non-DOM variants ignore the message.
+            let _ = throw_dom_error_with_message(s, DomError::Type("t".into()), "ignored");
+            let e = s.take_exception().unwrap();
+            assert_eq!(s.error_report(e).message, "t");
         });
     }
 

@@ -68,6 +68,7 @@ pub use conversions::{
 pub use dom_exception::DOM_EXCEPTION;
 pub use error::{
     DomError, ErrorInfo, Fallible, error_info_from_exception, take_pending_error, throw_dom_error,
+    throw_dom_error_with_message,
 };
 pub use exotic::{
     LegacyPlatformObject, legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has,
