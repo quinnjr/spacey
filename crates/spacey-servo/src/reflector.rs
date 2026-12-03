@@ -395,7 +395,9 @@ pub fn with_dom<T: DomObject, R>(
 /// A traced member: a Rust field pointing at the reflector of a `T`. The
 /// owner must report it from [`HostObject::trace`] with [`Dom::trace`];
 /// otherwise the collector may free the target. A clone points at the
-/// same object.
+/// same object, but only tracing keeps that object alive: a clone held
+/// outside a traced owner (a local variable, a Rust collection) does not,
+/// and [`Dom::root`] on it panics once the target is collected.
 ///
 /// # Examples
 ///

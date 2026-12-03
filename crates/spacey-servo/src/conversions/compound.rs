@@ -55,8 +55,9 @@ where
 }
 
 /// A `sequence<T>`: anything iterable, or (without an `@@iterator`) an
-/// array (by its internal class, so a script cannot fake one). An element that fails to convert fails the sequence; the
-/// iterator is not closed afterwards.
+/// array (by its internal class, so a script cannot fake one). An element
+/// that fails to convert fails the sequence; the iterator is not closed
+/// afterwards.
 ///
 /// # Examples
 ///

@@ -12,8 +12,9 @@
 //! floats, `DOMString`, [`UsvString`], [`ByteString`], nullable types
 //! (`Option<T>`), `any` (`Local`) and `object` (`Local<Obj>`).
 //! Sequences (`Vec<T>`), [`Record`] and the dictionary helpers
-//! ([`dictionary_object`], [`get_dictionary_member`]) are in the same
-//! module. [`find_enum_value`] matches a string against an enumeration's values.
+//! ([`dictionary_object`], [`get_dictionary_member`]) complete the set,
+//! and [`find_enum_value`] matches a string against an enumeration's
+//! values.
 //!
 //! # Examples
 //!
@@ -341,11 +342,30 @@ macro_rules! finite_float {
     ($($t:ty),*) => {$(
         impl Finite<$t> {
             /// Wraps `value`, or `None` when it is infinite or NaN.
+            ///
+            /// # Examples
+            ///
+            /// ```
+            /// use spacey_servo::Finite;
+            ///
+            #[doc = concat!("assert!(Finite::<", stringify!($t), ">::new(0.5).is_some());")]
+            #[doc = concat!("assert!(Finite::<", stringify!($t), ">::new(", stringify!($t), "::INFINITY).is_none());")]
+            #[doc = concat!("assert!(Finite::<", stringify!($t), ">::new(", stringify!($t), "::NAN).is_none());")]
+            /// ```
             pub fn new(value: $t) -> Option<Self> {
                 value.is_finite().then_some(Self(value))
             }
 
             /// The wrapped value.
+            ///
+            /// # Examples
+            ///
+            /// ```
+            /// use spacey_servo::Finite;
+            ///
+            #[doc = concat!("let f = Finite::<", stringify!($t), ">::new(-2.5).unwrap();")]
+            /// assert_eq!(f.get(), -2.5);
+            /// ```
             pub fn get(self) -> $t {
                 self.0
             }

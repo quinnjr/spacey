@@ -192,8 +192,10 @@ impl HostObject for InterfaceData {
     const CLASS: &'static Class = &INTERFACE_DATA_CLASS;
 }
 
-/// The names of the interfaces a realm's global has exposed (spec
-/// addresses), in [`INTERFACE_REALM_DATA_SLOT`].
+/// The interfaces a realm's global has exposed, in
+/// [`INTERFACE_REALM_DATA_SLOT`]. It stores each [`InterfaceSpec`]'s
+/// address, not its name: specs are told apart by address, so two specs
+/// with the same name are still different interfaces.
 #[derive(Default)]
 struct Exposed(RefCell<HashSet<usize>>);
 
