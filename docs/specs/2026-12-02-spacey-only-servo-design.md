@@ -1,10 +1,14 @@
 # Spacey as Servo's only JavaScript engine: direct port
 
-Status: stage B (safe handle API and embedding features) implemented and
-its review findings fixed; the forced-collection runs (release and debug) and
-Miri on the modules `TODO.md` lists pass, with the known limits recorded there.
-Coverage and the stopgap's `./mach check` were not re-run after the final
-fixes. Stages C onward not started.
+Status: stage C done (binding support in `spacey-servo` and the fake DOM
+suite); stages B and C are implemented with their review findings fixed and
+their known limits recorded in `TODO.md`. At the close of stage C the
+forced-collection runs (release and debug) pass, every file under
+`crates/spacey-servo/src/` has at least 90% line coverage, and the stopgap's
+type check passes (crow has no `mach`; its `scripts/check.sh` was run). Miri
+was not re-run locally at the close of stage C, although stage C added
+scoped-API methods to modules it covers (`machine::scope` and its
+submodules). Stages D onward not started.
 Date: 2026-12-02
 Supersedes: `2026-12-01-engine-neutral-servo-design.md` for everything after
 stage A. Stage A of that document (the embedding core) is finished and merged.

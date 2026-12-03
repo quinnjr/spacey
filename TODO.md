@@ -384,6 +384,68 @@ Known limits of stage B:
   accesses through such pointers only loosely, so Miri can miss aliasing
   bugs on that path.
 
+## Binding Support (Stage C, done)
+
+Stage C of `docs/specs/2026-12-02-spacey-only-servo-design.md` rebuilt
+`spacey-servo` as the layer WebIDL bindings sit on. The placeholder
+`DomBindings`, `EventLoop` and `SpaceyRuntime` are gone; the per-realm
+evaluation API (`Completion`, `RealmId`, `evaluate_in_realm`,
+`discard_realm`) is unchanged.
+
+- [x] Interfaces (`interface`): `InterfaceSpec` static tables (name, parent,
+  methods, attributes, constants, statics, constructor); prototype and
+  interface objects made lazily per realm; WebIDL `instanceof` and
+  `Symbol.toStringTag`
+- [x] Reflectors (`reflector`): `DomObject` lives inside its reflector, the
+  finalizer drops it, the trace hook traces its `Dom` and `MutNullableDom`
+  fields; the same object always hands back the same reflector
+- [x] Exceptions (`error`, `dom_exception`): `DomError` and `Fallible`,
+  throwing the standard errors and an embedder-defined `DOMException`,
+  turning a pending exception into an `ErrorInfo` with message, file and
+  line
+- [x] Conversions (`conversions`, `conversions/compound`): WebIDL
+  conversions both ways for the primitive types with `[Clamp]` and
+  `[EnforceRange]`, `DOMString`, `USVString`, `ByteString`, nullable types,
+  enums, dictionaries, sequences, records, unions, `any` and `object`
+- [x] Callbacks (`callback`): `CallbackFunction` and `CallbackInterface`
+  held by Rust and called later in their own realm, with the report and
+  rethrow exception-handling modes
+- [x] Legacy platform objects (`exotic`): named and indexed getters,
+  setters, deleters and enumeration on host class hooks
+- [x] Iterables (`iterable`): `iterable<>`, `maplike<>` and `setlike<>`
+  method tables (`keys`, `values`, `entries`, `forEach`, `get`, `has`,
+  `set`, `add`, `delete`, `clear`), the `size` attribute and iterator
+  objects
+- [x] Fake DOM integration suite (`crates/spacey-servo/tests/fake_dom/`):
+  document, element and text nodes with attributes, a live child
+  collection and event listeners, passing in release and debug builds with
+  forced collection
+
+Needs stage E (language work):
+
+- [ ] `for…of` over iterables
+- [ ] Arrays' `@@iterator`
+- [ ] Exact `DOMString` round-tripping: a `DOMString` converts to a Rust
+  `String` lossily, replacing lone surrogates
+
+Known gaps of stage C:
+
+- [ ] Reserved words such as `delete` are rejected as property names, so
+  scripts must write `m['delete'](k)` instead of `m.delete(k)`
+- [ ] Plain objects record no realm, so a cross-realm `{ handleEvent }`
+  callback interface throws its `TypeError` in the caller's realm
+- [ ] Iterators walk their target by index until real `Map` and `Set`
+  exist, and there is no `%IteratorPrototype%`
+
+Deferred to stage D (the Servo port):
+
+- [ ] `[LegacyUnenumerableNamedProperties]`
+- [ ] An indexed setter on a prototype of the receiver
+- [ ] A `Dom` that can upcast, or the `NodeDom`-style enum for inheritance
+- [ ] Iterable methods that reject derived-interface receivers
+- [ ] `Maplike` keys of float type are compared with `==`, so a `NaN` key
+  never matches itself as SameValueZero requires
+
 ---
 
 ## Notes
