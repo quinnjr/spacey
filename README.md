@@ -63,7 +63,7 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 | AST | 🚧 In Progress |
 | Bytecode Compiler | 🚧 In Progress |
 | VM Interpreter | 🚧 In Progress |
-| Built-in Objects | ✅ ES5 built-ins (no `JSON` yet), plus `Symbol`, `console` and `print` |
+| Built-in Objects | ✅ ES5 built-ins, plus `Symbol`, `console` and `print` |
 | Garbage Collector | ✅ Precise, non-moving mark-and-sweep heap (single-threaded, stop-the-world) |
 | JIT Compiler | 📋 Planned |
 | Crow Integration | 🚧 Binding support done (stage C); porting Crow's DOM bindings next |

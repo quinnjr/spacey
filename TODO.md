@@ -88,27 +88,27 @@ Most-used ES5 features in real-world code.
 Essential for modern web applications.
 
 ### 3.1 JSON Object
-- [ ] Add `JSON` global object
+- [x] Add `JSON` global object
 
 ### 3.2 JSON.parse
-- [ ] `JSON.parse(text)` - basic parsing
-- [ ] `JSON.parse(text, reviver)` - with transform function
-- [ ] Reviver called bottom-up (leaves first)
-- [ ] Throw `SyntaxError` on invalid JSON
+- [x] `JSON.parse(text)` - basic parsing
+- [x] `JSON.parse(text, reviver)` - with transform function
+- [x] Reviver called bottom-up (leaves first)
+- [x] Throw `SyntaxError` on invalid JSON
 
 ### 3.3 JSON.stringify
-- [ ] `JSON.stringify(value)` - basic serialization
-- [ ] `JSON.stringify(value, replacer)` - array or function replacer
-- [ ] `JSON.stringify(value, replacer, space)` - indentation
-- [ ] Handle `toJSON()` method on objects
-- [ ] Return `undefined` for functions, symbols, undefined
-- [ ] Throw `TypeError` on circular references
-- [ ] `NaN` and `Infinity` become `null`
+- [x] `JSON.stringify(value)` - basic serialization
+- [x] `JSON.stringify(value, replacer)` - array or function replacer
+- [x] `JSON.stringify(value, replacer, space)` - indentation
+- [x] Handle `toJSON()` method on objects
+- [x] Return `undefined` for functions, symbols, undefined
+- [x] Throw `TypeError` on circular references
+- [x] `NaN` and `Infinity` become `null`
 
 ### 3.4 JSON Grammar Compliance
-- [ ] Strict JSON grammar (no trailing commas, no single quotes)
-- [ ] Unicode `\uXXXX` escapes
-- [ ] Numbers (no hex, no leading zeros except `0.x`)
+- [x] Strict JSON grammar (no trailing commas, no single quotes)
+- [x] Unicode `\uXXXX` escapes
+- [x] Numbers (no hex, no leading zeros except `0.x`)
 
 **Milestone 3 Deliverable**: `JSON.parse` and `JSON.stringify` fully functional
 
