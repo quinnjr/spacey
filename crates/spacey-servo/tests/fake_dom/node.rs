@@ -520,7 +520,12 @@ fn get_text_content<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s
 
 fn set_text_content_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &NODE, "textContent")?;
-    let value: Option<String> = convert(s, args.get(0), StringificationBehavior::Default)?;
+    let value: Option<String> = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "Node.textContent setter",
+    )?;
     match set_text_content(s, this, value.unwrap_or_default()) {
         Ok(()) => Ok(s.undefined()),
         Err(e) => Err(throw_dom_error(s, e)),
@@ -530,7 +535,7 @@ fn set_text_content_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<
 fn append_child<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &NODE, "appendChild")?;
     check_arguments(s, args, 1, "Node.appendChild")?;
-    let node: NodeRoot<'s> = convert(s, args.get(0), ())?;
+    let node: NodeRoot<'s> = convert(s, args.get(0), (), "Node.appendChild: Argument 1")?;
     match append(s, node.0, this) {
         Ok(()) => Ok(node.0.value()),
         Err(e) => Err(throw_dom_error(s, e)),
@@ -540,7 +545,7 @@ fn append_child<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
 fn remove_child_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &NODE, "removeChild")?;
     check_arguments(s, args, 1, "Node.removeChild")?;
-    let child: NodeRoot<'s> = convert(s, args.get(0), ())?;
+    let child: NodeRoot<'s> = convert(s, args.get(0), (), "Node.removeChild: Argument 1")?;
     match remove_child(s, this, child.0) {
         Ok(()) => Ok(child.0.value()),
         Err(e) => Err(throw_dom_error(s, e)),
@@ -550,7 +555,7 @@ fn remove_child_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Loca
 fn contains<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &NODE, "contains")?;
     check_arguments(s, args, 1, "Node.contains")?;
-    let other: Option<NodeRoot<'s>> = convert(s, args.get(0), ())?;
+    let other: Option<NodeRoot<'s>> = convert(s, args.get(0), (), "Node.contains: Argument 1")?;
     let result = other.is_some_and(|o| is_inclusive_ancestor(s, this, o.0));
     Ok(result.to_js(s))
 }

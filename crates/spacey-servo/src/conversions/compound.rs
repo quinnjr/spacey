@@ -68,7 +68,7 @@ where
 /// let origin = ScriptOrigin { name: "a.js", line: 1 };
 /// cx.scope(|s| {
 ///     let v = s.evaluate("[1, '2']", &origin).unwrap();
-///     let n: Vec<i32> = convert(s, v, ConversionBehavior::Default).unwrap();
+///     let n: Vec<i32> = convert(s, v, ConversionBehavior::Default, "f: Argument 1").unwrap();
 ///     assert_eq!(n, vec![1, 2]);
 /// });
 /// ```
@@ -129,7 +129,7 @@ impl<T: ToJsVal> ToJsVal for Vec<T> {
 /// let origin = ScriptOrigin { name: "a.js", line: 1 };
 /// cx.scope(|s| {
 ///     let v = s.evaluate("({b: 1, a: '2'})", &origin).unwrap();
-///     let r: Record<i32> = convert(s, v, ConversionBehavior::Default).unwrap();
+///     let r: Record<i32> = convert(s, v, ConversionBehavior::Default, "f: Argument 1").unwrap();
 ///     assert_eq!(r, Record(vec![("b".into(), 1), ("a".into(), 2)]));
 /// });
 /// ```
@@ -492,12 +492,19 @@ mod tests {
             ConversionResult::Success(d) => d,
             ConversionResult::Failure(m) => return Ok(ConversionResult::Failure(m)),
         };
+        // A member's failure is the dictionary's: it nests unchanged.
         let alpha = match get_dictionary_member(s, dict, "alpha")? {
-            Some(m) => convert::<i32>(s, m, ConversionBehavior::Default)?,
+            Some(m) => match i32::from_js(s, m, ConversionBehavior::EnforceRange)? {
+                ConversionResult::Success(n) => n,
+                ConversionResult::Failure(m) => return Ok(ConversionResult::Failure(m)),
+            },
             None => 0,
         };
         let beta = match get_dictionary_member(s, dict, "beta")? {
-            Some(m) => convert::<Option<String>>(s, m, StringificationBehavior::Default)?,
+            Some(m) => match Option::<String>::from_js(s, m, StringificationBehavior::Default)? {
+                ConversionResult::Success(b) => b,
+                ConversionResult::Failure(m) => return Ok(ConversionResult::Failure(m)),
+            },
             None => None,
         };
         Ok(ConversionResult::Success(TestInit { alpha, beta }))
@@ -560,6 +567,43 @@ mod tests {
         });
     }
 
+    /// The message `convert` throws for `src` converted with `f`.
+    fn thrown_message<T>(
+        src: &str,
+        f: impl for<'n> FnOnce(&mut Scope<'n>, Local<'n>) -> JsResult<T>,
+    ) -> String {
+        with_js(src, |s, v| {
+            assert!(f(s, v).is_err());
+            let e = s.take_exception().expect("an exception is pending");
+            let report = s.error_report(e);
+            assert_eq!(report.name, "TypeError");
+            report.message
+        })
+    }
+
+    #[test]
+    fn test_compound_failures_nest_under_one_context() {
+        let message = thrown_message("[1, 1e20]", |s, v| {
+            convert::<Vec<i32>>(s, v, ConversionBehavior::EnforceRange, "F.f: Argument 2")
+        });
+        assert_eq!(message, "F.f: Argument 2: Value is out of range for long.");
+        let message = thrown_message("({a: 'x'})", |s, v| {
+            convert::<Record<Local<'_, Obj>>>(s, v, (), "F.g: Argument 1").map(drop)
+        });
+        assert_eq!(message, "F.g: Argument 1: Value is not an object.");
+        let message = thrown_message("({alpha: Infinity})", |s, v| match test_init(s, v)? {
+            ConversionResult::Success(_) => Ok(()),
+            ConversionResult::Failure(reason) => {
+                let message = format!("F.h: Argument 1: {reason}");
+                Err(s.throw_error(spacey_spidermonkey::machine::ErrorKind::Type, &message))
+            }
+        });
+        assert_eq!(
+            message,
+            "F.h: Argument 1: Value is not finite, so is out of range for long."
+        );
+    }
+
     #[derive(Debug, PartialEq)]
     enum NumberOrString {
         Number(f64),
@@ -571,7 +615,9 @@ mod tests {
         if s.type_of(v) == ValueType::Number {
             return Ok(NumberOrString::Number(s.to_number(v)?));
         }
-        convert::<String>(s, v, StringificationBehavior::Default).map(NumberOrString::String)
+        let context = "T.m: Argument 1";
+        convert::<String>(s, v, StringificationBehavior::Default, context)
+            .map(NumberOrString::String)
     }
 
     #[test]

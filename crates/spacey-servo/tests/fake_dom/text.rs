@@ -95,7 +95,12 @@ fn get_data<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
 
 fn set_data<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &TEXT, "data")?;
-    let value: String = convert(s, args.get(0), StringificationBehavior::Empty)?;
+    let value: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Empty,
+        "Text.data setter",
+    )?;
     with_dom::<Text, _>(s, this, |t| *t.data.borrow_mut() = value).expect("a Text");
     Ok(s.undefined())
 }

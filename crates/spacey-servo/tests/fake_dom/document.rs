@@ -201,7 +201,12 @@ fn get_document_element<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Loca
 fn create_element<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     this_object(s, args, &DOCUMENT, "createElement")?;
     check_arguments(s, args, 1, "Document.createElement")?;
-    let local_name: String = convert(s, args.get(0), StringificationBehavior::Default)?;
+    let local_name: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "Document.createElement: Argument 1",
+    )?;
     match new_element(s, local_name) {
         Ok(element) => Ok(element.value()),
         Err(e) => Err(throw_dom_error(s, e)),
@@ -211,7 +216,12 @@ fn create_element<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>>
 fn create_text_node<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     this_object(s, args, &DOCUMENT, "createTextNode")?;
     check_arguments(s, args, 1, "Document.createTextNode")?;
-    let data: String = convert(s, args.get(0), StringificationBehavior::Default)?;
+    let data: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "Document.createTextNode: Argument 1",
+    )?;
     match new_text(s, data) {
         Ok(text) => Ok(text.value()),
         Err(e) => Err(throw_dom_error(s, e)),
@@ -221,7 +231,12 @@ fn create_text_node<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s
 fn get_element_by_id<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &DOCUMENT, "getElementById")?;
     check_arguments(s, args, 1, "Document.getElementById")?;
-    let id: String = convert(s, args.get(0), StringificationBehavior::Default)?;
+    let id: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "Document.getElementById: Argument 1",
+    )?;
     let result = if id.is_empty() {
         None
     } else {
@@ -233,6 +248,11 @@ fn get_element_by_id<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'
 fn get_elements_by_tag_name<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &DOCUMENT, "getElementsByTagName")?;
     check_arguments(s, args, 1, "Document.getElementsByTagName")?;
-    let name: String = convert(s, args.get(0), StringificationBehavior::Default)?;
+    let name: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "Document.getElementsByTagName: Argument 1",
+    )?;
     Ok(elements_by_tag_name(s, this, name)?.value())
 }

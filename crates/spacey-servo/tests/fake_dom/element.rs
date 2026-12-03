@@ -138,14 +138,18 @@ enum NodeOrString<'s> {
 }
 
 /// Converts `v` to `(Node or DOMString)`: a node reflector is the `Node`
-/// member; anything else becomes a string.
-fn node_or_string<'s>(s: &mut Scope<'s>, v: Local<'s>) -> JsResult<NodeOrString<'s>> {
+/// member; anything else becomes a string. `context` names the argument.
+fn node_or_string<'s>(
+    s: &mut Scope<'s>,
+    v: Local<'s>,
+    context: &str,
+) -> JsResult<NodeOrString<'s>> {
     if let Some(obj) = s.to_object_local(v)
         && s.is_instance(obj, &NODE_CLASS)
     {
         return Ok(NodeOrString::Node(NodeRoot(obj)));
     }
-    convert::<String>(s, v, StringificationBehavior::Default).map(NodeOrString::String)
+    convert::<String>(s, v, StringificationBehavior::Default, context).map(NodeOrString::String)
 }
 
 /// `append(...nodes)`: strings become `Text` nodes.
@@ -242,7 +246,12 @@ fn get_id<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
 
 fn set_id<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &ELEMENT, "id")?;
-    let value: String = convert(s, args.get(0), StringificationBehavior::Default)?;
+    let value: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "Element.id setter",
+    )?;
     let result = with_dom::<Element, _>(s, this, |e| e.set_attribute("id".into(), value))
         .expect("an Element");
     match result {
@@ -259,7 +268,12 @@ fn get_children<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
 fn get_attribute<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &ELEMENT, "getAttribute")?;
     check_arguments(s, args, 1, "Element.getAttribute")?;
-    let name: String = convert(s, args.get(0), StringificationBehavior::Default)?;
+    let name: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "Element.getAttribute: Argument 1",
+    )?;
     let result = with_dom::<Element, _>(s, this, |e| e.attribute(&name)).expect("an Element");
     Ok(result.to_js(s))
 }
@@ -267,8 +281,18 @@ fn get_attribute<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> 
 fn set_attribute<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &ELEMENT, "setAttribute")?;
     check_arguments(s, args, 2, "Element.setAttribute")?;
-    let name: String = convert(s, args.get(0), StringificationBehavior::Default)?;
-    let value: String = convert(s, args.get(1), StringificationBehavior::Default)?;
+    let name: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "Element.setAttribute: Argument 1",
+    )?;
+    let value: String = convert(
+        s,
+        args.get(1),
+        StringificationBehavior::Default,
+        "Element.setAttribute: Argument 2",
+    )?;
     let result =
         with_dom::<Element, _>(s, this, |e| e.set_attribute(name, value)).expect("an Element");
     match result {
@@ -280,7 +304,12 @@ fn set_attribute<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> 
 fn remove_attribute<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &ELEMENT, "removeAttribute")?;
     check_arguments(s, args, 1, "Element.removeAttribute")?;
-    let name: String = convert(s, args.get(0), StringificationBehavior::Default)?;
+    let name: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "Element.removeAttribute: Argument 1",
+    )?;
     with_dom::<Element, _>(s, this, |e| e.remove_attribute(&name)).expect("an Element");
     Ok(s.undefined())
 }
@@ -288,7 +317,12 @@ fn remove_attribute<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s
 fn has_attribute<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &ELEMENT, "hasAttribute")?;
     check_arguments(s, args, 1, "Element.hasAttribute")?;
-    let name: String = convert(s, args.get(0), StringificationBehavior::Default)?;
+    let name: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "Element.hasAttribute: Argument 1",
+    )?;
     let result =
         with_dom::<Element, _>(s, this, |e| e.attribute(&name).is_some()).expect("an Element");
     Ok(result.to_js(s))
@@ -298,7 +332,8 @@ fn append<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &ELEMENT, "append")?;
     let mut nodes = Vec::with_capacity(args.len());
     for i in 0..args.len() {
-        nodes.push(node_or_string(s, args.get(i))?);
+        let context = format!("Element.append: Argument {}", i + 1);
+        nodes.push(node_or_string(s, args.get(i), &context)?);
     }
     match append_nodes(s, this, nodes) {
         Ok(()) => Ok(s.undefined()),

@@ -130,12 +130,19 @@ impl<'s> FromJsVal<'s> for EventInit {
             ConversionResult::Success(d) => d,
             ConversionResult::Failure(m) => return Ok(ConversionResult::Failure(m)),
         };
+        // A member's failure is the dictionary's, passed up unchanged.
         let bubbles = match get_dictionary_member(s, dict, "bubbles")? {
-            Some(m) => convert::<bool>(s, m, ())?,
+            Some(m) => match bool::from_js(s, m, ())? {
+                ConversionResult::Success(b) => b,
+                ConversionResult::Failure(m) => return Ok(ConversionResult::Failure(m)),
+            },
             None => false,
         };
         let cancelable = match get_dictionary_member(s, dict, "cancelable")? {
-            Some(m) => convert::<bool>(s, m, ())?,
+            Some(m) => match bool::from_js(s, m, ())? {
+                ConversionResult::Success(b) => b,
+                ConversionResult::Failure(m) => return Ok(ConversionResult::Failure(m)),
+            },
             None => false,
         };
         Ok(ConversionResult::Success(EventInit {
@@ -325,8 +332,13 @@ const fn getter(
 /// `new Event(type, eventInitDict)`.
 fn construct<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     check_arguments(s, args, 1, "Event.constructor")?;
-    let type_: String = convert(s, args.get(0), StringificationBehavior::Default)?;
-    let init: EventInit = convert(s, args.get(1), ())?;
+    let type_: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "Event.constructor: Argument 1",
+    )?;
+    let init: EventInit = convert(s, args.get(1), (), "Event.constructor: Argument 2")?;
     Ok(new_event(s, type_, init)?.value())
 }
 
@@ -436,8 +448,18 @@ fn this_target<'s>(s: &mut Scope<'s>, args: &Args<'s>, member: &str) -> JsResult
 fn add_event_listener<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_target(s, args, "addEventListener")?;
     check_arguments(s, args, 2, "EventTarget.addEventListener")?;
-    let type_: String = convert(s, args.get(0), StringificationBehavior::Default)?;
-    let callback: Option<CallbackInterface> = convert(s, args.get(1), ())?;
+    let type_: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "EventTarget.addEventListener: Argument 1",
+    )?;
+    let callback: Option<CallbackInterface> = convert(
+        s,
+        args.get(1),
+        (),
+        "EventTarget.addEventListener: Argument 2",
+    )?;
     if let Some(callback) = callback {
         add_listener(s, this, type_, callback);
     }
@@ -447,8 +469,18 @@ fn add_event_listener<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<
 fn remove_event_listener<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_target(s, args, "removeEventListener")?;
     check_arguments(s, args, 2, "EventTarget.removeEventListener")?;
-    let type_: String = convert(s, args.get(0), StringificationBehavior::Default)?;
-    let callback: Option<CallbackInterface> = convert(s, args.get(1), ())?;
+    let type_: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "EventTarget.removeEventListener: Argument 1",
+    )?;
+    let callback: Option<CallbackInterface> = convert(
+        s,
+        args.get(1),
+        (),
+        "EventTarget.removeEventListener: Argument 2",
+    )?;
     if let Some(callback) = callback {
         remove_listener(s, this, &type_, &callback);
     }
@@ -458,7 +490,8 @@ fn remove_event_listener<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Loc
 fn dispatch_event<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_target(s, args, "dispatchEvent")?;
     check_arguments(s, args, 1, "EventTarget.dispatchEvent")?;
-    let event: EventRoot<'s> = convert(s, args.get(0), ())?;
+    let event: EventRoot<'s> =
+        convert(s, args.get(0), (), "EventTarget.dispatchEvent: Argument 1")?;
     let result = dispatch(s, this, event.0)?;
     Ok(result.to_js(s))
 }
@@ -496,7 +529,7 @@ mod tests {
         );
         assert_eq!(
             run_fresh("new Event('x', 1);"),
-            "throws TypeError: Value is not an object."
+            "throws TypeError: Event.constructor: Argument 2: Value is not an object."
         );
     }
 
@@ -673,11 +706,12 @@ mod tests {
         );
         assert_eq!(
             run_fresh("document.dispatchEvent({});"),
-            "throws TypeError: Value does not implement interface Event."
+            "throws TypeError: EventTarget.dispatchEvent: Argument 1: Value does not implement \
+             interface Event."
         );
         assert_eq!(
             run_fresh("document.addEventListener('x', 1);"),
-            "throws TypeError: Value is not an object."
+            "throws TypeError: EventTarget.addEventListener: Argument 2: Value is not an object."
         );
         assert_eq!(
             run_fresh("window.addEventListener('x', function () {});"),

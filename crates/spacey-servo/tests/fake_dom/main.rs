@@ -360,7 +360,12 @@ fn test_argument_checks() {
     );
     assert_eq!(
         run_fresh("document.createElement('i').appendChild({});"),
-        "throws TypeError: Value does not implement interface Node."
+        "throws TypeError: Node.appendChild: Argument 1: Value does not implement interface \
+         Node."
+    );
+    assert_eq!(
+        run_fresh("document.createElement('i').contains(1);"),
+        "throws TypeError: Node.contains: Argument 1: Value does not implement interface Node."
     );
 }
 

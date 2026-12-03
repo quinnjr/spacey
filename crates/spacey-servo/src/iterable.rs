@@ -677,18 +677,25 @@ fn for_each_callback<'s>(
     match s.to_object_local(args.get(0)) {
         Some(f) if s.is_callable(f) => Ok(f),
         _ => {
-            let message = format!("{}.forEach: argument 1 is not a function.", spec.name);
+            let message = format!("{}.forEach: Argument 1 is not a function.", spec.name);
             Err(s.throw_error(ErrorKind::Type, &message))
         }
     }
 }
 
-/// Converts `v` with `T`'s default conversion options.
-fn convert_default<'s, T>(s: &mut Scope<'s>, v: Local<'s>) -> JsResult<T>
+/// Converts argument `index` (from 0) of `D`'s `member` with `T`'s default
+/// conversion options.
+fn convert_default<'s, D: DomObject, T>(
+    s: &mut Scope<'s>,
+    args: &Args<'s>,
+    index: usize,
+    member: &str,
+) -> JsResult<T>
 where
     T: for<'a> FromJsVal<'a, Config: Default>,
 {
-    convert::<T>(s, v, Default::default())
+    let context = format!("{}.{member}: Argument {}", D::INTERFACE.name, index + 1);
+    convert::<T>(s, args.get(index), Default::default(), &context)
 }
 
 /// Defines `key` on `obj` as a data property, throwing a `TypeError` if it
@@ -975,7 +982,7 @@ fn maplike_step<'s, T: Maplike>(
 
 fn maplike_get<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_dom::<T>(s, args, "get")?;
-    let key: T::Key = convert_default(s, args.get(0))?;
+    let key: T::Key = convert_default::<T, _>(s, args, 0, "get")?;
     let found = with_map::<T, _>(s, this, |e| {
         e.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
     });
@@ -987,15 +994,15 @@ fn maplike_get<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<L
 
 fn maplike_has<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_dom::<T>(s, args, "has")?;
-    let key: T::Key = convert_default(s, args.get(0))?;
+    let key: T::Key = convert_default::<T, _>(s, args, 0, "has")?;
     let found = with_map::<T, _>(s, this, |e| e.iter().any(|(k, _)| *k == key));
     Ok(s.boolean(found).value())
 }
 
 fn maplike_set<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_dom::<T>(s, args, "set")?;
-    let key: T::Key = convert_default(s, args.get(0))?;
-    let value: T::Value = convert_default(s, args.get(1))?;
+    let key: T::Key = convert_default::<T, _>(s, args, 0, "set")?;
+    let value: T::Value = convert_default::<T, _>(s, args, 1, "set")?;
     with_map::<T, _>(s, this, |e| match e.iter_mut().find(|(k, _)| *k == key) {
         Some(entry) => entry.1 = value,
         None => e.push((key, value)),
@@ -1005,7 +1012,7 @@ fn maplike_set<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<L
 
 fn maplike_delete<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_dom::<T>(s, args, "delete")?;
-    let key: T::Key = convert_default(s, args.get(0))?;
+    let key: T::Key = convert_default::<T, _>(s, args, 0, "delete")?;
     let removed = with_map::<T, _>(s, this, |e| {
         let at = e.iter().position(|(k, _)| *k == key);
         at.map(|i| e.remove(i)).is_some()
@@ -1090,14 +1097,14 @@ fn setlike_step<'s, T: Setlike>(
 
 fn setlike_has<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_dom::<T>(s, args, "has")?;
-    let key: T::Key = convert_default(s, args.get(0))?;
+    let key: T::Key = convert_default::<T, _>(s, args, 0, "has")?;
     let found = with_set::<T, _>(s, this, |e| e.contains(&key));
     Ok(s.boolean(found).value())
 }
 
 fn setlike_add<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_dom::<T>(s, args, "add")?;
-    let key: T::Key = convert_default(s, args.get(0))?;
+    let key: T::Key = convert_default::<T, _>(s, args, 0, "add")?;
     with_set::<T, _>(s, this, |e| {
         if !e.contains(&key) {
             e.push(key);
@@ -1108,7 +1115,7 @@ fn setlike_add<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<L
 
 fn setlike_delete<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_dom::<T>(s, args, "delete")?;
-    let key: T::Key = convert_default(s, args.get(0))?;
+    let key: T::Key = convert_default::<T, _>(s, args, 0, "delete")?;
     let removed = with_set::<T, _>(s, this, |e| {
         let at = e.iter().position(|k| *k == key);
         at.map(|i| e.remove(i)).is_some()
@@ -1172,6 +1179,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::conversions::Finite;
     use crate::interface::{InterfaceSpec, interface_prototype};
     use crate::reflector::{DomObject, Reflector, reflect_dom_object, with_dom};
 
@@ -1262,7 +1270,8 @@ mod tests {
         }
     }
 
-    // `TestMap`: maplike<DOMString, long>; `RoMap`: readonly maplike.
+    // `TestMap`: maplike<DOMString, unrestricted double> with finite
+    // values only; `RoMap`: readonly maplike.
 
     macro_rules! map_type {
         ($ty:ident, $class:ident, $spec:ident, $name:literal, $readonly:expr) => {
@@ -1274,7 +1283,7 @@ mod tests {
             };
             struct $ty {
                 reflector: Reflector,
-                entries: RefCell<Vec<(String, i32)>>,
+                entries: RefCell<Vec<(String, Finite<f64>)>>,
             }
             impl HostObject for $ty {
                 const CLASS: &'static Class = &$class;
@@ -1287,9 +1296,9 @@ mod tests {
             }
             impl Maplike for $ty {
                 type Key = String;
-                type Value = i32;
+                type Value = Finite<f64>;
                 const READONLY: bool = $readonly;
-                fn entries(&self) -> &RefCell<Vec<(String, i32)>> {
+                fn entries(&self) -> &RefCell<Vec<(String, Finite<f64>)>> {
                     &self.entries
                 }
             }
@@ -1355,7 +1364,7 @@ mod tests {
         let m = reflect_dom_object(s, m).unwrap();
         let ro = Box::new(RoMap {
             reflector: Reflector::new(),
-            entries: RefCell::new(vec![("k".into(), 7)]),
+            entries: RefCell::new(vec![("k".into(), Finite::<f64>::new(7.0).unwrap())]),
         });
         let ro = reflect_dom_object(s, ro).unwrap();
         let t = Box::new(TestSet {
@@ -1603,6 +1612,36 @@ mod tests {
              try { m.set('a', { valueOf: function () { throw 'v'; } }); } \
              catch (e) { n += e === 'v'; } \
              n === 2 && m.size === 0;",
+        );
+    }
+
+    /// Runs `src` with the test objects installed and gives the message
+    /// of the `TypeError` it throws.
+    fn type_error_message(src: &str) -> String {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            install(s);
+            assert!(s.evaluate(src, &ORIGIN).is_err(), "{src}");
+            let e = s.take_exception().expect("an exception");
+            let report = s.error_report(e);
+            assert_eq!(report.name, "TypeError", "{src}");
+            report.message
+        })
+    }
+
+    #[test]
+    fn test_conversion_and_callback_messages_name_the_member() {
+        assert_eq!(
+            type_error_message("m.set('a', NaN);"),
+            "TestMap.set: Argument 2: Value is not finite."
+        );
+        assert_eq!(
+            type_error_message("bag.forEach(1);"),
+            "Bag.forEach: Argument 1 is not a function."
+        );
+        assert_eq!(
+            type_error_message("t.forEach();"),
+            "TestSet.forEach: Argument 1 is not a function."
         );
     }
 

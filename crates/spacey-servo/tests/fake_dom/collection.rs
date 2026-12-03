@@ -252,7 +252,12 @@ fn get_collection_length<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Loc
 fn collection_item_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &HTML_COLLECTION, "item")?;
     check_arguments(s, args, 1, "HTMLCollection.item")?;
-    let index: u32 = convert(s, args.get(0), ConversionBehavior::Default)?;
+    let index: u32 = convert(
+        s,
+        args.get(0),
+        ConversionBehavior::Default,
+        "HTMLCollection.item: Argument 1",
+    )?;
     let result = collection_item(s, this, index);
     Ok(object_or_null(s, result))
 }
@@ -260,7 +265,12 @@ fn collection_item_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<L
 fn named_item_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &HTML_COLLECTION, "namedItem")?;
     check_arguments(s, args, 1, "HTMLCollection.namedItem")?;
-    let name: String = convert(s, args.get(0), StringificationBehavior::Default)?;
+    let name: String = convert(
+        s,
+        args.get(0),
+        StringificationBehavior::Default,
+        "HTMLCollection.namedItem: Argument 1",
+    )?;
     let result = named_item(s, this, &name);
     Ok(object_or_null(s, result))
 }
@@ -390,7 +400,12 @@ fn get_list_length<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>
 fn list_item_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let this = this_object(s, args, &NODE_LIST, "item")?;
     check_arguments(s, args, 1, "NodeList.item")?;
-    let index: u32 = convert(s, args.get(0), ConversionBehavior::Default)?;
+    let index: u32 = convert(
+        s,
+        args.get(0),
+        ConversionBehavior::Default,
+        "NodeList.item: Argument 1",
+    )?;
     let result = list_item(s, this, index);
     Ok(object_or_null(s, result))
 }

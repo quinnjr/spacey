@@ -24,7 +24,7 @@
 //! let mut cx = Context::new();
 //! cx.scope(|s| {
 //!     let v = s.number(300.0);
-//!     let n: i8 = convert(s, v, ConversionBehavior::Default).unwrap();
+//!     let n: i8 = convert(s, v, ConversionBehavior::Default, "f: Argument 1").unwrap();
 //!     assert_eq!(n, 44);
 //!     let back = n.to_js(s);
 //!     assert_eq!(s.to_number(back).unwrap(), 44.0);
@@ -153,8 +153,14 @@ pub trait ToJsVal {
     fn to_js<'s>(&self, s: &mut Scope<'s>) -> Local<'s>;
 }
 
-/// Converts `v` to `T`, throwing a `TypeError` carrying the failure message
-/// when it does not convert.
+/// Converts `v` to `T`. When it does not convert, throws a `TypeError`
+/// whose message is `"{context}: {reason}"`, where `context` names what is
+/// being converted, as in `"Node.appendChild: Argument 1"`, and `reason` is
+/// the [`ConversionResult::Failure`] message.
+///
+/// Compound conversions (sequences, records, dictionaries) call
+/// [`FromJsVal::from_js`] on their parts and pass a failure up unchanged,
+/// so only the outermost conversion adds the context.
 ///
 /// # Examples
 ///
@@ -165,18 +171,27 @@ pub trait ToJsVal {
 /// let mut cx = Context::new();
 /// cx.scope(|s| {
 ///     let v = s.number(300.0);
-///     assert!(convert::<i8>(s, v, ConversionBehavior::EnforceRange).is_err());
-///     assert!(s.has_pending_exception());
+///     let context = "Node.appendChild: Argument 1";
+///     assert!(convert::<i8>(s, v, ConversionBehavior::EnforceRange, context).is_err());
+///     let e = s.take_exception().unwrap();
+///     assert_eq!(
+///         s.error_report(e).message,
+///         "Node.appendChild: Argument 1: Value is out of range for byte."
+///     );
 /// });
 /// ```
 pub fn convert<'s, T: FromJsVal<'s>>(
     s: &mut Scope<'s>,
     v: Local<'s>,
     config: T::Config,
+    context: &str,
 ) -> JsResult<T> {
     match T::from_js(s, v, config)? {
         ConversionResult::Success(t) => Ok(t),
-        ConversionResult::Failure(message) => Err(s.throw_error(ErrorKind::Type, &message)),
+        ConversionResult::Failure(reason) => {
+            let message = format!("{context}: {reason}");
+            Err(s.throw_error(ErrorKind::Type, &message))
+        }
     }
 }
 
@@ -194,11 +209,13 @@ impl ToJsVal for bool {
     }
 }
 
-/// WebIDL ConvertToInt on an already-computed number.
+/// WebIDL ConvertToInt on an already-computed number; `idl` is the type's
+/// WebIDL name, for the failure message.
 fn convert_to_int(
     n: f64,
     bits: u32,
     signed: bool,
+    idl: &str,
     behavior: ConversionBehavior,
 ) -> ConversionResult<i128> {
     // 64-bit types are bounded by the safe integers for the checked modes.
@@ -211,11 +228,13 @@ fn convert_to_int(
     match behavior {
         ConversionBehavior::EnforceRange => {
             if !n.is_finite() {
-                return ConversionResult::Failure("Value is not a finite number.".into());
+                let reason = format!("Value is not finite, so is out of range for {idl}.");
+                return ConversionResult::Failure(reason.into());
             }
             let t = n.trunc();
             if t < lo as f64 || t > hi as f64 {
-                return ConversionResult::Failure("Value is out of range.".into());
+                let reason = format!("Value is out of range for {idl}.");
+                return ConversionResult::Failure(reason.into());
             }
             ConversionResult::Success(t as i128)
         }
@@ -253,7 +272,7 @@ macro_rules! int_conversions {
                 config: ConversionBehavior,
             ) -> JsResult<ConversionResult<Self>> {
                 let n = s.to_number(v)?;
-                Ok(convert_to_int(n, $bits, $signed, config).map(|i| i as $t))
+                Ok(convert_to_int(n, $bits, $signed, $idl, config).map(|i| i as $t))
             }
         }
 
@@ -545,6 +564,9 @@ mod tests {
 
     use super::*;
 
+    /// The context the tests convert with.
+    const CX: &str = "T.m: Argument 1";
+
     /// Evaluates `src` and runs `f` on the result.
     fn with_js<R>(src: &str, f: impl for<'n> FnOnce(&mut Scope<'n>, Local<'n>) -> R) -> R {
         let mut cx = Context::new();
@@ -575,7 +597,7 @@ mod tests {
     where
         T: for<'s> FromJsVal<'s, Config = ConversionBehavior>,
     {
-        with_js(src, |s, v| match convert::<T>(s, v, behavior) {
+        with_js(src, |s, v| match convert::<T>(s, v, behavior, CX) {
             Ok(t) => Row::Ok(t),
             Err(_) => {
                 assert_pending_type_error(s);
@@ -695,7 +717,7 @@ mod tests {
     }
 
     fn string_of(src: &str, config: StringificationBehavior) -> String {
-        with_js(src, |s, v| convert::<String>(s, v, config).unwrap())
+        with_js(src, |s, v| convert::<String>(s, v, config, CX).unwrap())
     }
 
     #[test]
@@ -711,7 +733,7 @@ mod tests {
         );
         with_js("'\\uD83D\\uDE00'", |s, v| {
             assert_eq!(
-                convert::<String>(s, v, StringificationBehavior::Default).unwrap(),
+                convert::<String>(s, v, StringificationBehavior::Default, CX).unwrap(),
                 "😀"
             );
             let r = UsvString::from_js(s, v, ()).unwrap();
@@ -726,18 +748,18 @@ mod tests {
     #[test]
     fn test_byte_string_conversions() {
         with_js("'\u{101}'", |s, v| {
-            assert!(convert::<ByteString>(s, v, ()).is_err());
+            assert!(convert::<ByteString>(s, v, (), CX).is_err());
             assert_pending_type_error(s);
         });
         with_js("'\u{e9}'", |s, v| {
             assert_eq!(
-                convert::<ByteString>(s, v, ()).unwrap(),
+                convert::<ByteString>(s, v, (), CX).unwrap(),
                 ByteString(vec![0xE9])
             );
         });
         with_js("'ab'", |s, v| {
             assert_eq!(
-                convert::<ByteString>(s, v, ()).unwrap(),
+                convert::<ByteString>(s, v, (), CX).unwrap(),
                 ByteString(b"ab".to_vec())
             );
         });
@@ -754,14 +776,14 @@ mod tests {
         for (src, expected) in [("null", None), ("undefined", None), ("'3'", Some(3))] {
             with_js(src, |s, v| {
                 assert_eq!(
-                    convert::<Option<i32>>(s, v, cfg).unwrap(),
+                    convert::<Option<i32>>(s, v, cfg, CX).unwrap(),
                     expected,
                     "{src}"
                 );
             });
         }
         with_js("'x'", |s, v| {
-            let r = convert::<Option<String>>(s, v, StringificationBehavior::Default).unwrap();
+            let r = convert::<Option<String>>(s, v, StringificationBehavior::Default, CX).unwrap();
             assert_eq!(r.as_deref(), Some("x"));
         });
     }
@@ -771,12 +793,12 @@ mod tests {
         with_js("1", |s, v| {
             let r = <Local<'_, Obj>>::from_js(s, v, ()).unwrap();
             assert!(matches!(r, ConversionResult::Failure(m) if m == "Value is not an object."));
-            assert!(convert::<Local<'_, Obj>>(s, v, ()).is_err());
+            assert!(convert::<Local<'_, Obj>>(s, v, (), CX).is_err());
             assert_pending_type_error(s);
         });
         with_js("({})", |s, v| {
-            assert!(convert::<Local<'_, Obj>>(s, v, ()).is_ok());
-            let any = convert::<Local<'_>>(s, v, ()).unwrap();
+            assert!(convert::<Local<'_, Obj>>(s, v, (), CX).is_ok());
+            let any = convert::<Local<'_>>(s, v, (), CX).unwrap();
             assert_eq!(s.type_of(any), ValueType::Object);
         });
     }
@@ -839,9 +861,29 @@ mod tests {
     fn test_bool_conversion_follows_truthiness() {
         for (src, expected) in [("0", false), ("'a'", true), ("({})", true), ("null", false)] {
             with_js(src, |s, v| {
-                assert_eq!(convert::<bool>(s, v, ()).unwrap(), expected)
+                assert_eq!(convert::<bool>(s, v, (), CX).unwrap(), expected)
             });
         }
+    }
+
+    #[test]
+    fn test_convert_message_names_context_and_reason() {
+        with_js("300", |s, v| {
+            let context = "Node.appendChild: Argument 1";
+            assert!(convert::<i8>(s, v, ConversionBehavior::EnforceRange, context).is_err());
+            let e = s.take_exception().expect("an exception is pending");
+            let report = s.error_report(e);
+            assert_eq!(report.name, "TypeError");
+            assert_eq!(
+                report.message,
+                "Node.appendChild: Argument 1: Value is out of range for byte."
+            );
+        });
+        with_js("NaN", |s, v| {
+            let r = u32::from_js(s, v, ConversionBehavior::EnforceRange).unwrap();
+            let reason = "Value is not finite, so is out of range for unsigned long.";
+            assert_eq!(r, ConversionResult::Failure(reason.into()));
+        });
     }
 
     #[test]

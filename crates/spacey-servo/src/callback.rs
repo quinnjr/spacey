@@ -760,7 +760,8 @@ mod tests {
         let mut cx = Context::new();
         cx.scope(|s| {
             let v = s.number(1.0);
-            assert!(crate::conversions::convert::<CallbackInterface>(s, v, ()).is_err());
+            let context = "EventTarget.addEventListener: Argument 2";
+            assert!(crate::conversions::convert::<CallbackInterface>(s, v, (), context).is_err());
             let e = s.take_exception().unwrap();
             let e = s.to_object_local(e).unwrap();
             let name = s.get(e, "name").unwrap();
@@ -768,7 +769,7 @@ mod tests {
             let message = s.get(e, "message").unwrap();
             assert_eq!(
                 s.to_rust_string(message).unwrap(),
-                "Value is not an object."
+                "EventTarget.addEventListener: Argument 2: Value is not an object."
             );
         });
     }
