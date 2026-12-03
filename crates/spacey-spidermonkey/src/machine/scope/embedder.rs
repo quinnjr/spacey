@@ -583,6 +583,10 @@ impl<'s> Scope<'s> {
     /// [`Context::was_terminated`](crate::machine::Context::was_terminated)
     /// reads without resetting it; the next outermost call resets it.
     ///
+    /// Peeking is safe because of that reset: every outermost entry from
+    /// Rust into script clears the flag, so a termination already handled
+    /// cannot make a later, unrelated call look terminated.
+    ///
     /// An embedder that handles an `Err` from script checks it first: a
     /// termination must keep unwinding, and the `RangeError: Out of memory`
     /// pending after running out of memory is not a script error to report.

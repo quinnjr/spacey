@@ -150,6 +150,11 @@ pub type OwnPropertyHook =
 /// `TypeError`, [`Scope::define`] returns `Ok(false)`), and `None` falls
 /// through to an ordinary define.
 ///
+/// The hook must not call [`Scope::define`] (or anything that defines,
+/// such as [`Scope::set`] of a new property) on its own holder: that runs
+/// the hook again and recurses. Answer `None` to have the engine define
+/// the ordinary property instead.
+///
 /// # Examples
 ///
 /// ```
