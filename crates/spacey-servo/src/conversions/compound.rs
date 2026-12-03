@@ -11,29 +11,14 @@
 //! generated dictionary conversion is made of. Unions need no helper: the
 //! generator emits the per-member checks itself.
 
-use spacey_spidermonkey::machine::{JsResult, Key, Local, Obj, Scope, ValueType, WellKnown};
+use spacey_spidermonkey::machine::{
+    Descriptor, JsResult, Key, Local, Obj, Scope, ValueType, WellKnown,
+};
 
 use super::{ConversionResult, FromJsVal, ToJsVal};
 
 fn not_iterable<T>() -> JsResult<ConversionResult<T>> {
     Ok(ConversionResult::Failure("Value is not iterable.".into()))
-}
-
-/// Whether `v` is an array, by the global `Array.isArray`. The engine has
-/// no public array check, so a script that replaces `Array.isArray` changes
-/// the answer for objects that have no `@@iterator`.
-fn is_array<'s>(s: &mut Scope<'s>, v: Local<'s, Obj>) -> JsResult<bool> {
-    let global = s.global_object();
-    let array = s.get(global, "Array")?;
-    let Some(array) = s.to_object_local(array) else {
-        return Ok(false);
-    };
-    let is_array = s.get(array, "isArray")?;
-    if !s.is_callable(is_array) {
-        return Ok(false);
-    }
-    let r = s.call(is_array, array, &[v.value()])?;
-    Ok(s.to_boolean(r))
 }
 
 /// Converts the elements of the iterator `iterator` with `config`.
@@ -53,7 +38,9 @@ where
     loop {
         let result = s.call(next, iterator, &[])?;
         let Some(result) = s.to_object_local(result) else {
-            return not_iterable();
+            return Ok(ConversionResult::Failure(
+                "Iterator result is not an object.".into(),
+            ));
         };
         let done = s.get(result, "done")?;
         if s.to_boolean(done) {
@@ -68,7 +55,7 @@ where
 }
 
 /// A `sequence<T>`: anything iterable, or (without an `@@iterator`) an
-/// array. An element that fails to convert fails the sequence; the
+/// array (by its internal class, so a script cannot fake one). An element that fails to convert fails the sequence; the
 /// iterator is not closed afterwards.
 ///
 /// # Examples
@@ -105,7 +92,7 @@ where
             let iterator = s.call(method, obj, &[])?;
             return collect_iterator(s, iterator, &config);
         }
-        if !is_array(s, obj)? {
+        if !s.is_array(obj) {
             return not_iterable();
         }
         let length = s.get(obj, "length")?;
@@ -191,8 +178,16 @@ impl<V: ToJsVal> ToJsVal for Record<V> {
         let obj = s.new_object();
         for (name, value) in &self.0 {
             let value = value.to_js(s);
-            // A fresh ordinary object accepts every data property.
-            let _ = s.set(obj, name.as_str(), value);
+            let desc = Descriptor {
+                value: Some(value),
+                writable: Some(true),
+                enumerable: Some(true),
+                configurable: Some(true),
+                ..Descriptor::default()
+            };
+            // CreateDataProperty on a fresh ordinary object cannot be
+            // rejected, and it runs no setter.
+            let _ = s.define(obj, name.as_str(), desc);
         }
         obj.value()
     }
@@ -336,10 +331,21 @@ mod tests {
     }
 
     #[test]
-    fn test_sequence_without_usable_array_is_array_is_not_iterable() {
-        // The array check is the global `Array.isArray`; without one nothing is an array.
-        assert_eq!(ints("Array.isArray = 1; [1]"), not_iterable());
-        assert_eq!(ints("Array = 1; [1]"), not_iterable());
+    fn test_sequence_array_check_ignores_script_and_array_likes() {
+        let spoof = "Array.isArray = function () { return true; }; ({length: 1, 0: 1})";
+        assert_eq!(ints(spoof), not_iterable());
+        assert_eq!(ints("Array = 1; [1]"), ConversionResult::Success(vec![1]));
+        assert_eq!(ints("({length: Infinity})"), not_iterable());
+    }
+
+    #[test]
+    fn test_sequence_from_arrays_with_redefined_length() {
+        let sparse = "var a = [1]; a.length = 3; a";
+        assert_eq!(ints(sparse), ConversionResult::Success(vec![1, 0, 0]));
+        let cut = "var a = [1, 2, 3]; a.length = 1; a";
+        assert_eq!(ints(cut), ConversionResult::Success(vec![1]));
+        let frozen = "var a = [1, 2]; Object.defineProperty(a, 'length', {writable: false}); a";
+        assert_eq!(ints(frozen), ConversionResult::Success(vec![1, 2]));
     }
 
     #[test]
@@ -367,7 +373,10 @@ mod tests {
         });
         let bad_result = "var o = {}; o[Symbol.iterator] = function () { return \
                           { next: function () { return 1; } }; }; o";
-        assert_eq!(ints(bad_result), not_iterable());
+        assert_eq!(
+            ints(bad_result),
+            ConversionResult::Failure("Iterator result is not an object.".into())
+        );
     }
 
     #[test]
@@ -432,6 +441,42 @@ mod tests {
             let v = rec.to_js(s);
             let back = Record::<String>::from_js(s, v, StringificationBehavior::Default).unwrap();
             assert_eq!(back, ConversionResult::Success(rec));
+        });
+    }
+
+    #[test]
+    fn test_record_to_js_creates_data_properties() {
+        let src = "var calls = 0; Object.defineProperty(Object.prototype, 'k', \
+                   {set: function () { calls++; throw new Error('setter'); }, \
+                   configurable: true}); calls";
+        with_js(src, |s, _| {
+            let rec = Record(vec![("k".to_owned(), 1_i32), ("__proto__".to_owned(), 2)]);
+            let v = rec.to_js(s);
+            assert!(!s.has_pending_exception());
+            let o = s.to_object_local(v).unwrap();
+            let k = s.get_own_descriptor(o, "k").unwrap().unwrap();
+            assert_eq!(k.enumerable, Some(true));
+            assert_eq!(s.as_number(k.value.unwrap()), Some(1.0));
+            let p = s.get_own_descriptor(o, "__proto__").unwrap().unwrap();
+            assert_eq!(s.as_number(p.value.unwrap()), Some(2.0));
+            let g = s.global_object();
+            let calls = s.get(g, "calls").unwrap();
+            assert_eq!(s.as_number(calls), Some(0.0));
+            let proto = s.get(o, "toString").unwrap();
+            assert!(s.is_callable(proto));
+        });
+    }
+
+    #[test]
+    fn test_sequence_to_js_ignores_prototype_setters() {
+        let src = "Object.defineProperty(Array.prototype, '0', \
+                   {set: function () { throw new Error('s'); }, configurable: true}); 0";
+        with_js(src, |s, _| {
+            let v = vec![1_i32].to_js(s);
+            assert!(!s.has_pending_exception());
+            let o = s.to_object_local(v).unwrap();
+            let e = s.get(o, 0u32).unwrap();
+            assert_eq!(s.as_number(e), Some(1.0));
         });
     }
 

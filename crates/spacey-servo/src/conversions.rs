@@ -11,8 +11,9 @@
 //! the integer types (with [`ConversionBehavior`]), floats, [`Finite`]
 //! floats, `DOMString`, [`UsvString`], [`ByteString`], nullable types
 //! (`Option<T>`), `any` (`Local`) and `object` (`Local<Obj>`).
-//! Sequences (`Vec<T>`), [`Record`] and the dictionary helpers live in the
-//! `compound` submodule. [`find_enum_value`] matches a string against an enumeration's values.
+//! Sequences (`Vec<T>`), [`Record`] and the dictionary helpers
+//! ([`dictionary_object`], [`get_dictionary_member`]) are in the same
+//! module. [`find_enum_value`] matches a string against an enumeration's values.
 //!
 //! # Examples
 //!
