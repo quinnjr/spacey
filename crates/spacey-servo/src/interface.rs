@@ -44,7 +44,7 @@ use std::collections::HashSet;
 use spacey_spidermonkey::machine::{
     AccessorSpec, Args, Class, ConstantSpec, Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, HostFn,
     HostObject, IntoKey, JsResult, Key, Local, MethodSpec, Obj, RealmHandle, RegistrySlot, Scope,
-    WellKnown,
+    Thrown, WellKnown,
 };
 
 /// The realm embedder-data slot (see `Scope::set_realm_data`) this module
@@ -597,11 +597,21 @@ pub fn this_object<'s>(
     {
         return Ok(obj);
     }
+    Err(throw_illegal_receiver(s, spec, member))
+}
+
+/// Throws the `TypeError` for `member` called on an object that does not
+/// implement `spec`.
+pub(crate) fn throw_illegal_receiver(
+    s: &mut Scope<'_>,
+    spec: &'static InterfaceSpec,
+    member: &str,
+) -> Thrown {
     let message = format!(
         "'{member}' called on an object that does not implement interface {}.",
         spec.name
     );
-    Err(s.throw_error(ErrorKind::Type, &message))
+    s.throw_error(ErrorKind::Type, &message)
 }
 
 #[cfg(test)]

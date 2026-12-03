@@ -17,6 +17,9 @@
 //! - **Legacy platform objects** ([`LegacyPlatformObject`], [`legacy_get`]
 //!   and the other `legacy_*` hooks): indexed and named properties, as on
 //!   `HTMLCollection` and `Storage`.
+//! - **Iterables, maplike and setlike** ([`Iterable`], [`Maplike`],
+//!   [`Setlike`] and their method tables): `keys`, `values`, `entries`,
+//!   `forEach` and iterator objects.
 //!
 //! # Examples
 //!
@@ -38,6 +41,7 @@ mod dom_exception;
 mod error;
 mod exotic;
 mod interface;
+mod iterable;
 mod realm;
 mod reflector;
 
@@ -59,6 +63,11 @@ pub use interface::{
     ConstructorSpec, INTERFACE_REALM_DATA_SLOT, InterfaceSpec, PrototypeParentHook,
     interface_object, interface_prototype, resolve_all_global_interfaces, resolve_global_interface,
     this_object,
+};
+pub use iterable::{
+    Iterable, Maplike, Setlike, define_iterator_symbol, define_maplike_iterator_symbol,
+    define_setlike_iterator_symbol, iterable_methods, maplike_attributes, maplike_methods,
+    setlike_attributes, setlike_methods,
 };
 pub use realm::{
     Completion, RealmId, ScriptError, ScriptErrorKind, discard_realm, evaluate_in_realm,
