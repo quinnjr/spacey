@@ -123,8 +123,8 @@ jobs:
         with:
           toolchain: nightly
 
-      - name: Publish spacey-spidermonkey
-        run: cargo publish -p spacey-spidermonkey --token ${{ secrets.CRATES_IO_TOKEN }}
+      - name: Publish spacey-crow
+        run: cargo publish -p spacey-crow --token ${{ secrets.CRATES_IO_TOKEN }}
 
       - name: Wait for crates.io indexing
         run: sleep 30

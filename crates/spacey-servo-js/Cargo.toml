@@ -24,8 +24,7 @@ doctest = false
 [dependencies]
 # Must match the version Servo's generated bindings were written against.
 mozjs = { version = "=0.28.0", default-features = false }
-spacey-servo = { path = "../spacey-servo" }
-spacey-spidermonkey = { path = "../spacey-spidermonkey" }
+spacey-crow = { path = "../spacey-crow" }
 
 # These mirror the `mozjs` features one-to-one so that Servo's own feature
 # plumbing (`js/jit`, `js/debugmozjs`, ...) keeps working unchanged.

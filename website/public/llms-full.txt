@@ -101,7 +101,7 @@ To create a modern, memory-safe JavaScript engine that can serve as Servo's nati
 ```
 spacey/
 ├── crates/
-│   ├── spacey-spidermonkey/    # Core JS engine
+│   ├── spacey-crow/            # Core JS engine + Servo integration
 │   │   ├── lexer/              # Tokenization
 │   │   ├── parser/             # AST generation
 │   │   ├── ast/                # AST types

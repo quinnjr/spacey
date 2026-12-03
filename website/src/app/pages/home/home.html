@@ -272,21 +272,17 @@
           <!-- Crates -->
           <div class="grid md:grid-cols-3 gap-4">
             <div class="p-4 rounded-xl" style="background: rgba(255, 113, 57, 0.05); border: 1px solid rgba(255, 113, 57, 0.2);">
-              <div class="font-mono mb-2" style="color: #ff7139;">spacey-spidermonkey</div>
-              <div class="text-xs" style="color: var(--color-text-muted);">Core JS engine library</div>
+              <div class="font-mono mb-2" style="color: #ff7139;">spacey-crow</div>
+              <div class="text-xs" style="color: var(--color-text-muted);">Core JS engine and Servo integration</div>
             </div>
             <div class="p-4 rounded-xl" style="background: rgba(144, 89, 255, 0.05); border: 1px solid rgba(144, 89, 255, 0.2);">
               <div class="font-mono mb-2" style="color: #9059ff;">spacey-macros</div>
               <div class="text-xs" style="color: var(--color-text-muted);">Developer-friendly utility macros</div>
             </div>
-            <div class="p-4 rounded-xl" style="background: rgba(59, 130, 246, 0.05); border: 1px solid rgba(59, 130, 246, 0.2);">
-              <div class="font-mono mb-2" style="color: #3b82f6;">spacey-servo</div>
-              <div class="text-xs" style="color: var(--color-text-muted);">Servo browser integration</div>
-            </div>
             <a routerLink="/crates" class="p-4 rounded-xl flex items-center justify-center transition-all hover:scale-105" style="background: rgba(236, 72, 153, 0.05); border: 1px solid rgba(236, 72, 153, 0.2);">
               <div class="text-center">
                 <div class="font-mono mb-1" style="color: #ec4899;">View All →</div>
-                <div class="text-xs" style="color: var(--color-text-muted);">4 crates on crates.io</div>
+                <div class="text-xs" style="color: var(--color-text-muted);">3 crates on crates.io</div>
               </div>
             </a>
           </div>
@@ -340,7 +336,7 @@
               <span class="text-xs font-mono" style="color: var(--color-text-muted);">main.rs</span>
               <button class="text-xs transition-colors hover:text-white" style="color: var(--color-text-muted);" (click)="copyCode('rust')">Copy</button>
             </div>
-            <pre class="p-4 overflow-x-auto text-sm"><code style="color: var(--color-text-muted);"><span style="color: #9059ff;">use</span> spacey_spidermonkey::Engine;
+            <pre class="p-4 overflow-x-auto text-sm"><code style="color: var(--color-text-muted);"><span style="color: #9059ff;">use</span> spacey_crow::Engine;
 
 <span style="color: #9059ff;">fn</span> <span style="color: #ff7139;">main</span>() {{ '{' }}
     <span style="color: #9059ff;">let mut</span> engine = Engine::new();

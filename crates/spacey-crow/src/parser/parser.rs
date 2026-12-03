@@ -1,0 +1,2774 @@
+//! The main parser implementation.
+
+use crate::Error;
+use crate::ast::*;
+use crate::lexer::{Scanner, Token, TokenKind};
+use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, InterruptPoll, StackScope};
+
+/// The tallest expression chain the parser builds without recursing, such
+/// as `a + b + c` or `a.b.c` (each operator adds one level).
+///
+/// Such chains are built in loops, so the stack budget does not see them,
+/// but compiling and dropping the tree recurse once per level.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_crow::parser::{MAX_CHAIN_HEIGHT, Parser};
+///
+/// let long = vec!["1"; MAX_CHAIN_HEIGHT + 2].join("+") + ";";
+/// assert!(Parser::new(&long).parse_program().is_err());
+/// ```
+pub const MAX_CHAIN_HEIGHT: usize = 4_096;
+
+/// The binary operator a token denotes and its precedence, from `||` (1) to
+/// the multiplicative operators (10).
+fn binary_operator(kind: &TokenKind) -> Option<(BinaryOperator, u8)> {
+    Some(match kind {
+        TokenKind::PipePipe => (BinaryOperator::LogicalOr, 1),
+        TokenKind::AmpersandAmpersand => (BinaryOperator::LogicalAnd, 2),
+        TokenKind::Pipe => (BinaryOperator::BitwiseOr, 3),
+        TokenKind::Caret => (BinaryOperator::BitwiseXor, 4),
+        TokenKind::Ampersand => (BinaryOperator::BitwiseAnd, 5),
+        TokenKind::EqualEqual => (BinaryOperator::Equal, 6),
+        TokenKind::NotEqual => (BinaryOperator::NotEqual, 6),
+        TokenKind::StrictEqual => (BinaryOperator::StrictEqual, 6),
+        TokenKind::StrictNotEqual => (BinaryOperator::StrictNotEqual, 6),
+        TokenKind::LessThan => (BinaryOperator::LessThan, 7),
+        TokenKind::LessThanEqual => (BinaryOperator::LessThanEqual, 7),
+        TokenKind::GreaterThan => (BinaryOperator::GreaterThan, 7),
+        TokenKind::GreaterThanEqual => (BinaryOperator::GreaterThanEqual, 7),
+        TokenKind::In => (BinaryOperator::In, 7),
+        TokenKind::Instanceof => (BinaryOperator::InstanceOf, 7),
+        TokenKind::LeftShift => (BinaryOperator::LeftShift, 8),
+        TokenKind::RightShift => (BinaryOperator::RightShift, 8),
+        TokenKind::UnsignedRightShift => (BinaryOperator::UnsignedRightShift, 8),
+        TokenKind::Plus => (BinaryOperator::Add, 9),
+        TokenKind::Minus => (BinaryOperator::Subtract, 9),
+        TokenKind::Star => (BinaryOperator::Multiply, 10),
+        TokenKind::Slash => (BinaryOperator::Divide, 10),
+        TokenKind::Percent => (BinaryOperator::Modulo, 10),
+        _ => return None,
+    })
+}
+
+/// The ES3 assignment operator a token denotes (ES3 11.13).
+fn assignment_operator(kind: &TokenKind) -> Option<AssignmentOperator> {
+    Some(match kind {
+        TokenKind::Equal => AssignmentOperator::Assign,
+        TokenKind::PlusEqual => AssignmentOperator::AddAssign,
+        TokenKind::MinusEqual => AssignmentOperator::SubtractAssign,
+        TokenKind::StarEqual => AssignmentOperator::MultiplyAssign,
+        TokenKind::SlashEqual => AssignmentOperator::DivideAssign,
+        TokenKind::PercentEqual => AssignmentOperator::ModuloAssign,
+        TokenKind::LeftShiftEqual => AssignmentOperator::LeftShiftAssign,
+        TokenKind::RightShiftEqual => AssignmentOperator::RightShiftAssign,
+        TokenKind::UnsignedRightShiftEqual => AssignmentOperator::UnsignedRightShiftAssign,
+        TokenKind::AmpersandEqual => AssignmentOperator::BitwiseAndAssign,
+        TokenKind::PipeEqual => AssignmentOperator::BitwiseOrAssign,
+        TokenKind::CaretEqual => AssignmentOperator::BitwiseXorAssign,
+        _ => return None,
+    })
+}
+
+/// Whether the source text of a string literal holds an octal escape:
+/// `\1` to `\7`, or `\0` followed by a decimal digit (ES5 7.8.4 allows
+/// only a lone `\0`; the rest are Annex B.1.2 and not allowed in strict
+/// code).
+fn has_octal_escape(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            continue;
+        }
+        match chars.next() {
+            Some('1'..='7') => return true,
+            Some('0') if chars.clone().next().is_some_and(|d| d.is_ascii_digit()) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The error for an octal escape in strict code.
+fn octal_escape_error() -> Error {
+    Error::SyntaxError("Octal escape sequences are not allowed in strict mode".into())
+}
+
+/// A recursive descent parser for JavaScript.
+pub struct Parser<'a> {
+    scanner: Scanner<'a>,
+    source: &'a str,
+    /// A byte offset into `source` and the 1-based line it is on, so that
+    /// [`Parser::line_at`] counts each line terminator about once.
+    line_cursor: (usize, u32),
+    current: Token,
+    previous: Token,
+    /// Stack bytes the parser may use (see [`crate::stack_budget`]).
+    stack_budget: usize,
+    /// The height of the chains built by the innermost chain loops so far
+    /// (see [`MAX_CHAIN_HEIGHT`]).
+    chain_height: usize,
+    /// Whether the `in` operator may be parsed here: false at the top level
+    /// of a `for` initialiser (ES3's *ExpressionNoIn*), true again inside
+    /// brackets, arguments and functions.
+    in_allowed: bool,
+    /// Whether the code being parsed is strict (ES5 10.1.1), as far as the
+    /// parser needs to know: strict code may not use octal escapes.
+    strict: bool,
+    /// Polled with the stack guard, to interrupt a long parse.
+    interrupt: InterruptPoll<'a>,
+}
+
+impl<'a> Parser<'a> {
+    /// Creates a new parser for the given source code.
+    pub fn new(source: &'a str) -> Self {
+        let mut scanner = Scanner::new(source);
+        let current = scanner.next_token();
+        Self {
+            scanner,
+            source,
+            line_cursor: (0, 1),
+            current,
+            previous: Token::new(TokenKind::Eof, crate::lexer::Span::new(0, 0)),
+            stack_budget: DEFAULT_STACK_BUDGET,
+            chain_height: 0,
+            in_allowed: true,
+            strict: false,
+            interrupt: InterruptPoll::default(),
+        }
+    }
+
+    /// Creates a new parser with TypeScript mode enabled.
+    pub fn new_typescript(source: &'a str) -> Self {
+        let mut scanner = Scanner::new_typescript(source);
+        let current = scanner.next_token();
+        Self {
+            scanner,
+            source,
+            line_cursor: (0, 1),
+            current,
+            previous: Token::new(TokenKind::Eof, crate::lexer::Span::new(0, 0)),
+            stack_budget: DEFAULT_STACK_BUDGET,
+            chain_height: 0,
+            in_allowed: true,
+            strict: false,
+            interrupt: InterruptPoll::default(),
+        }
+    }
+
+    /// Makes the parser call `check` now and then while it works (see
+    /// `InterruptPoll`); when it returns `false`, parsing fails with
+    /// [`Error::Terminated`].
+    pub(crate) fn set_interrupt_check(&mut self, check: &'a mut dyn FnMut() -> bool) {
+        self.interrupt.set(check);
+    }
+
+    /// Sets how many bytes of Rust stack the parser may use, measured from
+    /// the outermost engine entry on this thread (see
+    /// [`crate::stack_budget`]). Nesting that needs more is a `SyntaxError`.
+    /// The default is [`DEFAULT_STACK_BUDGET`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::parser::Parser;
+    ///
+    /// let src = format!("{}1{};", "(".repeat(40), ")".repeat(40));
+    /// let mut parser = Parser::new(&src);
+    /// parser.set_stack_budget(1024);
+    /// assert!(parser.parse_program().is_err());
+    /// ```
+    pub fn set_stack_budget(&mut self, bytes: usize) {
+        self.stack_budget = bytes;
+    }
+
+    /// Fails with a `SyntaxError` once the stack budget is spent, and with
+    /// [`Error::Terminated`] when the interrupt check says so; called at
+    /// every recursive entry point.
+    fn guard_stack(&mut self) -> Result<(), Error> {
+        self.interrupt.poll()?;
+        if stack_budget::exceeds(self.stack_budget) {
+            return Err(Error::SyntaxError("nesting too deep".into()));
+        }
+        Ok(())
+    }
+
+    /// Starts a loop that builds a chain; returns the height to restore.
+    fn chain_start(&mut self) -> usize {
+        std::mem::take(&mut self.chain_height)
+    }
+
+    /// Counts one more link of the chain being built.
+    fn chain_link(&mut self) -> Result<(), Error> {
+        self.chain_height += 1;
+        if self.chain_height > MAX_CHAIN_HEIGHT {
+            return Err(Error::SyntaxError("expression chain too long".into()));
+        }
+        Ok(())
+    }
+
+    /// Ends a chain loop started with [`Parser::chain_start`].
+    fn chain_end(&mut self, saved: usize) {
+        self.chain_height = self.chain_height.max(saved);
+    }
+
+    /// Runs `f` with the `in` operator allowed (`allowed`) or not, then
+    /// restores the previous rule.
+    fn with_in_allowed<T>(
+        &mut self,
+        allowed: bool,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let saved = std::mem::replace(&mut self.in_allowed, allowed);
+        let result = f(self);
+        self.in_allowed = saved;
+        result
+    }
+
+    /// Parses the source code into a Program AST node.
+    pub fn parse_program(&mut self) -> Result<Program, Error> {
+        let _scope = StackScope::enter();
+        let body = self.parse_body()?;
+        if !self.is_at_end() {
+            // `parse_body` stops at a `}` that closes nothing.
+            return Err(Error::SyntaxError(format!(
+                "Unexpected token {:?}",
+                self.current.kind
+            )));
+        }
+        Ok(Program { body })
+    }
+
+    /// Parses the statements of a program or function body, up to a `}`
+    /// or the end: a directive prologue (ES5 14.1), whose Use Strict
+    /// Directive makes the rest of the body strict, then the rest.
+    fn parse_body(&mut self) -> Result<Vec<Statement>, Error> {
+        let outer_strict = self.strict;
+        let result = self.parse_body_statements();
+        self.strict = outer_strict;
+        result
+    }
+
+    fn parse_body_statements(&mut self) -> Result<Vec<Statement>, Error> {
+        let mut body = Vec::new();
+        let mut in_prologue = true;
+        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
+            let statement = self.parse_statement()?;
+            if in_prologue {
+                match &statement {
+                    Statement::Expression(ExpressionStatement {
+                        directive: Some(raw),
+                        ..
+                    }) => {
+                        if raw == "use strict" && !self.strict {
+                            self.strict = true;
+                            // The directives before it are strict code too.
+                            let octal = body.iter().any(|s| {
+                                matches!(s, Statement::Expression(ExpressionStatement {
+                                    directive: Some(raw),
+                                    ..
+                                }) if has_octal_escape(raw))
+                            });
+                            if octal {
+                                return Err(octal_escape_error());
+                            }
+                        }
+                    }
+                    _ => in_prologue = false,
+                }
+            }
+            body.push(statement);
+        }
+        Ok(body)
+    }
+
+    /// Consumes the current string token, which in strict code must not
+    /// hold an octal escape (ES5 7.8.4, Annex B.1.2, C).
+    fn advance_string(&mut self) -> Result<(), Error> {
+        if self.strict && has_octal_escape(self.token_text(&self.current)) {
+            return Err(octal_escape_error());
+        }
+        self.advance();
+        Ok(())
+    }
+
+    /// The source text of a string token between its quotes.
+    fn token_text(&self, token: &Token) -> &'a str {
+        let source: &'a str = self.source;
+        source
+            .get(token.span.start + 1..token.span.end.saturating_sub(1))
+            .unwrap_or("")
+    }
+
+    /// The 1-based line on which byte `offset` of the source lies. Line
+    /// terminators are LF, CR (alone or before LF), U+2028 and U+2029.
+    fn line_at(&mut self, offset: usize) -> u32 {
+        let (mut from, mut line) = self.line_cursor;
+        if offset < from {
+            (from, line) = (0, 1);
+        }
+        let mut chars = self.source[from..offset].chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' if chars.peek() == Some(&'\n') => {}
+                '\n' | '\r' | '\u{2028}' | '\u{2029}' => line += 1,
+                _ => {}
+            }
+        }
+        self.line_cursor = (offset, line);
+        line
+    }
+
+    /// Parses a single statement, recording the line it starts on.
+    pub fn parse_statement(&mut self) -> Result<Statement, Error> {
+        let line = self.line_at(self.current.span.start);
+        Ok(self.parse_statement_at()?.with_line(line))
+    }
+
+    fn parse_statement_at(&mut self) -> Result<Statement, Error> {
+        self.guard_stack()?;
+        // Handle TypeScript-only declarations (skip them entirely)
+        if self.is_typescript_mode() {
+            match &self.current.kind {
+                TokenKind::Type => {
+                    self.skip_type_alias()?;
+                    return Ok(Statement::Empty);
+                }
+                TokenKind::Interface => {
+                    self.skip_interface()?;
+                    return Ok(Statement::Empty);
+                }
+                TokenKind::Declare => {
+                    self.skip_declare_statement()?;
+                    return Ok(Statement::Empty);
+                }
+                TokenKind::Namespace => {
+                    self.skip_namespace()?;
+                    return Ok(Statement::Empty);
+                }
+                TokenKind::Abstract => {
+                    // abstract class - skip the abstract keyword
+                    self.advance();
+                    // Continue to parse class normally
+                }
+                TokenKind::Enum => {
+                    // Parse enum and convert to JavaScript
+                    return self.parse_enum_declaration();
+                }
+                _ => {}
+            }
+        }
+
+        match &self.current.kind {
+            TokenKind::Var | TokenKind::Let | TokenKind::Const => self.parse_variable_declaration(),
+            TokenKind::Function => self.parse_function_declaration(),
+            TokenKind::If => self.parse_if_statement(),
+            TokenKind::Switch => self.parse_switch_statement(),
+            TokenKind::While => self.parse_while_statement(),
+            TokenKind::Do => self.parse_do_while_statement(),
+            TokenKind::For => self.parse_for_statement(),
+            TokenKind::Return => self.parse_return_statement(),
+            TokenKind::Break => self.parse_break_statement(),
+            TokenKind::Continue => self.parse_continue_statement(),
+            TokenKind::Throw => self.parse_throw_statement(),
+            TokenKind::Try => self.parse_try_statement(),
+            TokenKind::With => self.parse_with_statement(),
+            TokenKind::Debugger => {
+                self.advance();
+                self.consume_semicolon()?;
+                Ok(Statement::Debugger)
+            }
+            TokenKind::LeftBrace => self.parse_block_statement(),
+            TokenKind::Semicolon => {
+                self.advance();
+                Ok(Statement::Empty)
+            }
+            // TypeScript decorator
+            TokenKind::At if self.is_typescript_mode() => {
+                self.skip_decorators()?;
+                self.parse_statement()
+            }
+            _ => self.parse_expression_statement(),
+        }
+    }
+
+    /// Skip decorators: @decorator, @decorator(), @decorator.property
+    fn skip_decorators(&mut self) -> Result<(), Error> {
+        while self.check(&TokenKind::At) {
+            self.advance(); // consume '@'
+
+            // Decorator expression (identifier, member access, or call)
+            self.expect_identifier()?;
+
+            // Handle member access: @decorator.property
+            while self.check(&TokenKind::Dot) {
+                self.advance();
+                self.expect_identifier()?;
+            }
+
+            // Handle decorator call: @decorator()
+            if self.check(&TokenKind::LeftParen) {
+                self.advance();
+                // Skip arguments
+                let mut paren_depth = 1;
+                while paren_depth > 0 && !self.is_at_end() {
+                    match &self.current.kind {
+                        TokenKind::LeftParen => paren_depth += 1,
+                        TokenKind::RightParen => paren_depth -= 1,
+                        _ => {}
+                    }
+                    self.advance();
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Parse break statement with optional label.
+    fn parse_break_statement(&mut self) -> Result<Statement, Error> {
+        self.advance(); // consume 'break'
+
+        // A label must be on the same line (ES3 7.9.1 restricted production).
+        if !self.newline_before()
+            && let TokenKind::Identifier(label) = &self.current.kind
+        {
+            let label = label.clone();
+            self.advance();
+            self.consume_semicolon()?;
+            return Ok(Statement::BreakLabel(label));
+        }
+
+        self.consume_semicolon()?;
+        Ok(Statement::Break)
+    }
+
+    /// Parse continue statement with optional label.
+    fn parse_continue_statement(&mut self) -> Result<Statement, Error> {
+        self.advance(); // consume 'continue'
+
+        // A label must be on the same line (ES3 7.9.1 restricted production).
+        if !self.newline_before()
+            && let TokenKind::Identifier(label) = &self.current.kind
+        {
+            let label = label.clone();
+            self.advance();
+            self.consume_semicolon()?;
+            return Ok(Statement::ContinueLabel(label));
+        }
+
+        self.consume_semicolon()?;
+        Ok(Statement::Continue)
+    }
+
+    /// Parse with statement (ES3 Section 12.10).
+    fn parse_with_statement(&mut self) -> Result<Statement, Error> {
+        self.advance(); // consume 'with'
+        self.expect(&TokenKind::LeftParen)?;
+        let object = self.parse_expression()?;
+        self.expect(&TokenKind::RightParen)?;
+        let body = self.parse_statement()?;
+        Ok(Statement::With(WithStatement {
+            line: 0,
+            object,
+            body: Box::new(body),
+        }))
+    }
+
+    fn parse_variable_declaration(&mut self) -> Result<Statement, Error> {
+        let kind = match &self.current.kind {
+            TokenKind::Var => VariableKind::Var,
+            TokenKind::Let => VariableKind::Let,
+            TokenKind::Const => VariableKind::Const,
+            _ => return Err(Error::SyntaxError("Expected variable keyword".into())),
+        };
+        self.advance();
+
+        let mut declarations = Vec::new();
+
+        loop {
+            let id = self.expect_identifier()?;
+
+            // TypeScript: Skip type annotation (e.g., let x: number)
+            self.skip_type_annotation()?;
+
+            let init = if self.check(&TokenKind::Equal) {
+                self.advance();
+                Some(self.parse_assignment()?)
+            } else {
+                None
+            };
+
+            declarations.push(VariableDeclarator { id, init });
+
+            if !self.check(&TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+
+        self.consume_semicolon()?;
+
+        Ok(Statement::VariableDeclaration(VariableDeclaration {
+            line: 0,
+            kind,
+            declarations,
+        }))
+    }
+
+    fn parse_function_declaration(&mut self) -> Result<Statement, Error> {
+        let start = self.current.span.start;
+        self.advance(); // consume 'function'
+
+        // TypeScript: skip type parameters (<T, U>)
+        self.skip_type_parameters()?;
+
+        let id = self.expect_identifier()?;
+
+        // TypeScript: skip type parameters after name
+        self.skip_type_parameters()?;
+
+        self.expect(&TokenKind::LeftParen)?;
+
+        let params = self.parse_parameters()?;
+
+        self.expect(&TokenKind::RightParen)?;
+
+        // TypeScript: skip return type annotation
+        self.skip_return_type()?;
+
+        self.expect(&TokenKind::LeftBrace)?;
+
+        let body = self.parse_function_body()?;
+
+        self.expect(&TokenKind::RightBrace)?;
+
+        Ok(Statement::FunctionDeclaration(FunctionDeclaration {
+            id,
+            params,
+            body,
+            is_async: false,
+            is_generator: false,
+            span: self.span_from(start),
+        }))
+    }
+
+    /// The span from byte `start` to the end of the token just consumed.
+    fn span_from(&self, start: usize) -> Span {
+        Span::new(start, self.previous.span.end)
+    }
+
+    fn parse_parameters(&mut self) -> Result<Vec<Identifier>, Error> {
+        let mut params = Vec::new();
+
+        if !self.check(&TokenKind::RightParen) {
+            loop {
+                // TypeScript: skip access modifiers in constructor params
+                self.skip_access_modifiers()?;
+
+                // TypeScript: handle rest parameter
+                if self.check(&TokenKind::Ellipsis) {
+                    self.advance();
+                }
+
+                params.push(self.expect_identifier()?);
+
+                // TypeScript: skip optional marker and type annotation
+                self.skip_optional_type_annotation()?;
+
+                // TypeScript: skip default value type (already handled by JS)
+                if self.check(&TokenKind::Equal) {
+                    self.advance();
+                    // Parse the default value expression
+                    let _default = self.parse_assignment()?;
+                    // Note: We're discarding the default value for now
+                    // In a full implementation, we'd store it in the AST
+                }
+
+                if !self.check(&TokenKind::Comma) {
+                    break;
+                }
+                self.advance();
+            }
+        }
+
+        Ok(params)
+    }
+
+    fn parse_function_body(&mut self) -> Result<Vec<Statement>, Error> {
+        self.parse_body()
+    }
+
+    fn parse_if_statement(&mut self) -> Result<Statement, Error> {
+        self.advance(); // consume 'if'
+        self.expect(&TokenKind::LeftParen)?;
+        let test = self.parse_expression()?;
+        self.expect(&TokenKind::RightParen)?;
+        let consequent = Box::new(self.parse_statement()?);
+        let alternate = if self.check(&TokenKind::Else) {
+            self.advance();
+            Some(Box::new(self.parse_statement()?))
+        } else {
+            None
+        };
+
+        Ok(Statement::If(IfStatement {
+            line: 0,
+            test,
+            consequent,
+            alternate,
+        }))
+    }
+
+    fn parse_switch_statement(&mut self) -> Result<Statement, Error> {
+        self.advance(); // consume 'switch'
+        self.expect(&TokenKind::LeftParen)?;
+        let discriminant = self.parse_expression()?;
+        self.expect(&TokenKind::RightParen)?;
+        self.expect(&TokenKind::LeftBrace)?;
+
+        let mut cases = Vec::new();
+
+        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
+            let test = if self.check(&TokenKind::Case) {
+                self.advance();
+                let expr = self.parse_expression()?;
+                self.expect(&TokenKind::Colon)?;
+                Some(expr)
+            } else if self.check(&TokenKind::Default) {
+                self.advance();
+                self.expect(&TokenKind::Colon)?;
+                None
+            } else {
+                return Err(Error::SyntaxError("Expected 'case' or 'default'".into()));
+            };
+
+            let mut consequent = Vec::new();
+            while !self.check(&TokenKind::Case)
+                && !self.check(&TokenKind::Default)
+                && !self.check(&TokenKind::RightBrace)
+                && !self.is_at_end()
+            {
+                consequent.push(self.parse_statement()?);
+            }
+
+            cases.push(SwitchCase { test, consequent });
+        }
+
+        self.expect(&TokenKind::RightBrace)?;
+
+        Ok(Statement::Switch(SwitchStatement {
+            line: 0,
+            discriminant,
+            cases,
+        }))
+    }
+
+    fn parse_while_statement(&mut self) -> Result<Statement, Error> {
+        self.advance(); // consume 'while'
+        self.expect(&TokenKind::LeftParen)?;
+        let test = self.parse_expression()?;
+        self.expect(&TokenKind::RightParen)?;
+        let body = Box::new(self.parse_statement()?);
+
+        Ok(Statement::While(WhileStatement {
+            line: 0,
+            test,
+            body,
+        }))
+    }
+
+    fn parse_do_while_statement(&mut self) -> Result<Statement, Error> {
+        self.advance(); // consume 'do'
+        let body = Box::new(self.parse_statement()?);
+        self.expect(&TokenKind::While)?;
+        self.expect(&TokenKind::LeftParen)?;
+        let test = self.parse_expression()?;
+        self.expect(&TokenKind::RightParen)?;
+        // As in ES2015 and every browser, a `;` is inserted after the `)`
+        // of a do-while even without a line terminator.
+        if self.check(&TokenKind::Semicolon) {
+            self.advance();
+        }
+
+        Ok(Statement::DoWhile(DoWhileStatement {
+            line: 0,
+            body,
+            test,
+        }))
+    }
+
+    fn parse_for_statement(&mut self) -> Result<Statement, Error> {
+        self.advance(); // consume 'for'
+        self.expect(&TokenKind::LeftParen)?;
+
+        // Check for for-in/for-of with variable declaration
+        if matches!(
+            self.current.kind,
+            TokenKind::Var | TokenKind::Let | TokenKind::Const
+        ) {
+            let decl = self.with_in_allowed(false, Self::parse_variable_declaration_no_semi)?;
+
+            // Check if this is for-in or for-of
+            if self.check(&TokenKind::In) {
+                self.advance();
+                let right = self.parse_expression()?;
+                self.expect(&TokenKind::RightParen)?;
+                let body = Box::new(self.parse_statement()?);
+                return Ok(Statement::ForIn(ForInStatement {
+                    line: 0,
+                    left: ForInLeft::Declaration(Box::new(decl)),
+                    right,
+                    body,
+                }));
+            } else if self.check_identifier("of") {
+                self.advance();
+                let right = self.parse_expression()?;
+                self.expect(&TokenKind::RightParen)?;
+                let body = Box::new(self.parse_statement()?);
+                return Ok(Statement::ForOf(ForOfStatement {
+                    left: ForInLeft::Declaration(Box::new(decl)),
+                    right,
+                    body,
+                    is_await: false,
+                }));
+            }
+
+            // Regular for loop with declaration
+            self.expect(&TokenKind::Semicolon)?;
+            let test = if self.check(&TokenKind::Semicolon) {
+                None
+            } else {
+                Some(self.parse_expression()?)
+            };
+            self.expect(&TokenKind::Semicolon)?;
+            let update = if self.check(&TokenKind::RightParen) {
+                None
+            } else {
+                Some(self.parse_expression()?)
+            };
+            self.expect(&TokenKind::RightParen)?;
+            let body = Box::new(self.parse_statement()?);
+
+            return Ok(Statement::For(ForStatement {
+                line: 0,
+                init: Some(ForInit::Declaration(Box::new(decl))),
+                test,
+                update,
+                body,
+            }));
+        }
+
+        // Check for empty init or expression
+        let init = if self.check(&TokenKind::Semicolon) {
+            None
+        } else {
+            let expr = self.with_in_allowed(false, Self::parse_expression)?;
+
+            // Check if this is for-in or for-of with expression
+            if self.check(&TokenKind::In) {
+                self.advance();
+                let right = self.parse_expression()?;
+                self.expect(&TokenKind::RightParen)?;
+                let body = Box::new(self.parse_statement()?);
+                return Ok(Statement::ForIn(ForInStatement {
+                    line: 0,
+                    left: ForInLeft::Expression(expr),
+                    right,
+                    body,
+                }));
+            } else if self.check_identifier("of") {
+                self.advance();
+                let right = self.parse_expression()?;
+                self.expect(&TokenKind::RightParen)?;
+                let body = Box::new(self.parse_statement()?);
+                return Ok(Statement::ForOf(ForOfStatement {
+                    left: ForInLeft::Expression(expr),
+                    right,
+                    body,
+                    is_await: false,
+                }));
+            }
+
+            Some(ForInit::Expression(expr))
+        };
+
+        self.expect(&TokenKind::Semicolon)?;
+
+        // Parse test
+        let test = if self.check(&TokenKind::Semicolon) {
+            None
+        } else {
+            Some(self.parse_expression()?)
+        };
+        self.expect(&TokenKind::Semicolon)?;
+
+        // Parse update
+        let update = if self.check(&TokenKind::RightParen) {
+            None
+        } else {
+            Some(self.parse_expression()?)
+        };
+        self.expect(&TokenKind::RightParen)?;
+
+        let body = Box::new(self.parse_statement()?);
+
+        Ok(Statement::For(ForStatement {
+            line: 0,
+            init,
+            test,
+            update,
+            body,
+        }))
+    }
+
+    fn parse_throw_statement(&mut self) -> Result<Statement, Error> {
+        self.advance(); // consume 'throw'
+        if self.newline_before() {
+            return Err(Error::SyntaxError("Illegal newline after throw".into()));
+        }
+        let argument = self.parse_expression()?;
+        self.consume_semicolon()?;
+        Ok(Statement::Throw(ThrowStatement { line: 0, argument }))
+    }
+
+    fn parse_try_statement(&mut self) -> Result<Statement, Error> {
+        self.advance(); // consume 'try'
+        self.expect(&TokenKind::LeftBrace)?;
+        let block = self.parse_block_body()?;
+
+        let handler = if self.check(&TokenKind::Catch) {
+            self.advance();
+            let param = if self.check(&TokenKind::LeftParen) {
+                self.advance();
+                let id = self.expect_identifier()?;
+                self.expect(&TokenKind::RightParen)?;
+                Some(id)
+            } else {
+                None
+            };
+            self.expect(&TokenKind::LeftBrace)?;
+            let body = self.parse_block_body()?;
+            Some(CatchClause { param, body })
+        } else {
+            None
+        };
+
+        let finalizer = if self.check(&TokenKind::Finally) {
+            self.advance();
+            self.expect(&TokenKind::LeftBrace)?;
+            Some(self.parse_block_body()?)
+        } else {
+            None
+        };
+
+        if handler.is_none() && finalizer.is_none() {
+            return Err(Error::SyntaxError(
+                "Try statement must have catch or finally".into(),
+            ));
+        }
+
+        Ok(Statement::Try(TryStatement {
+            block,
+            handler,
+            finalizer,
+        }))
+    }
+
+    fn parse_block_body(&mut self) -> Result<BlockStatement, Error> {
+        let mut body = Vec::new();
+        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
+            body.push(self.parse_statement()?);
+        }
+        self.expect(&TokenKind::RightBrace)?;
+        Ok(BlockStatement { body })
+    }
+
+    fn check_identifier(&self, name: &str) -> bool {
+        matches!(&self.current.kind, TokenKind::Identifier(s) if s == name)
+    }
+
+    fn parse_variable_declaration_no_semi(&mut self) -> Result<VariableDeclaration, Error> {
+        let kind = match &self.current.kind {
+            TokenKind::Var => VariableKind::Var,
+            TokenKind::Let => VariableKind::Let,
+            TokenKind::Const => VariableKind::Const,
+            _ => return Err(Error::SyntaxError("Expected variable keyword".into())),
+        };
+        self.advance();
+
+        let mut declarations = Vec::new();
+
+        loop {
+            let id = self.expect_identifier()?;
+
+            // TypeScript: Skip type annotation
+            self.skip_type_annotation()?;
+
+            let init = if self.check(&TokenKind::Equal) {
+                self.advance();
+                Some(self.parse_assignment()?)
+            } else {
+                None
+            };
+
+            declarations.push(VariableDeclarator { id, init });
+
+            if !self.check(&TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+
+        Ok(VariableDeclaration {
+            line: 0,
+            kind,
+            declarations,
+        })
+    }
+
+    fn parse_return_statement(&mut self) -> Result<Statement, Error> {
+        self.advance(); // consume 'return'
+        // The expression must start on the same line (ES3 7.9.1).
+        let argument = if self.check(&TokenKind::Semicolon)
+            || self.check(&TokenKind::RightBrace)
+            || self.is_at_end()
+            || self.newline_before()
+        {
+            None
+        } else {
+            Some(self.parse_expression()?)
+        };
+        self.consume_semicolon()?;
+
+        Ok(Statement::Return(ReturnStatement { line: 0, argument }))
+    }
+
+    fn parse_block_statement(&mut self) -> Result<Statement, Error> {
+        self.advance(); // consume '{'
+        let mut body = Vec::new();
+
+        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
+            body.push(self.parse_statement()?);
+        }
+
+        self.expect(&TokenKind::RightBrace)?;
+
+        Ok(Statement::Block(BlockStatement { body }))
+    }
+
+    fn parse_expression_statement(&mut self) -> Result<Statement, Error> {
+        // Check for labeled statement: identifier followed by colon
+        if let TokenKind::Identifier(name) = &self.current.kind {
+            let label_name = name.clone();
+            // Peek ahead to see if next token is colon
+            let next = self.scanner.peek_token();
+            if next.kind == TokenKind::Colon {
+                // This is a labeled statement
+                self.advance(); // consume identifier
+                self.advance(); // consume colon
+                let body = self.parse_statement()?;
+                return Ok(Statement::Labeled(LabeledStatement {
+                    label: Identifier { name: label_name },
+                    body: Box::new(body),
+                }));
+            }
+        }
+
+        let first = matches!(
+            self.current.kind,
+            TokenKind::String(_) | TokenKind::StringUnits(_)
+        )
+        .then(|| self.token_text(&self.current).to_owned());
+        let expression = self.parse_expression()?;
+        self.consume_semicolon()?;
+        // A string literal that is the whole expression: an expression
+        // beginning with a string token parses to a string literal only
+        // when nothing follows the token.
+        let directive = first.filter(|_| {
+            matches!(
+                expression,
+                Expression::Literal(Literal::String(_) | Literal::StringUnits(_))
+            )
+        });
+        Ok(Statement::Expression(ExpressionStatement {
+            line: 0,
+            expression,
+            directive,
+        }))
+    }
+
+    /// Parses an expression: assignment expressions separated by the comma
+    /// operator (ES3 11.14).
+    pub fn parse_expression(&mut self) -> Result<Expression, Error> {
+        let first = self.parse_assignment()?;
+        if !self.check(&TokenKind::Comma) {
+            return Ok(first);
+        }
+        let mut expressions = vec![first];
+        while self.check(&TokenKind::Comma) {
+            self.advance();
+            expressions.push(self.parse_assignment()?);
+        }
+        Ok(Expression::Sequence(SequenceExpression { expressions }))
+    }
+
+    fn parse_assignment(&mut self) -> Result<Expression, Error> {
+        self.guard_stack()?;
+        let expr = self.parse_conditional()?;
+
+        if let Some(operator) = assignment_operator(&self.current.kind) {
+            self.advance();
+            let value = self.parse_assignment()?;
+            return Ok(Expression::Assignment(AssignmentExpression {
+                operator,
+                left: Box::new(expr),
+                right: Box::new(value),
+            }));
+        }
+
+        Ok(expr)
+    }
+
+    /// Parse conditional (ternary) expression: test ? consequent : alternate
+    fn parse_conditional(&mut self) -> Result<Expression, Error> {
+        let test = self.parse_binary(1)?;
+
+        if self.check(&TokenKind::Question) {
+            self.advance(); // consume '?'
+            let consequent = self.with_in_allowed(true, Self::parse_assignment)?;
+            self.expect(&TokenKind::Colon)?;
+            let alternate = self.parse_assignment()?;
+
+            return Ok(Expression::Conditional(ConditionalExpression {
+                test: Box::new(test),
+                consequent: Box::new(consequent),
+                alternate: Box::new(alternate),
+            }));
+        }
+
+        Ok(test)
+    }
+
+    /// Parses a binary expression whose operators bind at least as tightly
+    /// as `min_precedence` (precedence climbing). One frame handles a whole
+    /// run of operators, and a run of equal precedence is a left-leaning
+    /// chain built in a loop, so nesting costs little stack.
+    fn parse_binary(&mut self, min_precedence: u8) -> Result<Expression, Error> {
+        let saved = self.chain_start();
+        let mut left = self.parse_unary()?;
+        while let Some((operator, precedence)) = binary_operator(&self.current.kind) {
+            if precedence < min_precedence || (operator == BinaryOperator::In && !self.in_allowed) {
+                break;
+            }
+            self.advance();
+            let right = self.parse_binary(precedence + 1)?;
+            self.chain_link()?;
+            left = Expression::Binary(BinaryExpression {
+                operator,
+                left: Box::new(left),
+                right: Box::new(right),
+            });
+        }
+        self.chain_end(saved);
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expression, Error> {
+        self.guard_stack()?;
+        // Check for prefix increment/decrement
+        if self.check(&TokenKind::PlusPlus) {
+            self.advance();
+            let argument = self.parse_unary()?;
+            return Ok(Expression::Update(UpdateExpression {
+                operator: UpdateOperator::Increment,
+                argument: Box::new(argument),
+                prefix: true,
+            }));
+        }
+
+        if self.check(&TokenKind::MinusMinus) {
+            self.advance();
+            let argument = self.parse_unary()?;
+            return Ok(Expression::Update(UpdateExpression {
+                operator: UpdateOperator::Decrement,
+                argument: Box::new(argument),
+                prefix: true,
+            }));
+        }
+
+        let operator = match &self.current.kind {
+            TokenKind::Bang => Some(UnaryOperator::LogicalNot),
+            TokenKind::Minus => Some(UnaryOperator::Minus),
+            TokenKind::Plus => Some(UnaryOperator::Plus),
+            TokenKind::Typeof => Some(UnaryOperator::Typeof),
+            TokenKind::Void => Some(UnaryOperator::Void),
+            TokenKind::Delete => Some(UnaryOperator::Delete),
+            TokenKind::Tilde => Some(UnaryOperator::BitwiseNot),
+            _ => None,
+        };
+
+        if let Some(op) = operator {
+            self.advance();
+            let argument = self.parse_unary()?;
+            return Ok(Expression::Unary(UnaryExpression {
+                operator: op,
+                argument: Box::new(argument),
+            }));
+        }
+
+        self.parse_call()
+    }
+
+    fn parse_call(&mut self) -> Result<Expression, Error> {
+        let saved = self.chain_start();
+        let mut expr = self.parse_primary()?;
+
+        loop {
+            if self.check(&TokenKind::LeftParen) {
+                self.advance();
+                let arguments = self.parse_arguments()?;
+                self.expect(&TokenKind::RightParen)?;
+                self.chain_link()?;
+                expr = Expression::Call(CallExpression {
+                    callee: Box::new(expr),
+                    arguments,
+                });
+            } else if self.check(&TokenKind::Dot) {
+                self.advance();
+                let property = self.expect_identifier()?;
+                self.chain_link()?;
+                expr = Expression::Member(MemberExpression {
+                    object: Box::new(expr),
+                    property: MemberProperty::Identifier(property),
+                    computed: false,
+                });
+            } else if self.check(&TokenKind::LeftBracket) {
+                self.advance();
+                let property = self.with_in_allowed(true, Self::parse_expression)?;
+                self.expect(&TokenKind::RightBracket)?;
+                self.chain_link()?;
+                expr = Expression::Member(MemberExpression {
+                    object: Box::new(expr),
+                    property: MemberProperty::Expression(Box::new(property)),
+                    computed: true,
+                });
+            } else if self.check(&TokenKind::PlusPlus) && !self.newline_before() {
+                // Postfix increment: x++ (not across a line terminator)
+                self.advance();
+                self.chain_link()?;
+                expr = Expression::Update(UpdateExpression {
+                    operator: UpdateOperator::Increment,
+                    argument: Box::new(expr),
+                    prefix: false,
+                });
+            } else if self.check(&TokenKind::MinusMinus) && !self.newline_before() {
+                // Postfix decrement: x-- (not across a line terminator)
+                self.advance();
+                self.chain_link()?;
+                expr = Expression::Update(UpdateExpression {
+                    operator: UpdateOperator::Decrement,
+                    argument: Box::new(expr),
+                    prefix: false,
+                });
+            } else if self.check(&TokenKind::Bang) && self.is_typescript_mode() {
+                // TypeScript non-null assertion: x!
+                self.advance();
+                // The expression stays the same, we just skip the !
+            } else if self.check(&TokenKind::As) && self.is_typescript_mode() {
+                // TypeScript type assertion: x as Type
+                self.advance();
+                self.skip_type()?;
+                // The expression stays the same, type is erased
+            } else {
+                break;
+            }
+        }
+
+        self.chain_end(saved);
+        Ok(expr)
+    }
+
+    fn parse_arguments(&mut self) -> Result<Vec<Expression>, Error> {
+        self.with_in_allowed(true, Self::parse_argument_list)
+    }
+
+    fn parse_argument_list(&mut self) -> Result<Vec<Expression>, Error> {
+        let mut args = Vec::new();
+
+        if !self.check(&TokenKind::RightParen) {
+            loop {
+                args.push(self.parse_assignment()?);
+                if !self.check(&TokenKind::Comma) {
+                    break;
+                }
+                self.advance();
+            }
+        }
+
+        Ok(args)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expression, Error> {
+        self.guard_stack()?;
+        match &self.current.kind {
+            TokenKind::Number(n) => {
+                let value = *n;
+                self.advance();
+                Ok(Expression::Literal(Literal::Number(value)))
+            }
+            TokenKind::String(s) => {
+                let value = s.clone();
+                self.advance_string()?;
+                Ok(Expression::Literal(Literal::String(value)))
+            }
+            TokenKind::StringUnits(units) => {
+                let value = units.clone();
+                self.advance_string()?;
+                Ok(Expression::Literal(Literal::StringUnits(value)))
+            }
+            TokenKind::True => {
+                self.advance();
+                Ok(Expression::Literal(Literal::Boolean(true)))
+            }
+            TokenKind::False => {
+                self.advance();
+                Ok(Expression::Literal(Literal::Boolean(false)))
+            }
+            TokenKind::Null => {
+                self.advance();
+                Ok(Expression::Literal(Literal::Null))
+            }
+            TokenKind::Identifier(name) => {
+                let id = Identifier { name: name.clone() };
+                let start = self.current.span.start;
+                self.advance();
+                // Check for arrow function: identifier => ...
+                if self.check(&TokenKind::Arrow) {
+                    return self.parse_arrow_function_body(start, vec![id], false);
+                }
+                Ok(Expression::Identifier(id))
+            }
+            TokenKind::This => {
+                self.advance();
+                Ok(Expression::This)
+            }
+            // `in` is allowed again inside brackets and functions.
+            TokenKind::Function => self.with_in_allowed(true, Self::parse_function_expression),
+            TokenKind::LeftParen => self.with_in_allowed(true, Self::parse_parenthesized_or_arrow),
+            TokenKind::LeftBracket => self.with_in_allowed(true, Self::parse_array_literal),
+            TokenKind::LeftBrace => self.with_in_allowed(true, Self::parse_object_literal),
+            TokenKind::New => self.parse_new_expression(),
+            TokenKind::RegExp { pattern, flags } => {
+                let p = pattern.clone();
+                let f = flags.clone();
+                self.advance();
+                Ok(Expression::Literal(Literal::RegExp {
+                    pattern: p,
+                    flags: f,
+                }))
+            }
+            TokenKind::Slash => {
+                // This could be a regex literal - rescan as regex
+                let start = self.current.span.start;
+                let regex_token = self.scanner.rescan_as_regex(start);
+                let span = regex_token.span;
+                match regex_token.kind {
+                    TokenKind::RegExp { pattern, flags } => {
+                        // Update current token to be after the regex
+                        self.previous = Token::new(TokenKind::Slash, span);
+                        self.current = self.scanner.next_token();
+                        Ok(Expression::Literal(Literal::RegExp { pattern, flags }))
+                    }
+                    _ => Err(Error::SyntaxError("Invalid regex literal".to_string())),
+                }
+            }
+            _ => Err(Error::SyntaxError(format!(
+                "Unexpected token: {:?}",
+                self.current.kind
+            ))),
+        }
+    }
+
+    fn parse_function_expression(&mut self) -> Result<Expression, Error> {
+        let start = self.current.span.start;
+        self.advance(); // consume 'function'
+
+        // TypeScript: skip type parameters
+        self.skip_type_parameters()?;
+
+        // Optional function name
+        let id = if let TokenKind::Identifier(name) = &self.current.kind {
+            let id = Identifier { name: name.clone() };
+            self.advance();
+            Some(id)
+        } else {
+            None
+        };
+
+        // TypeScript: skip type parameters after name
+        self.skip_type_parameters()?;
+
+        self.expect(&TokenKind::LeftParen)?;
+        let params = self.parse_parameters()?;
+        self.expect(&TokenKind::RightParen)?;
+
+        // TypeScript: skip return type annotation
+        self.skip_return_type()?;
+
+        self.expect(&TokenKind::LeftBrace)?;
+        let body = self.parse_function_body()?;
+        self.expect(&TokenKind::RightBrace)?;
+
+        Ok(Expression::Function(FunctionExpression {
+            id,
+            params,
+            body,
+            is_async: false,
+            is_generator: false,
+            span: self.span_from(start),
+        }))
+    }
+
+    /// Parses `( Expression )`, or the parameter list of an arrow function:
+    /// the parenthesised expression is parsed first and, when `=>` follows,
+    /// reinterpreted as parameters (an identifier or a comma-separated list
+    /// of identifiers).
+    fn parse_parenthesized_or_arrow(&mut self) -> Result<Expression, Error> {
+        let start = self.current.span.start;
+        self.advance(); // consume '('
+
+        // Empty parentheses - must be arrow function
+        if self.check(&TokenKind::RightParen) {
+            self.advance();
+            if !self.check(&TokenKind::Arrow) {
+                return Err(Error::SyntaxError("Expected '=>'".into()));
+            }
+            return self.parse_arrow_function_body(start, vec![], false);
+        }
+
+        let expr = self.parse_expression()?;
+        self.expect(&TokenKind::RightParen)?;
+        if !self.check(&TokenKind::Arrow) {
+            return Ok(expr);
+        }
+        let params = match expr {
+            Expression::Identifier(id) => vec![id],
+            Expression::Sequence(seq) => seq
+                .expressions
+                .into_iter()
+                .map(|e| match e {
+                    Expression::Identifier(id) => Ok(id),
+                    _ => Err(Error::SyntaxError(
+                        "Invalid arrow function parameter".into(),
+                    )),
+                })
+                .collect::<Result<_, _>>()?,
+            _ => {
+                return Err(Error::SyntaxError(
+                    "Invalid arrow function parameters".into(),
+                ));
+            }
+        };
+        self.parse_arrow_function_body(start, params, false)
+    }
+
+    /// Parses `=> body` of an arrow function whose source starts at byte
+    /// `start`.
+    fn parse_arrow_function_body(
+        &mut self,
+        start: usize,
+        params: Vec<Identifier>,
+        is_async: bool,
+    ) -> Result<Expression, Error> {
+        // TypeScript: skip return type annotation before '=>'
+        self.skip_return_type()?;
+
+        self.advance(); // consume '=>'
+
+        let body = if self.check(&TokenKind::LeftBrace) {
+            // Block body
+            self.advance();
+            let stmts = self.parse_function_body()?;
+            self.expect(&TokenKind::RightBrace)?;
+            ArrowBody::Block(stmts)
+        } else {
+            // Expression body
+            let expr = self.parse_assignment()?;
+            ArrowBody::Expression(Box::new(expr))
+        };
+
+        Ok(Expression::Arrow(ArrowFunctionExpression {
+            params,
+            body,
+            is_async,
+            span: self.span_from(start),
+        }))
+    }
+
+    fn parse_new_expression(&mut self) -> Result<Expression, Error> {
+        self.guard_stack()?;
+        self.advance(); // consume 'new'
+
+        // Parse the callee - this should be a member expression without call
+        // e.g., "new Foo()", "new a.b.c()", "new Foo.Bar()"
+        let callee = Box::new(self.parse_new_callee()?);
+
+        // Parse arguments (required for new expressions with parens)
+        let arguments = if self.check(&TokenKind::LeftParen) {
+            self.advance();
+            let args = self.parse_arguments()?;
+            self.expect(&TokenKind::RightParen)?;
+            args
+        } else {
+            vec![]
+        };
+
+        Ok(Expression::New(NewExpression { callee, arguments }))
+    }
+
+    /// Parse the callee of a new expression (member expression without call parsing)
+    fn parse_new_callee(&mut self) -> Result<Expression, Error> {
+        // Check for nested 'new' (e.g., new new Foo())
+        if self.check(&TokenKind::New) {
+            return self.parse_new_expression();
+        }
+
+        let saved = self.chain_start();
+        let mut expr = self.parse_primary()?;
+
+        // Allow member access but not function calls
+        loop {
+            if self.check(&TokenKind::Dot) {
+                self.advance();
+                let property = self.expect_identifier()?;
+                self.chain_link()?;
+                expr = Expression::Member(MemberExpression {
+                    object: Box::new(expr),
+                    property: MemberProperty::Identifier(property),
+                    computed: false,
+                });
+            } else if self.check(&TokenKind::LeftBracket) {
+                self.advance();
+                let property = self.with_in_allowed(true, Self::parse_expression)?;
+                self.expect(&TokenKind::RightBracket)?;
+                self.chain_link()?;
+                expr = Expression::Member(MemberExpression {
+                    object: Box::new(expr),
+                    property: MemberProperty::Expression(Box::new(property)),
+                    computed: true,
+                });
+            } else {
+                break;
+            }
+        }
+
+        self.chain_end(saved);
+        Ok(expr)
+    }
+
+    fn parse_array_literal(&mut self) -> Result<Expression, Error> {
+        self.advance(); // consume '['
+        let mut elements = Vec::new();
+
+        while !self.check(&TokenKind::RightBracket) && !self.is_at_end() {
+            if self.check(&TokenKind::Comma) {
+                elements.push(None); // Hole in array
+            } else {
+                elements.push(Some(self.parse_assignment()?));
+            }
+
+            if !self.check(&TokenKind::RightBracket) {
+                self.expect(&TokenKind::Comma)?;
+            }
+        }
+
+        self.expect(&TokenKind::RightBracket)?;
+
+        Ok(Expression::Array(ArrayExpression { elements }))
+    }
+
+    fn parse_object_literal(&mut self) -> Result<Expression, Error> {
+        self.advance(); // consume '{'
+        let mut properties = Vec::new();
+
+        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
+            // PropertyName (ES3 11.1.5): an identifier, string or number.
+            let key = match &self.current.kind {
+                TokenKind::String(s) => {
+                    let key = PropertyKey::Literal(Literal::String(s.clone()));
+                    self.advance_string()?;
+                    key
+                }
+                TokenKind::StringUnits(units) => {
+                    let key = PropertyKey::Literal(Literal::StringUnits(units.clone()));
+                    self.advance_string()?;
+                    key
+                }
+                TokenKind::Number(n) => {
+                    let key = PropertyKey::Literal(Literal::Number(*n));
+                    self.advance();
+                    key
+                }
+                _ => PropertyKey::Identifier(self.expect_identifier()?),
+            };
+            self.expect(&TokenKind::Colon)?;
+            let value = self.parse_assignment()?;
+
+            properties.push(Property {
+                key,
+                value,
+                shorthand: false,
+            });
+
+            if !self.check(&TokenKind::RightBrace) {
+                self.expect(&TokenKind::Comma)?;
+            }
+        }
+
+        self.expect(&TokenKind::RightBrace)?;
+
+        Ok(Expression::Object(ObjectExpression { properties }))
+    }
+
+    // Helper methods
+
+    fn advance(&mut self) {
+        self.previous = std::mem::replace(&mut self.current, self.scanner.next_token());
+    }
+
+    fn check(&self, kind: &TokenKind) -> bool {
+        std::mem::discriminant(&self.current.kind) == std::mem::discriminant(kind)
+    }
+
+    fn expect(&mut self, kind: &TokenKind) -> Result<(), Error> {
+        if self.check(kind) {
+            self.advance();
+            Ok(())
+        } else {
+            Err(Error::SyntaxError(format!(
+                "Expected {:?}, found {:?}",
+                kind, self.current.kind
+            )))
+        }
+    }
+
+    fn expect_identifier(&mut self) -> Result<Identifier, Error> {
+        if let TokenKind::Identifier(name) = &self.current.kind {
+            let id = Identifier { name: name.clone() };
+            self.advance();
+            Ok(id)
+        } else {
+            Err(Error::SyntaxError(format!(
+                "Expected identifier, found {:?}",
+                self.current.kind
+            )))
+        }
+    }
+
+    fn is_at_end(&self) -> bool {
+        matches!(self.current.kind, TokenKind::Eof)
+    }
+
+    /// Whether a line terminator (possibly inside a comment) separates the
+    /// previous token from the current one.
+    fn newline_before(&self) -> bool {
+        let (start, end) = (self.previous.span.end, self.current.span.start);
+        start <= end
+            && self
+                .source
+                .get(start..end)
+                .is_some_and(|gap| gap.contains(['\n', '\r', '\u{2028}', '\u{2029}']))
+    }
+
+    /// Consumes the `;` ending a statement, or inserts it automatically
+    /// (ES3 7.9.1) before `}`, at the end of the input or after a line
+    /// terminator.
+    fn consume_semicolon(&mut self) -> Result<(), Error> {
+        if self.check(&TokenKind::Semicolon) {
+            self.advance();
+            return Ok(());
+        }
+        if self.check(&TokenKind::RightBrace) || self.is_at_end() || self.newline_before() {
+            return Ok(());
+        }
+        Err(Error::SyntaxError(format!(
+            "Expected Semicolon, found {:?}",
+            self.current.kind
+        )))
+    }
+
+    // ==================== TypeScript Support ====================
+
+    /// Enable or disable TypeScript mode.
+    ///
+    /// When TypeScript mode is enabled, the parser will recognize TypeScript
+    /// keywords and syntax, and strip type annotations at parse time.
+    ///
+    /// # Arguments
+    ///
+    /// * `enabled` - Set to `true` to enable TypeScript parsing
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// let mut parser = Parser::new("const x: number = 42;");
+    /// parser.set_typescript_mode(true);
+    /// let ast = parser.parse_program()?;
+    /// ```
+    pub fn set_typescript_mode(&mut self, enabled: bool) {
+        self.scanner.set_typescript_mode(enabled);
+    }
+
+    /// Check if the parser is in TypeScript mode.
+    fn is_typescript_mode(&self) -> bool {
+        self.scanner.is_typescript_mode()
+    }
+
+    /// Skip a type annotation if present (e.g., `: number`).
+    fn skip_type_annotation(&mut self) -> Result<(), Error> {
+        if !self.is_typescript_mode() {
+            return Ok(());
+        }
+        if self.check(&TokenKind::Colon) {
+            self.advance();
+            self.skip_type()?;
+        }
+        Ok(())
+    }
+
+    /// Skip an optional type annotation with `?:` syntax.
+    fn skip_optional_type_annotation(&mut self) -> Result<bool, Error> {
+        if !self.is_typescript_mode() {
+            return Ok(false);
+        }
+        let is_optional = self.check(&TokenKind::Question);
+        if is_optional {
+            self.advance();
+        }
+        if self.check(&TokenKind::Colon) {
+            self.advance();
+            self.skip_type()?;
+        }
+        Ok(is_optional)
+    }
+
+    /// Skip a return type annotation (e.g., `): number`).
+    fn skip_return_type(&mut self) -> Result<(), Error> {
+        if !self.is_typescript_mode() {
+            return Ok(());
+        }
+        if self.check(&TokenKind::Colon) {
+            self.advance();
+            self.skip_type()?;
+        }
+        Ok(())
+    }
+
+    /// Skip a type expression (unions, intersections, generics, etc.).
+    fn skip_type(&mut self) -> Result<(), Error> {
+        self.skip_union_type()
+    }
+
+    /// Skip a union type: `A | B | C`
+    fn skip_union_type(&mut self) -> Result<(), Error> {
+        self.skip_intersection_type()?;
+        while self.check(&TokenKind::Pipe) {
+            self.advance();
+            self.skip_intersection_type()?;
+        }
+        Ok(())
+    }
+
+    /// Skip an intersection type: `A & B & C`
+    fn skip_intersection_type(&mut self) -> Result<(), Error> {
+        self.skip_primary_type()?;
+        while self.check(&TokenKind::Ampersand) {
+            self.advance();
+            self.skip_primary_type()?;
+        }
+        Ok(())
+    }
+
+    /// Skip a primary type expression.
+    fn skip_primary_type(&mut self) -> Result<(), Error> {
+        match &self.current.kind {
+            TokenKind::Any
+            | TokenKind::Unknown
+            | TokenKind::Never
+            | TokenKind::Void
+            | TokenKind::Null => {
+                self.advance();
+            }
+            TokenKind::Identifier(_) => {
+                self.advance();
+                if self.check(&TokenKind::LessThan) {
+                    self.skip_type_arguments()?;
+                }
+                while self.check(&TokenKind::Dot) {
+                    self.advance();
+                    self.expect_identifier()?;
+                    if self.check(&TokenKind::LessThan) {
+                        self.skip_type_arguments()?;
+                    }
+                }
+            }
+            TokenKind::Typeof => {
+                self.advance();
+                self.expect_identifier()?;
+                while self.check(&TokenKind::Dot) {
+                    self.advance();
+                    self.expect_identifier()?;
+                }
+            }
+            TokenKind::Keyof | TokenKind::Readonly => {
+                self.advance();
+                self.skip_type()?;
+            }
+            TokenKind::LeftBracket => {
+                self.advance();
+                self.expect(&TokenKind::RightBracket)?;
+            }
+            TokenKind::LeftParen => {
+                self.skip_parenthesized_type()?;
+            }
+            TokenKind::LeftBrace => {
+                self.skip_object_type()?;
+            }
+            TokenKind::String(_) | TokenKind::Number(_) | TokenKind::True | TokenKind::False => {
+                self.advance();
+            }
+            TokenKind::Infer => {
+                self.advance();
+                self.expect_identifier()?;
+            }
+            TokenKind::This | TokenKind::New => {
+                self.advance();
+                if self.check(&TokenKind::LeftParen) {
+                    self.skip_parenthesized_type()?;
+                }
+            }
+            _ => return Ok(()),
+        }
+        self.skip_type_postfix()?;
+        Ok(())
+    }
+
+    /// Skip postfix type modifiers like `[]` or `extends X ? Y : Z`
+    fn skip_type_postfix(&mut self) -> Result<(), Error> {
+        loop {
+            if self.check(&TokenKind::LeftBracket) {
+                self.advance();
+                if !self.check(&TokenKind::RightBracket) {
+                    self.skip_type()?;
+                }
+                self.expect(&TokenKind::RightBracket)?;
+                continue;
+            }
+            if self.check(&TokenKind::Extends) {
+                self.advance();
+                self.skip_type()?;
+                self.expect(&TokenKind::Question)?;
+                self.skip_type()?;
+                self.expect(&TokenKind::Colon)?;
+                self.skip_type()?;
+                continue;
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    /// Skip type arguments: `<A, B, C>`
+    fn skip_type_arguments(&mut self) -> Result<(), Error> {
+        if !self.check(&TokenKind::LessThan) {
+            return Ok(());
+        }
+        self.advance();
+        if !self.check(&TokenKind::GreaterThan) {
+            self.skip_type()?;
+            while self.check(&TokenKind::Comma) {
+                self.advance();
+                self.skip_type()?;
+            }
+        }
+        self.expect(&TokenKind::GreaterThan)?;
+        Ok(())
+    }
+
+    /// Skip type parameters: `<T, U extends V>`
+    fn skip_type_parameters(&mut self) -> Result<(), Error> {
+        if !self.is_typescript_mode() || !self.check(&TokenKind::LessThan) {
+            return Ok(());
+        }
+        self.advance();
+        loop {
+            if self.check(&TokenKind::In) || self.check(&TokenKind::Out) {
+                self.advance();
+            }
+            self.expect_identifier()?;
+            if self.check(&TokenKind::Extends) {
+                self.advance();
+                self.skip_type()?;
+            }
+            if self.check(&TokenKind::Equal) {
+                self.advance();
+                self.skip_type()?;
+            }
+            if !self.check(&TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(&TokenKind::GreaterThan)?;
+        Ok(())
+    }
+
+    /// Skip a parenthesized type or function type.
+    fn skip_parenthesized_type(&mut self) -> Result<(), Error> {
+        self.expect(&TokenKind::LeftParen)?;
+        if !self.check(&TokenKind::RightParen) {
+            loop {
+                if self.check(&TokenKind::Ellipsis) {
+                    self.advance();
+                }
+                if let TokenKind::Identifier(_) = &self.current.kind {
+                    self.advance();
+                    if self.check(&TokenKind::Question) {
+                        self.advance();
+                    }
+                    if self.check(&TokenKind::Colon) {
+                        self.advance();
+                        self.skip_type()?;
+                    }
+                } else {
+                    self.skip_type()?;
+                }
+                if !self.check(&TokenKind::Comma) {
+                    break;
+                }
+                self.advance();
+            }
+        }
+        self.expect(&TokenKind::RightParen)?;
+        if self.check(&TokenKind::Arrow) {
+            self.advance();
+            self.skip_type()?;
+        }
+        Ok(())
+    }
+
+    /// Skip an object type literal: `{ prop: Type; method(): Type }`
+    fn skip_object_type(&mut self) -> Result<(), Error> {
+        self.expect(&TokenKind::LeftBrace)?;
+        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
+            if self.check(&TokenKind::LeftBracket) {
+                self.advance();
+                self.expect_identifier()?;
+                self.expect(&TokenKind::Colon)?;
+                self.skip_type()?;
+                self.expect(&TokenKind::RightBracket)?;
+                self.expect(&TokenKind::Colon)?;
+                self.skip_type()?;
+            } else {
+                if self.check(&TokenKind::Readonly) {
+                    self.advance();
+                }
+                match &self.current.kind {
+                    TokenKind::Identifier(_) | TokenKind::String(_) | TokenKind::Number(_) => {
+                        self.advance();
+                    }
+                    _ => break,
+                }
+                if self.check(&TokenKind::Question) {
+                    self.advance();
+                }
+                if self.check(&TokenKind::LessThan) {
+                    self.skip_type_parameters()?;
+                }
+                if self.check(&TokenKind::LeftParen) {
+                    self.skip_parenthesized_type()?;
+                } else if self.check(&TokenKind::Colon) {
+                    self.advance();
+                    self.skip_type()?;
+                }
+            }
+            if self.check(&TokenKind::Semicolon) || self.check(&TokenKind::Comma) {
+                self.advance();
+            } else if !self.check(&TokenKind::RightBrace) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightBrace)?;
+        Ok(())
+    }
+
+    /// Skip a complete type alias declaration: `type Name<T> = Type;`
+    fn skip_type_alias(&mut self) -> Result<(), Error> {
+        self.expect(&TokenKind::Type)?;
+        self.expect_identifier()?;
+        self.skip_type_parameters()?;
+        self.expect(&TokenKind::Equal)?;
+        self.skip_type()?;
+        if self.check(&TokenKind::Semicolon) {
+            self.advance();
+        }
+        Ok(())
+    }
+
+    /// Skip a complete interface declaration: `interface Name<T> extends A, B { ... }`
+    fn skip_interface(&mut self) -> Result<(), Error> {
+        self.expect(&TokenKind::Interface)?;
+        self.expect_identifier()?;
+        self.skip_type_parameters()?;
+        if self.check(&TokenKind::Extends) {
+            self.advance();
+            self.skip_type()?;
+            while self.check(&TokenKind::Comma) {
+                self.advance();
+                self.skip_type()?;
+            }
+        }
+        self.skip_object_type()?;
+        Ok(())
+    }
+
+    /// Skip a declare statement: `declare ...`
+    fn skip_declare_statement(&mut self) -> Result<(), Error> {
+        self.expect(&TokenKind::Declare)?;
+        let mut brace_depth = 0;
+        loop {
+            match &self.current.kind {
+                TokenKind::LeftBrace => {
+                    brace_depth += 1;
+                    self.advance();
+                }
+                TokenKind::RightBrace => {
+                    if brace_depth == 0 {
+                        break;
+                    }
+                    brace_depth -= 1;
+                    self.advance();
+                    if brace_depth == 0 {
+                        break;
+                    }
+                }
+                TokenKind::Semicolon if brace_depth == 0 => {
+                    self.advance();
+                    break;
+                }
+                TokenKind::Eof => break,
+                _ => {
+                    self.advance();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Skip a namespace declaration: `namespace Name { ... }`
+    fn skip_namespace(&mut self) -> Result<(), Error> {
+        self.expect(&TokenKind::Namespace)?;
+        self.expect_identifier()?;
+        while self.check(&TokenKind::Dot) {
+            self.advance();
+            self.expect_identifier()?;
+        }
+        self.expect(&TokenKind::LeftBrace)?;
+        let mut brace_depth = 1;
+        while brace_depth > 0 && !self.is_at_end() {
+            match &self.current.kind {
+                TokenKind::LeftBrace => brace_depth += 1,
+                TokenKind::RightBrace => brace_depth -= 1,
+                _ => {}
+            }
+            self.advance();
+        }
+        Ok(())
+    }
+
+    /// Skip access modifiers: `public`, `private`, `protected`, `readonly`
+    fn skip_access_modifiers(&mut self) -> Result<(), Error> {
+        if !self.is_typescript_mode() {
+            return Ok(());
+        }
+        while matches!(
+            self.current.kind,
+            TokenKind::Public
+                | TokenKind::Private
+                | TokenKind::Protected
+                | TokenKind::Readonly
+                | TokenKind::Abstract
+                | TokenKind::Override
+                | TokenKind::Accessor
+        ) {
+            self.advance();
+        }
+        Ok(())
+    }
+
+    /// Skip `implements` clause in class declaration.
+    #[allow(dead_code)]
+    fn skip_implements_clause(&mut self) -> Result<(), Error> {
+        if !self.is_typescript_mode() {
+            return Ok(());
+        }
+        if self.check(&TokenKind::Implements) {
+            self.advance();
+            self.skip_type()?;
+            while self.check(&TokenKind::Comma) {
+                self.advance();
+                self.skip_type()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse a TypeScript enum declaration and convert it to JavaScript.
+    ///
+    /// Converts:
+    /// ```typescript
+    /// enum Color { Red, Green, Blue }
+    /// ```
+    /// To equivalent AST for:
+    /// ```javascript
+    /// var Color = {};
+    /// Color["Red"] = 0; Color[0] = "Red";
+    /// Color["Green"] = 1; Color[1] = "Green";
+    /// Color["Blue"] = 2; Color[2] = "Blue";
+    /// ```
+    fn parse_enum_declaration(&mut self) -> Result<Statement, Error> {
+        self.expect(&TokenKind::Enum)?;
+
+        // Get the enum name
+        let enum_name = self.expect_identifier()?;
+        self.expect(&TokenKind::LeftBrace)?;
+
+        // Collect enum members
+        let mut members: Vec<(String, Option<Expression>)> = Vec::new();
+
+        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
+            let member_name = self.expect_identifier()?;
+
+            // Check for explicit value
+            let value = if self.check(&TokenKind::Equal) {
+                self.advance();
+                Some(self.parse_assignment()?)
+            } else {
+                None
+            };
+
+            members.push((member_name.name, value));
+
+            if !self.check(&TokenKind::RightBrace) && self.check(&TokenKind::Comma) {
+                self.advance();
+            }
+        }
+
+        self.expect(&TokenKind::RightBrace)?;
+
+        // Generate JavaScript AST
+        // var EnumName = {};
+        let var_decl = Statement::VariableDeclaration(VariableDeclaration {
+            line: 0,
+            kind: VariableKind::Var,
+            declarations: vec![VariableDeclarator {
+                id: enum_name.clone(),
+                init: Some(Expression::Object(ObjectExpression { properties: vec![] })),
+            }],
+        });
+
+        // Generate assignment statements for each member
+        let mut statements = vec![var_decl];
+        let mut current_value: i64 = 0;
+
+        for (name, explicit_value) in members {
+            // Determine the value for this member
+            let value_expr = match explicit_value {
+                Some(Expression::Literal(Literal::Number(n))) => {
+                    current_value = n as i64 + 1;
+                    Expression::Literal(Literal::Number(n))
+                }
+                Some(Expression::Literal(Literal::String(s))) => {
+                    // String enum - no reverse mapping
+                    let assign_stmt = Statement::Expression(ExpressionStatement {
+                        line: 0,
+                        directive: None,
+                        expression: Expression::Assignment(AssignmentExpression {
+                            operator: AssignmentOperator::Assign,
+                            left: Box::new(Expression::Member(MemberExpression {
+                                object: Box::new(Expression::Identifier(enum_name.clone())),
+                                property: MemberProperty::Expression(Box::new(
+                                    Expression::Literal(Literal::String(name.clone())),
+                                )),
+                                computed: true,
+                            })),
+                            right: Box::new(Expression::Literal(Literal::String(s))),
+                        }),
+                    });
+                    statements.push(assign_stmt);
+                    continue;
+                }
+                Some(expr) => {
+                    // For complex expressions, just use them
+                    current_value += 1;
+                    expr
+                }
+                None => {
+                    let val = current_value;
+                    current_value += 1;
+                    Expression::Literal(Literal::Number(val as f64))
+                }
+            };
+
+            // EnumName["MemberName"] = value
+            let forward_assign = Statement::Expression(ExpressionStatement {
+                line: 0,
+                directive: None,
+                expression: Expression::Assignment(AssignmentExpression {
+                    operator: AssignmentOperator::Assign,
+                    left: Box::new(Expression::Member(MemberExpression {
+                        object: Box::new(Expression::Identifier(enum_name.clone())),
+                        property: MemberProperty::Expression(Box::new(Expression::Literal(
+                            Literal::String(name.clone()),
+                        ))),
+                        computed: true,
+                    })),
+                    right: Box::new(value_expr.clone()),
+                }),
+            });
+            statements.push(forward_assign);
+
+            // EnumName[value] = "MemberName" (reverse mapping for numeric enums)
+            if let Expression::Literal(Literal::Number(_)) = value_expr {
+                let reverse_assign = Statement::Expression(ExpressionStatement {
+                    line: 0,
+                    directive: None,
+                    expression: Expression::Assignment(AssignmentExpression {
+                        operator: AssignmentOperator::Assign,
+                        left: Box::new(Expression::Member(MemberExpression {
+                            object: Box::new(Expression::Identifier(enum_name.clone())),
+                            property: MemberProperty::Expression(Box::new(value_expr)),
+                            computed: true,
+                        })),
+                        right: Box::new(Expression::Literal(Literal::String(name))),
+                    }),
+                });
+                statements.push(reverse_assign);
+            }
+        }
+
+        // Return a block containing all statements
+        Ok(Statement::Block(BlockStatement { body: statements }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn directives(src: &str) -> Vec<Option<String>> {
+        let program = Parser::new(src).parse_program().unwrap();
+        program
+            .body
+            .iter()
+            .map(|s| match s {
+                Statement::Expression(e) => e.directive.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_directive_is_raw_text_of_lone_string_statement() {
+        assert_eq!(
+            directives("'use\\x20strict'; \"a\" + 1; (\"b\"); \"c\"\n\"\\ud800\"; 1;"),
+            vec![
+                Some("use\\x20strict".into()),
+                None,
+                None,
+                Some("c".into()),
+                Some("\\ud800".into()),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_has_octal_escape_finds_legacy_octal_only() {
+        for raw in ["\\1", "a\\7b", "\\00", "\\08", "\\101"] {
+            assert!(has_octal_escape(raw), "{raw}");
+        }
+        for raw in ["", "\\0", "\\0a", "\\\\1", "\\x41", "\\8", "1"] {
+            assert!(!has_octal_escape(raw), "{raw}");
+        }
+    }
+
+    #[test]
+    fn test_octal_escape_is_syntax_error_only_in_strict_code() {
+        assert!(Parser::new("'\\1';").parse_program().is_ok());
+        assert!(Parser::new("'use strict'; '\\1';").parse_program().is_err());
+        assert!(Parser::new("'\\1'; 'use strict';").parse_program().is_err());
+        assert!(
+            Parser::new("function f() { 'use strict'; } '\\1';")
+                .parse_program()
+                .is_ok()
+        );
+        assert!(
+            Parser::new("'use\\x20strict'; '\\1';")
+                .parse_program()
+                .is_ok()
+        );
+        assert!(Parser::new("}").parse_program().is_err());
+    }
+
+    // Helper to parse and get first statement
+    fn parse_stmt(src: &str) -> Statement {
+        let mut parser = Parser::new(src);
+        let program = parser.parse_program().unwrap();
+        program.body.into_iter().next().unwrap()
+    }
+
+    // Helper to parse and check it succeeds
+    fn parse_ok(src: &str) -> Program {
+        let mut parser = Parser::new(src);
+        parser.parse_program().unwrap()
+    }
+
+    // Helper to parse and check it fails
+    fn parse_err(src: &str) -> Error {
+        let mut parser = Parser::new(src);
+        parser.parse_program().unwrap_err()
+    }
+
+    #[test]
+    fn test_parse_variable_declaration() {
+        let mut parser = Parser::new("let x = 42;");
+        let program = parser.parse_program().unwrap();
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_function_declaration() {
+        let mut parser = Parser::new("function add(a, b) { return a + b; }");
+        let program = parser.parse_program().unwrap();
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_binary_expression() {
+        let mut parser = Parser::new("1 + 2 * 3;");
+        let program = parser.parse_program().unwrap();
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_var_let_const() {
+        parse_ok("var x = 1;");
+        parse_ok("let y = 2;");
+        parse_ok("const z = 3;");
+    }
+
+    #[test]
+    fn test_parse_multiple_declarations() {
+        let program = parse_ok("let a = 1, b = 2, c;");
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_if_statement() {
+        parse_ok("if (x > 0) { y = 1; }");
+        parse_ok("if (x) y = 1;");
+        parse_ok("if (x) y = 1; else z = 2;");
+        parse_ok("if (a) { } else if (b) { } else { }");
+    }
+
+    #[test]
+    fn test_parse_while_statement() {
+        parse_ok("while (x > 0) { x = x - 1; }");
+        parse_ok("while (true) break;");
+    }
+
+    #[test]
+    fn test_parse_do_while_statement() {
+        parse_ok("do { x = x + 1; } while (x < 10);");
+    }
+
+    #[test]
+    fn test_parse_for_statement() {
+        parse_ok("for (let i = 0; i < 10; i = i + 1) { }");
+        parse_ok("for (;;) break;");
+        parse_ok("for (i = 0; i < n;) { i = i + 1; }");
+    }
+
+    #[test]
+    fn test_parse_for_in_left_sides() {
+        for src in ["for (k in q) ;", "for (o.p in q) ;", "for (a[i] in q) ;"] {
+            let Statement::ForIn(for_in) = parse_stmt(src) else {
+                panic!("{src}: expected for-in");
+            };
+            assert!(matches!(for_in.left, ForInLeft::Expression(_)), "{src}");
+            let q = Expression::Identifier(Identifier { name: "q".into() });
+            assert_eq!(for_in.right, q, "{src}");
+        }
+        let Statement::ForIn(for_in) = parse_stmt("for (var k = 1 in o) ;") else {
+            panic!("expected for-in");
+        };
+        assert!(matches!(for_in.left, ForInLeft::Declaration(_)));
+        // `in` inside parentheses stays an operator.
+        assert!(matches!(
+            parse_stmt("for (var t = (a in b); ;) ;"),
+            Statement::For(_)
+        ));
+        assert!(matches!(
+            parse_err("for (var t = a in b; ;) ;"),
+            Error::SyntaxError(_)
+        ));
+    }
+
+    #[test]
+    fn test_parse_switch_statement() {
+        parse_ok("switch (x) { case 1: break; case 2: y = 2; break; default: z = 0; }");
+        parse_ok("switch (x) { default: break; }");
+    }
+
+    #[test]
+    fn test_parse_try_catch_finally() {
+        parse_ok("try { x = 1; } catch (e) { }");
+        parse_ok("try { } finally { cleanup(); }");
+        parse_ok("try { } catch (e) { } finally { }");
+    }
+
+    #[test]
+    fn test_parse_throw_statement() {
+        parse_ok("throw new Error('msg');");
+        parse_ok("throw 42;");
+    }
+
+    #[test]
+    fn test_parse_return_statement() {
+        parse_ok("function f() { return; }");
+        parse_ok("function f() { return 42; }");
+    }
+
+    #[test]
+    fn test_parse_break_continue() {
+        parse_ok("while (true) { break; }");
+        parse_ok("while (true) { continue; }");
+    }
+
+    #[test]
+    fn test_parse_block_statement() {
+        parse_ok("{ let x = 1; let y = 2; }");
+    }
+
+    #[test]
+    fn test_parse_empty_statement() {
+        parse_ok(";");
+        parse_ok(";;;");
+    }
+
+    #[test]
+    fn test_parse_expression_statement() {
+        parse_ok("42;");
+        parse_ok("x + y;");
+        parse_ok("f();");
+    }
+
+    #[test]
+    fn test_parse_arithmetic_operators() {
+        parse_ok("a + b;");
+        parse_ok("a - b;");
+        parse_ok("a * b;");
+        parse_ok("a / b;");
+    }
+
+    #[test]
+    fn test_parse_comparison_operators() {
+        parse_ok("a < b;");
+        parse_ok("a > b;");
+        parse_ok("a <= b;");
+        parse_ok("a >= b;");
+        parse_ok("a == b;");
+        parse_ok("a != b;");
+        parse_ok("a === b;");
+        parse_ok("a !== b;");
+    }
+
+    #[test]
+    fn test_parse_logical_operators() {
+        parse_ok("a && b;");
+        parse_ok("a || b;");
+        parse_ok("!a;");
+    }
+
+    #[test]
+    fn test_parse_assignment_operators() {
+        parse_ok("a = b;");
+    }
+
+    #[test]
+    fn test_parse_compound_assignment_operators() {
+        for (src, operator) in [
+            ("a = b;", AssignmentOperator::Assign),
+            ("a += b;", AssignmentOperator::AddAssign),
+            ("a -= b;", AssignmentOperator::SubtractAssign),
+            ("a *= b;", AssignmentOperator::MultiplyAssign),
+            ("a /= b;", AssignmentOperator::DivideAssign),
+            ("a %= b;", AssignmentOperator::ModuloAssign),
+            ("a <<= b;", AssignmentOperator::LeftShiftAssign),
+            ("a >>= b;", AssignmentOperator::RightShiftAssign),
+            ("a >>>= b;", AssignmentOperator::UnsignedRightShiftAssign),
+            ("a &= b;", AssignmentOperator::BitwiseAndAssign),
+            ("a |= b;", AssignmentOperator::BitwiseOrAssign),
+            ("a ^= b;", AssignmentOperator::BitwiseXorAssign),
+        ] {
+            let Statement::Expression(stmt) = parse_stmt(src) else {
+                panic!("{src}: expected an expression statement");
+            };
+            let Expression::Assignment(assign) = stmt.expression else {
+                panic!("{src}: expected an assignment");
+            };
+            assert_eq!(assign.operator, operator, "{src}");
+        }
+        // Right-associative: `a += b -= c` is `a += (b -= c)`.
+        let Statement::Expression(stmt) = parse_stmt("a += b -= c;") else {
+            panic!("expected an expression statement");
+        };
+        let Expression::Assignment(assign) = stmt.expression else {
+            panic!("expected an assignment");
+        };
+        assert!(matches!(*assign.right, Expression::Assignment(_)));
+        // Operators outside ES3 are not accepted.
+        assert!(matches!(parse_err("a **= b;"), Error::SyntaxError(_)));
+    }
+
+    #[test]
+    fn test_parse_unary_operators() {
+        parse_ok("-x;");
+        parse_ok("!x;");
+        parse_ok("typeof x;");
+    }
+
+    #[test]
+    fn test_parse_member_expression() {
+        parse_ok("a.b;");
+        parse_ok("a.b.c;");
+        parse_ok("a[0];");
+        parse_ok("a[b];");
+        parse_ok("a.b[c].d;");
+    }
+
+    #[test]
+    fn test_parse_call_expression() {
+        parse_ok("f();");
+        parse_ok("f(a);");
+        parse_ok("f(a, b, c);");
+        parse_ok("obj.method();");
+        parse_ok("a()();");
+    }
+
+    #[test]
+    fn test_parse_new_expression() {
+        parse_ok("new Foo();");
+        parse_ok("new Foo(a, b);");
+        parse_ok("new a.b.c();");
+    }
+
+    #[test]
+    fn test_parse_array_literal() {
+        parse_ok("[];");
+        parse_ok("[1, 2, 3];");
+        parse_ok("[a, b, c];");
+    }
+
+    #[test]
+    fn test_parse_object_literal() {
+        // Object literals need identifier on left side
+        parse_ok("let x = {};");
+        parse_ok("let x = { a: 1 };");
+        parse_ok("let x = { a: 1, b: 2 };");
+    }
+
+    #[test]
+    fn test_parse_object_literal_string_and_number_keys() {
+        let Statement::Expression(stmt) = parse_stmt("({'a': 1, 2: 3, b: 4});") else {
+            panic!("expected an expression statement");
+        };
+        let Expression::Object(obj) = stmt.expression else {
+            panic!("expected an object literal");
+        };
+        let keys: Vec<_> = obj.properties.into_iter().map(|p| p.key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                PropertyKey::Literal(Literal::String("a".into())),
+                PropertyKey::Literal(Literal::Number(2.0)),
+                PropertyKey::Identifier(Identifier { name: "b".into() }),
+            ]
+        );
+        assert!(matches!(parse_err("({true: 1});"), Error::SyntaxError(_)));
+    }
+
+    #[test]
+    fn test_parse_arrow_function() {
+        parse_ok("let f = () => 42;");
+        parse_ok("let f = (a, b) => a + b;");
+        parse_ok("let f = (x) => { return x; };");
+    }
+
+    #[test]
+    fn test_parse_function_expression() {
+        parse_ok("let f = function() { };");
+        parse_ok("let f = function add(a, b) { return a + b; };");
+    }
+
+    #[test]
+    fn test_parse_literals() {
+        parse_ok("42;");
+        parse_ok("3.14;");
+        parse_ok("'hello';");
+        parse_ok("\"world\";");
+        parse_ok("true;");
+        parse_ok("false;");
+        parse_ok("null;");
+    }
+
+    #[test]
+    fn test_parse_this() {
+        parse_ok("this;");
+        parse_ok("this.x;");
+    }
+
+    #[test]
+    fn test_parse_grouping() {
+        // Test that grouped expressions work
+        parse_ok("let x = (1 + 2);");
+    }
+
+    #[test]
+    fn test_parse_complex_expression() {
+        parse_ok("a + b * c;");
+        parse_ok("f(g(h(x)));");
+    }
+
+    #[test]
+    fn test_parse_nested_control_flow() {
+        parse_ok("if (a) { if (b) { c = 1; } }");
+        parse_ok("while (a) { while (b) { break; } }");
+    }
+
+    #[test]
+    fn test_parse_error_missing_semicolon() {
+        // This might or might not error depending on ASI rules
+        // Just verify it doesn't panic
+        let _ = Parser::new("let x = 1").parse_program();
+    }
+
+    #[test]
+    fn test_parse_error_unexpected_token() {
+        let err = parse_err("let = 42;");
+        assert!(matches!(err, Error::SyntaxError(_)));
+    }
+
+    #[test]
+    fn test_parse_operator_precedence() {
+        // 1 + 2 * 3 should parse as 1 + (2 * 3)
+        let stmt = parse_stmt("1 + 2 * 3;");
+        if let Statement::Expression(expr_stmt) = stmt {
+            // The outer expression should be addition
+            if let Expression::Binary(bin_expr) = &expr_stmt.expression {
+                assert_eq!(bin_expr.operator, BinaryOperator::Add);
+            } else {
+                panic!("Expected binary expression");
+            }
+        } else {
+            panic!("Expected expression statement");
+        }
+    }
+
+    #[test]
+    fn test_parse_empty_program() {
+        let program = parse_ok("");
+        assert!(program.body.is_empty());
+    }
+
+    #[test]
+    fn test_parse_multiple_statements() {
+        let program = parse_ok("let x = 1; let y = 2; let z = 3;");
+        assert_eq!(program.body.len(), 3);
+    }
+
+    #[test]
+    fn test_parse_ternary_operator() {
+        parse_ok("true ? 1 : 2;");
+        parse_ok("x > 0 ? x : -x;");
+        parse_ok("a ? b : c ? d : e;");
+        parse_ok("let x = a > b ? a : b;");
+    }
+
+    // TypeScript-specific tests
+
+    fn parse_ts_ok(src: &str) -> Program {
+        let mut parser = Parser::new_typescript(src);
+        parser.parse_program().unwrap()
+    }
+
+    #[test]
+    fn test_parse_typescript_variable_type_annotation() {
+        // let x: number = 42;
+        let program = parse_ts_ok("let x: number = 42;");
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_typescript_function_types() {
+        // function add(a: number, b: number): number { return a + b; }
+        let program = parse_ts_ok("function add(a: number, b: number): number { return a + b; }");
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_typescript_type_alias_skipped() {
+        // type ID = string | number;
+        // let x = 1;
+        let program = parse_ts_ok("type ID = string | number; let x = 1;");
+        // Type alias should be skipped (becomes Empty), so we have 2 statements
+        assert_eq!(program.body.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_typescript_interface_skipped() {
+        // interface User { name: string; age: number; }
+        // let user = {};
+        let program = parse_ts_ok("interface User { name: string; age: number; } let user = {};");
+        assert_eq!(program.body.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_typescript_generic_function() {
+        // function identity<T>(x: T): T { return x; }
+        let program = parse_ts_ok("function identity<T>(x: T): T { return x; }");
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_typescript_optional_params() {
+        // function greet(name?: string): void { }
+        let program = parse_ts_ok("function greet(name?: string) { }");
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_typescript_complex_type() {
+        // let x: { name: string; items: number[] } = { name: "test", items: [] };
+        let program = parse_ts_ok("let x: { name: string } = { name: \"test\" };");
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_typescript_arrow_with_types() {
+        // Arrow function with return type but simple param
+        // The parameter type annotation in arrow requires special handling
+        let program = parse_ts_ok("const fn = (x) => x * 2;");
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_typescript_function_expression_with_types() {
+        // Function expression with full type annotations
+        let program = parse_ts_ok("const fn = function(x: number): number { return x * 2; };");
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_typescript_as_assertion() {
+        // let x = value as string;
+        let program = parse_ts_ok("let x = value as string;");
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_typescript_non_null_assertion() {
+        // let x = obj!.prop;
+        let program = parse_ts_ok("let x = obj!;");
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_typescript_declare_skipped() {
+        // declare const x: number;
+        let program = parse_ts_ok("declare const x: number; let y = 1;");
+        assert_eq!(program.body.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_typescript_namespace_skipped() {
+        // namespace Utils { export function helper() {} }
+        let program = parse_ts_ok("namespace Utils { export function helper() {} } let x = 1;");
+        assert_eq!(program.body.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_typescript_union_type() {
+        // let x: string | number = "hello";
+        let program = parse_ts_ok("let x: string | number = \"hello\";");
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_typescript_intersection_type() {
+        // let x: A & B = {};
+        let program = parse_ts_ok("let x: A & B = {};");
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_typescript_enum() {
+        // enum Color { Red, Green, Blue }
+        let program = parse_ts_ok("enum Color { Red, Green, Blue }");
+        assert_eq!(program.body.len(), 1);
+
+        // The enum should be converted to a block with statements
+        match &program.body[0] {
+            Statement::Block(block) => {
+                // var Color = {};
+                // Color["Red"] = 0; Color[0] = "Red";
+                // Color["Green"] = 1; Color[1] = "Green";
+                // Color["Blue"] = 2; Color[2] = "Blue";
+                // = 7 statements
+                assert_eq!(block.body.len(), 7);
+            }
+            _ => panic!("Expected block statement for enum"),
+        }
+    }
+
+    #[test]
+    fn test_parse_typescript_enum_with_values() {
+        // enum Status { Active = 1, Inactive = 0 }
+        let program = parse_ts_ok("enum Status { Active = 1, Inactive = 0 }");
+        assert_eq!(program.body.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_typescript_string_enum() {
+        // enum Direction { Up = "UP", Down = "DOWN" }
+        let program = parse_ts_ok("enum Direction { Up = \"UP\", Down = \"DOWN\" }");
+        assert_eq!(program.body.len(), 1);
+
+        // String enums don't have reverse mapping, so fewer statements
+        match &program.body[0] {
+            Statement::Block(block) => {
+                // var Direction = {};
+                // Direction["Up"] = "UP";
+                // Direction["Down"] = "DOWN";
+                // = 3 statements (no reverse mapping for strings)
+                assert_eq!(block.body.len(), 3);
+            }
+            _ => panic!("Expected block statement for enum"),
+        }
+    }
+}

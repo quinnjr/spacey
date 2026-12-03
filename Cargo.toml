@@ -2,8 +2,7 @@
 resolver = "2"
 members = [
     "crates/spacey-macros",
-    "crates/spacey-spidermonkey",
-    "crates/spacey-servo",
+    "crates/spacey-crow",
 ]
 # Only built as part of a Servo checkout; depends on mozjs (SpiderMonkey).
 exclude = ["crates/spacey-servo-js"]
@@ -17,7 +16,7 @@ repository = "https://github.com/quinnjr/spacey"
 
 [workspace.dependencies]
 # Shared dependencies across workspace
-spacey-spidermonkey = { path = "crates/spacey-spidermonkey" }
+spacey-crow = { path = "crates/spacey-crow" }
 tokio = { version = "1.42", features = ["rt-multi-thread", "fs", "sync", "macros"] }
 
 [package]
@@ -37,7 +36,7 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
-spacey-spidermonkey = { workspace = true }
+spacey-crow = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true }

@@ -41,9 +41,8 @@ Source Code → Lexer → Parser → Compiler → VM
 ### Crates (Published to crates.io)
 
 - `spacey` - Main REPL and CLI application
-- `spacey-spidermonkey` - Core JavaScript engine library
+- `spacey-crow` - Core JavaScript engine library and Servo integration layer
 - `spacey-macros` - Developer-friendly utility macros
-- `spacey-servo` - Servo browser integration layer
 
 All crates are available on crates.io: https://crates.io/crates/spacey
 

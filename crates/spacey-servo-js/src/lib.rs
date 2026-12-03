@@ -27,11 +27,11 @@ pub use mozjs::*;
 
 /// The Spacey engine and its Servo integration layer.
 pub mod spacey {
-    pub use spacey_servo::*;
+    pub use spacey_crow::servo::*;
 
     /// The Spacey engine itself, for callers that need more than the
     /// realm-level API.
-    pub use spacey_spidermonkey as engine;
+    pub use spacey_crow as engine;
 
     /// The name Servo reports for this engine in logs and diagnostics.
     pub const ENGINE_NAME: &str = "Spacey";

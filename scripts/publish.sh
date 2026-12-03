@@ -96,16 +96,11 @@ LAYER_1=(
 
 # Layer 2: Depends on Layer 1 only or no internal deps
 LAYER_2=(
-    "crates/spacey-spidermonkey"
+    "crates/spacey-crow"
 )
 
-# Layer 3: Depends on Layer 2
+# Layer 3: Root crate
 LAYER_3=(
-    "crates/spacey-servo"
-)
-
-# Layer 4: Root crate
-LAYER_4=(
     "."
 )
 
@@ -118,7 +113,6 @@ echo -e "${YELLOW}📋 Publishing order:${NC}"
 echo -e "   Layer 1: ${LAYER_1[*]}"
 echo -e "   Layer 2: ${LAYER_2[*]}"
 echo -e "   Layer 3: ${LAYER_3[*]}"
-echo -e "   Layer 4: ${LAYER_4[*]}"
 echo -e "   ${RED}Excluded: ${EXCLUDED[*]}${NC}"
 echo ""
 
@@ -206,19 +200,11 @@ for crate in "${LAYER_2[@]}"; do
     publish_crate "$crate"
 done
 
-# Publish Layer 3
+# Publish Layer 3 (root)
 echo -e "${CYAN}╭─────────────────────────────────────────╮${NC}"
-echo -e "${CYAN}│       📦 Layer 3 (Integrations)         │${NC}"
+echo -e "${CYAN}│          📦 Layer 3 (Root)              │${NC}"
 echo -e "${CYAN}╰─────────────────────────────────────────╯${NC}"
 for crate in "${LAYER_3[@]}"; do
-    publish_crate "$crate"
-done
-
-# Publish Layer 4 (root)
-echo -e "${CYAN}╭─────────────────────────────────────────╮${NC}"
-echo -e "${CYAN}│          📦 Layer 4 (Root)              │${NC}"
-echo -e "${CYAN}╰─────────────────────────────────────────╯${NC}"
-for crate in "${LAYER_4[@]}"; do
     publish_crate "$crate"
 done
 
@@ -241,6 +227,5 @@ echo -e "${NC}"
 echo -e "${BLUE}📚 Crate links:${NC}"
 echo "   https://crates.io/crates/spacey"
 echo "   https://crates.io/crates/spacey-macros"
-echo "   https://crates.io/crates/spacey-spidermonkey"
-echo "   https://crates.io/crates/spacey-servo"
+echo "   https://crates.io/crates/spacey-crow"
 echo ""

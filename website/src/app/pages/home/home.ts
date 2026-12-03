@@ -106,7 +106,7 @@ export class HomeComponent {
 cd spacey
 cargo build --release
 cargo run`,
-      rust: `use spacey_spidermonkey::Engine;
+      rust: `use spacey_crow::Engine;
 
 fn main() {
     let mut engine = Engine::new();

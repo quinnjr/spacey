@@ -28,7 +28,7 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 ┌─────────────────────────────────────────────────────────────┐
 │                        spacey                               │
 │  ┌─────────────────────────────────────────────────────┐   │
-│  │              spacey-spidermonkey                     │   │
+│  │                   spacey-crow                        │   │
 │  │  ┌─────────┐  ┌────────┐  ┌──────────┐  ┌────────┐ │   │
 │  │  │  Lexer  │→ │ Parser │→ │ Compiler │→ │   VM   │ │   │
 │  │  └─────────┘  └────────┘  └──────────┘  └────────┘ │   │
@@ -38,11 +38,9 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 │  │  ┌──────────────────────────────────────────────┐  │   │
 │  │  │  Runtime: Values, Objects, GC, Built-ins     │  │   │
 │  │  └──────────────────────────────────────────────┘  │   │
-│  └─────────────────────────────────────────────────────┘   │
-│                                                             │
-│  ┌─────────────────────────────────────────────────────┐   │
-│  │                   spacey-servo                       │   │
-│  │        Servo browser engine integration             │   │
+│  │  ┌──────────────────────────────────────────────┐  │   │
+│  │  │  servo: Servo browser engine integration     │  │   │
+│  │  └──────────────────────────────────────────────┘  │   │
 │  └─────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -52,8 +50,7 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 | Crate | Description |
 |-------|-------------|
 | `spacey` | CLI and REPL interface |
-| `spacey-spidermonkey` | Core JavaScript engine library |
-| `spacey-servo` | WebIDL binding support for Servo (interfaces, reflectors, conversions, callbacks, exceptions, legacy platform objects, iterables) and per-realm evaluation, tested against a fake DOM |
+| `spacey-crow` | The JavaScript engine library, and in its `servo` module the WebIDL binding support for Servo (interfaces, reflectors, conversions, callbacks, exceptions, legacy platform objects, iterables) and per-realm evaluation, tested against a fake DOM |
 | `spacey-servo-js` | The engine crate Servo links as `js` (built from a Servo checkout) |
 | `spacey-macros` | Procedural macros shared by the workspace |
 
@@ -98,7 +95,7 @@ cargo run
 ### As a Library (Rust)
 
 ```rust
-use spacey_spidermonkey::Engine;
+use spacey_crow::Engine;
 
 fn main() {
     let mut engine = Engine::new();
@@ -116,7 +113,7 @@ out is a `Local` that cannot outlive the scope, so no value can be used after
 the garbage collector has freed it:
 
 ```rust
-use spacey_spidermonkey::{Args, Engine, JsResult, Local, Scope};
+use spacey_crow::{Args, Engine, JsResult, Local, Scope};
 
 fn double<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let n = s.to_number(args.get(0))?;
@@ -139,7 +136,7 @@ To keep a value between scopes, turn the `Local` into a `GlobalHandle`. A
 back into a `Local` in a later scope:
 
 ```rust
-use spacey_spidermonkey::{Engine, GlobalHandle, Obj};
+use spacey_crow::{Engine, GlobalHandle, Obj};
 
 fn main() {
     let mut engine = Engine::new();
@@ -162,11 +159,11 @@ fn main() {
 
 ## Servo Integration
 
-Spacey is being developed with Servo integration as a primary goal. A Servo checkout placed next to this repository links its JavaScript engine through the `spacey-servo-js` crate, and runs classic scripts in Spacey when the `js_spacey_enabled` preference is set; see the [spacey-servo README](./crates/spacey-servo/README.md). The DOM still lives in SpiderMonkey.
+Spacey is being developed with Servo integration as a primary goal. A Servo checkout placed next to this repository links its JavaScript engine through the `spacey-servo-js` crate, and runs classic scripts in Spacey when the `js_spacey_enabled` preference is set; see the [spacey-crow README](./crates/spacey-crow/README.md). The DOM still lives in SpiderMonkey.
 
-`spacey-servo` is the layer Servo's WebIDL bindings will sit on (stage C, done): interface objects and prototypes from static tables, reflectors that own their DOM objects and trace their members, WebIDL conversions, callbacks, `DOMException` and the standard errors, legacy platform objects with indexed and named properties, and `iterable`, `maplike` and `setlike`. A fake DOM integration suite (`crates/spacey-servo/tests/fake_dom/`) exercises it the way generated bindings would. Still to come:
+`spacey_crow::servo` is the layer Servo's WebIDL bindings will sit on (stage C, done): interface objects and prototypes from static tables, reflectors that own their DOM objects and trace their members, WebIDL conversions, callbacks, `DOMException` and the standard errors, legacy platform objects with indexed and named properties, and `iterable`, `maplike` and `setlike`. A fake DOM integration suite (`crates/spacey-crow/tests/servo_fake_dom/`) exercises it the way generated bindings would. Still to come:
 
-- **DOM Bindings**: porting Servo's DOM bindings onto `spacey-servo` (stage D)
+- **DOM Bindings**: porting Servo's DOM bindings onto `spacey_crow::servo` (stage D)
 - **Language**: `for…of`, array iterators and the other ES2015 features the bindings lean on (stage E)
 - **Web APIs**: Support for Web platform APIs through Servo's infrastructure
 - **Memory Management**: Coordination with Servo's memory management strategies

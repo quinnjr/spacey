@@ -41,7 +41,7 @@ jobs:
             ${{ runner.os }}-cargo-bench-
 
       - name: Run benchmarks
-        run: cargo bench -p spacey-spidermonkey --bench engine -- --noplot
+        run: cargo bench -p spacey-crow --bench engine -- --noplot
 
       - name: Upload criterion results
         uses: actions/upload-artifact@v4

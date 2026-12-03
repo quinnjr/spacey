@@ -787,27 +787,12 @@ dependencies = [
  "dirs",
  "owo-colors",
  "rustyline",
- "spacey-spidermonkey",
+ "spacey-crow",
  "tokio",
 ]
 
 [[package]]
-name = "spacey-macros"
-version = "0.2.0"
-dependencies = [
- "rayon",
- "tokio",
-]
-
-[[package]]
-name = "spacey-servo"
-version = "0.2.0"
-dependencies = [
- "spacey-spidermonkey",
-]
-
-[[package]]
-name = "spacey-spidermonkey"
+name = "spacey-crow"
 version = "0.2.0"
 dependencies = [
  "criterion",
@@ -818,6 +803,14 @@ dependencies = [
  "rustc-hash",
  "tokio",
  "unicode-xid",
+]
+
+[[package]]
+name = "spacey-macros"
+version = "0.2.0"
+dependencies = [
+ "rayon",
+ "tokio",
 ]
 
 [[package]]

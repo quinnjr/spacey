@@ -16,7 +16,6 @@ import {
   faGear,
   faCode,
   faWandMagicSparkles,
-  faGlobe,
   faTerminal,
   faDownload,
   faCopy,
@@ -57,7 +56,6 @@ export class CratesComponent {
   faGear = faGear;
   faCode = faCode;
   faWandMagicSparkles = faWandMagicSparkles;
-  faGlobe = faGlobe;
   faTerminal = faTerminal;
   faDownload = faDownload;
   faCopy = faCopy;
@@ -80,7 +78,7 @@ export class CratesComponent {
         'Execute .js and .ts files directly',
         'Colorful error messages'
       ],
-      dependencies: ['spacey-spidermonkey'],
+      dependencies: ['spacey-crow'],
       usage: `cargo install spacey
 
 # Run the REPL
@@ -92,20 +90,20 @@ spacey run script.js`,
       docsRsUrl: 'https://docs.rs/spacey'
     },
     {
-      name: 'spacey-spidermonkey',
-      description: 'Core JavaScript engine',
-      longDescription: 'The heart of Spacey. A complete JavaScript engine written in pure Rust, inspired by Mozilla\'s SpiderMonkey. Includes lexer, parser, compiler, and virtual machine.',
+      name: 'spacey-crow',
+      description: 'Core JavaScript engine and Servo integration',
+      longDescription: 'The heart of Spacey. A complete JavaScript engine written in pure Rust, inspired by Mozilla\'s SpiderMonkey. Includes lexer, parser, compiler, and virtual machine, plus the servo module that Servo\'s WebIDL bindings sit on.',
       icon: this.faGear,
       color: '#9059ff',
       features: [
         'Full ES3 specification compliance',
         'Native TypeScript parsing',
         'Bytecode compiler & VM',
-        'Generational garbage collector',
-        'Arena-based AST allocation'
+        'Precise mark-and-sweep garbage collector',
+        'Servo WebIDL binding layer (spacey_crow::servo)'
       ],
       dependencies: [],
-      usage: `use spacey_spidermonkey::Engine;
+      usage: `use spacey_crow::Engine;
 
 fn main() {
     let mut engine = Engine::new();
@@ -115,8 +113,8 @@ fn main() {
         Err(e) => eprintln!("Error: {}", e),
     }
 }`,
-      cratesIoUrl: 'https://crates.io/crates/spacey-spidermonkey',
-      docsRsUrl: 'https://docs.rs/spacey-spidermonkey'
+      cratesIoUrl: 'https://crates.io/crates/spacey-crow',
+      docsRsUrl: 'https://docs.rs/spacey-crow'
     },
     {
       name: 'spacey-macros',
@@ -149,34 +147,6 @@ time_it!("parsing", {
 defer!(println!("cleanup"));`,
       cratesIoUrl: 'https://crates.io/crates/spacey-macros',
       docsRsUrl: 'https://docs.rs/spacey-macros'
-    },
-    {
-      name: 'spacey-servo',
-      description: 'Servo browser integration',
-      longDescription: 'Integration layer for using Spacey as the JavaScript engine in the Servo web browser. Provides DOM bindings, event loop integration, and browser-specific APIs.',
-      icon: this.faGlobe,
-      color: '#3b82f6',
-      features: [
-        'DOM API bindings (Window, Document, Element)',
-        'Event loop with microtasks/macrotasks',
-        'Console API implementation',
-        'Script execution context',
-        'Ready for Servo integration'
-      ],
-      dependencies: ['spacey-spidermonkey', 'spacey-macros'],
-      usage: `use spacey_servo::SpaceyServo;
-
-fn main() {
-    let servo = SpaceyServo::new();
-
-    // Execute script in browser context
-    servo.execute_script(r#"
-        document.getElementById('app')
-            .textContent = 'Hello from Spacey!';
-    "#)?;
-}`,
-      cratesIoUrl: 'https://crates.io/crates/spacey-servo',
-      docsRsUrl: 'https://docs.rs/spacey-servo'
     }
   ];
 
