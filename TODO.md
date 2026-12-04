@@ -368,7 +368,10 @@ collection and read a freed cell.
   its `object`, `global`, `class`, `embedder`, `function` and `interface`
   submodules). The interpreter, compiler, built-ins, `machine::interrupt`
   and the integration tests do not run under Miri, nor do the three embedder
-  heap-limit tests that depend on a 10 s wall-clock safety net
+  heap-limit tests that depend on a 10 s wall-clock safety net. For the
+  `Rc`-shared host-value path of stage D (`HostRoot`, `HostRef`, the sweep
+  dropping a value a root still shares) only Tree Borrows is verified;
+  Stacked Borrows already fails earlier in `Heap::sweep` (below)
 - [x] Criterion benchmarks (`cargo bench -p spacey-crow --bench engine`)
 
 Known limits of stage B:
@@ -486,9 +489,28 @@ Stage D part 2 (Crow side of `docs/specs/2026-12-03-stage-d-crow-bindings-design
   (`Debugger*.webidl`) and the Wasm paths (`buffer_source`,
   `structuredclone`, the `js::` Wasm types)
 - [ ] `js` (mozjs) removed from Crow's `Cargo.toml`; unit tests green
+- [ ] The generator emits every interface's `HostView::view_of` table
+  mechanically, from the same inheritance table as `this_object`'s class
+  check, with a test that the two agree: a hand-written table missing a
+  derived type makes `upcast` and `DomRoot::from_ref` panic on it
+- [ ] Consider a debug-build check against a `DomRoot` or `HostRoot` stored
+  in a traced host value (a DOM struct field): such a root is strong, so it
+  keeps its target alive for the owner's whole life and leaks any cycle
+  through it; fields must be `Dom`, `MutNullableDom` or `HostRef`
 
 Later:
 
+- [ ] Known gaps of the stage D part 1 items above:
+  - `maplike_set` and `setlike_add` (`bindings/iterable.rs`) store a `-0`
+    key as `-0` instead of normalizing it to `+0` as `Map.prototype.set`
+    and `Set.prototype.add` do
+  - Stage E: `is_constructor` treats every `Function` as a constructor
+    (arrow functions and methods included)
+  - Stage E: script constructors do not receive an explicit new target
+    (`begin_call` with `Target::Script`)
+  - Stage E: `prototype_from_new_target` takes the fallback prototype's
+    realm with `realm_of_object` instead of `GetFunctionRealm` (which
+    unwraps bound functions and proxies)
 - [ ] `complete_descriptor` should `debug_assert` that a descriptor is not
   both a data and an accessor descriptor
 - [ ] Performance: legacy platform objects enter the hooks twice for a
