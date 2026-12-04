@@ -22,3 +22,6 @@ crates/spacey-browser/assets/ui/
 # Environment
 .env
 .env.local
+
+# Git worktrees
+.worktrees/
