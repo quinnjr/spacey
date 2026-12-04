@@ -1415,7 +1415,7 @@ impl Context {
     /// Starts the call whose slots begin at `base` (see
     /// [`Context::begin_call`]).
     fn invoke(&mut self, base: usize, construct: bool) -> JsResult<Flow> {
-        match self.begin_call(base, construct)? {
+        match self.begin_call(base, construct, None)? {
             Called::Returned(v) => {
                 self.push(v);
                 Ok(Flow::Next)

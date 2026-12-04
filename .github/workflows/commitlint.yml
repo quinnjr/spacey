@@ -1,0 +1,26 @@
+# Checks that every commit in a pull request follows Conventional Commits,
+# as configured in `commitlint.config.mjs`. Merge commits are ignored.
+
+name: Commit messages
+on:
+  pull_request:
+    types: ['opened', 'synchronize', 'reopened']
+
+permissions:
+  contents: read
+
+jobs:
+  commitlint:
+    name: Commitlint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Check commit messages
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: >-
+          npx --yes -p @commitlint/cli@21 -p @commitlint/config-conventional@21
+          commitlint --from "$BASE_SHA" --to "$HEAD_SHA" --verbose

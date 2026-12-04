@@ -52,15 +52,17 @@ use crate::bindings::reflector::DomObject;
 /// A read-only list whose items are also named by their own value:
 ///
 /// ```
+/// use std::any::TypeId;
 /// use std::cell::RefCell;
 ///
 /// use spacey_crow::bindings::{
-///     DomObject, InterfaceSpec, LegacyPlatformObject, Reflector, legacy_define, legacy_delete,
-///     legacy_get, legacy_get_own, legacy_has, legacy_own_keys, legacy_set, reflect_dom_object,
-///     with_dom,
+///     DomObject, DomRoot, InterfaceSpec, LegacyPlatformObject, Reflector, legacy_define,
+///     legacy_delete, legacy_get, legacy_get_own, legacy_has, legacy_own_keys, legacy_set,
+///     reflect_dom_object,
 /// };
 /// use spacey_crow::machine::{
-///     Class, Context, HostObject, JsResult, Local, Obj, Scope, ScriptOrigin,
+///     Class, Context, HostObject, HostView, JsResult, Local, Obj, Scope, ScriptOrigin, ViewFn,
+///     exact_view,
 /// };
 ///
 /// static WORDS_CLASS: Class = Class {
@@ -88,30 +90,39 @@ use crate::bindings::reflector::DomObject;
 ///         &self.reflector
 ///     }
 /// }
+/// impl HostView for Words {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Words>> {
+///         exact_view::<Words>(concrete)
+///     }
+/// }
 /// impl LegacyPlatformObject for Words {
 ///     fn indexed_get<'s>(
 ///         s: &mut Scope<'s>,
 ///         this: Local<'s, Obj>,
 ///         index: u32,
 ///     ) -> JsResult<Option<Local<'s>>> {
-///         let item =
-///             with_dom::<Words, _>(s, this, |w| w.items.borrow().get(index as usize).cloned());
-///         Ok(item.flatten().map(|item| s.string(&item).value()))
+///         let Some(words) = DomRoot::<Words>::from_local(s, this) else {
+///             return Ok(None);
+///         };
+///         let item = words.items.borrow().get(index as usize).cloned();
+///         Ok(item.map(|item| s.string(&item).value()))
 ///     }
 ///     fn named_get<'s>(
 ///         s: &mut Scope<'s>,
 ///         this: Local<'s, Obj>,
 ///         name: &str,
 ///     ) -> JsResult<Option<Local<'s>>> {
-///         let known =
-///             with_dom::<Words, _>(s, this, |w| w.items.borrow().iter().any(|i| i == name));
-///         Ok((known == Some(true)).then(|| s.string(name).value()))
+///         let known = DomRoot::<Words>::from_local(s, this)
+///             .is_some_and(|w| w.items.borrow().iter().any(|i| i == name));
+///         Ok(known.then(|| s.string(name).value()))
 ///     }
 ///     fn supported_names(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<Vec<String>> {
-///         Ok(with_dom::<Words, _>(s, this, |w| w.items.borrow().clone()).unwrap_or_default())
+///         let words = DomRoot::<Words>::from_local(s, this);
+///         Ok(words.map(|w| w.items.borrow().clone()).unwrap_or_default())
 ///     }
 ///     fn length(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
-///         Ok(with_dom::<Words, _>(s, this, |w| w.items.borrow().len() as u32).unwrap_or(0))
+///         let words = DomRoot::<Words>::from_local(s, this);
+///         Ok(words.map_or(0, |w| w.items.borrow().len() as u32))
 ///     }
 /// }
 ///
@@ -120,7 +131,8 @@ use crate::bindings::reflector::DomObject;
 /// cx.scope(|s| {
 ///     let items = RefCell::new(vec!["hi".to_string(), "yo".to_string()]);
 ///     let words = reflect_dom_object(s, Box::new(Words { reflector: Reflector::new(), items }))
-///         .unwrap();
+///         .unwrap()
+///         .reflector().get_jsobject(s);
 ///     let global = s.global_object();
 ///     s.set(global, "w", words).unwrap();
 ///     let v = s.evaluate("w[1] + w.hi + ('yo' in w) + delete w[0];", &origin).unwrap();
@@ -140,6 +152,35 @@ pub trait LegacyPlatformObject: DomObject {
     /// are writable exactly when it does. Must agree with
     /// [`LegacyPlatformObject::named_set`].
     const HAS_NAMED_SETTER: bool = false;
+    /// Whether the interface is `[LegacyUnenumerableNamedProperties]`: its
+    /// named properties are then not enumerable (index properties still are).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use spacey_crow::bindings::LegacyPlatformObject;
+    /// # use spacey_crow::machine::{JsResult, Local, Obj, Scope};
+    /// # struct Quiet;
+    /// # impl spacey_crow::machine::HostObject for Quiet {
+    /// #     const CLASS: &'static spacey_crow::machine::Class = &spacey_crow::machine::Class::new("Quiet");
+    /// # }
+    /// # impl spacey_crow::bindings::DomObject for Quiet {
+    /// #     const INTERFACE: &'static spacey_crow::bindings::InterfaceSpec = &spacey_crow::bindings::InterfaceSpec::new("Quiet", &spacey_crow::machine::Class::new("Quiet"));
+    /// #     fn reflector(&self) -> &spacey_crow::bindings::Reflector { unimplemented!() }
+    /// # }
+    /// # impl spacey_crow::machine::HostView for Quiet {
+    /// #     fn view_of(c: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+    /// #         spacey_crow::machine::exact_view::<Self>(c)
+    /// #     }
+    /// # }
+    /// impl LegacyPlatformObject for Quiet {
+    ///     const LEGACY_UNENUMERABLE_NAMED_PROPERTIES: bool = true;
+    ///     fn length(_: &mut Scope<'_>, _: Local<'_, Obj>) -> JsResult<u32> { Ok(0) }
+    /// }
+    /// assert!(Quiet::LEGACY_UNENUMERABLE_NAMED_PROPERTIES);
+    /// assert!(!<Quiet as LegacyPlatformObject>::HAS_NAMED_SETTER);
+    /// ```
+    const LEGACY_UNENUMERABLE_NAMED_PROPERTIES: bool = false;
 
     /// The indexed getter at a supported `index` (below
     /// [`LegacyPlatformObject::length`]); `None` reads as `undefined`.
@@ -297,12 +338,13 @@ fn visible_named_value<'s, T: LegacyPlatformObject>(
     T::named_get(s, holder, name)
 }
 
-/// An own data property holding `value`, enumerable and configurable.
-fn data_property(value: Local<'_>, writable: bool) -> Descriptor<'_> {
+/// An own data property holding `value`, configurable, and enumerable as
+/// `enumerable` says.
+fn data_property(value: Local<'_>, writable: bool, enumerable: bool) -> Descriptor<'_> {
     Descriptor {
         value: Some(value),
         writable: Some(writable),
-        enumerable: Some(true),
+        enumerable: Some(enumerable),
         configurable: Some(true),
         ..Descriptor::default()
     }
@@ -341,6 +383,11 @@ fn data_property(value: Local<'_>, writable: bool) -> Descriptor<'_> {
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -362,7 +409,7 @@ fn data_property(value: Local<'_>, writable: bool) -> Descriptor<'_> {
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -424,6 +471,11 @@ pub fn legacy_get<'s, T: LegacyPlatformObject>(
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -445,7 +497,7 @@ pub fn legacy_get<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -534,6 +586,11 @@ pub fn legacy_set<'s, T: LegacyPlatformObject>(
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -555,7 +612,7 @@ pub fn legacy_set<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -613,6 +670,11 @@ pub fn legacy_has<'s, T: LegacyPlatformObject>(
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -634,7 +696,7 @@ pub fn legacy_has<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -701,6 +763,11 @@ pub fn legacy_delete<'s, T: LegacyPlatformObject>(
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -722,7 +789,7 @@ pub fn legacy_delete<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -754,8 +821,9 @@ pub fn legacy_own_keys<'s, T: LegacyPlatformObject>(
 }
 
 /// The `get_own` hook: `[[GetOwnProperty]]` of a supported index or a
-/// visible supported name, as an enumerable, configurable data property,
-/// writable when the interface has the matching setter. Anything else
+/// visible supported name, as a configurable data property, writable when
+/// the interface has the matching setter. Indices are enumerable; names are
+/// unless [`LegacyPlatformObject::LEGACY_UNENUMERABLE_NAMED_PROPERTIES`]. Anything else
 /// falls through to the ordinary own properties.
 ///
 /// # Errors
@@ -789,6 +857,11 @@ pub fn legacy_own_keys<'s, T: LegacyPlatformObject>(
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -810,7 +883,7 @@ pub fn legacy_own_keys<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -827,11 +900,15 @@ pub fn legacy_get_own<'s, T: LegacyPlatformObject>(
     key: Key<'s>,
 ) -> JsResult<Option<Descriptor<'s>>> {
     Ok(match target::<T>(s, key) {
-        Target::Index(index) => {
-            index_value::<T>(s, holder, index)?.map(|v| data_property(v, T::HAS_INDEXED_SETTER))
-        }
-        Target::Name(name) => visible_named_value::<T>(s, holder, &name)?
-            .map(|v| data_property(v, T::HAS_NAMED_SETTER)),
+        Target::Index(index) => index_value::<T>(s, holder, index)?
+            .map(|v| data_property(v, T::HAS_INDEXED_SETTER, true)),
+        Target::Name(name) => visible_named_value::<T>(s, holder, &name)?.map(|v| {
+            data_property(
+                v,
+                T::HAS_NAMED_SETTER,
+                !T::LEGACY_UNENUMERABLE_NAMED_PROPERTIES,
+            )
+        }),
         Target::Symbol => None,
     })
 }
@@ -874,6 +951,11 @@ pub fn legacy_get_own<'s, T: LegacyPlatformObject>(
 /// #         &self.0
 /// #     }
 /// # }
+/// # impl spacey_crow::machine::HostView for Words {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl LegacyPlatformObject for Words {
 /// #     fn indexed_get<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, i: u32)
 /// #         -> JsResult<Option<Local<'s>>> {
@@ -895,7 +977,7 @@ pub fn legacy_get_own<'s, T: LegacyPlatformObject>(
 /// #     let mut cx = Context::new();
 /// #     let origin = ScriptOrigin { name: "words.js", line: 1 };
 /// #     cx.scope(|s| {
-/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap();
+/// #         let words = reflect_dom_object(s, Box::new(Words(Reflector::new()))).unwrap().reflector().get_jsobject(s);
 /// #         let global = s.global_object();
 /// #         s.set(global, "w", words).unwrap();
 /// #         let v = s.evaluate(src, &origin).unwrap();
@@ -1044,6 +1126,11 @@ mod tests {
                 const INTERFACE: &'static InterfaceSpec = &$spec;
                 fn reflector(&self) -> &Reflector {
                     &self.reflector
+                }
+            }
+            impl crate::machine::HostView for $ty {
+                fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Self>> {
+                    crate::machine::exact_view::<Self>(concrete)
                 }
             }
             impl Backed for $ty {
@@ -1226,10 +1313,44 @@ mod tests {
         }
     }
 
+    // `Quiet`: a `List` whose named properties are unenumerable.
+
+    static QUIET_CLASS: Class = legacy_class!(Quiet, "Quiet");
+    static QUIET: InterfaceSpec = InterfaceSpec::new("Quiet", &QUIET_CLASS);
+    backed_type!(Quiet, QUIET_CLASS, QUIET);
+
+    impl LegacyPlatformObject for Quiet {
+        const LEGACY_UNENUMERABLE_NAMED_PROPERTIES: bool = true;
+
+        fn indexed_get<'s>(
+            s: &mut Scope<'s>,
+            this: Local<'s, Obj>,
+            index: u32,
+        ) -> JsResult<Option<Local<'s>>> {
+            Ok(item_at::<Quiet>(s, this, index))
+        }
+        fn named_get<'s>(
+            s: &mut Scope<'s>,
+            this: Local<'s, Obj>,
+            name: &str,
+        ) -> JsResult<Option<Local<'s>>> {
+            Ok(named_item::<Quiet>(s, this, name))
+        }
+        fn supported_names(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<Vec<String>> {
+            Ok(items_of::<Quiet>(s, this))
+        }
+        fn length(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
+            Ok(items_of::<Quiet>(s, this).len() as u32)
+        }
+    }
+
     /// Makes a `T` holding `items` and binds it to the global `name`.
     fn bind<'s, T: Backed>(s: &mut Scope<'s>, name: &str, items: &[&str]) -> Local<'s, Obj> {
         let items = items.iter().map(|i| (*i).to_string()).collect();
-        let obj = reflect_dom_object(s, Box::new(T::new(items))).unwrap();
+        let obj = reflect_dom_object(s, Box::new(T::new(items)))
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
         let global = s.global_object();
         s.set(global, name, obj).unwrap();
         obj
@@ -1469,6 +1590,34 @@ mod tests {
             assert_eq!(eval(s, "!('4294967295' in l)"), "true");
             bind::<List>(s, "m", &["a"]);
             assert_eq!(eval(s, "m['01'] === undefined && !('01' in m)"), "true");
+        });
+    }
+
+    #[test]
+    fn test_unenumerable_named_properties() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            bind::<Quiet>(s, "q", &["a", "b"]);
+            bind::<List>(s, "l", &["a", "b"]);
+            let src = "Object.keys(q).join() === '0,1' \
+                && Object.getOwnPropertyNames(q).join() === '0,1,a,b' \
+                && Object.getOwnPropertyDescriptor(q, 'a').enumerable === false \
+                && Object.getOwnPropertyDescriptor(q, 0).enumerable === true \
+                && Object.keys(l).join() === '0,1,a,b' \
+                && Object.getOwnPropertyDescriptor(l, 'a').enumerable === true";
+            assert_eq!(eval(s, src), "true");
+        });
+    }
+
+    #[test]
+    fn test_indexed_set_through_prototype_is_ordinary() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let sl = bind::<SetList>(s, "sl", &["a", "b"]);
+            let src = "var d = Object.create(sl); d[0] = 'x'; \
+                d.hasOwnProperty('0') && d[0] === 'x'";
+            assert_eq!(eval(s, src), "true");
+            assert_eq!(items_of::<SetList>(s, sl), ["a", "b"]);
         });
     }
 }

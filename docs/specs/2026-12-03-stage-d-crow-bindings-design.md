@@ -206,7 +206,7 @@ against this file.
 ## Order of work
 
 1. Spacey: the `Rc` storage change, `HostRoot`, `HostRef`, the sweep
-   invariant test; `bindings` gains `DomRoot`, `Deref` on `Dom`, upcasting,
+   invariant test; `bindings` gains `DomRoot`, `Dom` read with `.as_rooted()`, upcasting,
    and the deferred items. Fake DOM converted to `DomRoot` as proof.
 2. Crow: baseline recorded; branch cut; submodule bumped.
 3. Crow: vocabulary modules (`root`, `reflector`, `trace`, `JSContext`).

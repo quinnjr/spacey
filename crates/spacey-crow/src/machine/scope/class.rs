@@ -10,8 +10,8 @@
 //! its value slots and the hooks that refine property access, calls and
 //! `new`. A Rust type becomes the value of such objects by implementing
 //! [`HostObject`], which names its class; [`Scope::new_host_object`] makes
-//! an object owning a `Box` of it. The collector drops the box when it
-//! sweeps the object (or when the context is dropped), and
+//! an object owning an `Rc` of it. The collector drops the object's `Rc`
+//! when it sweeps the object (or when the context is dropped), and
 //! [`HostObject::trace`] lets the value keep script values alive while the
 //! object is.
 //!
@@ -52,11 +52,12 @@
 //! });
 //! ```
 
-use std::any::TypeId;
+use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr::{self, NonNull};
+use std::rc::Rc;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::machine::scope::function::call_host;
@@ -420,13 +421,14 @@ pub trait HostObject: 'static {
     fn trace(&self, _tracer: &mut Tracer) {}
 }
 
-/// A [`HostObject`] behind a type-erased pointer: what the engine needs of
-/// it without knowing its type.
-trait ErasedHost {
+/// A [`HostObject`] behind a type-erased reference: what the engine needs
+/// of it without knowing its type.
+pub(crate) trait ErasedHost {
     /// [`HostObject::trace`].
     fn trace_erased(&self, tracer: &mut Tracer);
-    /// The `TypeId` of the concrete type.
-    fn rust_type(&self) -> TypeId;
+    /// The value as `&dyn Any`, to downcast or view at a concrete type
+    /// (its `type_id` is the concrete type's).
+    fn as_any(&self) -> &dyn Any;
 }
 
 impl<T: HostObject> ErasedHost for T {
@@ -434,28 +436,28 @@ impl<T: HostObject> ErasedHost for T {
         HostObject::trace(self, tracer);
     }
 
-    fn rust_type(&self) -> TypeId {
-        TypeId::of::<T>()
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
 
 /// The Rust value a typed host object owns, and its [`Class`]. Kept in the
 /// object's [`HostData`](crate::machine::HostData) beside the raw private
-/// pointer (which is the same allocation), and dropped with it.
+/// pointer (the address of the same value), and dropped with it. The value
+/// is shared through an `Rc`, so a clone of it keeps the value (not the
+/// object) alive after the object is swept.
 pub(crate) struct TypedHost {
     class: &'static Class,
-    /// A `Box<dyn ErasedHost>` turned into a raw pointer, owned by this
-    /// struct and freed by its `Drop`.
-    value: NonNull<dyn ErasedHost>,
+    value: Rc<dyn ErasedHost>,
 }
 
 impl TypedHost {
     /// Takes ownership of `data`.
     fn new<T: HostObject>(data: Box<T>) -> Self {
-        let value: Box<dyn ErasedHost> = data;
+        let value: Rc<T> = Rc::from(data);
         TypedHost {
             class: T::CLASS,
-            value: NonNull::from(Box::leak(value)),
+            value,
         }
     }
 
@@ -464,34 +466,24 @@ impl TypedHost {
         self.class
     }
 
+    /// The shared value.
+    pub(crate) fn value(&self) -> &Rc<dyn ErasedHost> {
+        &self.value
+    }
+
     /// The value, untyped: the address of the `T`.
     fn data_ptr(&self) -> NonNull<c_void> {
-        self.value.cast()
+        NonNull::from(&*self.value).cast::<c_void>()
     }
 
     /// The value as a `T`, if that is its exact type.
     fn ptr_as<T: HostObject>(&self) -> Option<NonNull<T>> {
-        // SAFETY: `value` is the live box this struct owns until it drops.
-        let rust_type = unsafe { self.value.as_ref() }.rust_type();
-        (rust_type == TypeId::of::<T>()).then(|| self.value.cast())
+        self.value().as_any().downcast_ref::<T>().map(NonNull::from)
     }
 
     /// Lets the value mark what it keeps alive.
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
-        // SAFETY: `value` is the live box this struct owns until it drops;
-        // the reference lives only for this call, and the engine never
-        // holds a `&mut` to the value.
-        unsafe { self.value.as_ref() }.trace_erased(tracer);
-    }
-}
-
-impl Drop for TypedHost {
-    fn drop(&mut self) {
-        // SAFETY: `value` came from `Box::leak` in `TypedHost::new`, this
-        // struct is its only owner, and it is dropped once. No reference to
-        // the value outlives its object: `Scope::downcast` ties its result
-        // to a borrow of the scope, which ends before anything can collect.
-        drop(unsafe { Box::from_raw(self.value.as_ptr()) });
+        self.value().trace_erased(tracer);
     }
 }
 
@@ -505,7 +497,7 @@ fn typed_class(obj: Gc<Object>) -> Option<&'static Class> {
 }
 
 /// Runs `f` on the typed value of `obj`, if it has one.
-fn with_typed<R>(obj: Gc<Object>, f: impl FnOnce(&TypedHost) -> Option<R>) -> Option<R> {
+pub(super) fn with_typed<R>(obj: Gc<Object>, f: impl FnOnce(&TypedHost) -> Option<R>) -> Option<R> {
     match &*obj.kind() {
         ObjectKind::Host(data) => data.typed().and_then(f),
         _ => None,
@@ -876,8 +868,9 @@ impl<'s> Scope<'s> {
     /// ```
     pub fn downcast<T: HostObject>(&self, obj: Local<'_, Obj>) -> Option<&T> {
         let value = with_typed(self.host_target(obj), TypedHost::ptr_as::<T>)?;
-        // SAFETY: `value` points at the `T` the object owns, which lives
-        // until the object is freed. The object is rooted by `obj`, a local
+        // SAFETY: `value` points at the `T` in the `Rc` the object owns,
+        // which lives at least until the object is freed (other clones of
+        // the `Rc` only extend it). The object is rooted by `obj`, a local
         // of this scope or of one enclosing it, so it can only be freed
         // after this scope is gone, or by a collection; both need `self`
         // mutably (a collection is reached only through `&mut Scope`, and
@@ -1139,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn test_host_object_drops_box_when_unreachable() {
+    fn test_host_object_drops_value_when_unreachable() {
         let drops = Rc::new(Cell::new(0));
         let mut cx = Context::new();
         cx.collect_garbage();
@@ -1155,13 +1148,38 @@ mod tests {
         cx.collect_garbage();
         assert_eq!(drops.get(), 2);
         assert_eq!(cx.heap_live_count(), base);
-        // An object still alive when the context goes drops its box then.
+        // An object still alive when the context goes drops its value then.
         cx.scope(|s| {
             let a = s.new_host_object(None, Box::new(Counted(Rc::clone(&drops))));
             set_global(s, "a", a.value());
         });
         drop(cx);
         assert_eq!(drops.get(), 3);
+    }
+
+    #[test]
+    fn test_typed_value_clone_outlives_swept_object() {
+        let drops = Rc::new(Cell::new(0));
+        let mut cx = Context::new();
+        let value = cx.scope(|s| {
+            let a = s.new_host_object(None, Box::new(Counted(Rc::clone(&drops))));
+            let (shared, private) = with_typed(s.host_target(a), |t| {
+                Some((Rc::clone(t.value()), t.data_ptr()))
+            })
+            .expect("a typed host object");
+            // The private pointer is the address of the shared value.
+            assert_eq!(
+                private.as_ptr().cast_const(),
+                Rc::as_ptr(&shared).cast::<c_void>()
+            );
+            shared
+        });
+        cx.collect_garbage();
+        assert_eq!(drops.get(), 0, "the clone keeps the value alive");
+        let counted = value.as_any().downcast_ref::<Counted>().expect("a Counted");
+        assert!(Rc::ptr_eq(&counted.0, &drops));
+        drop(value);
+        assert_eq!(drops.get(), 1);
     }
 
     /// Keeps `child` alive by tracing it, and counts its drops.

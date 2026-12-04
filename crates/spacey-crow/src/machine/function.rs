@@ -621,7 +621,7 @@ impl Context {
     /// });
     /// ```
     pub(crate) fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> JsResult<Value> {
-        self.call_from_rust(callee, this, args, false)
+        self.call_from_rust(callee, this, args, false, None)
     }
 
     /// Applies `new` to `callee` with `args` (ES5 13.2.2 \[\[Construct\]\]).
@@ -647,7 +647,20 @@ impl Context {
     /// });
     /// ```
     pub(crate) fn construct(&mut self, callee: Value, args: &[Value]) -> JsResult<Value> {
-        self.call_from_rust(callee, Value::UNDEFINED, args, true)
+        self.call_from_rust(callee, Value::UNDEFINED, args, true, None)
+    }
+
+    /// [`Context::construct`] with an explicit `new.target`.
+    pub(crate) fn construct_with_new_target(
+        &mut self,
+        callee: Value,
+        args: &[Value],
+        new_target: Gc<Object>,
+    ) -> JsResult<Value> {
+        if !crate::machine::context::is_constructor(Value::object(new_target)) {
+            return Err(self.throw_error(ErrorKind::Type, "new.target is not a constructor"));
+        }
+        self.call_from_rust(callee, Value::UNDEFINED, args, true, Some(new_target))
     }
 
     fn call_from_rust(
@@ -656,10 +669,11 @@ impl Context {
         this: Value,
         args: &[Value],
         construct: bool,
+        new_target: Option<Gc<Object>>,
     ) -> JsResult<Value> {
         let entry = self.begin_entry();
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.call_from_rust_inner(callee, this, args, construct)
+            self.call_from_rust_inner(callee, this, args, construct, new_target)
         }));
         self.end_entry(entry, result)
     }
@@ -671,6 +685,7 @@ impl Context {
         this: Value,
         args: &[Value],
         construct: bool,
+        new_target: Option<Gc<Object>>,
     ) -> JsResult<Value> {
         let _scope = StackScope::enter();
         self.enter_rust_call()?;
@@ -684,7 +699,7 @@ impl Context {
         self.zeal_point();
         let result = match self.check_heap_limit().and_then(|()| self.poll_interrupt()) {
             Err(thrown) => Err(thrown),
-            Ok(()) => match self.begin_call(base, construct) {
+            Ok(()) => match self.begin_call(base, construct, new_target) {
                 Ok(Called::Returned(v)) => Ok(v),
                 Ok(Called::Entered) => self.run(entry),
                 Err(thrown) => Err(thrown),
@@ -716,7 +731,15 @@ impl Context {
     /// A native callee runs to completion and its slots are popped. A script
     /// callee gets a frame, which the caller must run; [`Context::run`]
     /// removes the slots when the frame returns.
-    pub(crate) fn begin_call(&mut self, base: usize, construct: bool) -> JsResult<Called> {
+    pub(crate) fn begin_call(
+        &mut self,
+        base: usize,
+        construct: bool,
+        new_target: Option<Gc<Object>>,
+    ) -> JsResult<Called> {
+        // `None` means `new.target` is the callee itself. The caller keeps
+        // an explicit new target alive for the whole call.
+        let mut new_target = new_target;
         loop {
             let callee_value = self.vm.stack[base + 1];
             let target = match callee_value.as_object() {
@@ -763,6 +786,9 @@ impl Context {
                     if !construct {
                         self.vm.stack[base] = bound_this;
                     }
+                    if new_target == Some(callee) {
+                        new_target = None;
+                    }
                     self.vm.stack[base + 1] = Value::object(bound_target);
                     self.vm
                         .stack
@@ -770,7 +796,7 @@ impl Context {
                 }
                 Target::Native(f, realm) => {
                     if construct {
-                        let this = self.construct_this(callee, realm)?;
+                        let this = self.construct_this(new_target.unwrap_or(callee), realm)?;
                         self.vm.stack[base] = this;
                     }
                     // The arguments stay on the stack; this is only a view
@@ -780,7 +806,7 @@ impl Context {
                         this: self.vm.stack[base],
                         args: &args,
                         callee,
-                        new_target: construct.then_some(callee),
+                        new_target: construct.then_some(new_target.unwrap_or(callee)),
                     };
                     let mut result = self.run_native(realm, f, &call_args)?;
                     if self.interrupt.terminating {
@@ -801,7 +827,7 @@ impl Context {
                         this: self.vm.stack[base],
                         args: &args,
                         callee,
-                        new_target: construct.then_some(callee),
+                        new_target: construct.then_some(new_target.unwrap_or(callee)),
                     };
                     let result = self.run_native(realm, NativeCode::Raw(f), &call_args)?;
                     if self.interrupt.terminating {
@@ -816,7 +842,7 @@ impl Context {
                 }
                 Target::Script(template, script, realm) => {
                     if construct {
-                        let this = self.construct_this(callee, realm)?;
+                        let this = self.construct_this(new_target.unwrap_or(callee), realm)?;
                         self.vm.stack[base] = this;
                     }
                     self.enter_function(base, callee, template, script, construct, realm)?;
@@ -1469,6 +1495,65 @@ mod tests {
         assert_eq!(eval_in(&mut cx, "slot();"), Ok("kept".to_owned()));
         define_native(&mut cx, "empty", native_slot, &[]);
         assert_eq!(eval_in(&mut cx, "empty();"), Ok("undefined".to_owned()));
+    }
+
+    fn native_echo_new_target(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+        Ok(args.new_target.map_or(Value::UNDEFINED, Value::object))
+    }
+
+    #[test]
+    fn test_construct_with_new_target_through_bound_function() {
+        let mut cx = Context::new();
+        define_native(&mut cx, "echo", native_echo_new_target, &[]);
+        eval_in(
+            &mut cx,
+            "var bound = echo.bind(null); var other = function () {};",
+        )
+        .unwrap();
+        let get = |cx: &mut Context, name: &str| {
+            let src = format!("{name};");
+            let origin = crate::machine::ScriptOrigin {
+                name: "t.js",
+                line: 1,
+            };
+            cx.evaluate(&src, &origin).unwrap()
+        };
+        let (echo, bound, other) = (
+            get(&mut cx, "echo"),
+            get(&mut cx, "bound"),
+            get(&mut cx, "other"),
+        );
+        let obj = |v: Value| v.as_object().unwrap();
+        // new.target equal to the bound function resets to its target.
+        let got = cx
+            .construct_with_new_target(bound, &[], obj(bound))
+            .unwrap();
+        assert_eq!(got.as_object(), echo.as_object());
+        // Another new.target passes through the bound function.
+        let got = cx
+            .construct_with_new_target(bound, &[], obj(other))
+            .unwrap();
+        assert_eq!(got.as_object(), other.as_object());
+        // Without an explicit target it is the callee, as before.
+        assert_eq!(
+            cx.construct(echo, &[]).unwrap().as_object(),
+            echo.as_object()
+        );
+    }
+
+    #[test]
+    fn test_construct_with_new_target_rejects_non_constructor() {
+        let mut cx = Context::new();
+        define_native(&mut cx, "echo", native_echo_new_target, &[]);
+        let origin = crate::machine::ScriptOrigin {
+            name: "t.js",
+            line: 1,
+        };
+        let echo = cx.evaluate("echo;", &origin).unwrap();
+        let plain = cx.evaluate("({});", &origin).unwrap();
+        let r = cx.construct_with_new_target(echo, &[], plain.as_object().unwrap());
+        assert!(r.is_err());
+        cx.take_exception();
     }
 
     fn native_new_target(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {

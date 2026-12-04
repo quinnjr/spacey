@@ -86,6 +86,16 @@ pub(crate) fn is_callable(v: Value) -> bool {
     })
 }
 
+/// Whether `v` has a `[[Construct]]`: a function, or a host object whose
+/// class has a `construct` hook.
+pub(crate) fn is_constructor(v: Value) -> bool {
+    v.as_object().is_some_and(|o| match &*o.kind() {
+        ObjectKind::Function(_) => true,
+        ObjectKind::Host(data) => data.class().construct.is_some(),
+        _ => false,
+    })
+}
+
 /// A seed for a context's `Math.random`: the time, a per-process counter
 /// and an address, mixed by SplitMix64 (never zero).
 fn random_seed() -> u64 {
@@ -198,6 +208,15 @@ impl WellKnown {
 /// assert_send::<Context>();
 /// ```
 pub struct Context {
+    /// The slots of the context's `GlobalHandle`, `WeakHandle` and `PinnedKey` handles,
+    /// shared with the handles so that they can release them on drop.
+    ///
+    /// Declared first so that it is dropped before `heap`: the context
+    /// holds the only strong reference, so once it is gone every handle is
+    /// dead, and a host value's `Drop` run while the heap is torn down (a
+    /// `WeakHandle::to_global` or `HostRef::try_root` on a member) gets
+    /// `None` instead of a root of an object being freed.
+    handles: Rc<HandleTable>,
     pub(crate) heap: Heap,
     /// The well-known symbols, indexed by [`WellKnown`]; shared by every
     /// realm of the runtime and GC roots.
@@ -218,9 +237,6 @@ pub struct Context {
     persistent: PersistentRoots,
     /// The identity every handle of this context carries.
     id: ContextId,
-    /// The slots of the context's `GlobalHandle`, `WeakHandle` and `PinnedKey` handles,
-    /// shared with the handles so that they can release them on drop.
-    handles: Rc<HandleTable>,
     pending_exception: Option<Value>,
     embedder_tracer: Option<EmbedderTracer>,
     /// The state of `Math.random`'s generator (xorshift64*), never zero.
@@ -1455,6 +1471,11 @@ impl Context {
             uncaught_error_hook: _,
             out_of_memory_hook: _,
         } = self;
+        let handles: &HandleTable = handles;
+        // From before the roots are traced until the weak slots are
+        // cleared, `WeakHandle::to_global` refuses to root a weak target
+        // (which may be about to be swept); the guard ends it on unwind.
+        let marking = handles.begin_marking();
         heap.collect_with(
             &mut |t| {
                 t.mark(*realm);
@@ -1478,9 +1499,11 @@ impl Context {
             },
             &mut |marks| {
                 handles.clear_unmarked(marks);
+                handles.end_marking();
                 interner.trace_weak(&|s| marks.is_marked(s));
             },
         );
+        drop(marking);
         vm.collected(heap.total_bytes());
         // The collection has finished and nothing of it is borrowed; the
         // callbacks get no scope, so they cannot reach the context.

@@ -162,6 +162,29 @@ impl<K: Kind> GlobalHandle<K> {
         }
     }
 
+    /// A weak handle to the same value, without a callback. A weak handle
+    /// made from a handle whose context is gone is cleared.
+    pub(super) fn to_weak(&self) -> WeakHandle<K> {
+        let slot = match self.slot.table() {
+            Some(table) => {
+                let value = table
+                    .get(self.slot.slot)
+                    .expect("a global's slot holds its root");
+                table.insert_weak(value, None)
+            }
+            None => self.slot.slot,
+        };
+        WeakHandle {
+            slot: TableSlot {
+                table: self.slot.table.clone(),
+                context: self.slot.context,
+                slot,
+                _not_send: PhantomData,
+            },
+            marker: PhantomData,
+        }
+    }
+
     /// The context that made the handle.
     pub(super) fn context(&self) -> ContextId {
         self.slot.context
@@ -247,6 +270,53 @@ impl<K: Kind> WeakHandle<K> {
         self.slot
             .table()
             .is_none_or(|table| table.get(self.slot.slot).is_none())
+    }
+
+    /// A strong root of the target, made without a [`Scope`]: `None` once
+    /// the handle is cleared or its context is gone (or going: in a host
+    /// value's `Drop` run while the context is dropped). The weak handle
+    /// stays as it was.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// let w = cx.scope(|s| {
+    ///     let o = s.new_object();
+    ///     s.weak(o)
+    /// });
+    /// let g = w.to_global().unwrap();
+    /// cx.scope(|s| s.collect_garbage());
+    /// assert!(!w.is_cleared());
+    /// drop(g);
+    /// cx.scope(|s| s.collect_garbage());
+    /// assert!(w.to_global().is_none());
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if called while the collector is marking (from an embedder
+    /// tracer or a [`HostObject::trace`](crate::machine::HostObject::trace)):
+    /// the target may be about to be cleared and swept, so rooting it then
+    /// would leave the root dangling.
+    pub fn to_global(&self) -> Option<GlobalHandle<K>> {
+        let table = self.slot.table()?;
+        assert!(
+            !table.is_marking(),
+            "WeakHandle::to_global called while the collector is marking"
+        );
+        let value = table.get(self.slot.slot)?;
+        Some(GlobalHandle {
+            slot: TableSlot {
+                slot: table.insert_strong(value),
+                table: self.slot.table.clone(),
+                context: self.slot.context,
+                _not_send: PhantomData,
+            },
+            marker: PhantomData,
+        })
     }
 }
 
@@ -579,6 +649,82 @@ mod tests {
         let v = s.number(n);
         s.set(o, "x", v).unwrap();
         o
+    }
+
+    #[test]
+    fn test_weak_to_global_roots_target() {
+        let mut cx = Context::new();
+        let w = cx.scope(|s| {
+            let o = s.new_object();
+            s.weak(o)
+        });
+        let g = w.to_global().expect("the target is live");
+        cx.collect_garbage();
+        assert!(!w.is_cleared());
+        drop(g);
+        cx.collect_garbage();
+        assert!(w.is_cleared());
+    }
+
+    #[test]
+    fn test_weak_to_global_after_clear_is_none() {
+        let mut cx = Context::new();
+        let w = cx.scope(|s| {
+            let o = s.new_object();
+            s.weak(o)
+        });
+        cx.collect_garbage();
+        assert!(w.is_cleared());
+        assert!(w.to_global().is_none());
+        drop(cx);
+        assert!(w.to_global().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "WeakHandle::to_global called while the collector is marking")]
+    fn test_weak_to_global_while_marking_panics() {
+        let mut cx = Context::new();
+        let w = Rc::new(cx.scope(|s| {
+            let o = s.new_object();
+            s.weak(o)
+        }));
+        let traced = Rc::clone(&w);
+        let kept: Rc<RefCell<Vec<GlobalHandle<Obj>>>> = Rc::default();
+        let sink = Rc::clone(&kept);
+        cx.set_embedder_tracer(Some(Box::new(move |_: &mut Tracer| {
+            sink.borrow_mut().extend(traced.to_global());
+        })));
+        cx.collect_garbage();
+    }
+
+    static PROBE: crate::machine::Class = crate::machine::Class::new("Probe");
+
+    /// On drop, records whether `to_global` of `weak` gave `None`.
+    struct Probe {
+        weak: WeakHandle<Obj>,
+        none: Rc<Cell<Option<bool>>>,
+    }
+    impl crate::machine::HostObject for Probe {
+        const CLASS: &'static crate::machine::Class = &PROBE;
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.none.set(Some(self.weak.to_global().is_none()));
+        }
+    }
+
+    #[test]
+    fn test_weak_to_global_in_sweep_finalizer_is_none() {
+        let none = Rc::new(Cell::new(None));
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let target = s.new_object();
+            let weak = s.weak(target);
+            let none = Rc::clone(&none);
+            s.new_host_object(None, Box::new(Probe { weak, none }));
+        });
+        cx.collect_garbage();
+        assert_eq!(none.get(), Some(true), "the dying target is not rooted");
     }
 
     #[test]

@@ -53,6 +53,7 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 | `spacey-crow` | The JavaScript engine library, and in its `bindings` module the WebIDL binding support for Crow (interfaces, reflectors, conversions, callbacks, exceptions, legacy platform objects, iterables) and per-realm evaluation, tested against a fake DOM |
 | `spacey-crow-js` | The engine crate Crow links as `js` (built from a Crow checkout) |
 | `spacey-macros` | Procedural macros shared by the workspace |
+| `fuzz` (outside the workspace) | cargo-fuzz targets for the lexer, parser, compiler and engine |
 
 ## Current Status
 
@@ -63,7 +64,7 @@ Spacey is a from-scratch JavaScript engine implementation in Rust, inspired by M
 | AST | 🚧 In Progress |
 | Bytecode Compiler | 🚧 In Progress |
 | VM Interpreter | 🚧 In Progress |
-| Built-in Objects | ✅ ES5 built-ins (no `JSON` yet), plus `Symbol`, `console` and `print` |
+| Built-in Objects | ✅ ES5 built-ins, plus `Symbol`, `console` and `print` |
 | Garbage Collector | ✅ Precise, non-moving mark-and-sweep heap (single-threaded, stop-the-world) |
 | JIT Compiler | 📋 Planned |
 | Crow Integration | 🚧 Binding support done (stage C); porting Crow's DOM bindings next |
@@ -74,7 +75,7 @@ See [TODO.md](./TODO.md) for the detailed implementation roadmap.
 
 ### Prerequisites
 
-- Rust 2024 edition (nightly)
+- Rust 1.100 or newer (the minimum supported version; stable is enough)
 - Cargo
 
 ### Build
@@ -89,6 +90,21 @@ cargo test
 # Run the REPL
 cargo run
 ```
+
+### Fuzzing
+
+The `fuzz/` crate holds [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)
+targets for the lexer, parser, compiler and the whole engine (`eval`). It needs
+nightly Rust and `cargo install cargo-fuzz`:
+
+```bash
+cd fuzz
+cargo +nightly fuzz list
+cargo +nightly fuzz run eval corpus/eval seeds -- -dict=javascript.dict
+```
+
+Crashing inputs land in `fuzz/artifacts/<target>/`; reproduce one with
+`cargo +nightly fuzz run <target> <file>`.
 
 ## Usage
 
@@ -187,6 +203,8 @@ Spacey welcomes contributions! Areas where help is especially needed:
 - Documentation
 
 Please see the [TODO.md](./TODO.md) for specific tasks and milestones.
+
+`cargo test` installs the git hooks in `.cargo-husky/hooks` with [cargo-husky](https://github.com/rhysd/cargo-husky): `pre-commit` runs `cargo fmt --check`, clippy and the lib tests, `commit-msg` checks the message with commitlint ([Conventional Commits](https://www.conventionalcommits.org/), configured in `commitlint.config.mjs`; CI checks it too), and `pre-push` runs the full test suite. cargo-husky copies the hooks only when its build script runs, so after they change, reinstall with `cargo clean -p cargo-husky && cargo test --no-run`.
 
 ## Related Projects
 

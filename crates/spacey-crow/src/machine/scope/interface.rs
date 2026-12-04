@@ -188,14 +188,26 @@ impl<'s> Scope<'s> {
         obj: Local<'_, Obj>,
         specs: &'static [MethodSpec],
     ) -> JsResult<()> {
+        self.define_methods_with(obj, specs, true, true)
+    }
+
+    /// [`Scope::define_methods`] with the `writable` and `configurable`
+    /// attributes chosen by the caller.
+    pub(crate) fn define_methods_with(
+        &mut self,
+        obj: Local<'_, Obj>,
+        specs: &'static [MethodSpec],
+        writable: bool,
+        configurable: bool,
+    ) -> JsResult<()> {
         for spec in specs {
             self.nested(|s| {
                 let f = s.new_function(spec.name, spec.arity, spec.call, &[]);
                 let desc = Descriptor {
                     value: Some(f.value()),
-                    writable: Some(true),
+                    writable: Some(writable),
                     enumerable: Some(spec.enumerable),
-                    configurable: Some(true),
+                    configurable: Some(configurable),
                     ..Descriptor::default()
                 };
                 s.define_or_throw(obj, spec.name, desc)
@@ -241,6 +253,17 @@ impl<'s> Scope<'s> {
         obj: Local<'_, Obj>,
         specs: &'static [AccessorSpec],
     ) -> JsResult<()> {
+        self.define_accessors_with(obj, specs, true)
+    }
+
+    /// [`Scope::define_accessors`] with the `configurable` attribute chosen
+    /// by the caller.
+    pub(crate) fn define_accessors_with(
+        &mut self,
+        obj: Local<'_, Obj>,
+        specs: &'static [AccessorSpec],
+        configurable: bool,
+    ) -> JsResult<()> {
         if let Some(spec) = specs.iter().find(|s| s.get.is_none() && s.set.is_none()) {
             panic!(
                 "AccessorSpec {:?} has neither a getter nor a setter",
@@ -261,7 +284,7 @@ impl<'s> Scope<'s> {
                     get,
                     set,
                     enumerable: Some(spec.enumerable),
-                    configurable: Some(true),
+                    configurable: Some(configurable),
                     ..Descriptor::default()
                 };
                 s.define_or_throw(obj, spec.name, desc)

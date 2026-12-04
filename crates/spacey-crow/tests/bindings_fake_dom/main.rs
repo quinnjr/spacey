@@ -12,6 +12,13 @@
 //! way Crow's generator emits it: one host function per member, the `this`
 //! check first, the arguments converted in order, and `Fallible` results
 //! thrown through `throw_dom_error`.
+//!
+//! The Rust types are shaped like Crow's: `EventTarget` holds the
+//! reflector, `Node` holds an `EventTarget`, and `Element`, `Text` and
+//! `Document` each hold a `Node`, linked by `HasParent` and `DerivedFrom`.
+//! A host function roots `this` and its interface arguments as `DomRoot`s
+//! and calls Rust methods on the `&T` they dereference to; tree fields are
+//! `Dom<Node>` and `MutNullableDom<Node>`.
 
 #![forbid(unsafe_code)]
 
@@ -23,8 +30,11 @@ mod node;
 mod text;
 mod window;
 
-use spacey_crow::bindings::error_info_from_exception;
-use spacey_crow::machine::{Context, RealmHandle, Scope, ScriptOrigin};
+use spacey_crow::bindings::{
+    DomObject, DomRoot, InterfaceRoot, InterfaceSpec, convert, error_info_from_exception,
+    this_object,
+};
+use spacey_crow::machine::{Args, Context, JsResult, Local, RealmHandle, Scope, ScriptOrigin};
 
 pub use window::{new_window, new_window_in};
 
@@ -32,6 +42,57 @@ const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
     name: "fake_dom.js",
     line: 1,
 };
+
+/// The `this` of `member`, an instance of `spec` (or of an interface
+/// derived from it), rooted as its Rust type `T`. Throws the WebIDL
+/// `TypeError` for any other receiver.
+pub fn this_root<'s, T: DomObject>(
+    s: &mut Scope<'s>,
+    args: &Args<'s>,
+    spec: &'static InterfaceSpec,
+    member: &str,
+) -> JsResult<DomRoot<T>> {
+    let this = this_object(s, args, spec, member)?;
+    Ok(DomRoot::<T>::from_local(s, this).expect("an instance of the interface is its Rust type"))
+}
+
+/// The argument `v`, of the interface type `spec`, rooted as its Rust type
+/// `T`. `context` names the argument for the conversion's `TypeError`.
+pub fn interface_arg<'s, T: DomObject>(
+    s: &mut Scope<'s>,
+    v: Local<'s>,
+    spec: &'static InterfaceSpec,
+    context: &str,
+) -> JsResult<DomRoot<T>> {
+    let arg: InterfaceRoot<'s> = convert(s, v, spec, context)?;
+    Ok(DomRoot::<T>::from_local(s, arg.0).expect("an instance of the interface is its Rust type"))
+}
+
+/// The nullable argument `v`, as [`interface_arg`].
+pub fn nullable_interface_arg<'s, T: DomObject>(
+    s: &mut Scope<'s>,
+    v: Local<'s>,
+    spec: &'static InterfaceSpec,
+    context: &str,
+) -> JsResult<Option<DomRoot<T>>> {
+    let arg: Option<InterfaceRoot<'s>> = convert(s, v, spec, context)?;
+    Ok(arg.map(|a| {
+        DomRoot::<T>::from_local(s, a.0).expect("an instance of the interface is its Rust type")
+    }))
+}
+
+/// The reflector of `obj`, as a script value.
+pub fn reflector_value<'s, T: DomObject>(s: &mut Scope<'s>, obj: &T) -> Local<'s> {
+    obj.reflector().get_jsobject(s).value()
+}
+
+/// A nullable DOM object result: its reflector, or `null`.
+pub fn object_or_null<'s, T: DomObject>(s: &mut Scope<'s>, obj: Option<DomRoot<T>>) -> Local<'s> {
+    match obj {
+        Some(o) => reflector_value(s, &*o),
+        None => s.null(),
+    }
+}
 
 /// Evaluates `src` in the current realm (the window realm, inside
 /// [`in_window`]) and gives `display()` of the result, or
