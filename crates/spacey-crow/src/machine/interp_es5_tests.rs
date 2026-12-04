@@ -414,3 +414,44 @@ fn test_json_parse_rejects_bad_comments() {
         assert_eq!(ok(&src), "SyntaxError", "JSON.parse({text:?})");
     }
 }
+
+#[test]
+fn test_json_stringify_counts_the_whole_output_against_the_length_limit() {
+    // Each member is short; only the running total crosses the limit.
+    let mut cx = Context::new();
+    cx.max_string_length = 1000;
+    let src = "var r = [];
+               try { JSON.stringify(new Array(4294967295)); } catch (e) { r.push(e.name); }
+               var o = {}; for (var i = 0; i < 500; i++) o['k' + i] = i;
+               try { JSON.stringify(o); } catch (e) { r.push(e.name); }
+               r.join();";
+    assert_eq!(eval_in(&mut cx, src).unwrap(), "RangeError,RangeError");
+}
+
+#[test]
+fn test_json_parse_reviver_walks_a_huge_array_lazily() {
+    // The indices are visited one at a time, so the reviver's exception
+    // ends the walk long before 2^32 - 1 of them.
+    let src = "var big = []; big.length = 4294967295;
+               try {
+                   JSON.parse('[1, 2]', function (k, v) {
+                       if (k === '0' && this !== big) this[1] = big;
+                       if (this === big && k === '100') throw new Error('stop at ' + k);
+                       return v;
+                   });
+               } catch (e) { e.message; }";
+    assert_eq!(ok(src), "stop at 100");
+}
+
+#[test]
+fn test_json_stringify_omitted_members_leave_no_separators() {
+    assert_eq!(
+        ok(
+            "JSON.stringify({ a: undefined, b: 1, c: function () {}, d: 2, e: undefined }, null, 2);"
+        ),
+        "{\n  \"b\": 1,\n  \"d\": 2\n}"
+    );
+    assert_eq!(ok("JSON.stringify({ a: undefined }, null, 2);"), "{}");
+    assert_eq!(ok("JSON.stringify({ a: undefined, b: 1 });"), "{\"b\":1}");
+    assert_eq!(ok("JSON.stringify([undefined], null, 1);"), "[\n null\n]");
+}

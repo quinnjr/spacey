@@ -156,17 +156,16 @@ fn walk(cx: &mut Context, reviver: Value, holder: Gc<Object>, key: PropertyKey) 
         let value = cx.get(holder, key)?;
         cx.root(value);
         if let Some(o) = value.as_object() {
-            let keys = if is_array(value) {
-                (0..length_of(cx, o)?).map(PropertyKey::Index).collect()
+            if is_array(value) {
+                // One index at a time: a `length` set by the reviver may be
+                // huge, and the walk must stay interruptible.
+                for i in 0..length_of(cx, o)? {
+                    cx.check_interrupt()?;
+                    revive_member(cx, reviver, o, PropertyKey::Index(i))?;
+                }
             } else {
-                enumerable_own_keys(cx, o)?
-            };
-            for k in keys {
-                let revived = walk(cx, reviver, o, k)?;
-                if revived.is_undefined() {
-                    cx.delete(o, k)?;
-                } else {
-                    cx.define_property(o, k, PropertyDescriptor::data(revived, true, true, true))?;
+                for k in enumerable_own_keys(cx, o)? {
+                    revive_member(cx, reviver, o, k)?;
                 }
             }
         }
@@ -174,6 +173,27 @@ fn walk(cx: &mut Context, reviver: Value, holder: Gc<Object>, key: PropertyKey) 
         cx.root(name);
         cx.call(reviver, Value::object(holder), &[name, value])
     })
+}
+
+/// Walks `holder[key]` and stores the result, deleting the property when
+/// the reviver returns `undefined`.
+fn revive_member(
+    cx: &mut Context,
+    reviver: Value,
+    holder: Gc<Object>,
+    key: PropertyKey,
+) -> JsResult<()> {
+    let revived = walk(cx, reviver, holder, key)?;
+    if revived.is_undefined() {
+        cx.delete(holder, key)?;
+    } else {
+        cx.define_property(
+            holder,
+            key,
+            PropertyDescriptor::data(revived, true, true, true),
+        )?;
+    }
+    Ok(())
 }
 
 /// A parser for the JSON grammar (ES5 15.12.1) over UTF-16 code units.
@@ -651,9 +671,8 @@ impl Serializer {
         Ok(())
     }
 
-    /// Leaves the object entered last, passing `result` through. The
-    /// caller wraps the members after leaving, so `self.indent` is back to
-    /// the enclosing level: the closing bracket's indentation.
+    /// Leaves the object entered last, passing `result` through, and
+    /// steps the indentation back to the enclosing level.
     fn leave_with<T>(&mut self, result: JsResult<T>) -> JsResult<T> {
         self.stack.pop();
         let len = self.indent.len() - self.gap.len();
@@ -661,31 +680,32 @@ impl Serializer {
         result
     }
 
-    /// Writes `members` between `open` and `close`, each on its own line
-    /// one level deeper than `self.indent` when there is a gap.
-    fn wrap(&self, open: u16, close: u16, members: Vec<Vec<u16>>, out: &mut Vec<u16>) {
-        out.push(open);
-        if !members.is_empty() {
-            for (i, member) in members.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(u16::from(b','));
-                }
-                if !self.gap.is_empty() {
-                    out.push(u16::from(b'\n'));
-                    out.extend_from_slice(&self.indent);
-                    out.extend_from_slice(&self.gap);
-                }
-                out.extend(member);
-            }
-            if !self.gap.is_empty() {
-                out.push(u16::from(b'\n'));
-                out.extend_from_slice(&self.indent);
-            }
+    /// Starts a member of the container being written: a comma after the
+    /// first, then a new line at the member's indentation when there is a
+    /// gap.
+    fn begin_member(&self, first: bool, out: &mut Vec<u16>) {
+        if !first {
+            out.push(u16::from(b','));
         }
-        out.push(close);
+        if !self.gap.is_empty() {
+            out.push(u16::from(b'\n'));
+            out.extend_from_slice(&self.indent);
+        }
     }
 
-    /// JO (ES5 15.12.3).
+    /// Ends a container that had members: with a gap, the closing bracket
+    /// goes on its own line at the enclosing indentation (`self.indent`
+    /// after [`Serializer::leave_with`]).
+    fn end_members(&self, any: bool, close: u8, out: &mut Vec<u16>) {
+        if any && !self.gap.is_empty() {
+            out.push(u16::from(b'\n'));
+            out.extend_from_slice(&self.indent);
+        }
+        out.push(u16::from(close));
+    }
+
+    /// JO (ES5 15.12.3). Members are written straight into `out`, so every
+    /// length check sees the whole output so far.
     fn serialize_object(
         &mut self,
         cx: &mut Context,
@@ -693,49 +713,58 @@ impl Serializer {
         out: &mut Vec<u16>,
     ) -> JsResult<()> {
         self.enter(cx, o)?;
-        let members = cx.root_scope(|cx| self.object_members(cx, o, out.len()));
-        let members = self.leave_with(members)?;
-        self.wrap(u16::from(b'{'), u16::from(b'}'), members, out);
+        out.push(u16::from(b'{'));
+        let any = cx.root_scope(|cx| self.object_members(cx, o, out));
+        let any = self.leave_with(any)?;
+        self.end_members(any, b'}', out);
         Ok(())
     }
 
-    /// The serialized members of the object `o`, `"key":value` each.
+    /// Writes the `"key":value` members of the object `o`; returns whether
+    /// there were any.
     fn object_members(
         &mut self,
         cx: &mut Context,
         o: Gc<Object>,
-        written: usize,
-    ) -> JsResult<Vec<Vec<u16>>> {
+        out: &mut Vec<u16>,
+    ) -> JsResult<bool> {
         let keys = match &self.property_list {
             Some(list) => list.clone(),
             None => enumerable_own_keys(cx, o)?,
         };
-        let mut members = Vec::new();
+        let mut any = false;
         for key in keys {
             cx.check_interrupt()?;
-            let mut member = Vec::new();
+            let start = out.len();
+            self.begin_member(!any, out);
             match key {
                 PropertyKey::Index(i) => {
                     let name: Vec<u16> = i.to_string().encode_utf16().collect();
-                    quote(&name, &mut member);
+                    quote(&name, out);
                 }
-                PropertyKey::String(s) => quote(s.code_units(), &mut member),
-                PropertyKey::Symbol(_) => continue,
+                PropertyKey::String(s) => quote(s.code_units(), out),
+                PropertyKey::Symbol(_) => {
+                    out.truncate(start);
+                    continue;
+                }
             }
-            member.push(u16::from(b':'));
+            out.push(u16::from(b':'));
             if !self.gap.is_empty() {
-                member.push(u16::from(b' '));
+                out.push(u16::from(b' '));
             }
-            if self.serialize_property(cx, o, key, &mut member)? {
-                cx.check_string_length(written + member.len())?;
-                members.push(member);
+            if self.serialize_property(cx, o, key, out)? {
+                any = true;
+            } else {
+                // Not serializable: the member is left out.
+                out.truncate(start);
             }
+            cx.check_string_length(out.len())?;
         }
-        Ok(members)
+        Ok(any)
     }
 
     /// JA (ES5 15.12.3): every index below `length`, `null` for one that
-    /// does not serialize.
+    /// does not serialize. Written straight into `out`.
     fn serialize_array(
         &mut self,
         cx: &mut Context,
@@ -743,31 +772,31 @@ impl Serializer {
         out: &mut Vec<u16>,
     ) -> JsResult<()> {
         self.enter(cx, o)?;
-        let members = self.array_members(cx, o, out.len());
-        let members = self.leave_with(members)?;
-        self.wrap(u16::from(b'['), u16::from(b']'), members, out);
+        out.push(u16::from(b'['));
+        let any = self.array_members(cx, o, out);
+        let any = self.leave_with(any)?;
+        self.end_members(any, b']', out);
         Ok(())
     }
 
-    /// The serialized elements of the array `o`.
+    /// Writes the elements of the array `o`; returns whether there were
+    /// any.
     fn array_members(
         &mut self,
         cx: &mut Context,
         o: Gc<Object>,
-        written: usize,
-    ) -> JsResult<Vec<Vec<u16>>> {
+        out: &mut Vec<u16>,
+    ) -> JsResult<bool> {
         let len = length_of(cx, o)?;
-        let mut members = Vec::new();
         for i in 0..len {
             cx.check_interrupt()?;
-            let mut member = Vec::new();
-            if !self.serialize_property(cx, o, PropertyKey::Index(i), &mut member)? {
-                member.extend("null".encode_utf16());
+            self.begin_member(i == 0, out);
+            if !self.serialize_property(cx, o, PropertyKey::Index(i), out)? {
+                out.extend("null".encode_utf16());
             }
-            cx.check_string_length(written + member.len())?;
-            members.push(member);
+            cx.check_string_length(out.len())?;
         }
-        Ok(members)
+        Ok(len > 0)
     }
 }
 
