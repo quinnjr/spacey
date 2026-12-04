@@ -7,9 +7,9 @@
 //! `EventTarget` and `Event`: listeners and their dispatch.
 //!
 //! [`EventTarget`] is the root of the node and window hierarchy: it holds
-//! the reflector. Only nodes take listeners: each keeps an
-//! [`EventListeners`] list in its [`Node`] part. Dispatch runs on the
-//! target alone (no propagation path).
+//! the reflector and, as in Crow, the [`EventListeners`] list, so nodes and
+//! the window take listeners alike. Dispatch runs on the target alone (no
+//! propagation path).
 
 use std::any::TypeId;
 use std::cell::{Cell, RefCell};
@@ -20,16 +20,15 @@ use spacey_crow::bindings::{
     DomRoot, ExceptionHandling, FromJsVal, HasParent, InterfaceSpec, MutNullableDom, Reflector,
     RootedCallbackInterface, StringificationBehavior, ToJsVal, check_arguments, convert,
     dictionary_object, get_dictionary_member, prototype_from_new_target, reflect_dom_object,
-    reflect_dom_object_with_proto, this_object,
+    reflect_dom_object_with_proto,
 };
 use spacey_crow::machine::{
-    AccessorSpec, Args, Class, ErrorKind, HostObject, HostView, JsResult, Local, MethodSpec, Obj,
-    Scope, Tracer, ViewFn, exact_view,
+    AccessorSpec, Args, Class, HostObject, HostView, JsResult, Local, MethodSpec, Obj, Scope,
+    Tracer, ViewFn, exact_view,
 };
 
 use crate::document::Document;
 use crate::element::Element;
-use crate::node::Node;
 use crate::text::Text;
 use crate::window::Window;
 use crate::{interface_arg, object_or_null, reflector_value, this_root};
@@ -121,22 +120,31 @@ impl EventListeners {
 pub static EVENT_TARGET_CLASS: Class = Class::new("EventTarget");
 
 /// The `EventTarget` part of every node and of the window: it holds the
-/// reflector.
+/// reflector and the listeners.
 pub struct EventTarget {
     reflector: Reflector,
+    /// The event listeners.
+    listeners: EventListeners,
 }
 
 impl EventTarget {
-    /// An event target not yet reflected.
+    /// An event target not yet reflected, with no listeners.
     pub fn new_inherited() -> EventTarget {
         EventTarget {
             reflector: Reflector::new(),
+            listeners: EventListeners::default(),
         }
     }
 }
 
 impl HostObject for EventTarget {
     const CLASS: &'static Class = &EVENT_TARGET_CLASS;
+
+    /// Reports the listeners; each derived type calls it from its own
+    /// `trace`.
+    fn trace(&self, tracer: &mut Tracer) {
+        self.listeners.trace(tracer);
+    }
 }
 
 impl HostView for EventTarget {
@@ -194,18 +202,13 @@ pub static EVENT_TARGET: InterfaceSpec = InterfaceSpec {
     ..InterfaceSpec::new("EventTarget", &EVENT_TARGET_CLASS)
 };
 
-/// The node that is `this` of `member`. The fake DOM keeps listener lists
-/// on nodes only, so another `EventTarget` (the `Window`) is refused.
-fn this_target<'s>(s: &mut Scope<'s>, args: &Args<'s>, member: &str) -> JsResult<DomRoot<Node>> {
-    let this = this_object(s, args, &EVENT_TARGET, member)?;
-    match DomRoot::<Node>::from_local(s, this) {
-        Some(node) => Ok(node),
-        None => {
-            let message =
-                format!("'{member}' called on an object that does not implement interface Node.");
-            Err(s.throw_error(ErrorKind::Type, &message))
-        }
-    }
+/// The `EventTarget` that is `this` of `member`: a node or the window.
+fn this_target<'s>(
+    s: &mut Scope<'s>,
+    args: &Args<'s>,
+    member: &str,
+) -> JsResult<DomRoot<EventTarget>> {
+    this_root::<EventTarget>(s, args, &EVENT_TARGET, member)
 }
 
 fn add_event_listener<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
@@ -314,10 +317,10 @@ pub struct Event {
     reflector: Reflector,
     type_: String,
     init: EventInit,
-    /// The node it was last dispatched to.
-    target: MutNullableDom<Node>,
-    /// The node whose listeners are running; set only during dispatch.
-    pub current_target: MutNullableDom<Node>,
+    /// The target it was last dispatched to.
+    target: MutNullableDom<EventTarget>,
+    /// The target whose listeners are running; set only during dispatch.
+    pub current_target: MutNullableDom<EventTarget>,
     /// Whether a listener canceled it.
     pub default_prevented: Cell<bool>,
 }
@@ -364,7 +367,7 @@ pub fn new_event(s: &mut Scope<'_>, type_: String, init: EventInit) -> JsResult<
     reflect_dom_object(s, Event::new_boxed(type_, init))
 }
 
-/// Dispatches `event` to the node `target`: runs the listeners for its
+/// Dispatches `event` to `target` (a node or the window): runs the listeners for its
 /// type that are registered when dispatch starts, in order, skipping any
 /// removed before its turn. A listener that throws is reported and the
 /// rest still run. Answers whether the event was not canceled.
@@ -372,7 +375,7 @@ pub fn new_event(s: &mut Scope<'_>, type_: String, init: EventInit) -> JsResult<
 /// # Errors
 ///
 /// Stops at a termination, which keeps unwinding.
-pub fn dispatch(s: &mut Scope<'_>, target: &Node, event: &Event) -> JsResult<bool> {
+pub fn dispatch(s: &mut Scope<'_>, target: &EventTarget, event: &Event) -> JsResult<bool> {
     event.target.set(Some(target));
     event.current_target.set(Some(target));
     let listeners = target.listeners.matching(s, &event.type_);
@@ -398,10 +401,10 @@ pub fn dispatch(s: &mut Scope<'_>, target: &Node, event: &Event) -> JsResult<boo
     Ok(!event.default_prevented.get())
 }
 
-/// Fires a new, plain `Event` of type `type_` at the node `target`, as
+/// Fires a new, plain `Event` of type `type_` at `target`, as
 /// Crow's event loop does, and answers whether it was not canceled. A
 /// termination stops the dispatch; it stays pending on the scope.
-pub fn fire(s: &mut Scope<'_>, target: &Node, type_: &str) -> bool {
+pub fn fire(s: &mut Scope<'_>, target: &EventTarget, type_: &str) -> bool {
     s.nested(|n| {
         let event = new_event(n, type_.to_owned(), EventInit::default()).expect("an Event");
         dispatch(n, target, &event).unwrap_or_else(|_| !event.default_prevented.get())
@@ -514,11 +517,12 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use spacey_crow::bindings::{DomObject, DomRoot};
+    use spacey_crow::bindings::{Castable, DomObject, DomRoot};
     use spacey_crow::machine::{Args, JsResult, Local, MethodSpec, Scope, Thrown};
 
     use super::{Event, dispatch, fire};
     use crate::node::Node;
+    use crate::window::Window;
     use crate::{assert_script, collect, element, in_window, new_window, run, run_fresh};
 
     /// The global variable `name`, a `T`, rooted.
@@ -572,9 +576,32 @@ mod tests {
                        + (this === e); }); 0;";
             assert_eq!(run(s, src), "0");
             let e = global_root::<Node>(s, "e");
-            assert!(fire(s, &e, "click"));
-            assert!(fire(s, &e, "other"));
+            assert!(fire(s, e.upcast(), "click"));
+            assert!(fire(s, e.upcast(), "other"));
             assert_eq!(run(s, "got;"), "clicktruetruetrue");
+        });
+    }
+
+    #[test]
+    fn test_window_listeners() {
+        assert_script(
+            "var log = []; var f = function (ev) { \
+             log.push((this === window) + ev.type + (ev.currentTarget === window)); }; \
+             window.addEventListener('load', f); window.addEventListener('load', f); \
+             var ev = new Event('load'); var ok = window.dispatchEvent(ev); \
+             window.removeEventListener('load', f); window.dispatchEvent(new Event('load')); \
+             ok && ev.target === window && ev.currentTarget === null \
+             && log.join() === 'trueloadtrue';",
+        );
+        let (mut cx, realm) = new_window();
+        in_window(&mut cx, &realm, |s| {
+            let src = "var n = 0; window.addEventListener('ping', function () { n++; }); 0;";
+            assert_eq!(run(s, src), "0");
+            let window = global_root::<Window>(s, "window");
+            assert!(fire(s, window.upcast(), "ping"));
+            s.collect_garbage();
+            assert!(fire(s, window.upcast(), "ping"));
+            assert_eq!(run(s, "n;"), "2");
         });
     }
 
@@ -668,7 +695,7 @@ mod tests {
             let e = global_root::<Node>(s, "e");
             let ev = global_root::<Event>(s, "ev");
             interrupt.request();
-            assert_eq!(dispatch(s, &e, &ev), Err(Thrown));
+            assert_eq!(dispatch(s, e.upcast(), &ev), Err(Thrown));
             assert!(s.is_terminating());
             assert!(!s.has_pending_exception());
             assert!(ev.current_target.get().is_none());
@@ -686,7 +713,7 @@ mod tests {
             assert_eq!(run(s, LOOPING_LISTENER), "0");
             let e = global_root::<Node>(s, "e");
             interrupt.request();
-            assert!(fire(s, &e, "x"));
+            assert!(fire(s, e.upcast(), "x"));
             assert!(s.is_terminating());
             assert!(!s.has_pending_exception());
             assert_eq!(run(s, "ran;"), "false");
@@ -707,7 +734,7 @@ mod tests {
             let p = global_root::<Node>(s, "p");
             let e = p.children().remove(0);
             drop(p);
-            assert!(fire(s, &e, "x"));
+            assert!(fire(s, e.upcast(), "x"));
             assert_eq!(run(s, "got && p.firstChild === null;"), "true");
         });
     }
@@ -828,11 +855,6 @@ mod tests {
         assert_eq!(
             run_fresh("document.addEventListener('x', 1);"),
             "throws TypeError: EventTarget.addEventListener: Argument 2: Value is not an object."
-        );
-        assert_eq!(
-            run_fresh("window.addEventListener('x', function () {});"),
-            "throws TypeError: 'addEventListener' called on an object that does not implement \
-             interface Node."
         );
         assert_eq!(
             run_fresh("Event.prototype.preventDefault.call({});"),

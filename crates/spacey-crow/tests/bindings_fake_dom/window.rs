@@ -96,6 +96,7 @@ impl HostObject for Window {
     const CLASS: &'static Class = &WINDOW_CLASS;
 
     fn trace(&self, tracer: &mut Tracer) {
+        self.event_target.trace(tracer);
         self.document.trace(tracer);
     }
 }

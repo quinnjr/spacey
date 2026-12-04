@@ -29,7 +29,7 @@ use spacey_crow::machine::{
 use crate::collection::new_node_list;
 use crate::document::Document;
 use crate::element::Element;
-use crate::event::{EVENT_TARGET, EVENT_TARGET_CLASS, EventListeners, EventTarget};
+use crate::event::{EVENT_TARGET, EVENT_TARGET_CLASS, EventTarget};
 use crate::text::{Text, new_text};
 use crate::{interface_arg, nullable_interface_arg, object_or_null, reflector_value, this_root};
 
@@ -41,8 +41,7 @@ pub static NODE_CLASS: Class = Class {
     ..Class::new("Node")
 };
 
-/// The `Node` part of every concrete node: the tree fields and the
-/// listeners.
+/// The `Node` part of every concrete node: the tree fields.
 pub struct Node {
     /// The parent part, which holds the reflector.
     event_target: EventTarget,
@@ -50,17 +49,15 @@ pub struct Node {
     parent: MutNullableDom<Node>,
     /// The children, in tree order.
     children: RefCell<Vec<Dom<Node>>>,
-    /// The event listeners.
-    pub listeners: EventListeners,
 }
 
 impl HostObject for Node {
     const CLASS: &'static Class = &NODE_CLASS;
 
-    /// Reports the parent, the children and the listeners; each concrete
-    /// node calls it from its own `trace`.
+    /// Reports the listeners (through the `EventTarget` part), the parent
+    /// and the children; each concrete node calls it from its own `trace`.
     fn trace(&self, tracer: &mut Tracer) {
-        self.listeners.trace(tracer);
+        self.event_target.trace(tracer);
         self.parent.trace(tracer);
         for child in self.children.borrow().iter() {
             child.trace(tracer);
@@ -118,7 +115,6 @@ impl Node {
             event_target: EventTarget::new_inherited(),
             parent: MutNullableDom::default(),
             children: RefCell::new(Vec::new()),
-            listeners: EventListeners::default(),
         }
     }
 
