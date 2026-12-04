@@ -130,7 +130,8 @@ pub trait DomObject: HostObject + HostView {
 }
 
 /// A DOM object's link to its own reflector, set once by
-/// [`reflect_dom_object`]. A clone shares the link.
+/// [`reflect_dom_object`]. It is not `Clone`: a copy of a set link would
+/// make [`DomRoot::from_ref`] on the copy's owner root another object.
 ///
 /// The link is weak and needs no tracing: the reflector is alive whenever
 /// the DOM object is, because the DOM object lives inside it.
@@ -143,12 +144,12 @@ pub trait DomObject: HostObject + HostView {
 /// let reflector = Reflector::new();
 /// assert!(!reflector.is_set());
 /// ```
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Reflector(OnceCell<Link>);
 
 /// The link a [`Reflector`] holds: the reflector as a host reference (for
 /// roots) and as a weak handle (for locals).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Link {
     host: AnyHostRef,
     object: Rc<WeakHandle<Obj>>,
@@ -240,7 +241,8 @@ impl Reflector {
     /// # Panics
     ///
     /// Panics if the object has not been passed to [`reflect_dom_object`],
-    /// or if this is a clone that outlived the reflector.
+    /// or if the reflector was collected (a `Reflector` kept apart from its
+    /// DOM object, say in an `Rc`, can outlive it).
     ///
     /// # Examples
     ///
@@ -304,8 +306,9 @@ impl Reflector {
 ///
 /// # Panics
 ///
-/// Panics if `object`'s reflector link is already set (it holds a clone
-/// of another object's link), or if `T`'s [`HostView`] does not accept
+/// Panics if `object`'s reflector link is already set (its
+/// [`DomObject::reflector`] returns a reflector shared with an object
+/// already reflected), or if `T`'s [`HostView`] does not accept
 /// `T` itself. In debug builds, also panics if `T::CLASS` is not
 /// `T::INTERFACE.class`.
 ///
@@ -1567,6 +1570,43 @@ mod tests {
         }
     }
 
+    static SHARED_CLASS: Class = Class::new("Shared");
+    static SHARED: InterfaceSpec = InterfaceSpec::new("Shared", &SHARED_CLASS);
+
+    /// A DOM object whose reflector lives apart from it, in an `Rc` that
+    /// other objects (or the test) may share: the only way to reach a
+    /// reflector other than through its own live object, now that
+    /// `Reflector` is not `Clone`.
+    struct Shared {
+        reflector: Rc<Reflector>,
+    }
+
+    impl Shared {
+        fn new(reflector: &Rc<Reflector>) -> Box<Self> {
+            Box::new(Shared {
+                reflector: Rc::clone(reflector),
+            })
+        }
+    }
+
+    impl HostObject for Shared {
+        const CLASS: &'static Class = &SHARED_CLASS;
+    }
+
+    impl HostView for Shared {
+        fn view_of(concrete: TypeId) -> Option<ViewFn<Shared>> {
+            exact_view::<Shared>(concrete)
+        }
+    }
+
+    impl DomObject for Shared {
+        const INTERFACE: &'static InterfaceSpec = &SHARED;
+
+        fn reflector(&self) -> &Reflector {
+            &self.reflector
+        }
+    }
+
     #[test]
     fn test_reflector_host_is_the_reflector() {
         let mut cx = Context::new();
@@ -1601,13 +1641,11 @@ mod tests {
     #[should_panic(expected = "reflector link outlived its reflector")]
     fn test_get_jsobject_after_collection_panics() {
         let mut cx = Context::new();
-        let dropped = Rc::new(Cell::new(false));
-        let link = cx.scope(|s| {
-            let t = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
-            t.reflector.clone()
+        let link = Rc::new(Reflector::new());
+        cx.scope(|s| {
+            reflect_dom_object(s, Shared::new(&link)).unwrap();
         });
         cx.scope(|s| s.collect_garbage());
-        assert!(dropped.get());
         cx.scope(|s| {
             link.get_jsobject(s);
         });
@@ -1784,12 +1822,10 @@ mod tests {
     )]
     fn test_reflect_twice_with_shared_link_panics() {
         let mut cx = Context::new();
-        let dropped = Rc::new(Cell::new(false));
+        let shared = Rc::new(Reflector::new());
         cx.scope(|s| {
-            let t = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
-            let mut copy = Thing::new(&dropped);
-            copy.reflector = t.reflector.clone();
-            let _ = reflect_dom_object(s, copy);
+            let _first = reflect_dom_object(s, Shared::new(&shared)).unwrap();
+            let _ = reflect_dom_object(s, Shared::new(&shared));
         });
     }
 
