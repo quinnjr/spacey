@@ -64,8 +64,10 @@ jobs:
       - name: Fuzz
         working-directory: fuzz
         run: |
+          # The prebuilt cargo-fuzz is a musl binary and defaults to its own
+          # target, which cannot use the sanitizer; name the glibc one.
           mkdir -p corpus/${{ matrix.target }}
-          cargo fuzz run ${{ matrix.target }} corpus/${{ matrix.target }} seeds -- \
+          cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} corpus/${{ matrix.target }} seeds -- \
             -dict=javascript.dict \
             -max_total_time=${SECONDS_PER_TARGET} \
             -timeout=10 \
@@ -74,7 +76,7 @@ jobs:
       - name: Minimize corpus
         if: success()
         working-directory: fuzz
-        run: cargo fuzz cmin ${{ matrix.target }} corpus/${{ matrix.target }}
+        run: cargo fuzz cmin --target x86_64-unknown-linux-gnu ${{ matrix.target }} corpus/${{ matrix.target }}
 
       - name: Save corpus
         if: success() && github.event_name != 'pull_request'
