@@ -773,10 +773,16 @@ mod tests {
         in_window(&mut cx, &realm, |s| {
             let global = s.global_object();
             s.define_methods(global, &GC).unwrap();
-            // Only `p` reaches the target from script. The first listener
-            // removes the target from the tree, drops `p` and collects
-            // while `dispatchEvent` still runs on it; the second collects
-            // again and reads the event's targets.
+            // The first listener removes the target from the tree, drops
+            // `p` and collects while `dispatchEvent` still runs on the
+            // target; the second collects again and reads the event's
+            // targets. The target stays reachable during dispatch (as the
+            // listeners' `this` and as `ev.target`), but its old parent is
+            // then reachable from nothing: the test proves that dispatch,
+            // `removeChild` and the tree accessors survive collections in
+            // mid-call (the parent freed under them), and that the roots
+            // the bindings hold do not leak: once script lets go, both
+            // elements are freed.
             let src = "var ev = new Event('x'); var log = []; \
                        (function () { var p = document.createElement('p'); \
                        p.appendChild(document.createElement('i')); \
