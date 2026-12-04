@@ -6,10 +6,16 @@
 
 //! Reflectors, roots and traced members.
 //!
-//! A DOM object is a `Box<T>` owned by its reflector: the host object
+//! A DOM object is owned by its reflector: the host object
 //! [`reflect_dom_object`] makes, with the interface prototype of
-//! [`DomObject::INTERFACE`]. The collector drops `T` when it frees the
-//! reflector, so each DOM object has exactly one reflector.
+//! [`DomObject::INTERFACE`]. Each DOM object has exactly one reflector.
+//! The reflector holds `T` through a shared `Rc`, and every [`DomRoot`]
+//! holds a clone of it. When the collector frees the reflector it drops
+//! its share, and `T` is dropped with the last share: at once if no root
+//! is left, else when the last root goes. So a `DomRoot` that outlives its
+//! context still derefs, and keeps `T` alive after the reflector is freed;
+//! only the operations that need the reflector (rooting again with
+//! [`DomRoot::from_ref`], [`Reflector::get_jsobject`]) then fail.
 //!
 //! Rust reaches `T` through a [`DomRoot`], which keeps the reflector alive
 //! and dereferences to `&T` for as long as it lives, across calls into
@@ -690,9 +696,15 @@ impl<T: DomObject> DomRoot<T> {
     ///
     /// # Panics
     ///
-    /// Panics if `obj` has not been reflected, if its context was dropped,
-    /// if `T`'s [`HostView`] does not accept the object's concrete type, or
-    /// if called while the collector is marking (from a `trace` hook).
+    /// Panics if `obj` has not been reflected, if `T`'s [`HostView`] does
+    /// not accept the object's concrete type, or if called while the
+    /// collector is marking (from a `trace` hook). It also panics, with
+    /// "the object was collected or its context dropped", when the
+    /// object's reflector is gone or going though `obj` is still readable:
+    /// after its context was dropped (a `DomRoot` that outlived the
+    /// context still derefs), or from a value's `Drop` run while the
+    /// collector sweeps the object (or drops its context). Use
+    /// [`Dom::from_ref`] there, which does not root.
     ///
     /// # Examples
     ///

@@ -333,8 +333,13 @@ pub trait Castable: DomObject + Sized {
     ///
     /// # Panics
     ///
-    /// Panics if this object has not been reflected, or if its context
-    /// was dropped.
+    /// Panics if this object has not been reflected, or if called while
+    /// the collector is marking. It roots the object, so it also panics,
+    /// as [`DomRoot::from_ref`] does, when the object's reflector is gone
+    /// or going: after its context was dropped (through a `DomRoot` that
+    /// outlived it), or from a value's `Drop` run while the collector
+    /// sweeps the object or drops its context. [`Castable::is`] and
+    /// [`Castable::upcast`] do not root and work there.
     ///
     /// # Examples
     ///
