@@ -106,7 +106,9 @@ fn test_object_literal_accessor_names() {
 #[test]
 fn test_object_literal_later_definitions_replace_earlier() {
     // A data property after an accessor of the same name replaces it, and
-    // the other way round.
+    // the other way round. ES5 11.1.5 made these duplicates early
+    // SyntaxErrors; Spacey follows ES2015, which dropped those errors, so
+    // that modern scripts keep working.
     assert_eq!(ok("var o = { get a() { return 1; }, a: 2 }; o.a;"), "2");
     assert_eq!(ok("var o = { a: 2, get a() { return 1; } }; o.a;"), "1");
 }
