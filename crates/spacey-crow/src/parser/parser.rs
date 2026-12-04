@@ -1699,6 +1699,10 @@ impl<'a> Parser<'a> {
     /// When TypeScript mode is enabled, the parser will recognize TypeScript
     /// keywords and syntax, and strip type annotations at parse time.
     ///
+    /// Called before anything is parsed, it applies from the first token,
+    /// which is lexed again. Called mid-parse, it applies only to the tokens
+    /// after the current one, which keeps the lexing of the old mode.
+    ///
     /// # Arguments
     ///
     /// * `enabled` - Set to `true` to enable TypeScript parsing
