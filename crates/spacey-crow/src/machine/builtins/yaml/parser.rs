@@ -11,6 +11,8 @@
 //! nesting depth costs heap rather than native stack. It resolves tag
 //! shorthands against the `%TAG` directives of the current document.
 
+use std::collections::HashMap;
+
 use super::scanner::{Kind, Mark, ScalarStyle, Scanner, Token, YResult, YamlError};
 
 /// The core schema's tag prefix (the default `!!` handle).
@@ -81,7 +83,8 @@ pub(crate) struct Parser {
     state: State,
     states: Vec<State>,
     /// The `%TAG` handles of the current document and their prefixes.
-    tag_directives: Vec<(String, String)>,
+    /// The `%TAG` handles of the current document and their prefixes.
+    tag_directives: HashMap<String, String>,
 }
 
 impl Parser {
@@ -90,7 +93,7 @@ impl Parser {
             scanner: Scanner::new(src)?,
             state: State::StreamStart,
             states: Vec::new(),
-            tag_directives: Vec::new(),
+            tag_directives: HashMap::new(),
         })
     }
 
@@ -241,13 +244,13 @@ impl Parser {
                 }
                 Kind::TagDirective => {
                     let token = self.take()?;
-                    if self.tag_directives.iter().any(|(h, _)| *h == token.text) {
+                    if self.tag_directives.contains_key(&token.text) {
                         return Err(YamlError::new(
                             token.mark,
                             format!("duplicate %TAG directive for '{}'", token.text),
                         ));
                     }
-                    self.tag_directives.push((token.text, token.text2));
+                    self.tag_directives.insert(token.text, token.text2);
                 }
                 _ => return Ok(()),
             }
@@ -295,16 +298,15 @@ impl Parser {
         if handle == "!" && suffix.is_empty() {
             return Ok(String::from("!"));
         }
-        let prefix = self
-            .tag_directives
-            .iter()
-            .find(|(h, _)| h == handle)
-            .map(|(_, p)| p.as_str())
-            .or(match handle.as_str() {
-                "!" => Some("!"),
-                "!!" => Some(CORE_PREFIX),
-                _ => None,
-            });
+        let prefix =
+            self.tag_directives
+                .get(handle)
+                .map(String::as_str)
+                .or(match handle.as_str() {
+                    "!" => Some("!"),
+                    "!!" => Some(CORE_PREFIX),
+                    _ => None,
+                });
         match prefix {
             Some(prefix) => Ok(format!("{prefix}{suffix}")),
             None => Err(YamlError::new(

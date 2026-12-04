@@ -208,6 +208,9 @@ pub(crate) struct Scanner {
     /// Whether anything but blanks (or a byte order mark) has been passed
     /// on the current line.
     content_on_line: bool,
+    /// Whether a byte order mark may come next: only in a document's
+    /// prefix, at the start of the stream or after a `...` line.
+    bom_allowed: bool,
     /// The line where an implicit key was dropped for being longer than
     /// 1024 characters, for a clearer error at its ':'.
     long_key_line: Option<usize>,
@@ -257,6 +260,7 @@ impl Scanner {
             possible_keys: VecDeque::new(),
             stale_checked_line: 0,
             content_on_line: false,
+            bom_allowed: true,
             long_key_line: None,
             after_json_node: false,
             flow_sequences: Vec::new(),
@@ -539,6 +543,7 @@ impl Scanner {
             return Ok(());
         }
         self.scan_to_next_token()?;
+        self.bom_allowed = false;
         self.stale_simple_keys()?;
         self.unroll_indent(self.mark.col as isize);
 
@@ -601,7 +606,7 @@ impl Scanner {
     /// Skips whitespace, comments and line breaks before the next token.
     fn scan_to_next_token(&mut self) -> YResult<()> {
         loop {
-            if self.mark.col == 0 && self.ch(0) == '\u{feff}' {
+            if self.mark.col == 0 && self.bom_allowed && self.ch(0) == '\u{feff}' {
                 self.skip_bom();
             }
             while is_blank(self.ch(0)) {
@@ -701,6 +706,7 @@ impl Scanner {
             self.document_start_line = Some(mark.line);
         } else {
             self.skip_line_end("'...'")?;
+            self.bom_allowed = true;
         }
         self.tokens.push_back(Token::new(kind, mark));
         Ok(())

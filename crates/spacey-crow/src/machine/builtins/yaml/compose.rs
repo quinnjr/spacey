@@ -354,12 +354,21 @@ fn merge(target: Gc<Object>, node: &Node, mark: Mark, budget: &mut usize) -> YRe
         Shape::Sequence => {
             let array = node.value.as_object().expect("a sequence is an object");
             let mut sources = Vec::new();
-            // The composer's arrays are dense: walk the indices.
+            // The composer's arrays are dense: walk the indices. Each
+            // entry walked counts against the budget, so merging a long
+            // sequence through many aliases is bounded too.
             let mut i = 0;
             while let Some(PropertyDescriptor {
                 value: Some(value), ..
             }) = array.get_own_property(PropertyKey::Index(i))
             {
+                if *budget == 0 {
+                    return Err(YamlError::new(
+                        mark,
+                        "merge keys copy too many properties (the document expands too much)",
+                    ));
+                }
+                *budget -= 1;
                 match value.as_object() {
                     Some(o) if matches!(*o.kind(), ObjectKind::Ordinary) => sources.push(o),
                     _ => return Err(bad()),

@@ -588,3 +588,44 @@ fn test_parse_tab_runs_in_plain_scalars_are_linear() {
     // The line of tabs is an empty line, which folds to a newline.
     assert_eq!(ok(src), "true");
 }
+
+#[test]
+fn test_stringify_replacer_list_dedupes_in_linear_time() {
+    let src = "var r = [];
+        for (var i = 0; i < 100000; i++) r.push('k' + i);
+        r.push('k5', 5, 'k5');
+        var o = {k5: 1, k99999: 2, 5: 3};
+        YAML.stringify(o, r);";
+    assert_eq!(ok(src), "k5: 1\nk99999: 2\n\"5\": 3\n");
+}
+
+#[test]
+fn test_parse_merges_of_long_sequences_are_bounded() {
+    let src = "var n = 20000, s = 's: &s [&e {a: 1}' + new Array(n + 1).join(', *e') + ']\\nx: [';
+        s += new Array(n + 1).join('{<<: *s}, ') + '{}]\\n';
+        YAML.parse(s);";
+    let e = error(src);
+    assert!(e.contains("merge keys"), "{e}");
+}
+
+#[test]
+fn test_parse_many_tag_directives_are_linear() {
+    let src = "var s = '';
+        for (var i = 0; i < 40000; i++) s += '%TAG !t' + i + '! tag:x,' + i + ':\\n';
+        s += '--- !!str 1\\n';
+        YAML.parse(s);";
+    assert_eq!(ok(src), "1");
+    assert!(error("YAML.parse('%TAG !a! x:\\n%TAG !a! y:\\n--- 1');").contains("duplicate %TAG"));
+}
+
+#[test]
+fn test_parse_byte_order_mark_only_in_a_document_prefix() {
+    assert!(error("YAML.parse('a: 1\\n\\ufeffb: 2');").contains("SyntaxError"));
+    assert_eq!(
+        with_eq("eq(YAML.parseAll('\\ufeffa: 1\\n...\\n\\ufeff--- 2\\n'), [{a: 1}, 2]);"),
+        "true"
+    );
+    // Columns are string indices, the mark included.
+    let e = error("YAML.parse('\\ufeffa: b: c');");
+    assert!(e.contains("column 6"), "{e}");
+}

@@ -15,6 +15,8 @@
 //! and key read is rooted for the rest of the call, and strings are copied
 //! out of the heap as they are written.
 
+use std::collections::HashSet;
+
 use super::compose::{Scalar, resolve_plain};
 use super::scanner::is_printable;
 use crate::machine::builtins::{range_error, root_key, to_integer, type_error};
@@ -141,7 +143,9 @@ fn read_replacer(cx: &mut Context, replacer: Value) -> JsResult<Replacer> {
     let length_key = cx.key("length");
     let length = cx.get(array, length_key)?;
     let length = cx.to_uint32(length)?;
-    let mut names: Vec<Gc<JsString>> = Vec::new();
+    // Interned keys compare by identity, so duplicates are found in O(1).
+    let mut keys: Vec<PropertyKey> = Vec::new();
+    let mut seen: HashSet<PropertyKey> = HashSet::new();
     for i in 0..length {
         cx.check_interrupt()?;
         let item = cx.get(array, PropertyKey::Index(i))?;
@@ -152,19 +156,13 @@ fn read_replacer(cx: &mut Context, replacer: Value) -> JsResult<Replacer> {
             continue;
         }
         let name = cx.to_string(item)?;
-        if !names.iter().any(|n| n.code_units() == name.code_units()) {
-            cx.root(Value::string(name));
-            names.push(name);
+        cx.root(Value::string(name));
+        let key = cx.key_from_string(name);
+        if seen.insert(key) {
+            root_key(cx, key);
+            keys.push(key);
         }
     }
-    let keys = names
-        .into_iter()
-        .map(|name| {
-            let key = cx.key_from_string(name);
-            root_key(cx, key);
-            key
-        })
-        .collect();
     Ok(Replacer::Keys(keys))
 }
 
@@ -269,6 +267,9 @@ impl Serializer {
         } else if value.is_bigint() {
             cx.to_rust_string(value)?
         } else if let Some(s) = value.as_string() {
+            // A string that could not fit even unescaped fails before it
+            // is copied and escaped.
+            cx.check_string_length(self.out.units.saturating_add(s.len()))?;
             let s = rust_string(cx, s)?;
             if plain_ok(&s) {
                 s

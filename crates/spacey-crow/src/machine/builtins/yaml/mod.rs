@@ -149,13 +149,14 @@ fn read(cx: &mut Context, text: Value, single: bool) -> JsResult<Vec<Value>> {
 /// `e` with its position; the column counts UTF-16 code units, as
 /// JavaScript string indices do.
 fn describe(src: &str, e: &scanner::YamlError) -> String {
-    let line_start = e.mark.index - e.mark.col;
-    let column: usize = src
-        .chars()
-        .skip(line_start)
-        .take(e.mark.col)
-        .map(char::len_utf16)
-        .sum();
+    // The scanner's column counts characters and gives a byte order mark
+    // none; here the column is a string index, so count UTF-16 units and
+    // the mark too. (The end of the stream sits at column 0 of a virtual
+    // line past the text.)
+    let before: Vec<char> = src.chars().take(e.mark.index).collect();
+    let tail = &before[before.len().saturating_sub(e.mark.col)..];
+    let bom = before.len() > tail.len() && before[before.len() - tail.len() - 1] == '\u{feff}';
+    let column: usize = tail.iter().map(|&c| c.len_utf16()).sum::<usize>() + usize::from(bom);
     format!(
         "{} at line {}, column {}",
         e.message,
