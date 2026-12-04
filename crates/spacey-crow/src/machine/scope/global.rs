@@ -273,8 +273,9 @@ impl<K: Kind> WeakHandle<K> {
     }
 
     /// A strong root of the target, made without a [`Scope`]: `None` once
-    /// the handle is cleared or its context is gone. The weak handle stays
-    /// as it was.
+    /// the handle is cleared or its context is gone (or going: in a host
+    /// value's `Drop` run while the context is dropped). The weak handle
+    /// stays as it was.
     ///
     /// # Examples
     ///

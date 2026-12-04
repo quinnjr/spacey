@@ -654,7 +654,8 @@ impl<T: HostView> HostRef<T> {
 
     /// A root of the target, or `None` if it was collected or its context
     /// was dropped. In a value's `Drop` run by a collection, a target
-    /// dying in the same collection gives `None`.
+    /// dying in the same collection gives `None`; so does every target in
+    /// a value's `Drop` run while its context is being dropped.
     ///
     /// # Panics
     ///
@@ -1155,6 +1156,40 @@ mod tests {
         let same = root.cast::<Counter>().expect("its own type");
         assert!(HostRoot::ptr_eq(&root, &same));
         assert_eq!(root.concrete_type(), TypeId::of::<Counter>());
+    }
+
+    #[test]
+    fn test_finalizer_rooting_member_during_context_drop_gives_none() {
+        // The holder is dropped with the heap when the context goes. Its
+        // member's value is kept alive by an outside root, so only the
+        // handle table can say the member's object is gone: rooting it
+        // from the holder's `Drop` must give `None`, not a root of an
+        // object being freed.
+        let drops = Rc::new(Cell::new(0));
+        let rooted_none = Rc::new(Cell::new(None));
+        let mut cx = Context::new();
+        let (outside, holder) = cx.scope(|s| {
+            let c = s.new_host_object(None, Counter::boxed(1, &drops));
+            let outside = s.host_root::<Counter>(c).unwrap();
+            let rooted_none = Rc::clone(&rooted_none);
+            let h = s.new_host_object(
+                None,
+                Box::new(Holder {
+                    member: outside.downgrade(),
+                    rooted_none,
+                }),
+            );
+            // Keep the holder alive until the context drops.
+            (outside, s.global(h))
+        });
+        drop(cx);
+        drop(holder);
+        assert_eq!(rooted_none.get(), Some(true));
+        assert_eq!(
+            outside.n.get(),
+            1,
+            "the outside root still shares the value"
+        );
     }
 
     #[test]

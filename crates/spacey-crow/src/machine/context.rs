@@ -208,6 +208,15 @@ impl WellKnown {
 /// assert_send::<Context>();
 /// ```
 pub struct Context {
+    /// The slots of the context's `GlobalHandle`, `WeakHandle` and `PinnedKey` handles,
+    /// shared with the handles so that they can release them on drop.
+    ///
+    /// Declared first so that it is dropped before `heap`: the context
+    /// holds the only strong reference, so once it is gone every handle is
+    /// dead, and a host value's `Drop` run while the heap is torn down (a
+    /// `WeakHandle::to_global` or `HostRef::try_root` on a member) gets
+    /// `None` instead of a root of an object being freed.
+    handles: Rc<HandleTable>,
     pub(crate) heap: Heap,
     /// The well-known symbols, indexed by [`WellKnown`]; shared by every
     /// realm of the runtime and GC roots.
@@ -228,9 +237,6 @@ pub struct Context {
     persistent: PersistentRoots,
     /// The identity every handle of this context carries.
     id: ContextId,
-    /// The slots of the context's `GlobalHandle`, `WeakHandle` and `PinnedKey` handles,
-    /// shared with the handles so that they can release them on drop.
-    handles: Rc<HandleTable>,
     pending_exception: Option<Value>,
     embedder_tracer: Option<EmbedderTracer>,
     /// The state of `Math.random`'s generator (xorshift64*), never zero.
