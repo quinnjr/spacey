@@ -81,7 +81,7 @@ pub use interface::{
     resolve_global_interface, this_object, unwrap_interface,
 };
 pub use iterable::{
-    Iterable, Maplike, Setlike, define_iterator_symbol, define_maplike_iterator_symbol,
+    Iterable, LikeKey, Maplike, Setlike, define_iterator_symbol, define_maplike_iterator_symbol,
     define_setlike_iterator_symbol, iterable_methods, maplike_attributes, maplike_methods,
     setlike_attributes, setlike_methods,
 };
