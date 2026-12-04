@@ -25,49 +25,49 @@ This document outlines features **added in ES5** (ECMA-262 5th Edition, December
 ## 1. Strict Mode
 
 ### 1.1 Enabling Strict Mode
-- [ ] `"use strict";` directive prologue in scripts
-- [ ] `"use strict";` directive prologue in function body
-- [ ] Strict mode propagation to nested functions
+- [x] `"use strict";` directive prologue in scripts
+- [x] `"use strict";` directive prologue in function body
+- [x] Strict mode propagation to nested functions
 
 ### 1.2 Syntax Errors in Strict Mode
-- [ ] Octal numeric literals forbidden (`0123`)
-- [ ] Octal escape sequences forbidden (`"\123"`)
-- [ ] `with` statement forbidden
-- [ ] `delete` on unqualified identifier forbidden
-- [ ] Duplicate parameter names forbidden
-- [ ] Duplicate property names in object literals (syntax error)
-- [ ] Assignment to `eval` or `arguments` forbidden
-- [ ] `eval` and `arguments` as parameter names forbidden
-- [ ] `eval` and `arguments` as variable names forbidden
-- [ ] `eval` and `arguments` as function names forbidden
-- [ ] `eval` and `arguments` as catch parameter forbidden
+- [x] Octal numeric literals forbidden (`0123`)
+- [x] Octal escape sequences forbidden (`"\123"`)
+- [x] `with` statement forbidden
+- [x] `delete` on unqualified identifier forbidden
+- [x] Duplicate parameter names forbidden
+- [ ] Duplicate property names in object literals (syntax error) — not adopted: ES2015 allows duplicates, and web content relies on it
+- [x] Assignment to `eval` or `arguments` forbidden
+- [x] `eval` and `arguments` as parameter names forbidden
+- [x] `eval` and `arguments` as variable names forbidden
+- [x] `eval` and `arguments` as function names forbidden
+- [x] `eval` and `arguments` as catch parameter forbidden
 
 ### 1.3 Strict Mode Reserved Words
 Cannot be used as identifiers in strict mode:
-- [ ] `implements`
-- [ ] `interface`
-- [ ] `let`
-- [ ] `package`
-- [ ] `private`
-- [ ] `protected`
-- [ ] `public`
-- [ ] `static`
-- [ ] `yield`
+- [x] `implements`
+- [x] `interface`
+- [x] `let`
+- [x] `package`
+- [x] `private`
+- [x] `protected`
+- [x] `public`
+- [x] `static`
+- [x] `yield`
 
 ### 1.4 Runtime Behavior Changes in Strict Mode
-- [ ] `this` is `undefined` (not global) in unbound function calls
-- [ ] Assignment to undeclared variable throws `ReferenceError`
-- [ ] Assignment to non-writable property throws `TypeError`
-- [ ] Assignment to getter-only property throws `TypeError`
-- [ ] Adding property to non-extensible object throws `TypeError`
-- [ ] `delete` on non-configurable property throws `TypeError`
-- [ ] `eval` does not introduce variables into enclosing scope
-- [ ] `eval` has its own variable environment
-- [ ] `arguments` object is not linked to parameters
-- [ ] `arguments.callee` throws `TypeError`
-- [ ] `arguments.caller` throws `TypeError`
-- [ ] `func.caller` access throws `TypeError`
-- [ ] `func.arguments` access throws `TypeError`
+- [x] `this` is `undefined` (not global) in unbound function calls
+- [x] Assignment to undeclared variable throws `ReferenceError`
+- [x] Assignment to non-writable property throws `TypeError`
+- [x] Assignment to getter-only property throws `TypeError`
+- [x] Adding property to non-extensible object throws `TypeError`
+- [x] `delete` on non-configurable property throws `TypeError`
+- [ ] `eval` does not introduce variables into enclosing scope — indirect eval only; direct eval is not implemented yet
+- [ ] `eval` has its own variable environment — indirect eval only; direct eval is not implemented yet
+- [x] `arguments` object is not linked to parameters
+- [x] `arguments.callee` throws `TypeError`
+- [x] `arguments.caller` throws `TypeError`
+- [x] `func.caller` access throws `TypeError`
+- [x] `func.arguments` access throws `TypeError`
 
 ---
 
