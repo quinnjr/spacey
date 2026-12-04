@@ -192,6 +192,12 @@ impl Scope {
         self.resolve_local(name).map(|local| local.slot)
     }
 
+    /// The names of the visible local variables, each once, in no
+    /// particular order.
+    pub fn visible_names(&self) -> impl Iterator<Item = &str> {
+        self.by_name.keys().map(String::as_str)
+    }
+
     /// Resolve a local variable by name, returning its declaration.
     pub fn resolve_local(&self, name: &str) -> Option<&Local> {
         let &at = self.by_name.get(name)?.last()?;

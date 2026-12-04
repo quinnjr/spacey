@@ -33,6 +33,7 @@
 //! (including in an enclosing function) is additionally guarded by
 //! `WithBase`, which searches only those `with` objects.
 
+mod eval_scan;
 mod scope;
 
 #[cfg(test)]
@@ -52,7 +53,8 @@ use rustc_hash::FxHashSet;
 use crate::Error;
 use crate::ast::*;
 use crate::compiler::bytecode::{
-    Bytecode, Capture, Constant, FunctionTemplate, Handler, Instruction, OpCode, Operand,
+    Bytecode, Capture, Constant, EvalBinding, EvalScope, FunctionTemplate, Handler, Instruction,
+    OpCode, Operand,
 };
 use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, InterruptPoll, StackScope};
 
@@ -118,6 +120,10 @@ struct FunctionState {
     /// Slots of the body's top-level `let`/`const` bindings, declared ahead
     /// by hoisting and not yet reached by their declaration.
     predeclared: Vec<usize>,
+    /// Whether the function pushed a variable object for direct eval code
+    /// to declare on (see `OpCode::PushVarScope`): the outermost `with`
+    /// level of its scope.
+    var_object: bool,
 }
 
 /// A function whose compilation is suspended while an inner one compiles.
@@ -202,6 +208,13 @@ pub struct Compiler<'i> {
     /// Whether the program is eval code (ES5 10.1, 10.4.2), whose `var`
     /// and function declarations are local when it is strict.
     eval_code: bool,
+    /// For direct eval code, the call site's scope: the script frame then
+    /// compiles as a closure of the calling function.
+    eval_scope: Option<Arc<EvalScope>>,
+    /// The names non-strict direct eval code declares on the caller's
+    /// variable object: references to them look there, not at bindings
+    /// of enclosing functions that the call site also sees.
+    eval_vars: FxHashSet<String>,
 }
 
 impl<'i> Compiler<'i> {
@@ -224,7 +237,18 @@ impl<'i> Compiler<'i> {
             stack_budget: DEFAULT_STACK_BUDGET,
             interrupt: InterruptPoll::default(),
             eval_code: false,
+            eval_scope: None,
+            eval_vars: FxHashSet::default(),
         }
+    }
+
+    /// Compiles the program as direct eval code (ES5 10.4.2) run at the
+    /// call site `scope` describes: its code sees the names visible there,
+    /// is strict if the call site is, and ends with `Return` of its
+    /// completion value, to run as a closure of the calling frame.
+    pub(crate) fn set_eval_scope(&mut self, scope: Arc<EvalScope>) {
+        self.eval_code = true;
+        self.eval_scope = Some(scope);
     }
 
     /// Compiles the program as eval code: strict eval code then declares
@@ -488,11 +512,45 @@ impl<'i> Compiler<'i> {
             self.check_strict_binding(name)?;
         }
 
-        let mut func_targets = Vec::with_capacity(func_decls.len());
+        // Where each hoisted function is stored once instantiated; `None`
+        // for an ordinary assignment to its name.
+        let mut func_targets: Vec<Option<Instruction>> = Vec::with_capacity(func_decls.len());
         // Only the script frame has `is_function` false, and strict eval
         // code is the one script that keeps its declarations local.
         let local = self.state.is_function || (self.eval_code && self.state.strict);
-        if local {
+        if !local && let Some(scope) = self.eval_scope.clone() {
+            // Non-strict direct eval code declares in the caller's variable
+            // environment (ES5 10.5): a variable of the caller itself is
+            // already declared there; other names go on the caller's
+            // variable object, or the global object for global code.
+            let mut declared: FxHashSet<&str> = FxHashSet::default();
+            let names = var_names
+                .iter()
+                .map(String::as_str)
+                .chain(func_decls.iter().map(|f| f.id.name.as_str()));
+            for name in names {
+                let own = scope
+                    .binding(name)
+                    .is_some_and(|b| b.capture.from_parent_local);
+                if !declared.insert(name) || own {
+                    continue;
+                }
+                if scope.var_object.is_some() {
+                    self.eval_vars.insert(name.to_owned());
+                }
+                let idx = self.string_constant(name);
+                self.emit(match scope.var_object {
+                    Some(count) => Instruction::with_operand(
+                        OpCode::DeclareEvalVar,
+                        Operand::With { name: idx, count },
+                    ),
+                    None => {
+                        Instruction::with_operand(OpCode::DeclareGlobalVar, Operand::Property(idx))
+                    }
+                });
+            }
+            func_targets.resize(func_decls.len(), None);
+        } else if local {
             // Names already declared in the body's scope (parameters, earlier
             // hoisted names) are reused; anything else, including the name
             // of a named function expression, gets a new slot.
@@ -510,10 +568,10 @@ impl<'i> Compiler<'i> {
                     self.scope.declare(name.clone(), true)?
                 };
                 self.scope.mark_initialized(slot);
-                func_targets.push(Instruction::with_operand(
+                func_targets.push(Some(Instruction::with_operand(
                     OpCode::StoreLocal,
                     Operand::Local(slot as u16),
-                ));
+                )));
             }
         } else {
             let mut declared: FxHashSet<&str> = FxHashSet::default();
@@ -532,10 +590,10 @@ impl<'i> Compiler<'i> {
             }
             for func_decl in &func_decls {
                 let idx = self.string_constant(&func_decl.id.name);
-                func_targets.push(Instruction::with_operand(
+                func_targets.push(Some(Instruction::with_operand(
                     OpCode::StoreGlobal,
                     Operand::Property(idx),
-                ));
+                )));
             }
         }
 
@@ -566,7 +624,12 @@ impl<'i> Compiler<'i> {
                 func_decl.span,
             )?;
             self.emit_closure(template);
-            self.emit(store);
+            match store {
+                Some(store) => {
+                    self.emit(store);
+                }
+                None => self.emit_store_name(&func_decl.id.name)?,
+            }
         }
 
         Ok(())
@@ -633,7 +696,8 @@ impl<'i> Compiler<'i> {
     /// ```
     pub fn compile_script(&mut self, program: &Program) -> Result<FunctionTemplate, Error> {
         let _scope = StackScope::enter();
-        self.state.strict = has_use_strict(&program.body);
+        self.state.strict = has_use_strict(&program.body)
+            || self.eval_scope.as_ref().is_some_and(|scope| scope.strict);
         self.hoist_declarations(&program.body)?;
 
         let len = program.body.len();
@@ -647,7 +711,13 @@ impl<'i> Compiler<'i> {
             self.emit(Instruction::simple(OpCode::LoadUndefined));
         }
 
-        self.emit(Instruction::simple(OpCode::Halt));
+        // Direct eval code runs as a closure and returns its completion.
+        let end = if self.eval_scope.is_some() {
+            OpCode::Return
+        } else {
+            OpCode::Halt
+        };
+        self.emit(Instruction::simple(end));
 
         Ok(self.finish_template(None, Vec::new(), None))
     }
@@ -731,6 +801,18 @@ impl<'i> Compiler<'i> {
         if let FunctionBody::Statements(statements) = body {
             self.state.strict |= has_use_strict(statements);
         }
+        let calls_eval = match body {
+            FunctionBody::Statements(statements) => eval_scan::body_calls_eval(statements),
+            FunctionBody::Expression(expr) => eval_scan::expression_calls_eval(expr),
+        };
+        if calls_eval && !self.state.strict {
+            // Non-strict direct eval code may declare variables here: they
+            // go on a variable object outside every other binding of the
+            // function, searched like a `with` object.
+            self.emit(Instruction::simple(OpCode::PushVarScope));
+            self.scope.with_depth += 1;
+            self.state.var_object = true;
+        }
         // The function's own strictness covers its name and parameters.
         if let Some(name) = name {
             self.check_strict_binding(name)?;
@@ -748,6 +830,17 @@ impl<'i> Compiler<'i> {
             }
             let slot = self.scope.declare_param(param.name.clone())?;
             self.scope.mark_initialized(slot);
+        }
+        if calls_eval && kind != FunctionKind::Arrow && self.scope.resolve("arguments").is_none() {
+            // Eval code reaches the arguments object through a local, which
+            // it captures like the function's other variables.
+            let slot = self.scope.declare("arguments".to_owned(), true)?;
+            self.scope.mark_initialized(slot);
+            self.emit_static_load(Binding::Arguments, "arguments");
+            self.emit(Instruction::with_operand(
+                OpCode::StoreLocal,
+                Operand::Local(slot as u16),
+            ));
         }
 
         // A named function expression can refer to itself by name. The
@@ -858,7 +951,19 @@ impl<'i> Compiler<'i> {
             // `arguments` is bound by the function itself.
             return Ok((Binding::Arguments, with_count(own_withs)));
         }
-        Ok(match Self::capture_for_child(&mut self.enclosing, name)? {
+        let eval_scope = self.eval_scope.clone();
+        let lookup = match eval_scope.as_deref() {
+            // Direct eval code: the call site's names.
+            Some(scope) if self.enclosing.is_empty() => {
+                eval_lookup(scope, &self.eval_vars, name, 0)
+            }
+            _ => Self::capture_for_child(
+                &mut self.enclosing,
+                name,
+                eval_scope.as_deref().map(|scope| (scope, &self.eval_vars)),
+            )?,
+        };
+        Ok(match lookup {
             Lookup::Capture(capture, withs) => (
                 Binding::Capture(add_capture(&mut self.state, capture)?),
                 with_count(own_withs + withs),
@@ -871,7 +976,15 @@ impl<'i> Compiler<'i> {
     /// the captures that requires to the intermediate functions, with the
     /// number of `with` statements of `frames` lying between that function
     /// and the binding (for a global, every `with`).
-    fn capture_for_child(frames: &mut [EnclosingFrame], name: &str) -> Result<Lookup, Error> {
+    ///
+    /// For direct eval code, `eval_scope` is its call site's scope and the
+    /// names it declares on the caller's variable object, which the script
+    /// frame (the outermost) resolves the names it does not declare in.
+    fn capture_for_child(
+        frames: &mut [EnclosingFrame],
+        name: &str,
+        eval_scope: Option<(&EvalScope, &FxHashSet<String>)>,
+    ) -> Result<Lookup, Error> {
         let Some((parent, outer)) = frames.split_last_mut() else {
             return Ok(Lookup::Global(0));
         };
@@ -892,10 +1005,22 @@ impl<'i> Compiler<'i> {
             ));
         }
         if !parent.state.is_function {
+            if let Some((scope, eval_vars)) = eval_scope {
+                return Ok(match eval_lookup(scope, eval_vars, name, parent_withs) {
+                    Lookup::Capture(capture, withs) => Lookup::Capture(
+                        Capture {
+                            from_parent_local: false,
+                            index: add_capture(&mut parent.state, capture)?,
+                        },
+                        withs,
+                    ),
+                    global => global,
+                });
+            }
             let outer_withs: usize = outer.iter().map(|f| f.scope.with_depth).sum();
             return Ok(Lookup::Global(parent_withs + outer_withs));
         }
-        Ok(match Self::capture_for_child(outer, name)? {
+        Ok(match Self::capture_for_child(outer, name, eval_scope)? {
             Lookup::Global(withs) => Lookup::Global(withs + parent_withs),
             Lookup::Capture(capture, withs) => Lookup::Capture(
                 Capture {
@@ -2012,8 +2137,94 @@ impl<'i> Compiler<'i> {
             }
         };
         let argc = self.compile_arguments(&call.arguments)?;
+        if matches!(call.callee.as_ref(), Expression::Identifier(id) if id.name == "eval") {
+            // Possibly a direct eval (ES5 15.1.2.1.1).
+            let Operand::ArgCount(argc) = argc else {
+                unreachable!("compile_arguments counts arguments");
+            };
+            let scope = self.eval_scope_here()?;
+            let scope = self
+                .bytecode
+                .add_constant(Constant::EvalScope(Arc::new(scope)));
+            let opcode = match opcode {
+                OpCode::Call => OpCode::CallEval,
+                _ => OpCode::CallMethodEval,
+            };
+            self.emit(Instruction::with_operand(
+                opcode,
+                Operand::Eval { argc, scope },
+            ));
+            return Ok(());
+        }
         self.emit(Instruction::with_operand(opcode, argc));
         Ok(())
+    }
+
+    /// The scope a direct eval at the current position sees: every
+    /// variable visible here, each captured so the eval code's closure can
+    /// reach it.
+    fn eval_scope_here(&mut self) -> Result<EvalScope, Error> {
+        let mut names: Vec<String> = self.scope.visible_names().map(str::to_owned).collect();
+        for frame in &self.enclosing {
+            names.extend(frame.scope.visible_names().map(str::to_owned));
+        }
+        if let Some(scope) = &self.eval_scope {
+            names.extend(scope.bindings.iter().map(|b| b.name.clone()));
+        }
+        names.sort_unstable();
+        names.dedup();
+        let mut bindings = Vec::with_capacity(names.len());
+        for name in names {
+            // Unnamed slots (an omitted catch parameter) cannot be named,
+            // nor can strict code name a strict-only reserved word.
+            if name.is_empty() || (self.state.strict && is_strict_reserved_word(&name)) {
+                continue;
+            }
+            let (binding, withs) = self.resolve(&name)?;
+            let capture = match binding {
+                Binding::Local(slot) => {
+                    self.state.captured_locals.insert(slot);
+                    Capture {
+                        from_parent_local: true,
+                        index: slot,
+                    }
+                }
+                Binding::Capture(index) => Capture {
+                    from_parent_local: false,
+                    index,
+                },
+                Binding::Arguments | Binding::Global => continue,
+            };
+            bindings.push(EvalBinding {
+                name,
+                capture,
+                withs,
+            });
+        }
+        let own_withs = self.scope.with_depth;
+        let mut withs = own_withs
+            + self
+                .enclosing
+                .iter()
+                .map(|f| f.scope.with_depth)
+                .sum::<usize>();
+        let mut var_object = self.state.var_object.then_some(own_withs);
+        if self.enclosing.is_empty()
+            && let Some(scope) = &self.eval_scope
+        {
+            // Eval code inside eval code: the outer call site's `with`
+            // statements and variable object are further out.
+            withs += usize::from(scope.withs);
+            if !self.state.strict {
+                var_object = scope.var_object.map(|v| own_withs + usize::from(v));
+            }
+        }
+        Ok(EvalScope {
+            bindings,
+            withs: with_count(withs),
+            var_object: var_object.map(with_count),
+            strict: self.state.strict,
+        })
     }
 
     /// `[obj] -> [value]` for `.name` or `[expr]`.
@@ -2416,6 +2627,23 @@ fn add_capture(state: &mut FunctionState, capture: Capture) -> Result<u16, Error
         .map_err(|_| Error::SyntaxError("too many captured variables".into()))?;
     state.captures.push(capture);
     Ok(idx)
+}
+
+/// How the script frame of direct eval code obtains `name`, which it does
+/// not declare: as the capture (from the calling frame) of the call site's
+/// binding, or as a global past every `with` of the call site, which include
+/// the caller's variable object holding `eval_vars`. `frame_withs` counts
+/// the frame's own `with` statements around the reference.
+fn eval_lookup(
+    scope: &EvalScope,
+    eval_vars: &FxHashSet<String>,
+    name: &str,
+    frame_withs: usize,
+) -> Lookup {
+    match scope.binding(name).filter(|_| !eval_vars.contains(name)) {
+        Some(binding) => Lookup::Capture(binding.capture, frame_withs + usize::from(binding.withs)),
+        None => Lookup::Global(frame_withs + usize::from(scope.withs)),
+    }
 }
 
 /// The `count` operand of `WithBase` for `n` enclosing `with` statements;

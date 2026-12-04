@@ -323,3 +323,209 @@ fn test_strict_eval_code_has_its_own_variable_environment() {
     // A strict program's own `var`s are still global.
     assert_eq!(ok("'use strict'; var d = 1; this.d;"), "1");
 }
+
+#[test]
+fn test_let_static_and_yield_are_identifiers_outside_strict_code() {
+    // ES5 7.6.1.2 reserves them only in strict code.
+    for word in ["let", "static", "yield"] {
+        assert_eq!(ok(&format!("var {word} = 2; {word} * 3;")), "6");
+        assert_eq!(
+            ok(&format!("function f({word}) {{ return {word}; }} f(5);")),
+            "5"
+        );
+        assert_eq!(
+            ok(&format!("function {word}() {{ return 7; }} {word}();")),
+            "7"
+        );
+        assert_eq!(ok(&format!("{word} = 4; {word}++; {word};")), "5");
+        assert_eq!(ok(&format!("{word}: for (;;) break {word}; 1;")), "1");
+        assert_eq!(
+            ok(&format!("try {{ throw 8; }} catch ({word}) {{ {word}; }}")),
+            "8"
+        );
+        assert_eq!(ok(&format!("var o = {{ {word}: 9 }}; o.{word};")), "9");
+    }
+    // `let` followed by a name, `[` or `{` still declares.
+    assert_eq!(ok("let a = 1; a;"), "1");
+    assert_eq!(ok("let let_ = 3; let_;"), "3");
+    // `let [` starts a declaration (the ES2015 lookahead), so parenthesise.
+    assert_eq!(ok("var let = [5]; (let)[0];"), "5");
+    assert_eq!(ok("var let = 1, r = let + 1; r;"), "2");
+    assert_eq!(ok("var let = {}; 'x' in let;"), "false");
+    assert_eq!(ok("var let; let\n= 6; let;"), "6");
+    assert_eq!(ok("var let = 0; for (let in { k: 1 }) {} let;"), "k");
+}
+
+#[test]
+fn test_direct_eval_sees_the_callers_variables() {
+    // ES5 10.4.2 step 2: direct eval code runs in the caller's environment.
+    assert_eq!(
+        ok("function f() { var x = 1; return eval('x + 1'); } f();"),
+        "2"
+    );
+    assert_eq!(
+        ok("function f() { var x = 1; eval('x = 5'); return x; } f();"),
+        "5"
+    );
+    assert_eq!(
+        ok("function f(x) { eval('var x = 2'); return x; } f(1);"),
+        "2"
+    );
+    assert_eq!(
+        ok("function outer() { var a = 7; return function () { return eval('a'); }; } outer()();"),
+        "7"
+    );
+    assert_eq!(ok("let q = 3; eval('q * 2');"), "6");
+    assert_eq!(ok("try { throw 4; } catch (e) { eval('e + 1'); }"), "5");
+    assert_eq!(
+        ok(
+            "function f() { var n = 0; eval('function g() { return ++n; }'); g(); g(); return n; } f();"
+        ),
+        "2"
+    );
+}
+
+#[test]
+fn test_direct_eval_declares_into_the_callers_function() {
+    // ES5 10.4.2, 10.5: sloppy eval code declares in the caller's variable
+    // environment.
+    assert_eq!(
+        ok("function f() { eval('var y = 3'); return y; } [f(), typeof y].join();"),
+        "3,undefined"
+    );
+    assert_eq!(
+        ok("function f() { eval('function g() { return 4; }'); return g(); } f();"),
+        "4"
+    );
+    assert_eq!(
+        ok("var v = 'global'; function f() { eval('var v = \"local\"'); return v; } f() + v;"),
+        "localglobal"
+    );
+    assert_eq!(
+        ok("function f() { eval('var k = 9'); return (function () { return k; })(); } f();"),
+        "9"
+    );
+    // Eval-declared variables can be deleted (ES5 10.5 step 2).
+    assert_eq!(
+        ok("function f() { eval('var d = 1'); var r = delete d; return r + typeof d; } f();"),
+        "trueundefined"
+    );
+    assert_eq!(ok("eval('var g1 = 1'); typeof g1;"), "number");
+    // A `var` of eval code declares in the caller, shadowing a variable of
+    // an enclosing function.
+    assert_eq!(
+        ok(
+            "function outer() { var x = 1; function f() { eval('var x = 2'); return x; } \
+            return f() + ',' + x; } outer();"
+        ),
+        "2,1"
+    );
+    // Nested eval code declares in the same caller.
+    assert_eq!(
+        ok("function f() { eval(\"eval('var n = 6')\"); return n; } f();"),
+        "6"
+    );
+}
+
+#[test]
+fn test_direct_eval_uses_the_callers_this_and_arguments() {
+    assert_eq!(
+        ok("var o = { m: function () { return eval('this') === o; } }; o.m();"),
+        "true"
+    );
+    assert_eq!(
+        ok("function f(a) { return eval('arguments.length + a'); } f(2, 3);"),
+        "4"
+    );
+    assert_eq!(ok("eval('this') === this;"), "true");
+}
+
+#[test]
+fn test_direct_eval_inside_with_sees_the_with_object() {
+    assert_eq!(ok("var o = { p: 1 }; with (o) { eval('p'); }"), "1");
+    assert_eq!(
+        ok("function f() { var o = { p: 2 }; with (o) { return eval('p'); } } f();"),
+        "2"
+    );
+}
+
+#[test]
+fn test_direct_eval_completion_value_and_errors() {
+    assert_eq!(
+        ok("function f() { return eval('if (true) { 3; } else { 4; }'); } f();"),
+        "3"
+    );
+    assert_eq!(ok("function f() { return eval(42); } f();"), "42");
+    assert_eq!(
+        ok("function f() { return typeof eval(); } f();"),
+        "undefined"
+    );
+    assert_eq!(
+        ok("function f() { try { eval('var = ;'); } catch (e) { return e.name; } } f();"),
+        "SyntaxError"
+    );
+    assert_eq!(
+        ok("function f() { try { eval('throw 5'); } catch (e) { return e; } } f();"),
+        "5"
+    );
+}
+
+#[test]
+fn test_direct_eval_inherits_strictness() {
+    // ES5 10.1.1: eval code is strict when the caller is.
+    assert_eq!(
+        ok("function f() { 'use strict'; eval('var z = 1'); return typeof z; } f();"),
+        "undefined"
+    );
+    assert_eq!(
+        ok(
+            "function f() { 'use strict'; return eval('(function () { return this; })()'); } \
+            typeof f();"
+        ),
+        "undefined"
+    );
+    assert_eq!(
+        ok(
+            "function f() { 'use strict'; try { eval('with ({}) {}'); } catch (e) { \
+            return e.name; } } f();"
+        ),
+        "SyntaxError"
+    );
+    assert_eq!(
+        ok(
+            "'use strict'; var r; try { eval('with ({}) {}'); r = 'no'; } catch (e) { r = e.name; } r;"
+        ),
+        "SyntaxError"
+    );
+    // Strict eval code in a sloppy caller keeps its own declarations.
+    assert_eq!(
+        ok("function f() { eval('\"use strict\"; var w = 1'); return typeof w; } f();"),
+        "undefined"
+    );
+    assert_eq!(
+        ok("var q = 1; (function () { 'use strict'; eval('var q = 2'); })(); q;"),
+        "1"
+    );
+}
+
+#[test]
+fn test_only_a_call_of_the_real_eval_by_name_is_direct() {
+    // ES5 15.1.2.1.1: other calls of eval are indirect and run globally.
+    assert_eq!(
+        ok("var x = 'g'; function f() { var x = 'l'; return (0, eval)('x'); } f();"),
+        "g"
+    );
+    assert_eq!(
+        ok("var x = 'g'; function f() { var x = 'l', e = eval; return e('x'); } f();"),
+        "g"
+    );
+    assert_eq!(
+        ok("var x = 'g'; function f() { var x = 'l'; return eval.call(null, 'x'); } f();"),
+        "g"
+    );
+    // A shadowing `eval` is called like any function.
+    assert_eq!(
+        ok("function f() { var eval = function (s) { return 'mine'; }; return eval('1'); } f();"),
+        "mine"
+    );
+}

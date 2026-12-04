@@ -409,6 +409,16 @@ impl Context {
     /// Instantiates `template` as a closure of the running frame (the
     /// `Closure` instruction), with a fresh `prototype` object.
     pub(crate) fn new_script_function(&mut self, template: &Arc<FunctionTemplate>) -> Gc<Object> {
+        self.new_closure(template, None)
+    }
+
+    /// [`Context::new_script_function`] for code from `script`, or from the
+    /// running frame's script when `None`.
+    pub(crate) fn new_closure(
+        &mut self,
+        template: &Arc<FunctionTemplate>,
+        script: Option<Rc<ScriptSource>>,
+    ) -> Gc<Object> {
         let frame = self.vm.frames.last().expect("a running frame");
         let captures: Box<[Gc<VarCell>]> = template
             .captures
@@ -439,7 +449,7 @@ impl Context {
             template: Arc::clone(template),
             captures,
             withs: withs.into(),
-            script: Rc::clone(&frame.script),
+            script: script.unwrap_or_else(|| Rc::clone(&frame.script)),
         };
         // Allocation never collects: the cells and `with` objects stay
         // reachable from the frame until the function object holds them.

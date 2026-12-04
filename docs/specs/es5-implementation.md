@@ -61,8 +61,8 @@ Cannot be used as identifiers in strict mode:
 - [x] Assignment to getter-only property throws `TypeError`
 - [x] Adding property to non-extensible object throws `TypeError`
 - [x] `delete` on non-configurable property throws `TypeError`
-- [ ] `eval` does not introduce variables into enclosing scope — indirect eval only; direct eval is not implemented yet
-- [ ] `eval` has its own variable environment — indirect eval only; direct eval is not implemented yet
+- [x] `eval` does not introduce variables into enclosing scope
+- [x] `eval` has its own variable environment
 - [x] `arguments` object is not linked to parameters
 - [x] `arguments.callee` throws `TypeError`
 - [x] `arguments.caller` throws `TypeError`

@@ -92,6 +92,39 @@ fn has_octal_escape(raw: &str) -> bool {
     false
 }
 
+/// The next token of `scanner`, with `static`, `yield` and `let` read as
+/// identifiers where they are ones.
+///
+/// In ES5 non-strict code all three are identifiers (they are reserved only
+/// in strict code, which the compiler checks). `static` and `yield` start no
+/// syntax this parser knows, so they are always identifiers here; `let`
+/// starts a declaration when a name, `[` or `{` follows it (as the ES2015
+/// lookahead restrictions have it), and is an identifier otherwise.
+fn next_token(scanner: &mut Scanner<'_>) -> Token {
+    let mut token = scanner.next_token();
+    let name = match token.kind {
+        TokenKind::Static => "static",
+        TokenKind::Yield => "yield",
+        TokenKind::Let => {
+            // Any name but the operators `in` and `instanceof` (TypeScript
+            // contextual keywords included) makes a declaration.
+            let next = scanner.peek_token().kind;
+            let declaration = match next {
+                TokenKind::LeftBracket | TokenKind::LeftBrace => true,
+                TokenKind::In | TokenKind::Instanceof => false,
+                _ => next.identifier_name().is_some(),
+            };
+            if declaration {
+                return token;
+            }
+            "let"
+        }
+        _ => return token,
+    };
+    token.kind = TokenKind::Identifier(name.to_owned());
+    token
+}
+
 /// The error for an octal escape in strict code.
 fn octal_escape_error() -> Error {
     Error::SyntaxError("Octal escape sequences are not allowed in strict mode".into())
@@ -126,7 +159,7 @@ impl<'a> Parser<'a> {
     /// Creates a new parser for the given source code.
     pub fn new(source: &'a str) -> Self {
         let mut scanner = Scanner::new(source);
-        let current = scanner.next_token();
+        let current = next_token(&mut scanner);
         Self {
             scanner,
             source,
@@ -144,7 +177,7 @@ impl<'a> Parser<'a> {
     /// Creates a new parser with TypeScript mode enabled.
     pub fn new_typescript(source: &'a str) -> Self {
         let mut scanner = Scanner::new_typescript(source);
-        let current = scanner.next_token();
+        let current = next_token(&mut scanner);
         Self {
             scanner,
             source,
@@ -1298,7 +1331,7 @@ impl<'a> Parser<'a> {
                     TokenKind::RegExp { pattern, flags } => {
                         // Update current token to be after the regex
                         self.previous = Token::new(TokenKind::Slash, span);
-                        self.current = self.scanner.next_token();
+                        self.current = next_token(&mut self.scanner);
                         Ok(Expression::Literal(Literal::RegExp { pattern, flags }))
                     }
                     _ => Err(Error::SyntaxError("Invalid regex literal".to_string())),
@@ -1629,7 +1662,7 @@ impl<'a> Parser<'a> {
     // Helper methods
 
     fn advance(&mut self) {
-        self.previous = std::mem::replace(&mut self.current, self.scanner.next_token());
+        self.previous = std::mem::replace(&mut self.current, next_token(&mut self.scanner));
     }
 
     fn check(&self, kind: &TokenKind) -> bool {
@@ -2734,7 +2767,7 @@ mod tests {
 
     #[test]
     fn test_parse_error_unexpected_token() {
-        let err = parse_err("let = 42;");
+        let err = parse_err("var = 42;");
         assert!(matches!(err, Error::SyntaxError(_)));
     }
 

@@ -11,6 +11,7 @@
 
 use crate::machine::builtins::define_method;
 use crate::machine::convert::{digits_to_f64, is_str_whitespace};
+use crate::machine::realm::Intrinsic;
 use crate::machine::{CallArgs, Context, ErrorKind, JsResult, JsString, NativeFn, Value};
 
 /// `uriReserved` (ES5 15.1.3).
@@ -34,7 +35,10 @@ pub(crate) fn install(cx: &mut Context) {
         ("encodeURIComponent", 1, encode_uri_component),
     ];
     for (name, arity, f) in functions {
-        define_method(cx, global, name, arity, f);
+        let function = define_method(cx, global, name, arity, f);
+        if name == "eval" {
+            cx.realm.set_intrinsic(Intrinsic::Eval, function);
+        }
     }
 }
 
@@ -48,15 +52,15 @@ pub(crate) fn caller_origin(cx: &Context) -> (String, u32) {
     )
 }
 
-/// `eval(x)` (ES5 15.1.2.1), always *indirect*: a string is compiled and
+/// `eval(x)` (ES5 15.1.2.1) called *indirectly*: a string is compiled and
 /// run as global code and its completion value returned; any other value is
 /// returned as it is. A parse error is a `SyntaxError`.
 ///
-/// Direct eval, which would see the caller's local scope, is not supported
-/// yet: `eval("x")` inside a function reads the global `x`, and declarations
-/// in the evaluated code become globals. Those globals are created like a
-/// script's, non-configurable (`eval("var q = 1"); delete q` is false),
-/// where ES5 10.5 makes eval-declared bindings deletable.
+/// A call by the name `eval` is a direct eval, which the interpreter runs
+/// itself (`OpCode::CallEval`) without calling this function. Globals that
+/// eval code declares are created like a script's, non-configurable
+/// (`eval("var q = 1"); delete q` is false), where ES5 10.5 makes
+/// eval-declared bindings deletable.
 fn eval(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let x = args.get(0);
     let Some(source) = x.as_string() else {
@@ -554,11 +558,11 @@ mod tests {
         // Eval-declared vars are not deletable yet (ES5 10.5 says they are).
         assert_eq!(ok("eval(\"var q = 1\"); delete q;"), "false");
         assert_eq!(ok("var c = true; c?.5:1;"), "0.5");
-        // Called by that name inside a function, eval still sees only the
-        // global scope (direct eval is not supported yet).
+        // Called by that name inside a function, eval is direct and sees
+        // the function's scope.
         assert_eq!(
             ok("var x = \"global\"; function f() { var x = \"local\"; return eval(\"x\"); } f();"),
-            "global"
+            "local"
         );
         assert_eq!(ok("var e = eval; e(\"this\") === this;"), "true");
     }

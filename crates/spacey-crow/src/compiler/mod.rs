@@ -12,6 +12,7 @@ pub mod bytecode;
 pub mod codegen;
 
 pub use bytecode::{
-    Bytecode, Capture, Constant, FunctionTemplate, Handler, Instruction, OpCode, Operand,
+    Bytecode, Capture, Constant, EvalBinding, EvalScope, FunctionTemplate, Handler, Instruction,
+    OpCode, Operand,
 };
 pub use codegen::Compiler;

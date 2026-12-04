@@ -79,6 +79,73 @@ pub enum Constant {
     },
     /// A BigInt literal, as its decimal digits without the `n` suffix.
     BigInt(String),
+    /// What a direct `eval` at a call site needs to compile its code there
+    /// (the operand of [`OpCode::CallEval`] and [`OpCode::CallMethodEval`]).
+    EvalScope(Arc<EvalScope>),
+}
+
+/// The names a direct `eval` call site can see, for compiling the eval code
+/// as a closure of the calling function (ES5 10.4.2).
+///
+/// The eval code runs as a function created at the call site: it captures
+/// the caller's variables like any closure, so every variable visible there
+/// is captured (in the caller's `captured_locals`, or among its
+/// `captures`).
+///
+/// # Examples
+///
+/// ```
+/// use spacey_crow::compiler::{Capture, EvalBinding, EvalScope};
+///
+/// let scope = EvalScope {
+///     bindings: vec![EvalBinding {
+///         name: "x".into(),
+///         capture: Capture { from_parent_local: true, index: 0 },
+///         withs: 0,
+///     }],
+///     withs: 0,
+///     var_object: None,
+///     strict: false,
+/// };
+/// assert_eq!(scope.binding("x").map(|b| b.capture.index), Some(0));
+/// assert!(scope.binding("y").is_none());
+/// ```
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EvalScope {
+    /// Every variable visible at the call site, innermost declaration of
+    /// each name.
+    pub bindings: Vec<EvalBinding>,
+    /// The `with` statements enclosing the call site, in every function:
+    /// those a global reference of the eval code passes (see
+    /// [`OpCode::WithBase`]).
+    pub withs: u16,
+    /// The position in the call site's `with` chain (1 for the innermost)
+    /// of the calling function's variable object, which non-strict eval
+    /// code declares its `var`s and functions on; `None` in global code,
+    /// whose eval code declares them on the global object, and in strict
+    /// code, where eval code keeps them.
+    pub var_object: Option<u16>,
+    /// Whether the call site is strict code, which makes the eval code
+    /// strict (ES5 10.1.1).
+    pub strict: bool,
+}
+
+impl EvalScope {
+    /// The binding of `name` visible at the call site, if any.
+    pub fn binding(&self, name: &str) -> Option<&EvalBinding> {
+        self.bindings.iter().find(|b| b.name == name)
+    }
+}
+
+/// A variable visible at a direct `eval` call site (see [`EvalScope`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalBinding {
+    /// The variable's name.
+    pub name: String,
+    /// How the eval code's closure captures it from the calling frame.
+    pub capture: Capture,
+    /// The `with` statements between the call site and the declaration.
+    pub withs: u16,
 }
 
 /// How a closure obtains one captured variable when it is created.
@@ -409,7 +476,14 @@ pub enum Operand {
         /// Operand-stack height at `target`.
         depth: u16,
     },
-    /// Operand of [`OpCode::WithBase`].
+    /// Operand of [`OpCode::CallEval`] and [`OpCode::CallMethodEval`].
+    Eval {
+        /// Number of arguments.
+        argc: u32,
+        /// Index of the call site's [`Constant::EvalScope`].
+        scope: u32,
+    },
+    /// Operand of [`OpCode::WithBase`] and [`OpCode::DeclareEvalVar`].
     With {
         /// Index of a [`Constant::String`] naming the identifier.
         name: u32,
@@ -650,6 +724,17 @@ pub enum OpCode {
     /// Emitted for `o.m(..)`, `o[k](..)` and for calls of identifiers that
     /// carry a `WithBase` guard (the receiver is then its result).
     CallMethod,
+    /// A call of the identifier `eval`: `Eval { argc, scope }`,
+    /// `[callee, arg1..argn] -> [result]`. When `callee` is the realm's
+    /// `eval` function and its first argument a string, this is a direct
+    /// eval (ES5 15.1.2.1.1): the string is compiled against the call site's
+    /// [`EvalScope`] and run as a closure of the running frame, with its
+    /// `this`; the result is the completion value. Otherwise it is `Call`.
+    CallEval,
+    /// [`OpCode::CallEval`] for an `eval` that a `with` object may hold:
+    /// `[receiver, callee, arg1..argn] -> [result]`; otherwise
+    /// `CallMethod`.
+    CallMethodEval,
     /// Construct: `ArgCount(n)`, `[constructor, arg1..argn] -> [object]`
     /// (the `new` operator). `this` is a fresh object inheriting from the
     /// constructor's `prototype` property (`Object.prototype` if that is not
@@ -738,6 +823,20 @@ pub enum OpCode {
     /// it does not see the `with` object (as built; ES3 has no function
     /// declarations in blocks). A function expression there does.
     WithBase,
+    /// Make the variable object of a non-strict function that calls `eval`
+    /// by name: `[] -> []`. Pushes a fresh object with no prototype on the
+    /// frame's with-stack, below every `with` of the function: the `var`s
+    /// and functions that direct eval code declares are its properties
+    /// (see [`OpCode::DeclareEvalVar`]), so the function's references
+    /// outside its own variables look there first.
+    PushVarScope,
+    /// Declare a `var` or function of non-strict direct eval code:
+    /// `With { name, count }`, `[] -> []`. Defines `name` on the object at
+    /// position `count` (1 for the innermost) of the with chain, the
+    /// caller's variable object, as a writable, enumerable, configurable
+    /// property holding `undefined`, unless it already has one (ES5 10.5
+    /// step 5).
+    DeclareEvalVar,
 
     // Iteration
     /// Initialize for-in iteration: `[obj] -> [s1, s2]`. The iteration state
