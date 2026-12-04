@@ -59,8 +59,8 @@ impl Place {
 enum Replacer {
     None,
     Function(Value),
-    /// The property list of an array replacer (rooted strings).
-    Keys(Vec<Gc<JsString>>),
+    /// The property list of an array replacer, rooted for the whole call.
+    Keys(Vec<PropertyKey>),
 }
 
 /// The output, with its length in UTF-16 code units (what the string
@@ -141,7 +141,7 @@ fn read_replacer(cx: &mut Context, replacer: Value) -> JsResult<Replacer> {
     let length_key = cx.key("length");
     let length = cx.get(array, length_key)?;
     let length = cx.to_uint32(length)?;
-    let mut keys: Vec<Gc<JsString>> = Vec::new();
+    let mut names: Vec<Gc<JsString>> = Vec::new();
     for i in 0..length {
         cx.check_interrupt()?;
         let item = cx.get(array, PropertyKey::Index(i))?;
@@ -152,11 +152,19 @@ fn read_replacer(cx: &mut Context, replacer: Value) -> JsResult<Replacer> {
             continue;
         }
         let name = cx.to_string(item)?;
-        if !keys.iter().any(|k| k.code_units() == name.code_units()) {
+        if !names.iter().any(|n| n.code_units() == name.code_units()) {
             cx.root(Value::string(name));
-            keys.push(name);
+            names.push(name);
         }
     }
+    let keys = names
+        .into_iter()
+        .map(|name| {
+            let key = cx.key_from_string(name);
+            root_key(cx, key);
+            key
+        })
+        .collect();
     Ok(Replacer::Keys(keys))
 }
 
@@ -323,14 +331,20 @@ impl Serializer {
                 "YAML.stringify: cannot serialize a cyclic structure",
             ));
         }
-        cx.root(Value::object(object));
-        self.stack.push(object);
-        let written = if matches!(*object.kind(), ObjectKind::Array) {
-            self.write_array_entries(cx, object, place)?
-        } else {
-            self.write_mapping_entries(cx, object, place)?
-        };
-        self.stack.pop();
+        // What a collection roots (its keys, the values it resolves, the
+        // objects nested in it) is released when it is written, so roots
+        // stay proportional to the nesting depth, not to everything visited.
+        let written = cx.root_scope(|cx| {
+            cx.root(Value::object(object));
+            self.stack.push(object);
+            let written = if matches!(*object.kind(), ObjectKind::Array) {
+                self.write_array_entries(cx, object, place)
+            } else {
+                self.write_mapping_entries(cx, object, place)
+            };
+            self.stack.pop();
+            written
+        })?;
         if !written {
             let empty = if matches!(*object.kind(), ObjectKind::Array) {
                 "[]"
@@ -371,16 +385,18 @@ impl Serializer {
         let indent = place.indent();
         for i in 0..length {
             cx.check_interrupt()?;
-            let item = self.resolve(cx, array, PropertyKey::Index(i))?;
-            self.start_entry(place, i == 0, indent);
-            self.out.push('-');
-            // `- ` is two columns wide whatever the indentation, so a
-            // compact nested collection lines up at indent + 2.
-            let child = Place::Entry { indent: indent + 2 };
-            match item {
-                Some(value) => self.write(cx, value, child)?,
-                None => self.write_inline(cx, "null", child)?,
-            }
+            cx.root_scope(|cx| {
+                let item = self.resolve(cx, array, PropertyKey::Index(i))?;
+                self.start_entry(place, i == 0, indent);
+                self.out.push('-');
+                // `- ` is two columns wide whatever the indentation, so a
+                // compact nested collection lines up at indent + 2.
+                let child = Place::Entry { indent: indent + 2 };
+                match item {
+                    Some(value) => self.write(cx, value, child),
+                    None => self.write_inline(cx, "null", child),
+                }
+            })?;
         }
         Ok(length > 0)
     }
@@ -396,11 +412,7 @@ impl Serializer {
         // step 6), so getters cannot change which properties are written.
         let mut keys: Vec<PropertyKey> = Vec::new();
         if let Replacer::Keys(names) = &self.replacer {
-            for name in names.clone() {
-                let key = cx.key_from_string(name);
-                root_key(cx, key);
-                keys.push(key);
-            }
+            keys.clone_from(names);
         } else {
             let (own, listed) = cx.own_keys_listed(object)?;
             for &key in &own {
@@ -417,40 +429,53 @@ impl Serializer {
                 }
             }
         }
-        let indent = place.indent();
         let mut written = false;
         for key in keys {
             cx.check_interrupt()?;
-            let Some(value) = self.resolve(cx, object, key)? else {
-                continue;
-            };
-            let name = match key {
-                PropertyKey::Index(i) => i.to_string(),
-                PropertyKey::String(s) => rust_string(cx, s)?,
-                PropertyKey::Symbol(_) => unreachable!("symbol keys are skipped"),
-            };
-            let text = key_text(&name);
-            self.start_entry(place, !written, indent);
-            written = true;
-            if text.chars().count() > MAX_IMPLICIT_KEY {
-                self.out.push_str("? ");
-                self.out.push_str(&text);
-                self.out.push('\n');
-                self.out.pad(indent);
-            } else {
-                self.out.push_str(&text);
-            }
-            self.out.push(':');
-            cx.check_string_length(self.out.units)?;
-            self.write(
-                cx,
-                value,
-                Place::Value {
-                    indent: indent + self.width,
-                },
-            )?;
+            written |= cx.root_scope(|cx| self.write_entry(cx, object, key, place, !written))?;
         }
         Ok(written)
+    }
+
+    /// Writes `object[key]` as a mapping entry, unless it is left out;
+    /// whether it was written.
+    fn write_entry(
+        &mut self,
+        cx: &mut Context,
+        object: Gc<Object>,
+        key: PropertyKey,
+        place: Place,
+        first: bool,
+    ) -> JsResult<bool> {
+        let indent = place.indent();
+        let Some(value) = self.resolve(cx, object, key)? else {
+            return Ok(false);
+        };
+        let name = match key {
+            PropertyKey::Index(i) => i.to_string(),
+            PropertyKey::String(s) => rust_string(cx, s)?,
+            PropertyKey::Symbol(_) => unreachable!("symbol keys are skipped"),
+        };
+        let text = key_text(&name);
+        self.start_entry(place, first, indent);
+        if text.chars().count() > MAX_IMPLICIT_KEY {
+            self.out.push_str("? ");
+            self.out.push_str(&text);
+            self.out.push('\n');
+            self.out.pad(indent);
+        } else {
+            self.out.push_str(&text);
+        }
+        self.out.push(':');
+        cx.check_string_length(self.out.units)?;
+        self.write(
+            cx,
+            value,
+            Place::Value {
+                indent: indent + self.width,
+            },
+        )?;
+        Ok(true)
     }
 }
 

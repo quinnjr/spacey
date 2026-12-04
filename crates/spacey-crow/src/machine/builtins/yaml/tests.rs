@@ -533,3 +533,17 @@ fn test_stringify_replacer_and_indent_edge_cases() {
         "a:\n          b: 1\n"
     );
 }
+
+#[test]
+fn test_stringify_roots_are_scoped_per_collection() {
+    // Every value is left out, so the output stays small while the work
+    // is N x K; collection must still see every live value.
+    let src = "var names = [], a = [], shared = {};
+        for (var i = 0; i < 300; i++) { names.push('k' + i); shared['k' + i] = undefined; }
+        names.push('v', 'x');
+        for (var j = 0; j < 300; j++) a.push({v: {toJSON: function () { return [{x: 1}]; }}});
+        var s = YAML.stringify(a, names);
+        var t = YAML.stringify([shared, shared, shared]);
+        s.length + ',' + s.slice(0, 16) + ',' + t;";
+    assert_eq!(ok_gc(src), "4800,- v:\n    - x: 1\n,- {}\n- {}\n- {}\n");
+}
