@@ -635,6 +635,14 @@ pub fn with_dom<T: DomObject, R>(
 /// object; two roots are `==` when they root the same object. It is
 /// neither `Send` nor `Sync`.
 ///
+/// A `DomRoot` is a strong root wherever it is stored. One kept inside a
+/// DOM object (a field of its struct) keeps its target alive for as long
+/// as that object lives, whether or not script or Rust can reach it, and a
+/// cycle through such fields is never collected: it leaks. A field that
+/// points at another DOM object must be a traced member, a [`Dom`] or
+/// [`MutNullableDom`] (or a [`HostRef`]), reported from
+/// [`HostObject::trace`]. Keep `DomRoot`s on the stack and in locals.
+///
 /// # Examples
 ///
 /// ```

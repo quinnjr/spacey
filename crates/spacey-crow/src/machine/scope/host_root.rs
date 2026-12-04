@@ -92,6 +92,13 @@ fn concrete_of(value: &dyn ErasedHost) -> TypeId {
 /// [`HostRoot::local`] needs the context. There is no way to get a
 /// `&mut T`. It is neither `Send` nor `Sync`.
 ///
+/// A `HostRoot` is a strong root wherever it is stored. One kept inside a
+/// host value (a field of a DOM struct) keeps its target alive for as long
+/// as that value lives, whether or not anything reaches the value, and a
+/// cycle through such fields is never collected: it leaks. A host value
+/// that points at another must hold a traced [`HostRef`] (or, in the
+/// bindings, a `Dom` or `MutNullableDom`) and report it from `trace`.
+///
 /// # Examples
 ///
 /// ```
@@ -1149,16 +1156,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cast_rejects_other_types() {
-        let drops = Rc::new(Cell::new(0));
-        let (_cx, root) = rooted_counter(1, &drops);
-        assert!(root.cast::<Other>().is_none());
-        let same = root.cast::<Counter>().expect("its own type");
-        assert!(HostRoot::ptr_eq(&root, &same));
-        assert_eq!(root.concrete_type(), TypeId::of::<Counter>());
-    }
-
-    #[test]
     fn test_finalizer_rooting_member_during_context_drop_gives_none() {
         // The holder is dropped with the heap when the context goes. Its
         // member's value is kept alive by an outside root, so only the
@@ -1190,6 +1187,16 @@ mod tests {
             1,
             "the outside root still shares the value"
         );
+    }
+
+    #[test]
+    fn test_cast_rejects_other_types() {
+        let drops = Rc::new(Cell::new(0));
+        let (_cx, root) = rooted_counter(1, &drops);
+        assert!(root.cast::<Other>().is_none());
+        let same = root.cast::<Counter>().expect("its own type");
+        assert!(HostRoot::ptr_eq(&root, &same));
+        assert_eq!(root.concrete_type(), TypeId::of::<Counter>());
     }
 
     #[test]
