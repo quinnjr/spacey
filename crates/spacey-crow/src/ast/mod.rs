@@ -462,10 +462,23 @@ pub struct ObjectExpression {
 pub struct Property {
     /// The property key
     pub key: PropertyKey,
-    /// The property value
+    /// The property value: for a getter or setter, the accessor function
     pub value: Expression,
     /// Whether this is shorthand syntax
     pub shorthand: bool,
+    /// Whether the property is a data property or an accessor
+    pub kind: PropertyKind,
+}
+
+/// What an object literal property defines (ES5 11.1.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyKind {
+    /// `name: value`, a data property
+    Init,
+    /// `get name() { ... }`, the getter of an accessor property
+    Get,
+    /// `set name(v) { ... }`, the setter of an accessor property
+    Set,
 }
 
 /// A property key.

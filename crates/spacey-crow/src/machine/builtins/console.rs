@@ -318,6 +318,7 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         | ObjectKind::Arguments(_)
         | ObjectKind::Host(_)
         | ObjectKind::Math
+        | ObjectKind::Json
         | ObjectKind::Global(_) => Shape::Plain,
     };
     match shape {

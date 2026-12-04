@@ -288,6 +288,91 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
+    /// The text of an `IdentifierName` (ES5 7.6): an identifier's name, or
+    /// the source text of a reserved word, keyword or literal keyword
+    /// (`true`, `false`, `null`). Property names after `.` and in object
+    /// literals are `IdentifierName`s, so `o.class` and `{ if: 1 }` are
+    /// valid. `None` for every other token.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::lexer::TokenKind;
+    ///
+    /// assert_eq!(TokenKind::Class.identifier_name(), Some("class"));
+    /// assert_eq!(TokenKind::Identifier("x".into()).identifier_name(), Some("x"));
+    /// assert_eq!(TokenKind::Comma.identifier_name(), None);
+    /// ```
+    pub fn identifier_name(&self) -> Option<&str> {
+        Some(match self {
+            TokenKind::Identifier(name) => name,
+            TokenKind::Await => "await",
+            TokenKind::Break => "break",
+            TokenKind::Case => "case",
+            TokenKind::Catch => "catch",
+            TokenKind::Class => "class",
+            TokenKind::Const => "const",
+            TokenKind::Continue => "continue",
+            TokenKind::Debugger => "debugger",
+            TokenKind::Default => "default",
+            TokenKind::Delete => "delete",
+            TokenKind::Do => "do",
+            TokenKind::Else => "else",
+            TokenKind::Enum => "enum",
+            TokenKind::Export => "export",
+            TokenKind::Extends => "extends",
+            TokenKind::Finally => "finally",
+            TokenKind::For => "for",
+            TokenKind::Function => "function",
+            TokenKind::If => "if",
+            TokenKind::Import => "import",
+            TokenKind::In => "in",
+            TokenKind::Instanceof => "instanceof",
+            TokenKind::Let => "let",
+            TokenKind::New => "new",
+            TokenKind::Return => "return",
+            TokenKind::Static => "static",
+            TokenKind::Super => "super",
+            TokenKind::Switch => "switch",
+            TokenKind::This => "this",
+            TokenKind::Throw => "throw",
+            TokenKind::Try => "try",
+            TokenKind::Typeof => "typeof",
+            TokenKind::Var => "var",
+            TokenKind::Void => "void",
+            TokenKind::While => "while",
+            TokenKind::With => "with",
+            TokenKind::Yield => "yield",
+            TokenKind::Async => "async",
+            TokenKind::True => "true",
+            TokenKind::False => "false",
+            TokenKind::Null => "null",
+            TokenKind::Type => "type",
+            TokenKind::Interface => "interface",
+            TokenKind::Namespace => "namespace",
+            TokenKind::Declare => "declare",
+            TokenKind::Readonly => "readonly",
+            TokenKind::Abstract => "abstract",
+            TokenKind::Implements => "implements",
+            TokenKind::Private => "private",
+            TokenKind::Protected => "protected",
+            TokenKind::Public => "public",
+            TokenKind::As => "as",
+            TokenKind::Is => "is",
+            TokenKind::Keyof => "keyof",
+            TokenKind::Infer => "infer",
+            TokenKind::Never => "never",
+            TokenKind::Unknown => "unknown",
+            TokenKind::Any => "any",
+            TokenKind::Asserts => "asserts",
+            TokenKind::Override => "override",
+            TokenKind::Satisfies => "satisfies",
+            TokenKind::Out => "out",
+            TokenKind::Accessor => "accessor",
+            _ => return None,
+        })
+    }
+
     /// Returns true if this token is a keyword.
     pub fn is_keyword(&self) -> bool {
         matches!(
