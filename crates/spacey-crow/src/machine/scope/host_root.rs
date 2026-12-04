@@ -20,6 +20,20 @@
 //! Cycles of such references are collected. [`AnyHostRef`] is a `HostRef`
 //! that has not settled on a type.
 //!
+//! # Identity
+//!
+//! Every handle to an object can say which object it points at without
+//! rooting it, so identity works while the collector is marking and after
+//! the target is collected. The identity is the address of the object's
+//! shared value: each typed host object owns its value through its own
+//! `Rc` allocation. A `HostRoot` holds that `Rc`, and a `HostRef` holds a
+//! `Weak` to it, which keeps the allocation (not the value) reserved; so
+//! while any handle exists, no other value can be given its address, and
+//! two handles have the same identity exactly when they point at the same
+//! object. Handles made independently (each with its own weak slot) to the
+//! same object compare equal and hash alike. See [`HostRoot::as_ptr`] and
+//! [`AnyHostRef::as_ptr`].
+//!
 //! # Examples
 //!
 //! ```
@@ -57,6 +71,7 @@
 
 use std::any::TypeId;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::{Rc, Weak as RcWeak};
@@ -82,6 +97,11 @@ pub const COLLECTED: &str =
 /// The concrete type of a host value.
 fn concrete_of(value: &dyn ErasedHost) -> TypeId {
     value.as_any().type_id()
+}
+
+/// The identity of a host value: the address of its shared value.
+fn address_of(value: &Rc<dyn ErasedHost>) -> *const () {
+    Rc::as_ptr(value).cast::<()>()
 }
 
 /// A typed host object kept alive, and its value borrowed as a `T`: the
@@ -306,6 +326,41 @@ impl<T: HostView> HostRoot<T> {
         Rc::ptr_eq(&a.value, &b.value)
     }
 
+    /// The object's identity: the address of its shared value, the same
+    /// for every handle to the object (see the [module docs](self)). It
+    /// is unique among live objects while this root lives. Do not
+    /// dereference it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static POINT: Class = Class::new("Point");
+    /// struct Point;
+    /// impl HostObject for Point {
+    ///     const CLASS: &'static Class = &POINT;
+    /// }
+    /// impl HostView for Point {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Point>> {
+    ///         exact_view::<Point>(concrete)
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let p = s.new_host_object(None, Box::new(Point));
+    ///     let root = s.host_root::<Point>(p).unwrap();
+    ///     assert_eq!(root.as_ptr(), root.downgrade().as_ptr());
+    ///     assert_eq!(root.as_ptr(), s.any_host_ref(p).unwrap().as_ptr());
+    /// });
+    /// ```
+    pub fn as_ptr(&self) -> *const () {
+        address_of(&self.value)
+    }
+
     /// A [`HostRef`] to the object, which does not keep it alive.
     ///
     /// # Examples
@@ -342,6 +397,7 @@ impl<T: HostView> HostRoot<T> {
             any: AnyHostRef {
                 weak: Rc::new(self.global.to_weak()),
                 value: Rc::downgrade(&self.value),
+                address: self.as_ptr(),
                 concrete: self.concrete_type(),
             },
             marker: PhantomData,
@@ -382,6 +438,10 @@ impl<T: HostView> fmt::Debug for HostRoot<T> {
 /// from `trace` with [`AnyHostRef::trace`]. Clones share one weak handle.
 /// It is neither `Send` nor `Sync`.
 ///
+/// It compares and hashes by object identity (see [`AnyHostRef::as_ptr`]),
+/// which needs no rooting: it works while the collector is marking and
+/// after the target is collected.
+///
 /// # Examples
 ///
 /// ```
@@ -415,7 +475,10 @@ impl<T: HostView> fmt::Debug for HostRoot<T> {
 #[derive(Clone)]
 pub struct AnyHostRef {
     weak: Rc<WeakHandle<Obj>>,
+    /// Keeps the value's allocation reserved, so `address` stays unique.
     value: RcWeak<dyn ErasedHost>,
+    /// The value's address, taken from a strong `Rc` when this was made.
+    address: *const (),
     concrete: TypeId,
 }
 
@@ -569,6 +632,127 @@ impl AnyHostRef {
     pub fn is_collected(&self) -> bool {
         self.weak.is_cleared()
     }
+
+    /// A [`HostRef`] viewing the target as a `T`, sharing this
+    /// reference's weak handle, or `None` if `T` is not a view of the
+    /// value's concrete type. It does not root the target, so it works on
+    /// a collected target too (rooting the result then fails).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static POINT: Class = Class::new("Point");
+    /// struct Point {
+    ///     x: f64,
+    /// }
+    /// impl HostObject for Point {
+    ///     const CLASS: &'static Class = &POINT;
+    /// }
+    /// impl HostView for Point {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Point>> {
+    ///         exact_view::<Point>(concrete)
+    ///     }
+    /// }
+    /// struct Line;
+    /// impl HostView for Line {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Line>> {
+    ///         exact_view::<Line>(concrete)
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let p = s.new_host_object(None, Box::new(Point { x: 5.0 }));
+    ///     let any = s.any_host_ref(p).unwrap();
+    ///     assert_eq!(any.typed::<Point>().unwrap().root().x, 5.0);
+    ///     assert!(any.typed::<Line>().is_none());
+    /// });
+    /// ```
+    pub fn typed<T: HostView>(&self) -> Option<HostRef<T>> {
+        T::view_of(self.concrete)?;
+        Some(HostRef {
+            any: self.clone(),
+            marker: PhantomData,
+        })
+    }
+
+    /// The target's identity: the address of its shared value, the same
+    /// for every handle to the object (see the [module docs](self)). It
+    /// needs no rooting, and is unique among live objects while this
+    /// reference lives, even after the target is collected. Do not
+    /// dereference it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::machine::{Class, Context, HostObject};
+    ///
+    /// static POINT: Class = Class::new("Point");
+    /// struct Point;
+    /// impl HostObject for Point {
+    ///     const CLASS: &'static Class = &POINT;
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// let (a, b, other) = cx.scope(|s| {
+    ///     let p = s.new_host_object(None, Box::new(Point));
+    ///     let q = s.new_host_object(None, Box::new(Point));
+    ///     (s.any_host_ref(p).unwrap(), s.any_host_ref(p).unwrap(), s.any_host_ref(q).unwrap())
+    /// });
+    /// assert_eq!(a.as_ptr(), b.as_ptr());
+    /// assert_ne!(a.as_ptr(), other.as_ptr());
+    /// cx.scope(|s| s.collect_garbage());
+    /// assert!(a.is_collected());
+    /// assert_eq!(a.as_ptr(), b.as_ptr());
+    /// ```
+    pub fn as_ptr(&self) -> *const () {
+        self.address
+    }
+
+    /// Whether `a` and `b` point at the same object. Equivalent to `a ==
+    /// b`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::machine::{AnyHostRef, Class, Context, HostObject};
+    ///
+    /// static POINT: Class = Class::new("Point");
+    /// struct Point;
+    /// impl HostObject for Point {
+    ///     const CLASS: &'static Class = &POINT;
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let p = s.new_host_object(None, Box::new(Point));
+    ///     let q = s.new_host_object(None, Box::new(Point));
+    ///     let a = s.any_host_ref(p).unwrap();
+    ///     assert!(AnyHostRef::ptr_eq(&a, &s.any_host_ref(p).unwrap()));
+    ///     assert!(!AnyHostRef::ptr_eq(&a, &s.any_host_ref(q).unwrap()));
+    /// });
+    /// ```
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        a.address == b.address
+    }
+}
+
+impl PartialEq for AnyHostRef {
+    fn eq(&self, other: &Self) -> bool {
+        AnyHostRef::ptr_eq(self, other)
+    }
+}
+
+impl Eq for AnyHostRef {}
+
+impl Hash for AnyHostRef {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.address.hash(state);
+    }
 }
 
 impl fmt::Debug for AnyHostRef {
@@ -584,7 +768,10 @@ impl fmt::Debug for AnyHostRef {
 /// it alive: the traced member of a host value. Its owner reports it from
 /// `trace` with [`HostRef::trace`], which keeps the target alive while the
 /// owner is; a cycle of such references is collected. Made by
-/// [`HostRoot::downgrade`]. It is neither `Send` nor `Sync`.
+/// [`HostRoot::downgrade`] or [`AnyHostRef::typed`]. It is neither `Send`
+/// nor `Sync`.
+///
+/// It compares and hashes by object identity, as [`AnyHostRef`] does.
 ///
 /// # Examples
 ///
@@ -753,6 +940,88 @@ impl<T: HostView> HostRef<T> {
     pub fn trace(&self, tracer: &mut Tracer) {
         self.any.trace(tracer);
     }
+
+    /// The target's identity, as [`AnyHostRef::as_ptr`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static POINT: Class = Class::new("Point");
+    /// struct Point;
+    /// impl HostObject for Point {
+    ///     const CLASS: &'static Class = &POINT;
+    /// }
+    /// impl HostView for Point {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Point>> {
+    ///         exact_view::<Point>(concrete)
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let p = s.new_host_object(None, Box::new(Point));
+    ///     let root = s.host_root::<Point>(p).unwrap();
+    ///     assert_eq!(root.downgrade().as_ptr(), root.downgrade().as_ptr());
+    /// });
+    /// ```
+    pub fn as_ptr(&self) -> *const () {
+        self.any.as_ptr()
+    }
+
+    /// Whether `a` and `b` point at the same object, whatever types they
+    /// view it as.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::machine::{
+    ///     Class, Context, HostObject, HostRef, HostView, ViewFn, exact_view,
+    /// };
+    ///
+    /// static POINT: Class = Class::new("Point");
+    /// struct Point;
+    /// impl HostObject for Point {
+    ///     const CLASS: &'static Class = &POINT;
+    /// }
+    /// impl HostView for Point {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Point>> {
+    ///         exact_view::<Point>(concrete)
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let p = s.new_host_object(None, Box::new(Point));
+    ///     let q = s.new_host_object(None, Box::new(Point));
+    ///     let p = s.host_root::<Point>(p).unwrap();
+    ///     let q = s.host_root::<Point>(q).unwrap();
+    ///     assert!(HostRef::ptr_eq(&p.downgrade(), &p.downgrade()));
+    ///     assert!(!HostRef::ptr_eq(&p.downgrade(), &q.downgrade()));
+    /// });
+    /// ```
+    pub fn ptr_eq(a: &Self, b: &HostRef<impl HostView>) -> bool {
+        AnyHostRef::ptr_eq(&a.any, &b.any)
+    }
+}
+
+impl<T: HostView> PartialEq for HostRef<T> {
+    fn eq(&self, other: &Self) -> bool {
+        HostRef::ptr_eq(self, other)
+    }
+}
+
+impl<T: HostView> Eq for HostRef<T> {}
+
+impl<T: HostView> Hash for HostRef<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.any.hash(state);
+    }
 }
 
 impl<T: HostView> Clone for HostRef<T> {
@@ -849,6 +1118,7 @@ impl<'s> Scope<'s> {
         Some(AnyHostRef {
             weak: Rc::new(self.weak(obj)),
             concrete: concrete_of(&*value),
+            address: address_of(&value),
             value: Rc::downgrade(&value),
         })
     }
@@ -1273,6 +1543,84 @@ mod tests {
         assert!(format!("{root:?}").starts_with("HostRoot"));
         assert!(format!("{r:?}").starts_with("HostRef"));
         assert!(format!("{any:?}").starts_with("AnyHostRef"));
+    }
+
+    #[test]
+    fn test_identity_independent_handles_equal_and_hash_alike() {
+        use std::collections::HashSet;
+
+        let drops = Rc::new(Cell::new(0));
+        let mut cx = Context::new();
+        let (a1, a2, b, root) = cx.scope(|s| {
+            let a = s.new_host_object(None, Counter::boxed(1, &drops));
+            let b = s.new_host_object(None, Counter::boxed(2, &drops));
+            let root = s.host_root::<Counter>(a).unwrap();
+            (
+                s.any_host_ref(a).unwrap(),
+                s.any_host_ref(a).unwrap(),
+                s.any_host_ref(b).unwrap(),
+                root,
+            )
+        });
+        assert!(!Rc::ptr_eq(&a1.weak, &a2.weak), "separate weak slots");
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b);
+        assert_eq!(a1.as_ptr(), root.as_ptr());
+        let typed = a1.typed::<Counter>().unwrap();
+        assert_eq!(typed, root.downgrade());
+        assert!(HostRef::ptr_eq(&typed, &a2.typed::<Counter>().unwrap()));
+        assert!(a1.typed::<Other>().is_none());
+        let set: HashSet<AnyHostRef> = [a1.clone(), a2.clone(), b.clone()].into_iter().collect();
+        assert_eq!(set.len(), 2);
+        // `b` is collected; identities survive without panicking.
+        cx.scope(|s| s.collect_garbage());
+        assert!(b.is_collected() && !a1.is_collected());
+        assert!(set.contains(&b) && set.contains(&a2));
+        assert_ne!(a1, b);
+        drop(root);
+        cx.scope(|s| s.collect_garbage());
+        assert!(a1.is_collected());
+        assert_eq!(a1, a2);
+        let typed_set: HashSet<HostRef<Counter>> = [typed.clone(), typed].into_iter().collect();
+        assert_eq!(typed_set.len(), 1);
+    }
+
+    /// Hashes its member into `seen` from `trace`, while marking.
+    struct HashingHolder {
+        member: HostRef<Counter>,
+        seen: Rc<RefCell<Vec<*const ()>>>,
+    }
+    static HASHING_HOLDER: Class = Class::new("HashingHolder");
+    impl HostObject for HashingHolder {
+        const CLASS: &'static Class = &HASHING_HOLDER;
+        fn trace(&self, tracer: &mut Tracer) {
+            self.member.trace(tracer);
+            let mut set = std::collections::HashSet::new();
+            set.insert(self.member.clone());
+            assert!(set.contains(&self.member));
+            self.seen.borrow_mut().push(self.member.as_ptr());
+        }
+    }
+
+    #[test]
+    fn test_identity_works_while_marking() {
+        let drops = Rc::new(Cell::new(0));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut cx = Context::new();
+        let (root, _holder) = cx.scope(|s| {
+            let c = s.new_host_object(None, Counter::boxed(1, &drops));
+            let root = s.host_root::<Counter>(c).unwrap();
+            let h = s.new_host_object(
+                None,
+                Box::new(HashingHolder {
+                    member: root.downgrade(),
+                    seen: Rc::clone(&seen),
+                }),
+            );
+            (root, s.global(h))
+        });
+        cx.scope(|s| s.collect_garbage());
+        assert_eq!(*seen.borrow(), vec![root.as_ptr()]);
     }
 
     #[test]
