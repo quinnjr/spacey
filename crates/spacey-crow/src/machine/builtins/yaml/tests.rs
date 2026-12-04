@@ -254,7 +254,7 @@ fn test_stringify_writes_block_style() {
     assert_eq!(ok("YAML.stringify([]);"), "[]\n");
     assert_eq!(
         ok("YAML.stringify([NaN, Infinity, -Infinity, -0, 1e21, 5e-324]);"),
-        "- .nan\n- .inf\n- -.inf\n- 0\n- 1e+21\n- 5e-324\n"
+        "- .nan\n- .inf\n- -.inf\n- 0\n- 1.0e+21\n- 5.0e-324\n"
     );
 }
 
@@ -433,5 +433,103 @@ fn test_round_trip_structures() {
                  eq(YAML.parse(YAML.stringify(v)), v) && eq(YAML.parse(YAML.stringify(v, null, 1)), v)
                  && eq(YAML.parse(YAML.stringify(v, null, 7)), v);"),
         "true"
+    );
+}
+
+#[test]
+fn test_parse_skips_a_byte_order_mark() {
+    let src = r##"eq(YAML.parse('\ufeffa: 1\nb: 2\n'), {a: 1, b: 2})
+        && eq(YAML.parse('\ufeff- 1\n- 2\n'), [1, 2])
+        && eq(YAML.parse('\ufeff---\na: 1\nb: 2\n'), {a: 1, b: 2});"##;
+    assert_eq!(with_eq(src), "true");
+    assert!(error("YAML.parse('\\ufeffa: 1\\n b: 2\\n');").contains("SyntaxError"));
+}
+
+#[test]
+fn test_parse_top_level_block_scalars_at_column_zero() {
+    let src = r##"YAML.parse('--- |\nfoo\n  bar\n') === 'foo\n  bar\n'
+        && YAML.parse('|\nfoo\n\n  bar\nbaz\n') === 'foo\n\n  bar\nbaz\n'
+        && YAML.parse('--- >\nfoo\nbar\n  baz\n') === 'foo bar\n  baz\n'
+        && YAML.parse('--- |1\n  foo\n') === '  foo\n'
+        && YAML.parse('--- |2\n  foo\n') === ' foo\n'
+        && YAML.parse('- |1\n  foo\n')[0] === ' foo\n';"##;
+    assert_eq!(ok(src), "true");
+}
+
+#[test]
+fn test_parse_flow_after_long_indentation_is_linear() {
+    let src =
+        "var n = 200000, s = new Array(n + 1).join(' ') + '[' + new Array(n + 1).join('1,') + '1]';
+        YAML.parse(s).length;";
+    assert_eq!(ok(src), "200001");
+}
+
+#[test]
+fn test_parse_limits_merge_key_expansion() {
+    let src = "var base = 'b: &b {';
+        for (var i = 0; i < 3000; i++) base += 'k' + i + ': 1, ';
+        base += 'z: 1}\\n';
+        for (var j = 0; j < 3000; j++) base += 'm' + j + ': {<<: *b}\\n';
+        YAML.parse(base);";
+    let e = error(src);
+    assert!(e.contains("SyntaxError") && e.contains("merge keys"), "{e}");
+    assert_eq!(
+        ok("var o = YAML.parse('a: &a {x: 1}\\nb: {<<: *a, y: 2}\\n'); o.b.x + o.b.y;"),
+        "3"
+    );
+}
+
+#[test]
+fn test_parse_error_details() {
+    assert!(error("YAML.parse('!!i%+6nt 12');").contains("invalid '%' escape"));
+    assert!(error("YAML.parse('\"abc\\\\');").contains("unterminated quoted scalar"));
+    let long = "YAML.parse(new Array(1101).join('a') + ': 1');";
+    assert!(error(long).contains("longer than 1024"), "{}", error(long));
+    // Columns count UTF-16 code units, as string indices do.
+    let e = error("YAML.parse('\\ud83d\\ude00\\ud83d\\ude00 a: b: c');");
+    // The second `:` is code point 8 but UTF-16 unit 10.
+    assert!(e.contains("column 10"), "{e}");
+}
+
+#[test]
+fn test_parse_reviver_walks_a_grown_array_by_index() {
+    let src = "var r = YAML.parse('[[1], [2]]', function (k, v) {
+            if (k === '0' && Array.isArray(v)) this[1].length = 100000;
+            return v === undefined ? undefined : v;
+        });
+        r[1].length + ',' + r[1][0] + ',' + (5 in r[1]);";
+    assert_eq!(ok(src), "100000,2,false");
+}
+
+#[test]
+fn test_stringify_fails_before_building_a_huge_result() {
+    let e = error("var a = []; a.length = 268435456; YAML.stringify(a);");
+    assert!(e.contains("RangeError"), "{e}");
+    let e = error(
+        "var s = new Array((1 << 20) + 1).join('x'), a = [s];
+         for (var i = 0; i < 10; i++) a = [a, a];
+         YAML.stringify(a);",
+    );
+    assert!(e.contains("RangeError"), "{e}");
+}
+
+#[test]
+fn test_stringify_yaml_1_1_safety() {
+    assert_eq!(
+        ok("YAML.stringify(['._5', '._', '+_1', 1e21, 1e-7, '.a']);"),
+        "- \"._5\"\n- \"._\"\n- \"+_1\"\n- 1.0e+21\n- 1.0e-7\n- .a\n"
+    );
+    assert_eq!(
+        with_eq("eq(YAML.parse(YAML.stringify([1e21, 1e-7])), [1e21, 1e-7]);"),
+        "true"
+    );
+}
+
+#[test]
+fn test_stringify_replacer_and_indent_edge_cases() {
+    assert_eq!(ok("YAML.stringify({a: 'x'}, ['\\ud800', 'a']);"), "a: x\n");
+    assert_eq!(
+        ok("YAML.stringify({a: {b: 1}}, null, '          \\t');"),
+        "a:\n          b: 1\n"
     );
 }

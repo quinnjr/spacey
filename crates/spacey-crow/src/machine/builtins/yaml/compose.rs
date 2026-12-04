@@ -65,6 +65,13 @@ enum Key {
 /// (when a second follows, that is an error).
 pub(crate) fn compose(cx: &mut Context, src: &str, single: bool) -> YResult<Vec<Value>> {
     let mut parser = Parser::new(src)?;
+    // Merge keys copy properties, so a small document could otherwise
+    // build a huge result (N mappings each merging N keys); aliases alone
+    // share values and cost nothing.
+    let mut merge_budget = src
+        .len()
+        .saturating_mul(MERGE_BUDGET_PER_BYTE)
+        .max(MIN_MERGE_BUDGET);
     let mut documents = Vec::new();
     while let Some(event) = parser.next_event()? {
         match event.kind {
@@ -81,6 +88,7 @@ pub(crate) fn compose(cx: &mut Context, src: &str, single: bool) -> YResult<Vec<
                     cx: &mut *cx,
                     anchors: HashMap::new(),
                     stack: Vec::new(),
+                    merge_budget: &mut merge_budget,
                 };
                 documents.push(composer.document(&mut parser)?);
             }
@@ -94,7 +102,13 @@ struct Composer<'a> {
     cx: &'a mut Context,
     anchors: HashMap<String, Node>,
     stack: Vec<Frame>,
+    /// How many more properties merge keys may copy in this stream.
+    merge_budget: &'a mut usize,
 }
+
+/// Merged properties allowed per byte of input, and at least.
+const MERGE_BUDGET_PER_BYTE: usize = 16;
+const MIN_MERGE_BUDGET: usize = 1 << 16;
 
 impl Composer<'_> {
     /// Composes the node of one document; the parser is just past its
@@ -181,7 +195,7 @@ impl Composer<'_> {
                             .is_some_and(|(node, _)| node.value == Value::object(object))
                     {
                         let (node, mark) = pending_merge.take().expect("checked above");
-                        merge(*target, &node, mark)?;
+                        merge(*target, &node, mark, self.merge_budget)?;
                     }
                     continue;
                 }
@@ -287,7 +301,7 @@ impl Composer<'_> {
                     *merged = true;
                     if complete {
                         let object = *object;
-                        merge(object, &node, mark)?;
+                        merge(object, &node, mark, self.merge_budget)?;
                     } else {
                         *pending_merge = Some((node, mark));
                     }
@@ -307,7 +321,7 @@ fn define(object: Gc<Object>, key: PropertyKey, value: Value) {
 /// Copies into `target` the properties of the mapping (or each mapping of
 /// the sequence) `node`, skipping keys `target` already has: explicit keys
 /// win over merged ones, and earlier merged mappings over later ones.
-fn merge(target: Gc<Object>, node: &Node, mark: Mark) -> YResult<()> {
+fn merge(target: Gc<Object>, node: &Node, mark: Mark, budget: &mut usize) -> YResult<()> {
     let bad = || {
         YamlError::new(
             mark,
@@ -341,6 +355,13 @@ fn merge(target: Gc<Object>, node: &Node, mark: Mark) -> YResult<()> {
         }
         for key in source.own_keys() {
             if target.get_own_property(key).is_none() {
+                if *budget == 0 {
+                    return Err(YamlError::new(
+                        mark,
+                        "merge keys copy too many properties (the document expands too much)",
+                    ));
+                }
+                *budget -= 1;
                 define(target, key, data_value(source, key));
             }
         }

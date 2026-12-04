@@ -205,6 +205,12 @@ pub(crate) struct Scanner {
     possible_keys: VecDeque<usize>,
     /// The line [`Scanner::stale_simple_keys`] last checked.
     stale_checked_line: usize,
+    /// Whether anything but blanks (or a byte order mark) has been passed
+    /// on the current line.
+    content_on_line: bool,
+    /// The line where an implicit key was dropped for being longer than
+    /// 1024 characters, for a clearer error at its ':'.
+    long_key_line: Option<usize>,
     /// Whether the latest token is a JSON-like node (a quoted scalar or a
     /// flow collection), after which `:` is a value indicator in flow
     /// context even when no space follows it.
@@ -250,6 +256,8 @@ impl Scanner {
             simple_keys: Vec::new(),
             possible_keys: VecDeque::new(),
             stale_checked_line: 0,
+            content_on_line: false,
+            long_key_line: None,
             after_json_node: false,
             flow_sequences: Vec::new(),
             document_start_line: None,
@@ -322,8 +330,16 @@ impl Scanner {
 
     /// Moves past one character that is not a line break.
     fn skip(&mut self) {
+        if !is_blank(self.ch(0)) {
+            self.content_on_line = true;
+        }
         self.mark.index += 1;
         self.mark.col += 1;
+    }
+
+    /// Moves past a byte order mark, which takes no column.
+    fn skip_bom(&mut self) {
+        self.mark.index += 1;
     }
 
     /// Moves past a line break (`\r\n` counts as one).
@@ -335,6 +351,7 @@ impl Scanner {
         }
         self.mark.line += 1;
         self.mark.col = 0;
+        self.content_on_line = false;
     }
 
     fn error<T>(&self, message: impl Into<String>) -> YResult<T> {
@@ -343,10 +360,7 @@ impl Scanner {
 
     /// Whether only blanks precede the current position on its line.
     fn in_indentation(&self) -> bool {
-        let start = self.mark.index - self.mark.col;
-        self.chars[start..self.mark.index]
-            .iter()
-            .all(|&c| is_blank(c) || c == '\u{feff}')
+        !self.content_on_line
     }
 
     /// Whether `#` here starts a comment: whitespace (or the line start)
@@ -397,10 +411,14 @@ impl Scanner {
                 break;
             }
             if key.required {
-                return Err(YamlError::new(key.mark, "could not find the expected ':'"));
+                return Err(YamlError::new(
+                    key.mark,
+                    "an implicit key cannot be longer than 1024 characters",
+                ));
             }
             self.simple_keys[level].possible = false;
             self.possible_keys.pop_front();
+            self.long_key_line = Some(key.mark.line);
         }
         if mark.line != self.stale_checked_line {
             self.stale_checked_line = mark.line;
@@ -584,7 +602,7 @@ impl Scanner {
     fn scan_to_next_token(&mut self) -> YResult<()> {
         loop {
             if self.mark.col == 0 && self.ch(0) == '\u{feff}' {
-                self.skip();
+                self.skip_bom();
             }
             while is_blank(self.ch(0)) {
                 self.skip();
@@ -773,6 +791,9 @@ impl Scanner {
         } else {
             if self.flow_level == 0 {
                 if !self.simple_key_allowed {
+                    if self.long_key_line == Some(self.mark.line) {
+                        return self.error("an implicit key cannot be longer than 1024 characters");
+                    }
                     return self.error("a mapping value is not allowed here");
                 }
                 self.check_block_indentation(self.mark)?;
@@ -960,10 +981,11 @@ impl Scanner {
         loop {
             let c = self.ch(0);
             if c == '%' {
-                let hex: String = [self.ch(1), self.ch(2)].iter().collect();
-                let Ok(byte) = u8::from_str_radix(&hex, 16) else {
+                let (Some(high), Some(low)) = (self.ch(1).to_digit(16), self.ch(2).to_digit(16))
+                else {
                     return self.error("invalid '%' escape in a tag");
                 };
+                let byte = (high * 16 + low) as u8;
                 bytes.push(byte);
                 for _ in 0..3 {
                     self.skip();
@@ -1050,14 +1072,16 @@ impl Scanner {
             self.skip_break();
         }
 
-        let mut indent = 0usize;
-        if increment > 0 {
-            indent = (self.indent + increment as isize).max(0) as usize;
-        }
+        // An explicit indentation is relative to the enclosing node (-1 at
+        // the top level, YAML 1.2 8.1.1.1); otherwise it is detected from
+        // the first non-empty line.
+        let mut indent =
+            (increment > 0).then(|| (self.indent + increment as isize).max(0) as usize);
         let mut string = String::new();
         let mut leading_break = String::new();
         let mut trailing_breaks = String::new();
         self.scan_block_scalar_breaks(&mut indent, &mut trailing_breaks)?;
+        let indent = indent.expect("scan_block_scalar_breaks sets the indentation");
 
         let mut leading_blank = false;
         while self.mark.col == indent && !self.at_eof() && !self.at_document_indicator() {
@@ -1083,7 +1107,7 @@ impl Scanner {
                 break;
             }
             self.skip_break();
-            self.scan_block_scalar_breaks(&mut indent, &mut trailing_breaks)?;
+            self.scan_block_scalar_breaks(&mut Some(indent), &mut trailing_breaks)?;
         }
         if chomping != -1 {
             string.push_str(&leading_break);
@@ -1100,15 +1124,19 @@ impl Scanner {
     }
 
     /// Consumes the empty lines before block scalar content (or between
-    /// its lines), detecting the indentation when it is still 0.
-    fn scan_block_scalar_breaks(&mut self, indent: &mut usize, breaks: &mut String) -> YResult<()> {
+    /// its lines), detecting the indentation when it is still `None`.
+    fn scan_block_scalar_breaks(
+        &mut self,
+        indent: &mut Option<usize>,
+        breaks: &mut String,
+    ) -> YResult<()> {
         // Top-level content may start in column 0; nested content must be
         // indented past its collection.
         let min = (self.indent + 1).max(0) as usize;
         let mut max_indent = 0;
         let mut blank_line_mark = None;
         loop {
-            while (*indent == 0 || self.mark.col < *indent) && self.ch(0) == ' ' {
+            while indent.is_none_or(|i| self.mark.col < i) && self.ch(0) == ' ' {
                 self.skip();
             }
             if self.mark.col > max_indent {
@@ -1119,7 +1147,7 @@ impl Scanner {
                 // A tab is content once the indentation is reached (or, while
                 // it is still being detected, from the least it may be);
                 // before that it would indent, which tabs never do.
-                let required = if *indent == 0 { min } else { *indent };
+                let required = indent.unwrap_or(min);
                 if self.mark.col < required {
                     return self.error("tabs are not allowed in block scalar indentation");
                 }
@@ -1135,13 +1163,13 @@ impl Scanner {
             self.skip_break();
             breaks.push('\n');
         }
-        if *indent == 0 {
+        if indent.is_none() {
             let content = !self.at_eof() && !is_break(self.ch(0));
-            *indent = if content && self.mark.col >= min {
+            *indent = Some(if content && self.mark.col >= min {
                 self.mark.col
             } else {
                 max_indent.max(min)
-            };
+            });
             if content
                 && self.mark.col >= min
                 && max_indent > self.mark.col
@@ -1256,6 +1284,9 @@ impl Scanner {
     fn scan_escape(&mut self) -> YResult<char> {
         let mark = self.mark;
         self.skip();
+        if self.at_eof() {
+            return self.error("unterminated quoted scalar");
+        }
         let c = self.ch(0);
         self.skip();
         let simple = match c {

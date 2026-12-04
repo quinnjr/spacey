@@ -32,13 +32,19 @@
 //!   recursive structure (`&a [*a]`) is shared, not copied.
 //! - `<<` merge keys (YAML 1.1's merge type, common in configuration
 //!   files) copy in the keys of a mapping or a sequence of mappings that
-//!   the mapping does not set itself; earlier mappings win. A quoted
+//!   the mapping does not set itself; earlier mappings win. As with
+//!   object spread, a key keeps the position where it first appeared, so
+//!   an explicit key after `<<` that overrides a merged one stays in the
+//!   merged key's place. Merging may copy at most 16 properties per byte
+//!   of input, which stops small documents from expanding into huge
+//!   results. A quoted
 //!   `'<<'` is an ordinary key.
 //! - With a callable `reviver`, the result is walked as `JSON.parse` walks
 //!   it, except that an object reached twice (through an alias) is walked
 //!   once.
 //!
-//! Errors are `SyntaxError`s naming the line and column. Text with a lone
+//! Errors are `SyntaxError`s naming the line and column (counted in UTF-16
+//! code units, as JavaScript string indices are). Text with a lone
 //! surrogate is not valid Unicode, so not YAML, and is a `SyntaxError` too.
 //!
 //! # `YAML.parseAll(text[, reviver])`
@@ -132,8 +138,30 @@ fn read(cx: &mut Context, text: Value, single: bool) -> JsResult<Vec<Value>> {
             "YAML.parse: the text contains a lone surrogate, so it is not valid Unicode",
         ));
     };
-    compose::compose(cx, &src, single)
-        .map_err(|e| cx.throw_error(ErrorKind::Syntax, &format!("YAML.parse: {e}")))
+    compose::compose(cx, &src, single).map_err(|e| {
+        cx.throw_error(
+            ErrorKind::Syntax,
+            &format!("YAML.parse: {}", describe(&src, &e)),
+        )
+    })
+}
+
+/// `e` with its position; the column counts UTF-16 code units, as
+/// JavaScript string indices do.
+fn describe(src: &str, e: &scanner::YamlError) -> String {
+    let line_start = e.mark.index - e.mark.col;
+    let column: usize = src
+        .chars()
+        .skip(line_start)
+        .take(e.mark.col)
+        .map(char::len_utf16)
+        .sum();
+    format!(
+        "{} at line {}, column {}",
+        e.message,
+        e.mark.line + 1,
+        column + 1
+    )
 }
 
 /// Applies `reviver` to `value` as `JSON.parse` does (ES5 15.12.2 Walk),
@@ -170,7 +198,13 @@ fn walk(
             let length_key = cx.key("length");
             let length = cx.get(object, length_key)?;
             let length = cx.to_uint32(length)?;
-            keys.extend((0..length).map(PropertyKey::Index));
+            // One index at a time: a reviver may have made `length` huge.
+            for i in 0..length {
+                cx.check_interrupt()?;
+                let key = PropertyKey::Index(i);
+                let revived = walk(cx, object, key, reviver, visited)?;
+                set_or_delete(object, key, revived);
+            }
         } else {
             let (own, listed) = cx.own_keys_listed(object)?;
             for &key in &own {
@@ -189,12 +223,7 @@ fn walk(
         for key in keys {
             cx.check_interrupt()?;
             let revived = walk(cx, object, key, reviver, visited)?;
-            if revived.is_undefined() {
-                object.delete_own(key);
-            } else {
-                object
-                    .define_own_property(key, PropertyDescriptor::data(revived, true, true, true));
-            }
+            set_or_delete(object, key, revived);
         }
     }
     let name = match key {
@@ -203,6 +232,16 @@ fn walk(
         PropertyKey::Symbol(_) => unreachable!("symbol keys are not walked"),
     };
     cx.call(reviver, Value::object(holder), &[name, value])
+}
+
+/// Stores a revived value, or deletes the property for `undefined` (both
+/// may fail silently, as in `JSON.parse`).
+fn set_or_delete(object: Gc<Object>, key: PropertyKey, value: Value) {
+    if value.is_undefined() {
+        object.delete_own(key);
+    } else {
+        object.define_own_property(key, PropertyDescriptor::data(value, true, true, true));
+    }
 }
 
 #[cfg(test)]
