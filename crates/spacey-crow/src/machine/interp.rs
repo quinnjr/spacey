@@ -73,7 +73,7 @@ use std::sync::Arc;
 
 use crate::Error;
 use crate::compiler::{
-    Compiler, Constant, FunctionTemplate, Handler, Instruction, OpCode, Operand,
+    Compiler, Constant, EvalScope, FunctionTemplate, Handler, Instruction, OpCode, Operand,
 };
 use crate::machine::context::is_length_key;
 use crate::machine::convert::{f64_to_int32, f64_to_uint32, number_to_string};
@@ -485,7 +485,18 @@ impl Context {
     /// });
     /// ```
     pub(crate) fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
-        self.evaluate_with(source, origin, false)
+        self.evaluate_with(source, origin, false, false)
+    }
+
+    /// [`Context::evaluate`] for the argument of `eval`, which is eval code
+    /// (ES5 10.4.2): when strict, its declarations stay out of the global
+    /// object.
+    pub(crate) fn evaluate_eval_code(
+        &mut self,
+        source: &str,
+        origin: &ScriptOrigin,
+    ) -> JsResult<Value> {
+        self.evaluate_with(source, origin, false, true)
     }
 
     /// [`Context::evaluate`] for TypeScript source: the parser strips the
@@ -495,7 +506,7 @@ impl Context {
         source: &str,
         origin: &ScriptOrigin,
     ) -> JsResult<Value> {
-        self.evaluate_with(source, origin, true)
+        self.evaluate_with(source, origin, true, false)
     }
 
     fn evaluate_with(
@@ -503,10 +514,11 @@ impl Context {
         source: &str,
         origin: &ScriptOrigin,
         typescript: bool,
+        eval_code: bool,
     ) -> JsResult<Value> {
         let entry = self.begin_entry();
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.evaluate_inner(source, origin, typescript)
+            self.evaluate_inner(source, origin, typescript, eval_code)
         }));
         self.end_entry(entry, result)
     }
@@ -517,6 +529,7 @@ impl Context {
         source: &str,
         origin: &ScriptOrigin,
         typescript: bool,
+        eval_code: bool,
     ) -> JsResult<Value> {
         if self.interrupt.terminating {
             // A native ignored a termination and evaluates more code.
@@ -524,6 +537,41 @@ impl Context {
         }
         let _scope = StackScope::enter();
         self.enter_rust_call()?;
+        let template = match self.compile_source(source, typescript, eval_code, None) {
+            Ok(Ok(template)) => template,
+            Ok(Err(message)) => {
+                self.leave_rust_call();
+                return Err(self.throw_syntax_error_at(&message, origin));
+            }
+            Err(thrown) => {
+                self.leave_rust_call();
+                return Err(thrown);
+            }
+        };
+        let script = Rc::new(ScriptSource {
+            name: origin.name.to_owned(),
+            line: origin.line,
+            text: source.into(),
+        });
+        let entry = self.vm.frames.len();
+        self.push_frame(template, script);
+        let result = self.run(entry);
+        self.leave_rust_call();
+        result
+    }
+
+    /// Parses and compiles `source` as script code, or as eval code
+    /// (`eval_code`) run at the call site `eval_scope` describes, if any,
+    /// and checks its regular-expression literals (early errors, ES5 7.8.5).
+    /// Returns the template, or the message of the `SyntaxError` to throw;
+    /// `Err` is a termination or an exception the check threw.
+    fn compile_source(
+        &mut self,
+        source: &str,
+        typescript: bool,
+        eval_code: bool,
+        eval_scope: Option<Arc<EvalScope>>,
+    ) -> JsResult<Result<Arc<FunctionTemplate>, String>> {
         let budget = self.vm.stack_budget;
         let compiled = {
             // Parsing and compiling poll for interrupts like a safepoint:
@@ -540,49 +588,128 @@ impl Context {
                 let mut compiler = Compiler::new();
                 compiler.set_stack_budget(budget);
                 compiler.set_interrupt_check(&mut check);
+                compiler.set_eval_code(eval_code);
+                if let Some(scope) = eval_scope {
+                    compiler.set_eval_scope(scope);
+                }
                 compiler.compile_script(&program)
             })
         };
         if self.interrupt.terminating {
-            self.leave_rust_call();
             return Err(Thrown);
         }
-        // Invalid regular-expression literals are early errors (ES5 7.8.5).
-        let compiled = match compiled.map(Arc::new) {
-            Ok(template) => match crate::machine::builtins::regexp::check_literals(self, &template)
-            {
-                Ok(Ok(())) => Ok(template),
-                Ok(Err(message)) => Err(message),
-                Err(thrown) => {
-                    self.leave_rust_call();
-                    return Err(thrown);
-                }
-            },
+        Ok(match compiled.map(Arc::new) {
+            Ok(template) => crate::machine::builtins::regexp::check_literals(self, &template)?
+                .map(|()| template),
             Err(e) => Err(compile_error_message(&e).to_owned()),
-        };
-        let template = match compiled {
+        })
+    }
+
+    /// Throws a `SyntaxError` with `message` for code compiled from
+    /// `origin`. Parse errors carry no position: the error reports the
+    /// code's start.
+    fn throw_syntax_error_at(&mut self, message: &str, origin: &ScriptOrigin) -> Thrown {
+        let error = self.new_error(ErrorKind::Syntax, message);
+        if let ObjectKind::Error(data) = &mut *error.kind_mut() {
+            data.origin = origin.name.to_owned();
+            data.line = origin.line;
+        }
+        self.throw(Value::object(error))
+    }
+
+    /// Runs `source` as direct eval code (ES5 10.4.2) at the call site
+    /// `scope` describes, in the running frame: compiled as a closure of
+    /// that frame, it runs with the frame's `this` and returns the code's
+    /// completion value.
+    fn direct_eval(&mut self, source: &str, scope: Arc<EvalScope>) -> JsResult<Value> {
+        let (name, line) = crate::machine::builtins::global::caller_origin(self);
+        let origin = ScriptOrigin { name: &name, line };
+        let template = match self.compile_source(source, false, true, Some(scope))? {
             Ok(template) => template,
-            Err(message) => {
-                self.leave_rust_call();
-                let error = self.new_error(ErrorKind::Syntax, &message);
-                // Parse errors carry no position: report the script's start.
-                if let ObjectKind::Error(data) = &mut *error.kind_mut() {
-                    data.origin = origin.name.to_owned();
-                    data.line = origin.line;
-                }
-                return Err(self.throw(Value::object(error)));
-            }
+            Err(message) => return Err(self.throw_syntax_error_at(&message, &origin)),
         };
         let script = Rc::new(ScriptSource {
-            name: origin.name.to_owned(),
-            line: origin.line,
+            name: name.clone(),
+            line,
             text: source.into(),
         });
-        let entry = self.vm.frames.len();
-        self.push_frame(template, script);
-        let result = self.run(entry);
-        self.leave_rust_call();
-        result
+        let closure = self.new_closure(&template, Some(script));
+        let this = self.current_frame().this;
+        self.call(Value::object(closure), this, &[])
+    }
+
+    /// `CallEval` and `CallMethodEval` (`method`): a direct eval when the
+    /// callee is the realm's `eval`, otherwise `Call` or `CallMethod`.
+    fn op_call_eval(
+        &mut self,
+        template: &FunctionTemplate,
+        instruction: &Instruction,
+        method: bool,
+    ) -> JsResult<Flow> {
+        let Operand::Eval { argc, scope } = *operand(instruction) else {
+            panic!("CallEval has operand {:?}", instruction.operand);
+        };
+        let argc = argc as usize;
+        let callee_at = self.vm.stack.len() - argc - 1;
+        let eval = self.realm.intrinsic(Intrinsic::Eval);
+        if self.vm.stack[callee_at].as_object() != Some(eval) {
+            if method {
+                return self.invoke(callee_at - 1, false);
+            }
+            self.vm.stack.insert(callee_at, Value::UNDEFINED);
+            return self.invoke(callee_at, false);
+        }
+        let x = if argc > 0 {
+            self.vm.stack[callee_at + 1]
+        } else {
+            Value::UNDEFINED
+        };
+        // The callee and arguments stay on the stack, rooted, meanwhile.
+        let result = match x.as_string() {
+            Some(source) => {
+                let Constant::EvalScope(scope) = &template.code.constants[scope as usize] else {
+                    panic!("CallEval names an eval scope constant");
+                };
+                let scope = Arc::clone(scope);
+                // The parser reads Rust strings: lone surrogates become U+FFFD.
+                let source = source.to_rust_string_lossy();
+                self.direct_eval(&source, scope)?
+            }
+            None => x,
+        };
+        self.vm.stack.truncate(callee_at - usize::from(method));
+        self.push(result);
+        Ok(Flow::Next)
+    }
+
+    /// `DeclareEvalVar`: defines a `var` of non-strict direct eval code on
+    /// the caller's variable object, unless it has the name already.
+    fn op_declare_eval_var(
+        &mut self,
+        template: &FunctionTemplate,
+        instruction: &Instruction,
+    ) -> JsResult<()> {
+        let Operand::With { name, count } = *operand(instruction) else {
+            panic!("DeclareEvalVar has operand {:?}", instruction.operand);
+        };
+        let Constant::String(name) = &template.code.constants[name as usize] else {
+            panic!("DeclareEvalVar names a string constant");
+        };
+        let key = self.key(name);
+        let frame = self.current_frame();
+        let own = self.vm.with_stack.len() - frame.with_base;
+        let at = usize::from(count) - 1;
+        let object = if at < own {
+            self.vm.with_stack[self.vm.with_stack.len() - 1 - at]
+        } else {
+            crate::machine::function::closure_with(frame, at - own)
+                .expect("DeclareEvalVar counts more with objects than exist")
+        };
+        if !self.has_own_property(object, key)? {
+            let desc = PropertyDescriptor::data(Value::UNDEFINED, true, true, true);
+            self.define_property(object, key, desc)?;
+        }
+        Ok(())
     }
 
     /// Pushes a script frame for `template` from `script`, running in the
@@ -1165,6 +1292,9 @@ impl Context {
                 let base = self.vm.stack.len() - count_operand(instruction) - 2;
                 return self.invoke(base, false);
             }
+            OpCode::CallEval | OpCode::CallMethodEval => {
+                return self.op_call_eval(template, instruction, op == OpCode::CallMethodEval);
+            }
             OpCode::Return => return Ok(self.op_return(template)),
             OpCode::Closure => {
                 let Constant::Function(function) =
@@ -1266,6 +1396,11 @@ impl Context {
                 self.vm.with_stack.pop();
             }
             OpCode::WithBase => self.op_with_base(template, instruction)?,
+            OpCode::PushVarScope => {
+                let o = self.heap.alloc(Object::new(None, ObjectKind::Ordinary));
+                self.vm.with_stack.push(o);
+            }
+            OpCode::DeclareEvalVar => self.op_declare_eval_var(template, instruction)?,
             OpCode::ForInInit => self.op_for_in_init()?,
             OpCode::ForInNext => {
                 if !self.op_for_in_next()? {
@@ -1306,6 +1441,10 @@ impl Context {
             Constant::Function(_) => Err(self.throw_named_error(
                 "InternalError",
                 "LoadConst of a function constant; functions are made by Closure",
+            )),
+            Constant::EvalScope(_) => Err(self.throw_named_error(
+                "InternalError",
+                "LoadConst of an eval scope; only CallEval reads one",
             )),
         }
     }

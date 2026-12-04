@@ -455,3 +455,397 @@ fn test_json_stringify_omitted_members_leave_no_separators() {
     assert_eq!(ok("JSON.stringify({ a: undefined, b: 1 });"), "{\"b\":1}");
     assert_eq!(ok("JSON.stringify([undefined], null, 1);"), "[\n null\n]");
 }
+
+/// Whether `src` fails with a `SyntaxError`.
+fn is_syntax_error(src: &str) -> bool {
+    run(src).is_err_and(|e| e.starts_with("SyntaxError"))
+}
+
+#[test]
+fn test_strict_legacy_octal_literal_is_syntax_error() {
+    // ES5 7.8.3 and Annex B.1.1: legacy octal literals are sloppy-only.
+    assert_eq!(ok("0123;"), "83");
+    assert_eq!(ok("00;"), "0");
+    // A leading zero followed by 8 or 9 reads as decimal.
+    assert_eq!(ok("089;"), "89");
+    assert_eq!(ok("0.5 + 0;"), "0.5");
+    assert!(is_syntax_error("'use strict'; 0123;"));
+    assert!(is_syntax_error("'use strict'; 089;"));
+    assert!(is_syntax_error("'use strict'; ({ 017: 1 });"));
+    assert!(is_syntax_error("function f() { 'use strict'; return 07; }"));
+    assert_eq!(ok("'use strict'; 0 + 0.5 + 0x10;"), "16.5");
+}
+
+#[test]
+fn test_strict_with_is_syntax_error() {
+    // ES5 12.10.1.
+    assert!(is_syntax_error("'use strict'; with ({}) {}"));
+    assert!(is_syntax_error(
+        "function f() { 'use strict'; with ({}) {} }"
+    ));
+    assert_eq!(ok("with ({ a: 1 }) { a; }"), "1");
+}
+
+#[test]
+fn test_strict_assignment_to_eval_or_arguments_is_syntax_error() {
+    // ES5 11.13.1, 11.13.2, 11.3.1, 11.3.2, 11.4.4, 11.4.5, 12.6.4.
+    for src in [
+        "'use strict'; eval = 1;",
+        "'use strict'; eval += 1;",
+        "'use strict'; eval++;",
+        "'use strict'; --eval;",
+        "'use strict'; function f() { arguments = 1; }",
+        "'use strict'; function f() { arguments++; }",
+        "'use strict'; for (eval in {}) {}",
+        "'use strict'; var o = {}; (function () { arguments -= 1; });",
+    ] {
+        assert!(is_syntax_error(src), "{src}");
+    }
+    assert_eq!(
+        ok("var r = (function () { eval = 1; return eval; })(); r;"),
+        "1"
+    );
+}
+
+#[test]
+fn test_strict_eval_and_arguments_bindings_are_syntax_errors() {
+    // ES5 12.2.1, 12.14.1, 13.1.
+    for src in [
+        "'use strict'; var eval;",
+        "'use strict'; var arguments = 1;",
+        "'use strict'; for (var eval in {}) {}",
+        "'use strict'; function eval() {}",
+        "'use strict'; (function arguments() {});",
+        "'use strict'; function f(eval) {}",
+        "'use strict'; function f(a, arguments) {}",
+        "'use strict'; try {} catch (eval) {}",
+        "'use strict'; ({ set a(arguments) {} });",
+        // A Use Strict Directive in the body covers the name and parameters.
+        "function eval() { 'use strict'; }",
+        "function f(arguments) { 'use strict'; }",
+        "(function eval() { 'use strict'; });",
+        "({ set a(eval) { 'use strict'; } });",
+    ] {
+        assert!(is_syntax_error(src), "{src}");
+    }
+    assert_eq!(ok("function f(eval) { return eval; } f(3);"), "3");
+    assert_eq!(ok("try { throw 4; } catch (arguments) { arguments; }"), "4");
+}
+
+#[test]
+fn test_strict_future_reserved_words_are_syntax_errors() {
+    // ES5 7.6.1.2.
+    for word in [
+        "implements",
+        "interface",
+        "let",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "static",
+        "yield",
+    ] {
+        for template in [
+            "'use strict'; var W;",
+            "'use strict'; function f(W) {}",
+            "'use strict'; function W() {}",
+            "'use strict'; W;",
+            "'use strict'; W = 1;",
+            "'use strict'; try {} catch (W) {}",
+            "'use strict'; W: ;",
+            "function f(W) { 'use strict'; }",
+        ] {
+            let src = template.replace('W', word);
+            assert!(is_syntax_error(&src), "{src}");
+        }
+        // Outside strict code they are ordinary identifiers, except the
+        // ones the lexer reads as keywords for later editions.
+        if !matches!(word, "let" | "static" | "yield") {
+            assert_eq!(ok(&format!("var {word} = 2; {word} * 3;")), "6");
+            assert_eq!(
+                ok(&format!("function f({word}) {{ return {word}; }} f(5);")),
+                "5"
+            );
+        }
+        // They stay property names everywhere.
+        assert_eq!(
+            ok(&format!("'use strict'; var o = {{ {word}: 1 }}; o.{word};")),
+            "1"
+        );
+    }
+}
+
+#[test]
+fn test_strict_arguments_callee_and_caller_throw() {
+    // ES5 10.6 step 14: both are poisoned accessors.
+    for prop in ["callee", "caller"] {
+        let get = format!("'use strict'; (function () {{ return arguments.{prop}; }})();");
+        assert!(err(&get).starts_with("TypeError"), "{get}");
+        let set = format!("'use strict'; (function () {{ arguments.{prop} = 1; }})();");
+        assert!(err(&set).starts_with("TypeError"), "{set}");
+        let desc = format!(
+            "(function () {{ 'use strict'; var d = Object.getOwnPropertyDescriptor(arguments, \
+             '{prop}'); return [d.enumerable, d.configurable, d.get === d.set].join(); }})();"
+        );
+        assert_eq!(ok(&desc), "false,false,true");
+    }
+    assert_eq!(
+        ok("(function () { return arguments.callee; })() !== undefined;"),
+        "true"
+    );
+    assert_eq!(
+        ok("(function () { return 'caller' in arguments; })();"),
+        "false"
+    );
+}
+
+#[test]
+fn test_strict_function_caller_and_arguments_throw() {
+    // ES5 13.2 steps 19-20: strict functions get poisoned accessors.
+    for prop in ["caller", "arguments"] {
+        let get = format!("function f() {{ 'use strict'; }} f.{prop};");
+        assert!(err(&get).starts_with("TypeError"), "{get}");
+        let set = format!("'use strict'; function f() {{}} f.{prop} = 1;");
+        assert!(err(&set).starts_with("TypeError"), "{set}");
+        let sloppy = format!("function f() {{}} typeof f.{prop};");
+        assert_eq!(ok(&sloppy), "undefined");
+    }
+    // Every poisoned accessor is the one %ThrowTypeError% (ES5 13.2.3).
+    assert_eq!(
+        ok(
+            "'use strict'; function f() { return arguments; } function g() {}
+            var gd = Object.getOwnPropertyDescriptor;
+            var t = gd(f, 'caller').get;
+            [t === gd(g, 'arguments').set, t === gd(f(), 'callee').get,
+             t.length, Object.isExtensible(t)].join();"
+        ),
+        "true,true,0,false"
+    );
+}
+
+#[test]
+fn test_strict_eval_code_has_its_own_variable_environment() {
+    // ES5 10.4.2 step 3: strict eval code declares into a new environment.
+    assert_eq!(ok("eval('\"use strict\"; var a = 1; a + 1;');"), "2");
+    assert_eq!(
+        ok("eval('\"use strict\"; var a = 1; function g() { return a; }'); typeof a + typeof g;"),
+        "undefinedundefined"
+    );
+    assert_eq!(
+        ok("eval('\"use strict\"; var a = 5; function g() { return a * 2; } g();');"),
+        "10"
+    );
+    // `this` is still the global object, and globals stay visible.
+    assert_eq!(ok("var b = 3; eval('\"use strict\"; this.b + b;');"), "6");
+    // Sloppy eval code still declares globals.
+    assert_eq!(ok("eval('var c = 1;'); typeof c;"), "number");
+    // A strict program's own `var`s are still global.
+    assert_eq!(ok("'use strict'; var d = 1; this.d;"), "1");
+}
+
+#[test]
+fn test_let_static_and_yield_are_identifiers_outside_strict_code() {
+    // ES5 7.6.1.2 reserves them only in strict code.
+    for word in ["let", "static", "yield"] {
+        assert_eq!(ok(&format!("var {word} = 2; {word} * 3;")), "6");
+        assert_eq!(
+            ok(&format!("function f({word}) {{ return {word}; }} f(5);")),
+            "5"
+        );
+        assert_eq!(
+            ok(&format!("function {word}() {{ return 7; }} {word}();")),
+            "7"
+        );
+        assert_eq!(ok(&format!("{word} = 4; {word}++; {word};")), "5");
+        assert_eq!(ok(&format!("{word}: for (;;) break {word}; 1;")), "1");
+        assert_eq!(
+            ok(&format!("try {{ throw 8; }} catch ({word}) {{ {word}; }}")),
+            "8"
+        );
+        assert_eq!(ok(&format!("var o = {{ {word}: 9 }}; o.{word};")), "9");
+    }
+    // `let` followed by a name, `[` or `{` still declares.
+    assert_eq!(ok("let a = 1; a;"), "1");
+    assert_eq!(ok("let let_ = 3; let_;"), "3");
+    // `let [` starts a declaration (the ES2015 lookahead), so parenthesise.
+    assert_eq!(ok("var let = [5]; (let)[0];"), "5");
+    assert_eq!(ok("var let = 1, r = let + 1; r;"), "2");
+    assert_eq!(ok("var let = {}; 'x' in let;"), "false");
+    assert_eq!(ok("var let; let\n= 6; let;"), "6");
+    assert_eq!(ok("var let = 0; for (let in { k: 1 }) {} let;"), "k");
+}
+
+#[test]
+fn test_direct_eval_sees_the_callers_variables() {
+    // ES5 10.4.2 step 2: direct eval code runs in the caller's environment.
+    assert_eq!(
+        ok("function f() { var x = 1; return eval('x + 1'); } f();"),
+        "2"
+    );
+    assert_eq!(
+        ok("function f() { var x = 1; eval('x = 5'); return x; } f();"),
+        "5"
+    );
+    assert_eq!(
+        ok("function f(x) { eval('var x = 2'); return x; } f(1);"),
+        "2"
+    );
+    assert_eq!(
+        ok("function outer() { var a = 7; return function () { return eval('a'); }; } outer()();"),
+        "7"
+    );
+    assert_eq!(ok("let q = 3; eval('q * 2');"), "6");
+    assert_eq!(ok("try { throw 4; } catch (e) { eval('e + 1'); }"), "5");
+    assert_eq!(
+        ok(
+            "function f() { var n = 0; eval('function g() { return ++n; }'); g(); g(); return n; } f();"
+        ),
+        "2"
+    );
+}
+
+#[test]
+fn test_direct_eval_declares_into_the_callers_function() {
+    // ES5 10.4.2, 10.5: sloppy eval code declares in the caller's variable
+    // environment.
+    assert_eq!(
+        ok("function f() { eval('var y = 3'); return y; } [f(), typeof y].join();"),
+        "3,undefined"
+    );
+    assert_eq!(
+        ok("function f() { eval('function g() { return 4; }'); return g(); } f();"),
+        "4"
+    );
+    assert_eq!(
+        ok("var v = 'global'; function f() { eval('var v = \"local\"'); return v; } f() + v;"),
+        "localglobal"
+    );
+    assert_eq!(
+        ok("function f() { eval('var k = 9'); return (function () { return k; })(); } f();"),
+        "9"
+    );
+    // Eval-declared variables can be deleted (ES5 10.5 step 2).
+    assert_eq!(
+        ok("function f() { eval('var d = 1'); var r = delete d; return r + typeof d; } f();"),
+        "trueundefined"
+    );
+    assert_eq!(ok("eval('var g1 = 1'); typeof g1;"), "number");
+    // A `var` of eval code declares in the caller, shadowing a variable of
+    // an enclosing function.
+    assert_eq!(
+        ok(
+            "function outer() { var x = 1; function f() { eval('var x = 2'); return x; } \
+            return f() + ',' + x; } outer();"
+        ),
+        "2,1"
+    );
+    // Nested eval code declares in the same caller.
+    assert_eq!(
+        ok("function f() { eval(\"eval('var n = 6')\"); return n; } f();"),
+        "6"
+    );
+}
+
+#[test]
+fn test_direct_eval_uses_the_callers_this_and_arguments() {
+    assert_eq!(
+        ok("var o = { m: function () { return eval('this') === o; } }; o.m();"),
+        "true"
+    );
+    assert_eq!(
+        ok("function f(a) { return eval('arguments.length + a'); } f(2, 3);"),
+        "4"
+    );
+    assert_eq!(ok("eval('this') === this;"), "true");
+}
+
+#[test]
+fn test_direct_eval_inside_with_sees_the_with_object() {
+    assert_eq!(ok("var o = { p: 1 }; with (o) { eval('p'); }"), "1");
+    assert_eq!(
+        ok("function f() { var o = { p: 2 }; with (o) { return eval('p'); } } f();"),
+        "2"
+    );
+}
+
+#[test]
+fn test_direct_eval_completion_value_and_errors() {
+    assert_eq!(
+        ok("function f() { return eval('if (true) { 3; } else { 4; }'); } f();"),
+        "3"
+    );
+    assert_eq!(ok("function f() { return eval(42); } f();"), "42");
+    assert_eq!(
+        ok("function f() { return typeof eval(); } f();"),
+        "undefined"
+    );
+    assert_eq!(
+        ok("function f() { try { eval('var = ;'); } catch (e) { return e.name; } } f();"),
+        "SyntaxError"
+    );
+    assert_eq!(
+        ok("function f() { try { eval('throw 5'); } catch (e) { return e; } } f();"),
+        "5"
+    );
+}
+
+#[test]
+fn test_direct_eval_inherits_strictness() {
+    // ES5 10.1.1: eval code is strict when the caller is.
+    assert_eq!(
+        ok("function f() { 'use strict'; eval('var z = 1'); return typeof z; } f();"),
+        "undefined"
+    );
+    assert_eq!(
+        ok(
+            "function f() { 'use strict'; return eval('(function () { return this; })()'); } \
+            typeof f();"
+        ),
+        "undefined"
+    );
+    assert_eq!(
+        ok(
+            "function f() { 'use strict'; try { eval('with ({}) {}'); } catch (e) { \
+            return e.name; } } f();"
+        ),
+        "SyntaxError"
+    );
+    assert_eq!(
+        ok(
+            "'use strict'; var r; try { eval('with ({}) {}'); r = 'no'; } catch (e) { r = e.name; } r;"
+        ),
+        "SyntaxError"
+    );
+    // Strict eval code in a sloppy caller keeps its own declarations.
+    assert_eq!(
+        ok("function f() { eval('\"use strict\"; var w = 1'); return typeof w; } f();"),
+        "undefined"
+    );
+    assert_eq!(
+        ok("var q = 1; (function () { 'use strict'; eval('var q = 2'); })(); q;"),
+        "1"
+    );
+}
+
+#[test]
+fn test_only_a_call_of_the_real_eval_by_name_is_direct() {
+    // ES5 15.1.2.1.1: other calls of eval are indirect and run globally.
+    assert_eq!(
+        ok("var x = 'g'; function f() { var x = 'l'; return (0, eval)('x'); } f();"),
+        "g"
+    );
+    assert_eq!(
+        ok("var x = 'g'; function f() { var x = 'l', e = eval; return e('x'); } f();"),
+        "g"
+    );
+    assert_eq!(
+        ok("var x = 'g'; function f() { var x = 'l'; return eval.call(null, 'x'); } f();"),
+        "g"
+    );
+    // A shadowing `eval` is called like any function.
+    assert_eq!(
+        ok("function f() { var eval = function (s) { return 'mine'; }; return eval('1'); } f();"),
+        "mine"
+    );
+}

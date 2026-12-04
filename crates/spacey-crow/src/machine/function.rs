@@ -409,6 +409,16 @@ impl Context {
     /// Instantiates `template` as a closure of the running frame (the
     /// `Closure` instruction), with a fresh `prototype` object.
     pub(crate) fn new_script_function(&mut self, template: &Arc<FunctionTemplate>) -> Gc<Object> {
+        self.new_closure(template, None)
+    }
+
+    /// [`Context::new_script_function`] for code from `script`, or from the
+    /// running frame's script when `None`.
+    pub(crate) fn new_closure(
+        &mut self,
+        template: &Arc<FunctionTemplate>,
+        script: Option<Rc<ScriptSource>>,
+    ) -> Gc<Object> {
         let frame = self.vm.frames.last().expect("a running frame");
         let captures: Box<[Gc<VarCell>]> = template
             .captures
@@ -439,7 +449,7 @@ impl Context {
             template: Arc::clone(template),
             captures,
             withs: withs.into(),
-            script: Rc::clone(&frame.script),
+            script: script.unwrap_or_else(|| Rc::clone(&frame.script)),
         };
         // Allocation never collects: the cells and `with` objects stay
         // reachable from the frame until the function object holds them.
@@ -459,7 +469,26 @@ impl Context {
             PropertyDescriptor::data(Value::object(prototype), true, false, false),
         );
         debug_assert!(defined, "a fresh function accepts new properties");
+        if template.strict {
+            // ES5 13.2 steps 19-20.
+            self.define_poisoned(function, ["caller", "arguments"]);
+        }
         function
+    }
+
+    /// Defines each of `names` on the fresh object `object` as an accessor
+    /// whose getter and setter are both %ThrowTypeError%, neither
+    /// enumerable nor configurable (ES5 10.6 step 14, 13.2 steps 19-20).
+    fn define_poisoned(&mut self, object: Gc<Object>, names: [&str; 2]) {
+        let thrower = Value::object(self.realm.intrinsic(Intrinsic::ThrowTypeError));
+        for name in names {
+            let key = self.key(name);
+            let defined = object.define_own_property(
+                key,
+                PropertyDescriptor::accessor(thrower, thrower, false, false),
+            );
+            debug_assert!(defined, "a fresh object accepts new properties");
+        }
     }
 
     /// A function object inheriting from `Function.prototype`.
@@ -1006,14 +1035,16 @@ impl Context {
         let length = self.key("length");
         let mut properties = vec![(length, Value::number(argc as f64))];
         if !strict {
-            // TODO(stage E): strict arguments objects get poisoned `callee`
-            // and `caller` accessors (ES5 10.6 step 14).
             properties.push((self.key("callee"), Value::object(callee)));
         }
         for (key, v) in properties {
             let defined =
                 arguments.define_own_property(key, PropertyDescriptor::data(v, true, false, true));
             debug_assert!(defined, "a fresh object accepts new properties");
+        }
+        if strict {
+            // ES5 10.6 step 14.
+            self.define_poisoned(arguments, ["callee", "caller"]);
         }
         arguments
     }

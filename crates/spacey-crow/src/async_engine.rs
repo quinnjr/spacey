@@ -236,7 +236,7 @@ impl AsyncEngine {
     /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
     /// let engine = AsyncEngine::new();
     /// assert_eq!(engine.eval("1 + 2;").await, Ok(OwnedValue::Number(3.0)));
-    /// assert!(matches!(engine.eval("let = 5;").await, Err(Error::SyntaxError(_))));
+    /// assert!(matches!(engine.eval("var = 5;").await, Err(Error::SyntaxError(_))));
     /// # });
     /// ```
     pub async fn eval(&self, source: &str) -> Result<OwnedValue, Error> {
@@ -471,7 +471,7 @@ impl ParallelExecutor {
     /// ```
     /// use spacey_crow::ParallelExecutor;
     ///
-    /// let results = ParallelExecutor::new().compile_parallel(&["let x = 1;", "let = 2;"]);
+    /// let results = ParallelExecutor::new().compile_parallel(&["let x = 1;", "var = 2;"]);
     /// assert!(results[0].is_ok() && results[1].is_err());
     /// ```
     pub fn compile_parallel(
@@ -644,7 +644,7 @@ mod tests {
     #[tokio::test]
     async fn test_async_eval_syntax_error() {
         let engine = AsyncEngine::new();
-        let result = engine.eval("let = 5;").await;
+        let result = engine.eval("var = 5;").await;
         assert!(result.is_err());
     }
 
@@ -840,7 +840,7 @@ mod parallel_tests {
     #[test]
     fn test_compile_parallel_with_error() {
         let executor = ParallelExecutor::new();
-        let sources = ["let x = 1;", "let = 2;", "let z = 3;"]; // second has error
+        let sources = ["let x = 1;", "var = 2;", "let z = 3;"]; // second has error
         let results = executor.compile_parallel(&sources);
         assert_eq!(results.len(), 3);
         assert!(results[0].is_ok());
