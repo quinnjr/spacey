@@ -311,4 +311,23 @@ mod tests {
         assert!(matches!(rest.body[0], Statement::Expression(_)));
         assert!(matches!(rest.body[1], Statement::Empty));
     }
+
+    #[test]
+    fn test_set_typescript_mode_same_mode_keeps_current_token() {
+        // Setting the mode the parser already has must not lex again.
+        let mut parser = Parser::new_typescript("type A = number;");
+        parser.set_typescript_mode(true);
+        let program = parser.parse_program().expect("Should parse");
+        assert!(matches!(program.body[0], Statement::Empty));
+    }
+
+    #[test]
+    fn test_set_typescript_mode_off_mid_parse_lexes_type_as_identifier() {
+        let mut parser = Parser::new_typescript("let a: number = 1; 0; type = 2;");
+        parser.parse_statement().expect("Should parse");
+        parser.set_typescript_mode(false);
+        let rest = parser.parse_program().expect("Should parse");
+        assert_eq!(rest.body.len(), 2);
+        assert!(matches!(rest.body[1], Statement::Expression(_)));
+    }
 }
