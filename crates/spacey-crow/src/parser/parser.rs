@@ -1705,13 +1705,33 @@ impl<'a> Parser<'a> {
     ///
     /// # Examples
     ///
-    /// ```rust,ignore
-    /// let mut parser = Parser::new("const x: number = 42;");
+    /// ```
+    /// use spacey_crow::parser::Parser;
+    ///
+    /// let mut parser = Parser::new("type Id = number; const x: Id = 42;");
     /// parser.set_typescript_mode(true);
-    /// let ast = parser.parse_program()?;
+    /// let ast = parser.parse_program().expect("Should parse");
+    /// assert_eq!(ast.body.len(), 2);
     /// ```
     pub fn set_typescript_mode(&mut self, enabled: bool) {
-        self.scanner.set_typescript_mode(enabled);
+        if enabled == self.is_typescript_mode() {
+            return;
+        }
+        // `new` has already lexed the first token in the old mode. Before
+        // anything is consumed, lex it again so that a script may start with
+        // a TypeScript-only keyword such as `type` or `interface`.
+        let at_start = self.previous.kind == TokenKind::Eof
+            && self.previous.span == crate::lexer::Span::new(0, 0);
+        if at_start {
+            self.scanner = if enabled {
+                Scanner::new_typescript(self.source)
+            } else {
+                Scanner::new(self.source)
+            };
+            self.current = self.scanner.next_token();
+        } else {
+            self.scanner.set_typescript_mode(enabled);
+        }
     }
 
     /// Check if the parser is in TypeScript mode.
