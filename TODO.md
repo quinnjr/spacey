@@ -471,7 +471,10 @@ Deferred to stage D (the Crow port), done in stage D part 1:
   variant for untraced holders (timers, tasks, promise reactions)
 - [x] `DomRoot` as a strong stack root that derefs to `&T`, versus the
   current `with_dom` pattern
-- [x] `[LegacyUnforgeable]`, `[LegacyFactoryFunction]` and `[Global]` setup
+- [x] `[LegacyUnforgeable]` and `[LegacyFactoryFunction]` setup
+- [ ] `[Global]` setup: done only in part. `create_global` links the
+  reflector, sets the interface prototype chain and defines the
+  unforgeables; the rest is listed in the known gaps below
 - [x] Constructors ignore `new.target`, so interfaces cannot be subclassed
   yet
 
@@ -497,10 +500,24 @@ Stage D part 2 (Crow side of `docs/specs/2026-12-03-stage-d-crow-bindings-design
   in a traced host value (a DOM struct field): such a root is strong, so it
   keeps its target alive for the owner's whole life and leaks any cycle
   through it; fields must be `Dom`, `MutNullableDom` or `HostRef`
+- [ ] `QuotaExceededError` as the WebIDL `DOMException` subclass carrying
+  `quota` and `requested` attributes; `DomError::QuotaExceeded` throws a
+  plain `DOMException` with code 22 for now
 
 Later:
 
 - [ ] Known gaps of the stage D part 1 items above:
+  - `[Global]`: the regular operations and attributes of a `[Global]`
+    interface are not defined on the global instance itself (they stay on
+    the interface prototype, so `window.hasOwnProperty('alert')` is
+    `false`); `InterfaceSpec` has no `[Global]` flag for it
+  - Operations, getters and setters do not take the realm's global as
+    `this` when called with `undefined` or `null` (`this_object` throws),
+    so an unqualified `addEventListener(...)` in a window throws where
+    WebIDL makes it act on `window`
+  - `[Global]`: the global's prototype is not immutable, so
+    `Object.setPrototypeOf(window, {})` succeeds where its
+    `[[SetPrototypeOf]]` must throw a `TypeError`
   - `maplike_set` and `setlike_add` (`bindings/iterable.rs`) store a `-0`
     key as `-0` instead of normalizing it to `+0` as `Map.prototype.set`
     and `Set.prototype.add` do
