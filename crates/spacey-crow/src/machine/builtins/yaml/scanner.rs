@@ -1358,6 +1358,8 @@ impl Scanner {
         let mut leading_blanks = false;
         let min_indent = self.indent + 1;
         let flow = self.flow_level > 0;
+        // Where the last run of blanks checked for a tab ends.
+        let mut blanks_checked_to = 0;
         loop {
             if self.at_document_indicator() {
                 break;
@@ -1405,13 +1407,17 @@ impl Scanner {
                         && !flow
                     {
                         // A tab inside the indentation of a continuation
-                        // line: fine only if the line turns out blank.
-                        let mut i = 0;
-                        while is_blank(self.ch(i)) {
-                            i += 1;
-                        }
-                        if !is_breakz(self.ch(i)) {
-                            return self.error("tabs are not allowed in indentation");
+                        // line: fine only if the line turns out blank. The
+                        // run of blanks is looked over once, not per tab.
+                        if self.mark.index >= blanks_checked_to {
+                            let mut i = 0;
+                            while is_blank(self.ch(i)) {
+                                i += 1;
+                            }
+                            if !is_breakz(self.ch(i)) {
+                                return self.error("tabs are not allowed in indentation");
+                            }
+                            blanks_checked_to = self.mark.index + i;
                         }
                     }
                     if !leading_blanks {

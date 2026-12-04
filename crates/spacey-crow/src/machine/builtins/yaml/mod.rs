@@ -35,9 +35,9 @@
 //!   the mapping does not set itself; earlier mappings win. As with
 //!   object spread, a key keeps the position where it first appeared, so
 //!   an explicit key after `<<` that overrides a merged one stays in the
-//!   merged key's place. Merging may copy at most 16 properties per byte
-//!   of input, which stops small documents from expanding into huge
-//!   results. A quoted
+//!   merged key's place. Merging may look at most at 16 keys per byte of
+//!   input, which stops small documents from expanding into huge results
+//!   or taking long to compose. A quoted
 //!   `'<<'` is an ordinary key.
 //! - With a callable `reviver`, the result is walked as `JSON.parse` walks
 //!   it, except that an object reached twice (through an alias) is walked

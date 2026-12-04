@@ -16,7 +16,9 @@
 //! Composition runs no script, and allocation never collects, so the
 //! values held in the frames below need no rooting.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::parser::{CORE_PREFIX, Event, EventKind, Parser};
 use super::scanner::{Mark, ScalarStyle, YResult, YamlError};
@@ -24,11 +26,19 @@ use crate::machine::convert::digits_to_f64;
 use crate::machine::{Context, Gc, Object, ObjectKind, PropertyDescriptor, PropertyKey, Value};
 
 /// The kind of node an anchor names, and a scalar's text (its key form).
+/// The text is shared, so an alias costs the same however long it is.
 #[derive(Clone)]
 enum Shape {
-    Scalar(String),
+    Scalar(Rc<ScalarText>),
     Sequence,
     Mapping,
+}
+
+/// A scalar's text and, once made, its property key: an alias used as a
+/// key many times converts and interns the text once.
+struct ScalarText {
+    text: String,
+    key: Cell<Option<PropertyKey>>,
 }
 
 struct Node {
@@ -48,7 +58,7 @@ enum Frame {
         /// The key waiting for its value.
         key: Option<Key>,
         /// The keys written explicitly (merged keys may be overridden).
-        explicit: HashSet<String>,
+        explicit: HashSet<PropertyKey>,
         merged: bool,
         /// A merge key's value that is a collection still being composed:
         /// merged once it is complete.
@@ -57,7 +67,7 @@ enum Frame {
 }
 
 enum Key {
-    Name(String, Mark),
+    Name(Rc<ScalarText>, Mark),
     Merge(Mark),
 }
 
@@ -67,7 +77,7 @@ pub(crate) fn compose(cx: &mut Context, src: &str, single: bool) -> YResult<Vec<
     let mut parser = Parser::new(src)?;
     // Merge keys copy properties, so a small document could otherwise
     // build a huge result (N mappings each merging N keys); aliases alone
-    // share values and cost nothing.
+    // share values (and scalar text) and cost the same whatever they name.
     let mut merge_budget = src
         .len()
         .saturating_mul(MERGE_BUDGET_PER_BYTE)
@@ -102,11 +112,11 @@ struct Composer<'a> {
     cx: &'a mut Context,
     anchors: HashMap<String, Node>,
     stack: Vec<Frame>,
-    /// How many more properties merge keys may copy in this stream.
+    /// How many more keys merge keys may look at in this stream.
     merge_budget: &'a mut usize,
 }
 
-/// Merged properties allowed per byte of input, and at least.
+/// Keys merging may look at per byte of input, and at least.
 const MERGE_BUDGET_PER_BYTE: usize = 16;
 const MIN_MERGE_BUDGET: usize = 1 << 16;
 
@@ -130,7 +140,10 @@ impl Composer<'_> {
                         };
                     let node = Node {
                         value: self.scalar_value(resolved),
-                        shape: Shape::Scalar(value),
+                        shape: Shape::Scalar(Rc::new(ScalarText {
+                            text: value,
+                            key: Cell::new(None),
+                        })),
                         merge,
                     };
                     self.anchor(event.anchor, &node);
@@ -284,15 +297,23 @@ impl Composer<'_> {
                     });
                 }
                 Some(Key::Name(name, key_mark)) => {
-                    if !explicit.insert(name.clone()) {
+                    let property = match name.key.get() {
+                        Some(property) => property,
+                        None => {
+                            // The composer runs no script, so nothing
+                            // collects while this key is held unrooted.
+                            let property = self.cx.key(&name.text);
+                            name.key.set(Some(property));
+                            property
+                        }
+                    };
+                    if !explicit.insert(property) {
                         return Err(YamlError::new(
                             key_mark,
-                            format!("duplicate mapping key '{name}'"),
+                            format!("duplicate mapping key '{}'", name.text),
                         ));
                     }
-                    let object = *object;
-                    let property = self.cx.key(&name);
-                    define(object, property, node.value);
+                    define(*object, property, node.value);
                 }
                 Some(Key::Merge(key_mark)) => {
                     if *merged {
@@ -349,19 +370,24 @@ fn merge(target: Gc<Object>, node: &Node, mark: Mark, budget: &mut usize) -> YRe
         }
         Shape::Scalar(_) => return Err(bad()),
     };
+    let mut seen: HashSet<Gc<Object>> = HashSet::new();
     for source in sources {
-        if source == target {
+        // A mapping listed twice adds nothing the first did not.
+        if source == target || !seen.insert(source) {
             continue;
         }
-        for key in source.own_keys() {
+        let keys = source.own_keys();
+        // Every key looked at counts, copied or not, so the work merging
+        // does is bounded too, not only the size of the result.
+        if keys.len() > *budget {
+            return Err(YamlError::new(
+                mark,
+                "merge keys copy too many properties (the document expands too much)",
+            ));
+        }
+        *budget -= keys.len();
+        for key in keys {
             if target.get_own_property(key).is_none() {
-                if *budget == 0 {
-                    return Err(YamlError::new(
-                        mark,
-                        "merge keys copy too many properties (the document expands too much)",
-                    ));
-                }
-                *budget -= 1;
                 define(target, key, data_value(source, key));
             }
         }

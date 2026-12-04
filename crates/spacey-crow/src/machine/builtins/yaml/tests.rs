@@ -547,3 +547,44 @@ fn test_stringify_roots_are_scoped_per_collection() {
         s.length + ',' + s.slice(0, 16) + ',' + t;";
     assert_eq!(ok_gc(src), "4800,- v:\n    - x: 1\n,- {}\n- {}\n- {}\n");
 }
+
+#[test]
+fn test_parse_aliases_and_merges_stay_linear() {
+    // A long scalar named by many aliases, as values and as keys.
+    let src = "var big = new Array(200001).join('y');
+        var s = 'a: &x ' + big + '\\nb: [' + new Array(20001).join('*x,') + '*x]\\nc:\\n';
+        for (var i = 0; i < 5000; i++) s += '- {*x : ' + i + '}\\n';
+        var o = YAML.parse(s);
+        o.b.length + ',' + (o.b[0] === big) + ',' + o.c[4999][big];";
+    assert_eq!(ok(src), "20001,true,4999");
+    // The same mapping merged over and over is looked at once.
+    let src = "var s = 'a: &a {';
+        for (var i = 0; i < 2000; i++) s += 'k' + i + ': ' + i + ', ';
+        s += 'z: 0}\\nb:\\n  <<: [' + new Array(2001).join('*a, ') + '*a]\\n';
+        var o = YAML.parse(s);
+        o.b.k1999 + ',' + o.b.z;";
+    assert_eq!(ok(src), "1999,0");
+    // Many distinct mappings merged, each key already present: every key
+    // looked at counts against the budget, copied or not.
+    let e = error(
+        "var s = '', list = [];
+         for (var j = 0; j < 50; j++) {
+             s += 'm' + j + ': &m' + j + ' {';
+             for (var i = 0; i < 100; i++) s += 'k' + i + ': 1, ';
+             s += 'z: 1}\\n';
+             list.push('*m' + j);
+         }
+         for (var r = 0; r < 1000; r++) s += 'x' + r + ': {<<: [' + list.join(',') + ']}\\n';
+         YAML.parse(s);",
+    );
+    assert!(e.contains("merge keys"), "{e}");
+}
+
+#[test]
+fn test_parse_tab_runs_in_plain_scalars_are_linear() {
+    let src = "var n = 100000, sp = new Array(n + 1).join(' ');
+        var s = sp + 'a: b\\n' + new Array(n + 1).join('\\t') + '\\n' + sp + ' c\\n';
+        YAML.parse(s).a === 'b\\nc';";
+    // The line of tabs is an empty line, which folds to a newline.
+    assert_eq!(ok(src), "true");
+}
