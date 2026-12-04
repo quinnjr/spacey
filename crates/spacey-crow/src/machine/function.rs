@@ -692,6 +692,17 @@ impl Context {
         Ok(())
     }
 
+    /// Throws the stack-overflow `RangeError` when the stack budget is
+    /// spent: for native code that recurses once per level of a value it
+    /// walks (such as `YAML.stringify`), so that hostile nesting fails
+    /// cleanly instead of overflowing the thread's stack.
+    pub(crate) fn check_native_stack(&mut self) -> JsResult<()> {
+        if stack_budget::exceeds(self.vm.stack_budget) {
+            return Err(self.throw_error(ErrorKind::Range, STACK_OVERFLOW));
+        }
+        Ok(())
+    }
+
     pub(crate) fn leave_rust_call(&mut self) {
         self.vm.rust_depth -= 1;
     }
