@@ -85,7 +85,7 @@ use crate::machine::{
 };
 
 use crate::bindings::inheritance::DerivedFrom;
-use crate::bindings::interface::{InterfaceSpec, interface_prototype};
+use crate::bindings::interface::{InterfaceSpec, define_unforgeables, interface_prototype};
 
 /// A Rust type that lives inside a reflector and implements a WebIDL
 /// interface. Its [`HostView`] must accept the type itself and every type
@@ -348,6 +348,68 @@ impl Reflector {
 /// });
 /// ```
 pub fn reflect_dom_object<T: DomObject>(s: &mut Scope<'_>, object: Box<T>) -> JsResult<DomRoot<T>> {
+    let proto = interface_prototype(s, T::INTERFACE)?;
+    reflect_dom_object_with_proto(s, object, proto)
+}
+
+/// [`reflect_dom_object`] with `proto` as the reflector's prototype, for a
+/// constructor that takes it from `new.target` (see
+/// [`prototype_from_new_target`](crate::bindings::prototype_from_new_target)).
+/// The interface's `[LegacyUnforgeable]` members are defined on the
+/// reflector, those of inherited interfaces too.
+///
+/// # Errors
+///
+/// Propagates an exception thrown while defining the unforgeable members.
+///
+/// # Panics
+///
+/// As [`reflect_dom_object`].
+///
+/// # Examples
+///
+/// ```
+/// use std::any::TypeId;
+///
+/// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, reflect_dom_object_with_proto};
+/// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+///
+/// static TEXT_CLASS: Class = Class::new("Text");
+/// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+///
+/// struct Text {
+///     reflector: Reflector,
+/// }
+/// impl HostObject for Text {
+///     const CLASS: &'static Class = &TEXT_CLASS;
+/// }
+/// impl HostView for Text {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+///         exact_view::<Text>(concrete)
+///     }
+/// }
+/// impl DomObject for Text {
+///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+///     fn reflector(&self) -> &Reflector {
+///         &self.reflector
+///     }
+/// }
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let proto = s.new_object();
+///     let text = Box::new(Text { reflector: Reflector::new() });
+///     let text = reflect_dom_object_with_proto(s, text, proto).unwrap();
+///     let text = text.reflector().get_jsobject(s);
+///     let actual = s.prototype_of(text).unwrap();
+///     assert!(s.strict_equals(proto.value(), actual.value()));
+/// });
+/// ```
+pub fn reflect_dom_object_with_proto<T: DomObject>(
+    s: &mut Scope<'_>,
+    object: Box<T>,
+    proto: Local<'_, Obj>,
+) -> JsResult<DomRoot<T>> {
     assert!(
         !object.reflector().is_set(),
         "reflect_dom_object called with an object that already has a reflector"
@@ -356,8 +418,14 @@ pub fn reflect_dom_object<T: DomObject>(s: &mut Scope<'_>, object: Box<T>) -> Js
         ptr::eq(T::CLASS, T::INTERFACE.class),
         "a DomObject's class must be its interface's class"
     );
-    let proto = interface_prototype(s, T::INTERFACE)?;
     let obj = s.new_host_object(Some(proto), object);
+    let root = link_reflector::<T>(s, obj);
+    define_unforgeables(s, obj, T::INTERFACE)?;
+    Ok(root)
+}
+
+/// Sets the reflector link of the `T` that the host object `obj` owns.
+fn link_reflector<T: DomObject>(s: &mut Scope<'_>, obj: Local<'_, Obj>) -> DomRoot<T> {
     let link = Link {
         host: s
             .any_host_ref(obj)
@@ -371,7 +439,83 @@ pub fn reflect_dom_object<T: DomObject>(s: &mut Scope<'_>, object: Box<T>) -> Js
         .0
         .set(link)
         .expect("a DomObject is reflected once");
-    Ok(DomRoot(root))
+    DomRoot(root)
+}
+
+/// Makes a realm whose global object is `value`, a DOM object: the
+/// reflector is set, the global's prototype becomes the interface
+/// prototype of `T::INTERFACE` in the new realm (so the interface chain is
+/// visible to script), and the interface's `[LegacyUnforgeable]` members
+/// are defined on it. Returns the realm and a root of the global.
+///
+/// # Errors
+///
+/// Propagates an exception thrown while creating the interface objects or
+/// defining the members.
+///
+/// # Panics
+///
+/// Panics if `value`'s reflector link is already set, or if `T`'s
+/// [`HostView`] does not accept `T` itself.
+///
+/// # Examples
+///
+/// ```
+/// use std::any::TypeId;
+///
+/// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, create_global};
+/// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+///
+/// static WINDOW_CLASS: Class = Class::new("Window");
+/// static WINDOW: InterfaceSpec = InterfaceSpec::new("Window", &WINDOW_CLASS);
+///
+/// struct Window {
+///     reflector: Reflector,
+/// }
+/// impl HostObject for Window {
+///     const CLASS: &'static Class = &WINDOW_CLASS;
+/// }
+/// impl HostView for Window {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Window>> {
+///         exact_view::<Window>(concrete)
+///     }
+/// }
+/// impl DomObject for Window {
+///     const INTERFACE: &'static InterfaceSpec = &WINDOW;
+///     fn reflector(&self) -> &Reflector {
+///         &self.reflector
+///     }
+/// }
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let window = Box::new(Window { reflector: Reflector::new() });
+///     let (realm, window) = create_global(s, window).unwrap();
+///     let global = window.reflector().get_jsobject(s);
+///     assert!(s.realm_of_object(global) == realm);
+/// });
+/// ```
+pub fn create_global<T: DomObject>(
+    s: &mut Scope<'_>,
+    value: Box<T>,
+) -> JsResult<(RealmHandle, DomRoot<T>)> {
+    assert!(
+        !value.reflector().is_set(),
+        "create_global called with an object that already has a reflector"
+    );
+    debug_assert!(
+        ptr::eq(T::CLASS, T::INTERFACE.class),
+        "a DomObject's class must be its interface's class"
+    );
+    let realm = s.create_realm_with_global(value);
+    let global = s.realm_global(&realm);
+    let root = link_reflector::<T>(s, global);
+    s.enter_realm(&realm, |n| {
+        let proto = interface_prototype(n, T::INTERFACE)?;
+        n.set_prototype_of(global, Some(proto));
+        define_unforgeables(n, global, T::INTERFACE)
+    })?;
+    Ok((realm, root))
 }
 
 /// [`reflect_dom_object`] in `realm`: the reflector gets that realm's
@@ -1687,6 +1831,318 @@ mod tests {
             assert!(s.strict_equals(actual.value(), theirs.value()));
             assert!(!s.strict_equals(actual.value(), ours.value()));
             assert!(s.realm_of_object(t) == realm);
+        });
+    }
+}
+
+#[cfg(test)]
+mod global_tests {
+    use std::any::TypeId;
+
+    use crate::machine::{
+        AccessorSpec, Args, Class, Context, HostObject, HostView, JsResult, Key, Local, MethodSpec,
+        Obj, Scope, ScriptOrigin, ViewFn, exact_view,
+    };
+
+    use super::*;
+    use crate::bindings::interface::{
+        ConstructorSpec, LegacyFactorySpec, interface_object, prototype_from_new_target,
+        resolve_all_global_interfaces, resolve_global_interface,
+    };
+
+    const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
+        name: "global.js",
+        line: 1,
+    };
+
+    fn constant<'s>(s: &mut Scope<'s>, _: &Args<'s>) -> JsResult<Local<'s>> {
+        Ok(s.number(7.0))
+    }
+
+    static KIND: [AccessorSpec; 1] = [AccessorSpec {
+        name: "kind",
+        get: Some(constant),
+        set: None,
+        enumerable: true,
+    }];
+    static TAG: [AccessorSpec; 1] = [AccessorSpec {
+        name: "tag",
+        get: Some(constant),
+        set: None,
+        enumerable: true,
+    }];
+    static PING: [MethodSpec; 1] = [MethodSpec {
+        name: "ping",
+        arity: 0,
+        call: constant,
+        enumerable: true,
+    }];
+
+    /// Makes an `Img` whose prototype comes from `new.target`.
+    fn construct_img<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+        let new_target = args.new_target().expect("only called for new");
+        let proto = prototype_from_new_target(s, new_target, &IMG)?;
+        let img = Box::new(Img {
+            reflector: Reflector::new(),
+        });
+        let root = reflect_dom_object_with_proto(s, img, proto)?;
+        Ok(root.reflector().get_jsobject(s).value())
+    }
+
+    static FACTORIES: [LegacyFactorySpec; 1] = [LegacyFactorySpec {
+        name: "Image",
+        call: construct_img,
+        arity: 0,
+    }];
+
+    static ELEM_CLASS: Class = Class::new("Elem");
+    static ELEM: InterfaceSpec = InterfaceSpec {
+        unforgeable_attributes: &KIND,
+        ..InterfaceSpec::new("Elem", &ELEM_CLASS)
+    };
+    static IMG_CLASS: Class = Class::new("HTMLImageElement");
+    static IMG: InterfaceSpec = InterfaceSpec {
+        parent: Some(&ELEM),
+        unforgeable_attributes: &TAG,
+        unforgeable_methods: &PING,
+        legacy_factory_functions: &FACTORIES,
+        constructor: Some(ConstructorSpec {
+            call: construct_img,
+            arity: 0,
+        }),
+        ..InterfaceSpec::new("HTMLImageElement", &IMG_CLASS)
+    };
+
+    struct Img {
+        reflector: Reflector,
+    }
+    impl HostObject for Img {
+        const CLASS: &'static Class = &IMG_CLASS;
+    }
+    impl HostView for Img {
+        fn view_of(concrete: TypeId) -> Option<ViewFn<Img>> {
+            exact_view::<Img>(concrete)
+        }
+    }
+    impl DomObject for Img {
+        const INTERFACE: &'static InterfaceSpec = &IMG;
+        fn reflector(&self) -> &Reflector {
+            &self.reflector
+        }
+    }
+
+    static WINDOW_CLASS: Class = Class {
+        get: Some(global_get),
+        has: Some(global_has),
+        own_keys: Some(global_own_keys),
+        ..Class::new("Window")
+    };
+    static WINDOW: InterfaceSpec = InterfaceSpec {
+        unforgeable_attributes: &TAG,
+        ..InterfaceSpec::new("Window", &WINDOW_CLASS)
+    };
+    static EXPOSED: [&InterfaceSpec; 3] = [&WINDOW, &ELEM, &IMG];
+
+    fn global_get<'s>(
+        s: &mut Scope<'s>,
+        global: Local<'s, Obj>,
+        key: Key<'s>,
+        _receiver: Local<'s>,
+    ) -> JsResult<Option<Local<'s>>> {
+        resolve_global_interface(s, global, key, &EXPOSED)?;
+        Ok(None)
+    }
+
+    fn global_has<'s>(
+        s: &mut Scope<'s>,
+        global: Local<'s, Obj>,
+        key: Key<'s>,
+    ) -> JsResult<Option<bool>> {
+        resolve_global_interface(s, global, key, &EXPOSED)?;
+        Ok(None)
+    }
+
+    fn global_own_keys<'s>(
+        s: &mut Scope<'s>,
+        global: Local<'s, Obj>,
+        _keys: &mut Vec<Key<'s>>,
+    ) -> JsResult<()> {
+        resolve_all_global_interfaces(s, global, &EXPOSED)
+    }
+
+    struct Window {
+        reflector: Reflector,
+    }
+    impl HostObject for Window {
+        const CLASS: &'static Class = &WINDOW_CLASS;
+    }
+    impl HostView for Window {
+        fn view_of(concrete: TypeId) -> Option<ViewFn<Window>> {
+            exact_view::<Window>(concrete)
+        }
+    }
+    impl DomObject for Window {
+        const INTERFACE: &'static InterfaceSpec = &WINDOW;
+        fn reflector(&self) -> &Reflector {
+            &self.reflector
+        }
+    }
+
+    /// Runs `f` in the realm of a new `Window` global.
+    fn in_window<R>(f: impl for<'n> FnOnce(&mut Scope<'n>) -> R) -> R {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let window = Box::new(Window {
+                reflector: Reflector::new(),
+            });
+            let (realm, _window) = create_global(s, window).unwrap();
+            s.enter_realm(&realm, f)
+        })
+    }
+
+    fn assert_script(src: &str) {
+        let got = in_window(|s| {
+            let Ok(v) = s.evaluate(src, &ORIGIN) else {
+                let e = s.take_exception().expect("an exception");
+                panic!("{src:?} threw {}", s.display(e));
+            };
+            s.to_rust_string(v).unwrap()
+        });
+        assert_eq!(got, "true", "{src}");
+    }
+
+    #[test]
+    fn test_unforgeable_attribute_is_own_and_fixed() {
+        assert_script(
+            "var i = new HTMLImageElement(); \
+             var d = Object.getOwnPropertyDescriptor(i, 'tag'); \
+             var k = Object.getOwnPropertyDescriptor(i, 'kind'); \
+             var m = Object.getOwnPropertyDescriptor(i, 'ping'); \
+             var strict = function () { 'use strict'; \
+               var r = 0; \
+               try { delete i.tag; } catch (e) { r++; } \
+               try { Object.defineProperty(i, 'tag', { value: 1 }); } catch (e) { r++; } \
+               try { Object.defineProperty(i, 'kind', { value: 1 }); } catch (e) { r++; } \
+               try { Object.defineProperty(i, 'ping', { value: 1 }); } catch (e) { r++; } \
+               return r; }; \
+             typeof d.get === 'function' && d.configurable === false && i.tag === 7 \
+             && k.configurable === false && i.kind === 7 \
+             && m.configurable === false && m.writable === false && i.ping() === 7 \
+             && !HTMLImageElement.prototype.hasOwnProperty('tag') \
+             && !Elem.prototype.hasOwnProperty('kind') \
+             && delete i.tag === false && strict() === 4;",
+        );
+    }
+
+    #[test]
+    fn test_legacy_factory_function() {
+        assert_script(
+            "var i = new Image(3); \
+             Object.getPrototypeOf(i) === HTMLImageElement.prototype \
+             && Image.prototype === HTMLImageElement.prototype \
+             && i instanceof HTMLImageElement && Image.length === 0 \
+             && Image.name === 'Image' && i.tag === 7 \
+             && Object.getOwnPropertyDescriptor(this, 'Image').enumerable === false \
+             && (function () { try { Image(); return false; } \
+                  catch (e) { return e instanceof TypeError; } })();",
+        );
+    }
+
+    #[test]
+    fn test_factory_function_is_listed_by_own_keys() {
+        assert_script("Object.getOwnPropertyNames(this).indexOf('Image') >= 0;");
+    }
+
+    #[test]
+    fn test_constructor_uses_new_target_prototype() {
+        in_window(|s| {
+            let custom = s
+                .evaluate("var custom = { marker: 1 }; (function F() {});", &ORIGIN)
+                .unwrap();
+            let target = s.to_object_local(custom).unwrap();
+            let custom = s.evaluate("custom;", &ORIGIN).unwrap();
+            s.set(target, "prototype", custom).unwrap();
+            let img = interface_object(s, &IMG).unwrap();
+            let made = s.construct_with_new_target(img, &[], target).unwrap();
+            let made = s.to_object_local(made).unwrap();
+            let actual = s.prototype_of(made).unwrap();
+            assert!(s.strict_equals(custom, actual.value()));
+            assert!(with_dom::<Img, _>(s, made, |_| ()).is_some());
+
+            // A non-object `prototype` falls back to the interface's own.
+            let undef = s.undefined();
+            s.set(target, "prototype", undef).unwrap();
+            let made = s.construct_with_new_target(img, &[], target).unwrap();
+            let made = s.to_object_local(made).unwrap();
+            let actual = s.prototype_of(made).unwrap();
+            let own = interface_prototype(s, &IMG).unwrap();
+            assert!(s.strict_equals(own.value(), actual.value()));
+        });
+    }
+
+    #[test]
+    fn test_new_target_fallback_uses_new_target_realm() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let other = s.create_realm();
+            let target = s.enter_realm(&other, |n| {
+                let f = n.evaluate("(function F() {});", &ORIGIN).unwrap();
+                let f = n.to_object_local(f).unwrap();
+                let undef = n.undefined();
+                n.set(f, "prototype", undef).unwrap();
+                n.global(f)
+            });
+            let target = s.local(&target);
+            let got = prototype_from_new_target(s, target, &IMG).unwrap();
+            let theirs = s.enter_realm(&other, |n| {
+                let p = interface_prototype(n, &IMG).unwrap();
+                n.global(p)
+            });
+            let theirs = s.local(&theirs);
+            assert!(s.strict_equals(got.value(), theirs.value()));
+            let ours = interface_prototype(s, &IMG).unwrap();
+            assert!(!s.strict_equals(got.value(), ours.value()));
+        });
+    }
+
+    #[test]
+    fn test_create_global_installs_interface_chain() {
+        assert_script(
+            "Object.getPrototypeOf(this) === Window.prototype \
+             && Object.getPrototypeOf(Window.prototype) === Object.prototype \
+             && Object.getOwnPropertyDescriptor(this, 'tag').configurable === false \
+             && this.tag === 7 && !Window.prototype.hasOwnProperty('tag');",
+        );
+    }
+
+    #[test]
+    fn test_create_global_returns_root_of_the_global() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let window = Box::new(Window {
+                reflector: Reflector::new(),
+            });
+            let (realm, root) = create_global(s, window).unwrap();
+            let global = s.realm_global(&realm);
+            let reflected = root.reflector().get_jsobject(s);
+            assert!(s.strict_equals(global.value(), reflected.value()));
+        });
+    }
+
+    #[test]
+    fn test_reflect_with_proto_uses_given_prototype_and_defines_unforgeables() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let proto = s.new_object();
+            let img = Box::new(Img {
+                reflector: Reflector::new(),
+            });
+            let root = reflect_dom_object_with_proto(s, img, proto).unwrap();
+            let obj = root.reflector().get_jsobject(s);
+            let actual = s.prototype_of(obj).unwrap();
+            assert!(s.strict_equals(proto.value(), actual.value()));
+            assert!(s.has_own(obj, "tag").unwrap());
+            assert!(s.has_own(obj, "kind").unwrap());
         });
     }
 }

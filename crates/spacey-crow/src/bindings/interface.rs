@@ -149,6 +149,42 @@ pub struct InterfaceSpec {
     /// gives `DOMException` the realm's `Error.prototype` this way. Ignored
     /// when `parent` is set.
     pub prototype_parent: Option<PrototypeParentHook>,
+    /// `[LegacyUnforgeable]` operations, defined on each instance as own,
+    /// non-configurable properties (see
+    /// [`reflect_dom_object`](crate::bindings::reflect_dom_object)).
+    pub unforgeable_methods: &'static [MethodSpec],
+    /// `[LegacyUnforgeable]` attributes, defined on each instance as own,
+    /// non-configurable accessors.
+    pub unforgeable_attributes: &'static [AccessorSpec],
+    /// `[LegacyFactoryFunction]` constructors, exposed on the global next to
+    /// the interface object.
+    pub legacy_factory_functions: &'static [LegacyFactorySpec],
+}
+
+/// A `[LegacyFactoryFunction]`: a named constructor such as `Image`, whose
+/// `prototype` is its interface's prototype.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_crow::bindings::LegacyFactorySpec;
+/// use spacey_crow::machine::{Args, JsResult, Local, Scope};
+///
+/// fn image<'s>(s: &mut Scope<'s>, _: &Args<'s>) -> JsResult<Local<'s>> {
+///     Ok(s.new_object().value())
+/// }
+/// let spec = LegacyFactorySpec { name: "Image", call: image, arity: 0 };
+/// assert_eq!(spec.name, "Image");
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct LegacyFactorySpec {
+    /// The global property and the function's `name`.
+    pub name: &'static str,
+    /// The implementation, run only for `new`; it returns the new instance.
+    /// `args.new_target()` is the factory function.
+    pub call: HostFn,
+    /// The function's `length`.
+    pub arity: u32,
 }
 
 impl InterfaceSpec {
@@ -179,6 +215,9 @@ impl InterfaceSpec {
             static_attributes: &[],
             constructor: None,
             prototype_parent: None,
+            unforgeable_methods: &[],
+            unforgeable_attributes: &[],
+            legacy_factory_functions: &[],
         }
     }
 }
@@ -358,6 +397,161 @@ pub(crate) fn define_or_throw(
     }
 }
 
+/// Defines the `[LegacyUnforgeable]` members of `spec` and of the
+/// interfaces it inherits on `obj`: own and non-configurable (operations
+/// also non-writable). Parents come first.
+pub(crate) fn define_unforgeables(
+    s: &mut Scope<'_>,
+    obj: Local<'_, Obj>,
+    spec: &'static InterfaceSpec,
+) -> JsResult<()> {
+    if let Some(parent) = spec.parent {
+        define_unforgeables(s, obj, parent)?;
+    }
+    for method in spec.unforgeable_methods {
+        s.nested(|n| {
+            let f = n.new_function(method.name, method.arity, method.call, &[]);
+            let desc = Descriptor {
+                value: Some(f.value()),
+                writable: Some(false),
+                enumerable: Some(method.enumerable),
+                configurable: Some(false),
+                ..Descriptor::default()
+            };
+            define_or_throw(n, spec, obj, method.name, method.name, desc)
+        })?;
+    }
+    for attr in spec.unforgeable_attributes {
+        assert!(
+            attr.get.is_some() || attr.set.is_some(),
+            "AccessorSpec {:?} has neither a getter nor a setter",
+            attr.name
+        );
+        s.nested(|n| {
+            let get = attr.get.map(|f| {
+                n.new_function(&format!("get {}", attr.name), 0, f, &[])
+                    .value()
+            });
+            let set = attr.set.map(|f| {
+                n.new_function(&format!("set {}", attr.name), 1, f, &[])
+                    .value()
+            });
+            let desc = Descriptor {
+                get,
+                set,
+                enumerable: Some(attr.enumerable),
+                configurable: Some(false),
+                ..Descriptor::default()
+            };
+            define_or_throw(n, spec, obj, attr.name, attr.name, desc)
+        })?;
+    }
+    Ok(())
+}
+
+/// The prototype for an instance made by `new` on `new_target`, as WebIDL
+/// "get the prototype from a constructor" has it: `new_target.prototype` if
+/// that is an object, else the prototype of `fallback` in `new_target`'s
+/// realm.
+///
+/// # Errors
+///
+/// Propagates an exception thrown by the `prototype` lookup or while
+/// creating the interface objects.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_crow::bindings::{InterfaceSpec, interface_prototype, prototype_from_new_target};
+/// use spacey_crow::machine::{Class, Context, ScriptOrigin};
+///
+/// static CLASS: Class = Class::new("Thing");
+/// static THING: InterfaceSpec = InterfaceSpec::new("Thing", &CLASS);
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// cx.scope(|s| {
+///     let f = s.evaluate("(function F() {});", &origin).unwrap();
+///     let f = s.to_object_local(f).unwrap();
+///     let own = s.get(f, "prototype").unwrap();
+///     let got = prototype_from_new_target(s, f, &THING).unwrap();
+///     assert!(s.strict_equals(own, got.value()));
+///
+///     let undef = s.undefined();
+///     s.set(f, "prototype", undef).unwrap();
+///     let got = prototype_from_new_target(s, f, &THING).unwrap();
+///     let fallback = interface_prototype(s, &THING).unwrap();
+///     assert!(s.strict_equals(fallback.value(), got.value()));
+/// });
+/// ```
+pub fn prototype_from_new_target<'s>(
+    s: &mut Scope<'s>,
+    new_target: Local<'s, Obj>,
+    fallback: &'static InterfaceSpec,
+) -> JsResult<Local<'s, Obj>> {
+    let proto = s.get(new_target, "prototype")?;
+    if let Some(proto) = s.to_object_local(proto) {
+        return Ok(proto);
+    }
+    let realm = s.realm_of_object(new_target);
+    // A local cannot leave the realm's scope; a handle can.
+    let handle = s.enter_realm(&realm, |n| {
+        interface_prototype(n, fallback).map(|proto| n.global(proto))
+    })?;
+    Ok(s.local(&handle))
+}
+
+/// A legacy factory function's link to its specs, kept in its slot 0.
+struct FactoryData(&'static LegacyFactorySpec);
+
+static FACTORY_DATA_CLASS: Class = Class::new("FactoryData");
+
+impl HostObject for FactoryData {
+    const CLASS: &'static Class = &FACTORY_DATA_CLASS;
+}
+
+/// `[[Call]]` and `[[Construct]]` of every legacy factory function.
+fn call_factory_function<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+    let data = s
+        .to_object_local(args.slot(0))
+        .expect("a factory function keeps its data in slot 0");
+    let factory = s
+        .downcast::<FactoryData>(data)
+        .expect("slot 0 holds the factory data")
+        .0;
+    if args.new_target().is_none() {
+        let message = format!("Constructor {} requires 'new'", factory.name);
+        return Err(s.throw_error(ErrorKind::Type, &message));
+    }
+    (factory.call)(s, args)
+}
+
+/// Makes the function object of `factory`, whose `prototype` is the
+/// prototype of `spec`.
+fn create_factory_function<'s>(
+    s: &mut Scope<'s>,
+    spec: &'static InterfaceSpec,
+    factory: &'static LegacyFactorySpec,
+) -> JsResult<Local<'s, Obj>> {
+    let data = s.new_host_object(None, Box::new(FactoryData(factory)));
+    let function = s.new_function(
+        factory.name,
+        factory.arity,
+        call_factory_function,
+        &[data.value()],
+    );
+    let proto = interface_prototype(s, spec)?;
+    let desc = Descriptor {
+        value: Some(proto.value()),
+        writable: Some(false),
+        enumerable: Some(false),
+        configurable: Some(false),
+        ..Descriptor::default()
+    };
+    define_or_throw(s, spec, function, "prototype", "prototype", desc)?;
+    Ok(function)
+}
+
 /// `[[Call]]` and `[[Construct]]` of every interface object.
 fn call_interface_object<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let data = s
@@ -421,14 +615,24 @@ pub fn resolve_global_interface(
         return Ok(false);
     };
     let units = s.string_units(name);
-    let Some(&spec) = interfaces
+    let matches = |n: &str| n.encode_utf16().eq(units.iter().copied());
+    let target = interfaces
         .iter()
-        .find(|spec| spec.name.encode_utf16().eq(units.iter().copied()))
-    else {
+        .find(|spec| matches(spec.name))
+        .map(|&spec| Exposable::Interface(spec))
+        .or_else(|| {
+            interfaces.iter().find_map(|&spec| {
+                spec.legacy_factory_functions
+                    .iter()
+                    .find(|f| matches(f.name))
+                    .map(|f| Exposable::Factory(spec, f))
+            })
+        });
+    let Some(target) = target else {
         return Ok(false);
     };
     let realm = s.realm_of_object(global);
-    s.enter_realm(&realm, |n| expose(n, global, spec))
+    s.enter_realm(&realm, |n| expose(n, global, target))
 }
 
 /// Exposes every interface in `interfaces` on `global` as
@@ -466,7 +670,10 @@ pub fn resolve_all_global_interfaces(
     let realm = s.realm_of_object(global);
     s.enter_realm(&realm, |n| {
         for &spec in interfaces {
-            expose(n, global, spec)?;
+            expose(n, global, Exposable::Interface(spec))?;
+            for factory in spec.legacy_factory_functions {
+                expose(n, global, Exposable::Factory(spec, factory))?;
+            }
         }
         Ok(())
     })
@@ -474,22 +681,43 @@ pub fn resolve_all_global_interfaces(
 
 /// Defines `global[spec.name]` in the current realm unless it was exposed
 /// before; says whether it did.
-fn expose(
-    s: &mut Scope<'_>,
-    global: Local<'_, Obj>,
-    spec: &'static InterfaceSpec,
-) -> JsResult<bool> {
+fn expose(s: &mut Scope<'_>, global: Local<'_, Obj>, target: Exposable) -> JsResult<bool> {
     let realm = s.current_realm();
     // Marked before anything can reach the global's hooks, so a hook that
     // calls the resolver again sees it exposed instead of recursing.
-    if !set_exposed(s, &realm, spec, true) {
+    if !set_exposed(s, &realm, target, true) {
         return Ok(false);
     }
-    let outcome = define_interface(s, global, spec);
+    let outcome = define_interface(s, global, target);
     if !matches!(outcome, Ok(Exposure::Defined | Exposure::Shadowed)) {
-        set_exposed(s, &realm, spec, false);
+        set_exposed(s, &realm, target, false);
     }
     outcome.map(|o| o == Exposure::Defined)
+}
+
+/// What a global exposes under a name: an interface object or a legacy
+/// factory function of an interface.
+#[derive(Clone, Copy)]
+enum Exposable {
+    Interface(&'static InterfaceSpec),
+    Factory(&'static InterfaceSpec, &'static LegacyFactorySpec),
+}
+
+impl Exposable {
+    fn name(self) -> &'static str {
+        match self {
+            Exposable::Interface(spec) => spec.name,
+            Exposable::Factory(_, factory) => factory.name,
+        }
+    }
+
+    /// The address that tells this exposable from every other.
+    fn id(self) -> usize {
+        match self {
+            Exposable::Interface(spec) => spec as *const InterfaceSpec as usize,
+            Exposable::Factory(_, factory) => factory as *const LegacyFactorySpec as usize,
+        }
+    }
 }
 
 /// What [`define_interface`] did.
@@ -509,12 +737,16 @@ enum Exposure {
 fn define_interface(
     s: &mut Scope<'_>,
     global: Local<'_, Obj>,
-    spec: &'static InterfaceSpec,
+    target: Exposable,
 ) -> JsResult<Exposure> {
-    if s.get_own_descriptor(global, spec.name)?.is_some() {
+    let name = target.name();
+    if s.get_own_descriptor(global, name)?.is_some() {
         return Ok(Exposure::Shadowed);
     }
-    let object = interface_object(s, spec)?;
+    let object = match target {
+        Exposable::Interface(spec) => interface_object(s, spec)?,
+        Exposable::Factory(spec, factory) => create_factory_function(s, spec, factory)?,
+    };
     let desc = Descriptor {
         value: Some(object.value()),
         writable: Some(true),
@@ -522,7 +754,7 @@ fn define_interface(
         configurable: Some(true),
         ..Descriptor::default()
     };
-    Ok(if s.define(global, spec.name, desc)? {
+    Ok(if s.define(global, name, desc)? {
         Exposure::Defined
     } else {
         Exposure::Refused
@@ -531,13 +763,8 @@ fn define_interface(
 
 /// Marks `spec` exposed (or not) in `realm`'s set; says whether that
 /// changed the set.
-fn set_exposed(
-    s: &mut Scope<'_>,
-    realm: &RealmHandle,
-    spec: &'static InterfaceSpec,
-    exposed: bool,
-) -> bool {
-    let id = spec as *const InterfaceSpec as usize;
+fn set_exposed(s: &mut Scope<'_>, realm: &RealmHandle, target: Exposable, exposed: bool) -> bool {
+    let id = target.id();
     if s.realm_data::<Exposed>(realm, INTERFACE_REALM_DATA_SLOT)
         .is_none()
     {

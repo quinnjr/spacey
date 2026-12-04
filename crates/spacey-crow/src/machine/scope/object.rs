@@ -816,6 +816,53 @@ impl<'s> Scope<'s> {
         self.boundary_then(r)
     }
 
+    /// Applies `new` to `callee` with `args`, with `new_target` as the
+    /// constructor `new.target` reports ([`Args::new_target`]) and as the
+    /// object a script constructor takes its prototype from, as
+    /// `Reflect.construct` would.
+    ///
+    /// # Errors
+    ///
+    /// As [`Scope::call`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     let p = s.evaluate("(function P() {});", &origin).unwrap();
+    ///     let p = s.to_object_local(p).unwrap();
+    ///     let other = s.evaluate("(function Q() {});", &origin).unwrap();
+    ///     let other = s.to_object_local(other).unwrap();
+    ///     let o = s.construct_with_new_target(p, &[], other).unwrap();
+    ///     let o = s.to_object_local(o).unwrap();
+    ///     let expected = s.get(other, "prototype").unwrap();
+    ///     let actual = s.prototype_of(o).unwrap();
+    ///     assert!(s.strict_equals(expected, actual.value()));
+    /// });
+    /// ```
+    pub fn construct_with_new_target(
+        &mut self,
+        callee: Local<'_, impl Kind>,
+        args: &[Local<'_>],
+        new_target: Local<'_, Obj>,
+    ) -> JsResult<Local<'s>> {
+        let callee = self.raw(callee);
+        let args = self.raws(args);
+        let new_target = self.raw(new_target);
+        let new_target = new_target
+            .as_object()
+            .expect("an object local is an object");
+        let r = self
+            .cx()
+            .construct_with_new_target(callee, &args, new_target);
+        let r = r.map(|v| self.root_local(v));
+        self.boundary_then(r)
+    }
+
     /// Makes `value` the pending exception and returns the marker to
     /// propagate as an `Err`.
     ///

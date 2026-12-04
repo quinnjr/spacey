@@ -76,9 +76,10 @@ pub use exotic::{
 };
 pub use inheritance::{Castable, DerivedFrom, HasParent};
 pub use interface::{
-    ConstructorSpec, INTERFACE_REALM_DATA_SLOT, InterfaceRoot, InterfaceSpec, PrototypeParentHook,
-    check_arguments, interface_object, interface_prototype, resolve_all_global_interfaces,
-    resolve_global_interface, this_object, unwrap_interface,
+    ConstructorSpec, INTERFACE_REALM_DATA_SLOT, InterfaceRoot, InterfaceSpec, LegacyFactorySpec,
+    PrototypeParentHook, check_arguments, interface_object, interface_prototype,
+    prototype_from_new_target, resolve_all_global_interfaces, resolve_global_interface,
+    this_object, unwrap_interface,
 };
 pub use iterable::{
     Iterable, LikeKey, Maplike, Setlike, define_iterator_symbol, define_maplike_iterator_symbol,
@@ -90,6 +91,6 @@ pub use realm::{
     realm_count,
 };
 pub use reflector::{
-    Dom, DomObject, DomRoot, MutNullableDom, Reflector, reflect_dom_object,
-    reflect_dom_object_in_realm, with_dom,
+    Dom, DomObject, DomRoot, MutNullableDom, Reflector, create_global, reflect_dom_object,
+    reflect_dom_object_in_realm, reflect_dom_object_with_proto, with_dom,
 };

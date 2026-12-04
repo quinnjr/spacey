@@ -592,7 +592,7 @@ impl Context {
     /// });
     /// ```
     pub(crate) fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> JsResult<Value> {
-        self.call_from_rust(callee, this, args, false)
+        self.call_from_rust(callee, this, args, false, None)
     }
 
     /// Applies `new` to `callee` with `args` (ES5 13.2.2 \[\[Construct\]\]).
@@ -618,7 +618,17 @@ impl Context {
     /// });
     /// ```
     pub(crate) fn construct(&mut self, callee: Value, args: &[Value]) -> JsResult<Value> {
-        self.call_from_rust(callee, Value::UNDEFINED, args, true)
+        self.call_from_rust(callee, Value::UNDEFINED, args, true, None)
+    }
+
+    /// [`Context::construct`] with an explicit `new.target`.
+    pub(crate) fn construct_with_new_target(
+        &mut self,
+        callee: Value,
+        args: &[Value],
+        new_target: Gc<Object>,
+    ) -> JsResult<Value> {
+        self.call_from_rust(callee, Value::UNDEFINED, args, true, Some(new_target))
     }
 
     fn call_from_rust(
@@ -627,10 +637,11 @@ impl Context {
         this: Value,
         args: &[Value],
         construct: bool,
+        new_target: Option<Gc<Object>>,
     ) -> JsResult<Value> {
         let entry = self.begin_entry();
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.call_from_rust_inner(callee, this, args, construct)
+            self.call_from_rust_inner(callee, this, args, construct, new_target)
         }));
         self.end_entry(entry, result)
     }
@@ -642,6 +653,7 @@ impl Context {
         this: Value,
         args: &[Value],
         construct: bool,
+        new_target: Option<Gc<Object>>,
     ) -> JsResult<Value> {
         let _scope = StackScope::enter();
         self.enter_rust_call()?;
@@ -655,7 +667,7 @@ impl Context {
         self.zeal_point();
         let result = match self.check_heap_limit().and_then(|()| self.poll_interrupt()) {
             Err(thrown) => Err(thrown),
-            Ok(()) => match self.begin_call(base, construct) {
+            Ok(()) => match self.begin_call(base, construct, new_target) {
                 Ok(Called::Returned(v)) => Ok(v),
                 Ok(Called::Entered) => self.run(entry),
                 Err(thrown) => Err(thrown),
@@ -687,7 +699,15 @@ impl Context {
     /// A native callee runs to completion and its slots are popped. A script
     /// callee gets a frame, which the caller must run; [`Context::run`]
     /// removes the slots when the frame returns.
-    pub(crate) fn begin_call(&mut self, base: usize, construct: bool) -> JsResult<Called> {
+    pub(crate) fn begin_call(
+        &mut self,
+        base: usize,
+        construct: bool,
+        new_target: Option<Gc<Object>>,
+    ) -> JsResult<Called> {
+        // `None` means `new.target` is the callee itself. The caller keeps
+        // an explicit new target alive for the whole call.
+        let mut new_target = new_target;
         loop {
             let callee_value = self.vm.stack[base + 1];
             let target = match callee_value.as_object() {
@@ -734,6 +754,9 @@ impl Context {
                     if !construct {
                         self.vm.stack[base] = bound_this;
                     }
+                    if new_target == Some(callee) {
+                        new_target = None;
+                    }
                     self.vm.stack[base + 1] = Value::object(bound_target);
                     self.vm
                         .stack
@@ -741,7 +764,7 @@ impl Context {
                 }
                 Target::Native(f, realm) => {
                     if construct {
-                        let this = self.construct_this(callee, realm)?;
+                        let this = self.construct_this(new_target.unwrap_or(callee), realm)?;
                         self.vm.stack[base] = this;
                     }
                     // The arguments stay on the stack; this is only a view
@@ -751,7 +774,7 @@ impl Context {
                         this: self.vm.stack[base],
                         args: &args,
                         callee,
-                        new_target: construct.then_some(callee),
+                        new_target: construct.then_some(new_target.unwrap_or(callee)),
                     };
                     let mut result = self.run_native(realm, f, &call_args)?;
                     if self.interrupt.terminating {
@@ -772,7 +795,7 @@ impl Context {
                         this: self.vm.stack[base],
                         args: &args,
                         callee,
-                        new_target: construct.then_some(callee),
+                        new_target: construct.then_some(new_target.unwrap_or(callee)),
                     };
                     let result = self.run_native(realm, NativeCode::Raw(f), &call_args)?;
                     if self.interrupt.terminating {
@@ -787,7 +810,7 @@ impl Context {
                 }
                 Target::Script(template, script, realm) => {
                     if construct {
-                        let this = self.construct_this(callee, realm)?;
+                        let this = self.construct_this(new_target.unwrap_or(callee), realm)?;
                         self.vm.stack[base] = this;
                     }
                     self.enter_function(base, callee, template, script, construct, realm)?;
