@@ -6,17 +6,21 @@
 
 //! `Text`: a node holding character data.
 
+use std::any::TypeId;
 use std::cell::{Cell, RefCell};
 
 use spacey_crow::bindings::{
-    DomObject, Fallible, InterfaceSpec, Reflector, StringificationBehavior, ToJsVal, convert,
-    reflect_dom_object, this_object, with_dom,
+    Castable, DerivedFrom, DomObject, DomRoot, HasParent, InterfaceSpec, Reflector,
+    StringificationBehavior, ToJsVal, convert, reflect_dom_object,
 };
 use spacey_crow::machine::{
-    AccessorSpec, Args, Class, HostObject, JsResult, Local, Obj, Scope, Tracer,
+    AccessorSpec, Args, Class, HostObject, HostView, JsResult, Local, Scope, Tracer, ViewFn,
+    exact_view,
 };
 
+use crate::event::EventTarget;
 use crate::node::{NODE, NODE_CLASS, Node};
+use crate::this_root;
 
 thread_local! {
     static DROPS: Cell<usize> = const { Cell::new(0) };
@@ -34,9 +38,8 @@ static TEXT_CLASS: Class = Class {
 
 /// The Rust side of a `Text` node.
 pub struct Text {
-    reflector: Reflector,
-    /// The tree fields.
-    pub node: Node,
+    /// The parent part.
+    node: Node,
     /// The character data.
     pub data: RefCell<String>,
 }
@@ -55,22 +58,49 @@ impl HostObject for Text {
     }
 }
 
+impl HostView for Text {
+    fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+        exact_view::<Text>(concrete)
+    }
+}
+
 impl DomObject for Text {
     const INTERFACE: &'static InterfaceSpec = &TEXT;
 
     fn reflector(&self) -> &Reflector {
-        &self.reflector
+        self.node.reflector()
     }
 }
 
+impl HasParent for Text {
+    type Parent = Node;
+
+    fn as_parent(&self) -> &Node {
+        &self.node
+    }
+}
+
+impl DerivedFrom<Node> for Text {
+    fn as_base(&self) -> &Node {
+        self.as_parent()
+    }
+}
+
+impl DerivedFrom<EventTarget> for Text {
+    fn as_base(&self) -> &EventTarget {
+        self.as_parent().as_parent()
+    }
+}
+
+impl Castable for Text {}
+
 /// A new `Text` node holding `data`, reflected in the current realm.
-pub fn new_text<'s>(s: &mut Scope<'s>, data: String) -> Fallible<Local<'s, Obj>> {
+pub fn new_text(s: &mut Scope<'_>, data: String) -> JsResult<DomRoot<Text>> {
     let text = Box::new(Text {
-        reflector: Reflector::new(),
-        node: Node::new(),
+        node: Node::new_inherited(),
         data: RefCell::new(data),
     });
-    Ok(reflect_dom_object(s, text)?)
+    reflect_dom_object(s, text)
 }
 
 static TEXT_ATTRIBUTES: [AccessorSpec; 1] = [AccessorSpec {
@@ -88,19 +118,19 @@ pub static TEXT: InterfaceSpec = InterfaceSpec {
 };
 
 fn get_data<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &TEXT, "data")?;
-    let result = with_dom::<Text, _>(s, this, |t| t.data.borrow().clone()).expect("a Text");
+    let this = this_root::<Text>(s, args, &TEXT, "data")?;
+    let result = this.data.borrow().clone();
     Ok(result.to_js(s))
 }
 
 fn set_data<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &TEXT, "data")?;
+    let this = this_root::<Text>(s, args, &TEXT, "data")?;
     let value: String = convert(
         s,
         args.get(0),
         StringificationBehavior::Empty,
         "Text.data setter",
     )?;
-    with_dom::<Text, _>(s, this, |t| *t.data.borrow_mut() = value).expect("a Text");
+    *this.data.borrow_mut() = value;
     Ok(s.undefined())
 }

@@ -14,9 +14,11 @@
 //!
 //! [`error_info_from_exception`]: crate::bindings::error_info_from_exception
 
+use std::any::TypeId;
+
 use crate::machine::{
-    AccessorSpec, Args, Class, ConstantSpec, ConstantValue, ErrorKind, HostObject, JsResult, Local,
-    Obj, Scope, ScriptLocation, ValueType,
+    AccessorSpec, Args, Class, ConstantSpec, ConstantValue, ErrorKind, HostObject, HostView,
+    JsResult, Local, Obj, Scope, ScriptLocation, ValueType, ViewFn, exact_view,
 };
 
 use crate::bindings::error::ErrorInfo;
@@ -162,6 +164,12 @@ impl HostObject for DomException {
     const CLASS: &'static Class = &DOM_EXCEPTION_CLASS;
 }
 
+impl HostView for DomException {
+    fn view_of(concrete: TypeId) -> Option<ViewFn<DomException>> {
+        exact_view::<DomException>(concrete)
+    }
+}
+
 impl DomObject for DomException {
     const INTERFACE: &'static InterfaceSpec = &DOM_EXCEPTION;
 
@@ -188,7 +196,9 @@ pub(crate) fn new_dom_exception<'s>(
         message,
         location,
     };
-    reflect_dom_object(s, Box::new(exception))
+    Ok(reflect_dom_object(s, Box::new(exception))?
+        .reflector()
+        .get_jsobject(s))
 }
 
 /// The error info of `obj` if it is a `DOMException`: `"{name}: {message}"`
