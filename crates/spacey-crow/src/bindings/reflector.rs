@@ -512,7 +512,8 @@ pub fn create_global<T: DomObject>(
     let root = link_reflector::<T>(s, global);
     s.enter_realm(&realm, |n| {
         let proto = interface_prototype(n, T::INTERFACE)?;
-        n.set_prototype_of(global, Some(proto));
+        let changed = n.set_prototype_of(global, Some(proto));
+        debug_assert!(changed, "a new global's prototype can be set");
         define_unforgeables(n, global, T::INTERFACE)
     })?;
     Ok((realm, root))

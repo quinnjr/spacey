@@ -823,7 +823,8 @@ impl<'s> Scope<'s> {
     ///
     /// # Errors
     ///
-    /// As [`Scope::call`].
+    /// As [`Scope::call`]; also a `TypeError` if `new_target` is not a
+    /// constructor.
     ///
     /// # Examples
     ///

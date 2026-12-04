@@ -628,6 +628,9 @@ impl Context {
         args: &[Value],
         new_target: Gc<Object>,
     ) -> JsResult<Value> {
+        if !crate::machine::context::is_constructor(Value::object(new_target)) {
+            return Err(self.throw_error(ErrorKind::Type, "new.target is not a constructor"));
+        }
         self.call_from_rust(callee, Value::UNDEFINED, args, true, Some(new_target))
     }
 
@@ -1461,6 +1464,65 @@ mod tests {
         assert_eq!(eval_in(&mut cx, "slot();"), Ok("kept".to_owned()));
         define_native(&mut cx, "empty", native_slot, &[]);
         assert_eq!(eval_in(&mut cx, "empty();"), Ok("undefined".to_owned()));
+    }
+
+    fn native_echo_new_target(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+        Ok(args.new_target.map_or(Value::UNDEFINED, Value::object))
+    }
+
+    #[test]
+    fn test_construct_with_new_target_through_bound_function() {
+        let mut cx = Context::new();
+        define_native(&mut cx, "echo", native_echo_new_target, &[]);
+        eval_in(
+            &mut cx,
+            "var bound = echo.bind(null); var other = function () {};",
+        )
+        .unwrap();
+        let get = |cx: &mut Context, name: &str| {
+            let src = format!("{name};");
+            let origin = crate::machine::ScriptOrigin {
+                name: "t.js",
+                line: 1,
+            };
+            cx.evaluate(&src, &origin).unwrap()
+        };
+        let (echo, bound, other) = (
+            get(&mut cx, "echo"),
+            get(&mut cx, "bound"),
+            get(&mut cx, "other"),
+        );
+        let obj = |v: Value| v.as_object().unwrap();
+        // new.target equal to the bound function resets to its target.
+        let got = cx
+            .construct_with_new_target(bound, &[], obj(bound))
+            .unwrap();
+        assert_eq!(got.as_object(), echo.as_object());
+        // Another new.target passes through the bound function.
+        let got = cx
+            .construct_with_new_target(bound, &[], obj(other))
+            .unwrap();
+        assert_eq!(got.as_object(), other.as_object());
+        // Without an explicit target it is the callee, as before.
+        assert_eq!(
+            cx.construct(echo, &[]).unwrap().as_object(),
+            echo.as_object()
+        );
+    }
+
+    #[test]
+    fn test_construct_with_new_target_rejects_non_constructor() {
+        let mut cx = Context::new();
+        define_native(&mut cx, "echo", native_echo_new_target, &[]);
+        let origin = crate::machine::ScriptOrigin {
+            name: "t.js",
+            line: 1,
+        };
+        let echo = cx.evaluate("echo;", &origin).unwrap();
+        let plain = cx.evaluate("({});", &origin).unwrap();
+        let r = cx.construct_with_new_target(echo, &[], plain.as_object().unwrap());
+        assert!(r.is_err());
+        cx.take_exception();
     }
 
     fn native_new_target(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {

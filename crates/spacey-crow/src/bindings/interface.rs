@@ -408,45 +408,8 @@ pub(crate) fn define_unforgeables(
     if let Some(parent) = spec.parent {
         define_unforgeables(s, obj, parent)?;
     }
-    for method in spec.unforgeable_methods {
-        s.nested(|n| {
-            let f = n.new_function(method.name, method.arity, method.call, &[]);
-            let desc = Descriptor {
-                value: Some(f.value()),
-                writable: Some(false),
-                enumerable: Some(method.enumerable),
-                configurable: Some(false),
-                ..Descriptor::default()
-            };
-            define_or_throw(n, spec, obj, method.name, method.name, desc)
-        })?;
-    }
-    for attr in spec.unforgeable_attributes {
-        assert!(
-            attr.get.is_some() || attr.set.is_some(),
-            "AccessorSpec {:?} has neither a getter nor a setter",
-            attr.name
-        );
-        s.nested(|n| {
-            let get = attr.get.map(|f| {
-                n.new_function(&format!("get {}", attr.name), 0, f, &[])
-                    .value()
-            });
-            let set = attr.set.map(|f| {
-                n.new_function(&format!("set {}", attr.name), 1, f, &[])
-                    .value()
-            });
-            let desc = Descriptor {
-                get,
-                set,
-                enumerable: Some(attr.enumerable),
-                configurable: Some(false),
-                ..Descriptor::default()
-            };
-            define_or_throw(n, spec, obj, attr.name, attr.name, desc)
-        })?;
-    }
-    Ok(())
+    s.define_methods_with(obj, spec.unforgeable_methods, false, false)?;
+    s.define_accessors_with(obj, spec.unforgeable_attributes, false)
 }
 
 /// The prototype for an instance made by `new` on `new_target`, as WebIDL

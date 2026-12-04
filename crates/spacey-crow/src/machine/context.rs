@@ -86,6 +86,16 @@ pub(crate) fn is_callable(v: Value) -> bool {
     })
 }
 
+/// Whether `v` has a `[[Construct]]`: a function, or a host object whose
+/// class has a `construct` hook.
+pub(crate) fn is_constructor(v: Value) -> bool {
+    v.as_object().is_some_and(|o| match &*o.kind() {
+        ObjectKind::Function(_) => true,
+        ObjectKind::Host(data) => data.class().construct.is_some(),
+        _ => false,
+    })
+}
+
 /// A seed for a context's `Math.random`: the time, a per-process counter
 /// and an address, mixed by SplitMix64 (never zero).
 fn random_seed() -> u64 {
