@@ -75,6 +75,7 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::ptr;
 use std::rc::Rc;
@@ -988,6 +989,20 @@ impl<T: DomObject> PartialEq for DomRoot<T> {
 
 impl<T: DomObject> Eq for DomRoot<T> {}
 
+/// Hashes the object's identity, as the [`Dom`] of the same object does.
+impl<T: DomObject> Hash for DomRoot<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_ptr().hash(state);
+    }
+}
+
+/// Whether the member points at this root's object.
+impl<T: DomObject> PartialEq<Dom<T>> for DomRoot<T> {
+    fn eq(&self, other: &Dom<T>) -> bool {
+        self.0.as_ptr() == other.0.as_ptr()
+    }
+}
+
 impl<T: DomObject> fmt::Debug for DomRoot<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DomRoot")
@@ -1004,6 +1019,13 @@ impl<T: DomObject> fmt::Debug for DomRoot<T> {
 /// keeps that object alive: a clone held outside a traced owner (a local
 /// variable, a Rust collection) does not, and [`Dom::as_rooted`] on it
 /// panics once the target is collected.
+///
+/// A `Dom` compares and hashes by object identity, so it can key a
+/// traced `HashMap` or `HashSet`: two members made independently for the
+/// same object are equal and hash alike, and equal the [`DomRoot`] of that
+/// object. Identity needs no rooting, so it works in a `trace` hook and
+/// after the target is collected (see
+/// [`AnyHostRef::as_ptr`](crate::machine::AnyHostRef::as_ptr)).
 ///
 /// # Examples
 ///
@@ -1050,6 +1072,42 @@ impl<T: DomObject> Clone for Dom<T> {
     }
 }
 
+/// Compares object identity.
+impl<T: DomObject> PartialEq for Dom<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T: DomObject> Eq for Dom<T> {}
+
+/// Hashes the object's identity, as the [`DomRoot`] of the same object
+/// does.
+impl<T: DomObject> Hash for Dom<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+/// Whether the member points at the object `other` is (or is the `T`
+/// part of). An object never reflected is no member's target.
+impl<T: DomObject> PartialEq<&T> for Dom<T> {
+    fn eq(&self, other: &&T) -> bool {
+        other
+            .reflector()
+            .0
+            .get()
+            .is_some_and(|link| link.host.as_ptr() == self.0.as_ptr())
+    }
+}
+
+/// Whether the member points at the root's object.
+impl<T: DomObject> PartialEq<DomRoot<T>> for Dom<T> {
+    fn eq(&self, other: &DomRoot<T>) -> bool {
+        other == self
+    }
+}
+
 impl<T: DomObject> fmt::Debug for Dom<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dom")
@@ -1061,11 +1119,15 @@ impl<T: DomObject> fmt::Debug for Dom<T> {
 
 impl<T: DomObject> Dom<T> {
     /// A traced member pointing at the object `obj` is (or is the `T`
-    /// part of).
+    /// part of). It shares the reflector's own weak handle and does not
+    /// root the object, so it also works while the object's context is
+    /// being dropped or the object is being swept (rooting the member
+    /// then panics, as [`Dom::as_rooted`] says).
     ///
     /// # Panics
     ///
-    /// As [`DomRoot::from_ref`].
+    /// Panics if `obj` has not been passed to [`reflect_dom_object`], or
+    /// if `T`'s [`HostView`] does not accept the object's concrete type.
     ///
     /// # Examples
     ///
@@ -1100,7 +1162,13 @@ impl<T: DomObject> Dom<T> {
     /// Dom::from_ref(&text); // panics: never reflected
     /// ```
     pub fn from_ref(obj: &T) -> Dom<T> {
-        DomRoot::from_ref(obj).as_traced()
+        let member = obj.reflector().host().typed::<T>().unwrap_or_else(|| {
+            panic!(
+                "Dom::from_ref: {}'s HostView does not accept the object's concrete type",
+                T::INTERFACE.name
+            )
+        });
+        Dom(member)
     }
 
     /// A root of the target.
@@ -1244,7 +1312,10 @@ impl<T: DomObject> MutNullableDom<T> {
     ///
     /// # Panics
     ///
-    /// As [`DomRoot::from_ref`], when `initial` is `Some`.
+    /// As [`Dom::from_ref`], when `initial` is `Some`: if the object has
+    /// not been reflected, or `T`'s [`HostView`] does not accept it. It
+    /// does not root the object, so it works on one whose context was
+    /// dropped or that is being swept.
     ///
     /// # Examples
     ///
@@ -1343,7 +1414,10 @@ impl<T: DomObject> MutNullableDom<T> {
     ///
     /// # Panics
     ///
-    /// As [`DomRoot::from_ref`], when `value` is `Some`.
+    /// As [`Dom::from_ref`], when `value` is `Some`: if the object has not
+    /// been reflected, or `T`'s [`HostView`] does not accept it. It does
+    /// not root the object, so it works on one whose context was dropped
+    /// or that is being swept.
     ///
     /// # Examples
     ///
@@ -1663,6 +1737,125 @@ mod tests {
         fn reflector(&self) -> &Reflector {
             &self.reflector
         }
+    }
+
+    /// The hash of `value` under the standard hasher.
+    fn hash_of(value: &impl Hash) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn test_dom_identity_equal_and_hash_alike() {
+        let mut cx = Context::new();
+        let dropped = Rc::new(Cell::new(false));
+        cx.scope(|s| {
+            let a = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
+            let b = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
+            let (a1, a2) = (Dom::from_ref(&*a), Dom::from_ref(&*a));
+            let b1 = Dom::from_ref(&*b);
+            assert!(a1 == a2 && a1 != b1);
+            assert_eq!(hash_of(&a1), hash_of(&a2));
+            assert_eq!(hash_of(&a1), hash_of(&a));
+            assert_eq!(hash_of(&a), hash_of(&a.clone()));
+            assert!(a1 == &*a && a1 != &*b);
+            assert!(a1 == a && a == a1 && a1 != b && b != a1);
+            assert!(a.as_traced() == a1);
+            let unreflected = Thing::new(&dropped);
+            assert!(a1 != &*unreflected);
+        });
+    }
+
+    #[test]
+    fn test_dom_hash_set_membership_across_collection() {
+        use std::collections::HashSet;
+
+        let mut cx = Context::new();
+        let dropped = Rc::new(Cell::new(false));
+        let (a, b, set) = cx.scope(|s| {
+            let a = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
+            let b = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
+            let set: HashSet<Dom<Thing>> =
+                [Dom::from_ref(&*a), Dom::from_ref(&*b), Dom::from_ref(&*a)]
+                    .into_iter()
+                    .collect();
+            (a, b, set)
+        });
+        assert_eq!(set.len(), 2);
+        cx.scope(|s| s.collect_garbage());
+        cx.scope(|s| s.collect_garbage());
+        assert!(set.contains(&Dom::from_ref(&*a)));
+        assert!(set.contains(&b.as_traced()));
+        let roots: HashSet<DomRoot<Thing>> = [a.clone(), a.clone(), b.clone()].into();
+        assert_eq!(roots.len(), 2);
+        assert!(roots.contains(&a));
+    }
+
+    #[test]
+    fn test_dom_identity_after_target_collected() {
+        let mut cx = Context::new();
+        let dropped = Rc::new(Cell::new(false));
+        let (member, again, other) = cx.scope(|s| {
+            let t = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
+            let o = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
+            (Dom::from_ref(&*t), t.as_traced(), Dom::from_ref(&*o))
+        });
+        cx.scope(|s| s.collect_garbage());
+        assert!(dropped.get());
+        assert!(member == again && member != other);
+        assert_eq!(hash_of(&member), hash_of(&again));
+    }
+
+    static FINALIZED_CLASS: Class = Class::new("Finalized");
+    static FINALIZED: InterfaceSpec = InterfaceSpec::new("Finalized", &FINALIZED_CLASS);
+
+    /// A DOM object that makes a member of itself from its `Drop`.
+    struct Finalized {
+        reflector: Reflector,
+        matched: Rc<Cell<Option<bool>>>,
+    }
+
+    impl Drop for Finalized {
+        fn drop(&mut self) {
+            let member = Dom::from_ref(&*self);
+            self.matched.set(Some(member == &*self));
+        }
+    }
+
+    impl HostObject for Finalized {
+        const CLASS: &'static Class = &FINALIZED_CLASS;
+    }
+
+    impl HostView for Finalized {
+        fn view_of(concrete: TypeId) -> Option<ViewFn<Finalized>> {
+            exact_view::<Finalized>(concrete)
+        }
+    }
+
+    impl DomObject for Finalized {
+        const INTERFACE: &'static InterfaceSpec = &FINALIZED;
+
+        fn reflector(&self) -> &Reflector {
+            &self.reflector
+        }
+    }
+
+    #[test]
+    fn test_dom_from_ref_works_while_swept() {
+        let mut cx = Context::new();
+        let matched = Rc::new(Cell::new(None));
+        cx.scope(|s| {
+            let f = Box::new(Finalized {
+                reflector: Reflector::new(),
+                matched: Rc::clone(&matched),
+            });
+            reflect_dom_object(s, f).unwrap();
+        });
+        cx.scope(|s| s.collect_garbage());
+        assert_eq!(matched.get(), Some(true));
     }
 
     #[test]
