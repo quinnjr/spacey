@@ -293,6 +293,11 @@ impl Parser {
     fn resolve_tag(&self, token: &Token) -> YResult<String> {
         let (handle, suffix) = (&token.text, &token.text2);
         if handle.is_empty() {
+            // A verbatim tag; `!<!>` would be the non-specific tag, which
+            // cannot be written verbatim (YAML 1.2 example 6.25).
+            if suffix == "!" {
+                return Err(YamlError::new(token.mark, "invalid verbatim tag '!<!>'"));
+            }
             return Ok(suffix.clone());
         }
         if handle == "!" && suffix.is_empty() {

@@ -16,6 +16,7 @@
 //! out of the heap as they are written.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use super::compose::{Scalar, resolve_plain};
 use super::scanner::is_printable;
@@ -62,7 +63,7 @@ enum Replacer {
     None,
     Function(Value),
     /// The property list of an array replacer, rooted for the whole call.
-    Keys(Vec<PropertyKey>),
+    Keys(Rc<[PropertyKey]>),
 }
 
 /// The output, with its length in UTF-16 code units (what the string
@@ -163,7 +164,7 @@ fn read_replacer(cx: &mut Context, replacer: Value) -> JsResult<Replacer> {
             keys.push(key);
         }
     }
-    Ok(Replacer::Keys(keys))
+    Ok(Replacer::Keys(keys.into()))
 }
 
 /// The indentation width: a number clamped to 1..=10, or the first ten
@@ -411,10 +412,10 @@ impl Serializer {
     ) -> JsResult<bool> {
         // The keys are fixed before any property is read (ES5 15.12.3 JO
         // step 6), so getters cannot change which properties are written.
-        let mut keys: Vec<PropertyKey> = Vec::new();
-        if let Replacer::Keys(names) = &self.replacer {
-            keys.clone_from(names);
+        let keys: Rc<[PropertyKey]> = if let Replacer::Keys(names) = &self.replacer {
+            Rc::clone(names)
         } else {
+            let mut keys = Vec::new();
             let (own, listed) = cx.own_keys_listed(object)?;
             for &key in &own {
                 root_key(cx, key);
@@ -429,9 +430,10 @@ impl Serializer {
                     keys.push(key);
                 }
             }
-        }
+            keys.into()
+        };
         let mut written = false;
-        for key in keys {
+        for &key in keys.iter() {
             cx.check_interrupt()?;
             written |= cx.root_scope(|cx| self.write_entry(cx, object, key, place, !written))?;
         }

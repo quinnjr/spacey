@@ -629,3 +629,27 @@ fn test_parse_byte_order_mark_only_in_a_document_prefix() {
     let e = error("YAML.parse('\\ufeffa: b: c');");
     assert!(e.contains("column 6"), "{e}");
 }
+
+#[test]
+fn test_parse_flow_mapping_keys_have_no_length_limit() {
+    let src = "var k = new Array(1101).join('k');
+        var a = YAML.parse('{\"' + k + '\": 1}'), b = YAML.parse('{\"a\": {' + k + ': 2}}');
+        var c = YAML.parse('{' + k + '\\n  : 3, x: [{' + k + ': 4}]}');
+        a[k] + ',' + b.a[k] + ',' + c[k] + ',' + c.x[0][k];";
+    assert_eq!(ok(src), "1,2,3,4");
+    // Block keys and flow sequence pairs keep the 1024 limit.
+    let long = "new Array(1101).join('k')";
+    assert!(error(&format!("YAML.parse({long} + ': 1');")).contains("SyntaxError"));
+    assert!(error(&format!("YAML.parse('[' + {long} + ': 1]');")).contains("SyntaxError"));
+    // Deeply nested flow mapping keys left open over many lines stay
+    // linear (the keys are collections, so composing then fails).
+    let src = "var n = 20000;
+        YAML.parse(new Array(n + 1).join('{\\n') + 'b' + new Array(n + 1).join('}'));";
+    assert!(error(src).contains("a mapping key must be a scalar"));
+}
+
+#[test]
+fn test_parse_rejects_bad_verbatim_tag_and_indicator() {
+    assert!(error("YAML.parse('!<!> 12');").contains("invalid verbatim tag"));
+    assert!(error("YAML.parse('|10\\n x');").contains("one digit"));
+}

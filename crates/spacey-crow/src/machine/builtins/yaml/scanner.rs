@@ -203,6 +203,9 @@ pub(crate) struct Scanner {
     /// keys were saved in this order, so positions and token numbers
     /// increase along it: the oldest key is at the front.
     possible_keys: VecDeque<usize>,
+    /// Likewise for keys in flow mappings, which may be any length and
+    /// span lines (YAML 1.2 7.4.1), so are never stale.
+    flow_map_keys: VecDeque<usize>,
     /// The line [`Scanner::stale_simple_keys`] last checked.
     stale_checked_line: usize,
     /// Whether anything but blanks (or a byte order mark) has been passed
@@ -258,6 +261,7 @@ impl Scanner {
             simple_key_allowed: false,
             simple_keys: Vec::new(),
             possible_keys: VecDeque::new(),
+            flow_map_keys: VecDeque::new(),
             stale_checked_line: 0,
             content_on_line: false,
             bom_allowed: true,
@@ -305,9 +309,10 @@ impl Scanner {
                 self.stale_simple_keys()?;
                 // The oldest possible key has the lowest token number, and
                 // no token at or after it may be handed out yet.
-                need = self.possible_keys.front().is_some_and(|&level| {
-                    self.simple_keys[level].token_number == self.tokens_taken
-                });
+                let holds =
+                    |level: &usize| self.simple_keys[*level].token_number == self.tokens_taken;
+                need = self.possible_keys.front().is_some_and(holds)
+                    || self.flow_map_keys.front().is_some_and(holds);
             }
             if !need {
                 return Ok(());
@@ -404,7 +409,8 @@ impl Scanner {
 
     /// Drops the simple keys that can no longer be keys: those more than
     /// 1024 characters back, and (when the line has changed) those on an
-    /// earlier line, unless in a flow mapping (`{"a"\n: b}`).
+    /// earlier line. Keys in flow mappings are not in `possible_keys`, as
+    /// neither limit applies to them (`{"a"\n: b}`).
     fn stale_simple_keys(&mut self) -> YResult<()> {
         let mark = self.mark;
         // Positions increase along `possible_keys`, so the keys too far
@@ -454,7 +460,8 @@ impl Scanner {
                 mark: self.mark,
             };
             *self.simple_keys.last_mut().expect("a simple key slot") = key;
-            self.possible_keys.push_back(self.simple_keys.len() - 1);
+            let level = self.simple_keys.len() - 1;
+            self.key_queue(level).push_back(level);
         }
         Ok(())
     }
@@ -468,10 +475,19 @@ impl Scanner {
             }
             key.possible = false;
             // The innermost level's key is the newest possible one.
-            debug_assert_eq!(self.possible_keys.back(), Some(&level));
-            self.possible_keys.pop_back();
+            let popped = self.key_queue(level).pop_back();
+            debug_assert_eq!(popped, Some(level));
         }
         Ok(())
+    }
+
+    /// The queue tracking the possible key of `level`.
+    fn key_queue(&mut self, level: usize) -> &mut VecDeque<usize> {
+        if level > 0 && !self.flow_sequences[level - 1] {
+            &mut self.flow_map_keys
+        } else {
+            &mut self.possible_keys
+        }
     }
 
     fn increase_flow_level(&mut self, sequence: bool) {
@@ -792,7 +808,8 @@ impl Scanner {
                 .last_mut()
                 .expect("a simple key slot")
                 .possible = false;
-            self.possible_keys.pop_back();
+            let level = self.simple_keys.len() - 1;
+            self.key_queue(level).pop_back();
             self.simple_key_allowed = false;
         } else {
             if self.flow_level == 0 {
@@ -1062,10 +1079,15 @@ impl Scanner {
                     chomping = if self.ch(0) == '+' { 1 } else { -1 };
                     self.skip();
                 }
-                '0' => return self.error("a block scalar's indentation indicator cannot be 0"),
+                '0' if increment == 0 => {
+                    return self.error("a block scalar's indentation indicator cannot be 0");
+                }
                 c @ '1'..='9' if increment == 0 => {
                     increment = c.to_digit(10).expect("a digit") as usize;
                     self.skip();
+                }
+                '0'..='9' => {
+                    return self.error("a block scalar's indentation indicator is one digit");
                 }
                 _ => break,
             }
