@@ -1750,19 +1750,47 @@ impl<'a> Parser<'a> {
     /// When TypeScript mode is enabled, the parser will recognize TypeScript
     /// keywords and syntax, and strip type annotations at parse time.
     ///
+    /// Called before anything is parsed, it applies from the first token,
+    /// which is lexed again. Called mid-parse, it applies only to the tokens
+    /// after the current one, which keeps the lexing of the old mode.
+    ///
     /// # Arguments
     ///
     /// * `enabled` - Set to `true` to enable TypeScript parsing
     ///
     /// # Examples
     ///
-    /// ```rust,ignore
-    /// let mut parser = Parser::new("const x: number = 42;");
+    /// ```
+    /// use spacey_crow::parser::Parser;
+    ///
+    /// let mut parser = Parser::new("type Id = number; const x: Id = 42;");
     /// parser.set_typescript_mode(true);
-    /// let ast = parser.parse_program()?;
+    /// let ast = parser.parse_program().expect("Should parse");
+    /// assert_eq!(ast.body.len(), 2);
     /// ```
     pub fn set_typescript_mode(&mut self, enabled: bool) {
-        self.scanner.set_typescript_mode(enabled);
+        if enabled == self.is_typescript_mode() {
+            return;
+        }
+        // `new` has already lexed the first token in the old mode. Before
+        // anything is consumed, lex it again so that a script may start with
+        // a TypeScript-only keyword such as `type` or `interface`.
+        if self.at_start() {
+            self.scanner = if enabled {
+                Scanner::new_typescript(self.source)
+            } else {
+                Scanner::new(self.source)
+            };
+            self.current = self.scanner.next_token();
+        } else {
+            self.scanner.set_typescript_mode(enabled);
+        }
+    }
+
+    /// Whether no token has been consumed yet: `previous` is still the `Eof`
+    /// placeholder at offset 0 that `new` and `new_typescript` start with.
+    fn at_start(&self) -> bool {
+        self.previous.kind == TokenKind::Eof && self.previous.span == crate::lexer::Span::new(0, 0)
     }
 
     /// Check if the parser is in TypeScript mode.

@@ -187,13 +187,63 @@ impl From<Error> for ScriptError {
 /// discard_realm(realm);
 /// ```
 pub fn evaluate_in_realm(realm: RealmId, source: &str) -> Result<Completion, ScriptError> {
+    with_realm_engine(realm, |engine| engine.eval(source))
+}
+
+/// Evaluates `source` as a TypeScript classic script in the realm `realm`
+/// of the current thread, creating the realm on first use.
+///
+/// Types are erased while parsing and the rest runs as JavaScript in the
+/// same global as [`evaluate_in_realm`]; nothing is type-checked. This is
+/// what Crow runs for `<script type="text/typescript">`.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_crow::bindings::{
+///     Completion, RealmId, discard_realm, evaluate_in_realm, evaluate_typescript_in_realm,
+/// };
+///
+/// let realm = RealmId(5);
+/// evaluate_typescript_in_realm(realm, "function double(n: number): number { return n * 2; }")
+///     .unwrap();
+/// // TypeScript and JavaScript scripts share the realm's global.
+/// assert_eq!(evaluate_in_realm(realm, "double(21);"), Ok(Completion::Number(42.0)));
+/// discard_realm(realm);
+/// ```
+///
+/// # Errors
+///
+/// Returns a [`ScriptError`] if the source does not parse or throws:
+///
+/// ```
+/// use spacey_crow::bindings::{
+///     RealmId, ScriptErrorKind, discard_realm, evaluate_typescript_in_realm,
+/// };
+///
+/// let realm = RealmId(6);
+/// let error = evaluate_typescript_in_realm(realm, "let x: number = ;").unwrap_err();
+/// assert_eq!(error.kind, ScriptErrorKind::Syntax);
+/// discard_realm(realm);
+/// ```
+pub fn evaluate_typescript_in_realm(
+    realm: RealmId,
+    source: &str,
+) -> Result<Completion, ScriptError> {
+    with_realm_engine(realm, |engine| engine.eval_typescript(source))
+}
+
+/// Runs `eval` on the engine of `realm`, creating the realm on first use.
+fn with_realm_engine(
+    realm: RealmId,
+    eval: impl FnOnce(&mut Engine) -> Result<OwnedValue, Error>,
+) -> Result<Completion, ScriptError> {
     // The engine is taken out of the map while it runs so that the
     // thread-local is never borrowed across script execution.
     let mut engine = REALMS
         .with_borrow_mut(|realms| realms.remove(&realm))
         .unwrap_or_default();
-    let result = engine
-        .eval(source)
+    let result = eval(&mut engine)
         .map(Completion::new)
         .map_err(ScriptError::from);
     REALMS.with_borrow_mut(|realms| realms.insert(realm, engine));
@@ -404,6 +454,82 @@ mod tests {
         assert_eq!(error.to_string(), "Uncaught exception: Error: boom");
         let error = evaluate_in_realm(realm, "null.x;").unwrap_err();
         assert_eq!(error.kind, ScriptErrorKind::Type);
+        discard_realm(realm);
+    }
+
+    #[test]
+    fn test_evaluate_typescript_in_realm_strips_annotations() {
+        let realm = RealmId(150);
+        assert_eq!(
+            evaluate_typescript_in_realm(realm, "const x: number = 2 + 2; x;"),
+            Ok(Completion::Number(4.0))
+        );
+        discard_realm(realm);
+    }
+
+    #[test]
+    fn test_evaluate_typescript_in_realm_erases_type_only_declarations() {
+        let realm = RealmId(151);
+        let source = "
+            type Id = string | number;
+            interface User { name: string; id: Id }
+            function greet<T extends User>(user: T): string {
+                return 'hi ' + (user.name as string);
+            }
+            greet({ name: 'crow', id: 1 });
+        ";
+        assert_eq!(
+            evaluate_typescript_in_realm(realm, source),
+            Ok(Completion::String("hi crow".to_string()))
+        );
+        discard_realm(realm);
+    }
+
+    #[test]
+    fn test_evaluate_typescript_in_realm_runs_enums() {
+        let realm = RealmId(152);
+        let source = "enum Color { Red, Green, Blue } Color.Blue + ':' + Color[1];";
+        assert_eq!(
+            evaluate_typescript_in_realm(realm, source),
+            Ok(Completion::String("2:Green".to_string()))
+        );
+        discard_realm(realm);
+    }
+
+    #[test]
+    fn test_evaluate_typescript_in_realm_shares_global_with_javascript() {
+        let realm = RealmId(153);
+        evaluate_in_realm(realm, "var base = 40;").unwrap();
+        evaluate_typescript_in_realm(realm, "var total: number = base + 2;").unwrap();
+        assert_eq!(
+            evaluate_in_realm(realm, "total;"),
+            Ok(Completion::Number(42.0))
+        );
+        discard_realm(realm);
+    }
+
+    #[test]
+    fn test_evaluate_typescript_in_realm_syntax_error_returns_syntax_kind() {
+        let realm = RealmId(154);
+        let error = evaluate_typescript_in_realm(realm, "let x: number = ;").unwrap_err();
+        assert_eq!(error.kind, ScriptErrorKind::Syntax);
+        discard_realm(realm);
+    }
+
+    #[test]
+    fn test_evaluate_typescript_in_realm_thrown_error_is_reported() {
+        let realm = RealmId(155);
+        let error = evaluate_typescript_in_realm(realm, "throw new TypeError('boom' as string);")
+            .unwrap_err();
+        assert_eq!(error.kind, ScriptErrorKind::Type);
+        discard_realm(realm);
+    }
+
+    #[test]
+    fn test_evaluate_in_realm_rejects_typescript_syntax() {
+        let realm = RealmId(156);
+        let error = evaluate_in_realm(realm, "let x: number = 1;").unwrap_err();
+        assert_eq!(error.kind, ScriptErrorKind::Syntax);
         discard_realm(realm);
     }
 }

@@ -279,4 +279,55 @@ mod tests {
         let program = parse_ts("let dir: 'north' | 'south' | 'east' | 'west' = 'north';");
         assert_eq!(program.body.len(), 1);
     }
+
+    #[test]
+    fn test_set_typescript_mode_relexes_leading_type_keyword() {
+        // `new` lexes the first token before the mode is switched on.
+        let mut parser = Parser::new("type ID = number; interface A {}");
+        parser.set_typescript_mode(true);
+        let program = parser.parse_program().expect("Should parse");
+        assert_eq!(program.body.len(), 2);
+        assert!(matches!(program.body[0], Statement::Empty));
+        assert!(matches!(program.body[1], Statement::Empty));
+    }
+
+    #[test]
+    fn test_set_typescript_mode_off_relexes_leading_type_as_identifier() {
+        let mut parser = Parser::new_typescript("type = 1;");
+        parser.set_typescript_mode(false);
+        let program = parser.parse_program().expect("Should parse");
+        assert!(matches!(program.body[0], Statement::Expression(_)));
+    }
+
+    #[test]
+    fn test_set_typescript_mode_mid_parse_applies_to_later_tokens() {
+        // Mid-parse, the current token (`0`) is already lexed; the mode
+        // applies from the token after it.
+        let mut parser = Parser::new("var a = 1; 0; type B = number;");
+        parser.parse_statement().expect("Should parse");
+        parser.set_typescript_mode(true);
+        let rest = parser.parse_program().expect("Should parse");
+        assert_eq!(rest.body.len(), 2);
+        assert!(matches!(rest.body[0], Statement::Expression(_)));
+        assert!(matches!(rest.body[1], Statement::Empty));
+    }
+
+    #[test]
+    fn test_set_typescript_mode_same_mode_keeps_current_token() {
+        // Setting the mode the parser already has must not lex again.
+        let mut parser = Parser::new_typescript("type A = number;");
+        parser.set_typescript_mode(true);
+        let program = parser.parse_program().expect("Should parse");
+        assert!(matches!(program.body[0], Statement::Empty));
+    }
+
+    #[test]
+    fn test_set_typescript_mode_off_mid_parse_lexes_type_as_identifier() {
+        let mut parser = Parser::new_typescript("let a: number = 1; 0; type = 2;");
+        parser.parse_statement().expect("Should parse");
+        parser.set_typescript_mode(false);
+        let rest = parser.parse_program().expect("Should parse");
+        assert_eq!(rest.body.len(), 2);
+        assert!(matches!(rest.body[1], Statement::Expression(_)));
+    }
 }
