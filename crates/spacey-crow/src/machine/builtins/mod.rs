@@ -44,6 +44,7 @@ pub(crate) mod object;
 pub(crate) mod regexp;
 pub(crate) mod string;
 pub(crate) mod symbol;
+pub(crate) mod yaml;
 
 /// Installs every built-in into the context's realm.
 pub(crate) fn install(cx: &mut Context) {
@@ -63,6 +64,7 @@ pub(crate) fn install(cx: &mut Context) {
     date::install(cx);
     regexp::install(cx);
     console::install(cx);
+    yaml::install(cx);
 }
 
 /// Defines `value` under `name` on a built-in object with `attributes`;
