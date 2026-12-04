@@ -28,7 +28,7 @@
 //!
 //! use spacey_crow::bindings::{
 //!     DomObject, InterfaceSpec, Iterable, Reflector, define_iterator_symbol,
-//!     interface_prototype, iterable_methods, reflect_dom_object, with_dom,
+//!     interface_prototype, iterable_methods, reflect_dom_object,
 //! };
 //! use spacey_crow::machine::{
 //!     Class, Context, HostObject, HostView, JsResult, Local, MethodSpec, Obj, Scope,
@@ -60,10 +60,10 @@
 //! }
 //! impl Iterable for Bag {
 //!     fn iter_len(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
-//!         Ok(with_dom::<Bag, _>(s, this, |b| b.items.len() as u32).unwrap())
+//!         Ok(s.host_root::<Bag>(this).unwrap().items.len() as u32)
 //!     }
 //!     fn iter_value<'s>(s: &mut Scope<'s>, this: Local<'s, Obj>, i: u32) -> JsResult<Local<'s>> {
-//!         let item = with_dom::<Bag, _>(s, this, |b| b.items[i as usize]).unwrap();
+//!         let item = s.host_root::<Bag>(this).unwrap().items[i as usize];
 //!         Ok(s.string(item).value())
 //!     }
 //! }
@@ -102,14 +102,16 @@ use crate::bindings::reflector::DomObject;
 
 /// A DOM object whose interface declares `iterable<V>` (a value iterable)
 /// or `iterable<K, V>` (a pair iterable). The methods take the reflector
-/// and read the object with [`with_dom`].
+/// and read the object with
+/// [`s.host_root::<T>(this)`](crate::machine::Scope::host_root), which also
+/// accepts a receiver of a type derived from `T`.
 ///
 /// # Examples
 ///
 /// ```
 /// use std::any::TypeId;
 ///
-/// use spacey_crow::bindings::{DomObject, InterfaceSpec, Iterable, Reflector, with_dom};
+/// use spacey_crow::bindings::{DomObject, InterfaceSpec, Iterable, Reflector};
 /// use spacey_crow::machine::{
 ///     Class, HostObject, HostView, JsResult, Local, Obj, Scope, ViewFn, exact_view,
 /// };
@@ -138,10 +140,10 @@ use crate::bindings::reflector::DomObject;
 /// impl Iterable for Pairs {
 ///     const PAIR: bool = true;
 ///     fn iter_len(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
-///         Ok(with_dom::<Pairs, _>(s, this, |p| p.pairs.len() as u32).unwrap())
+///         Ok(s.host_root::<Pairs>(this).unwrap().pairs.len() as u32)
 ///     }
 ///     fn iter_value<'s>(s: &mut Scope<'s>, this: Local<'s, Obj>, i: u32) -> JsResult<Local<'s>> {
-///         let v = with_dom::<Pairs, _>(s, this, |p| p.pairs[i as usize].1).unwrap();
+///         let v = s.host_root::<Pairs>(this).unwrap().pairs[i as usize].1;
 ///         Ok(s.string(v).value())
 ///     }
 ///     fn iter_key<'s>(
@@ -149,7 +151,7 @@ use crate::bindings::reflector::DomObject;
 ///         this: Local<'s, Obj>,
 ///         i: u32,
 ///     ) -> JsResult<Option<Local<'s>>> {
-///         let k = with_dom::<Pairs, _>(s, this, |p| p.pairs[i as usize].0).unwrap();
+///         let k = s.host_root::<Pairs>(this).unwrap().pairs[i as usize].0;
 ///         Ok(Some(s.string(k).value()))
 ///     }
 /// }

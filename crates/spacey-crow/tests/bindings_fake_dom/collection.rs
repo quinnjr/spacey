@@ -9,26 +9,22 @@
 //! A collection keeps its root node and a filter, never a snapshot: every
 //! access walks the tree as it is now.
 
+use std::any::TypeId;
+
 use spacey_crow::bindings::{
-    ConversionBehavior, Dom, DomObject, InterfaceSpec, Iterable, LegacyPlatformObject, Reflector,
-    StringificationBehavior, check_arguments, convert, iterable_methods, legacy_define,
-    legacy_delete, legacy_get, legacy_get_own, legacy_has, legacy_own_keys, legacy_set,
-    reflect_dom_object, this_object, with_dom,
+    Castable, ConversionBehavior, Dom, DomObject, DomRoot, InterfaceSpec, Iterable,
+    LegacyPlatformObject, Reflector, StringificationBehavior, check_arguments, convert,
+    iterable_methods, legacy_define, legacy_delete, legacy_get, legacy_get_own, legacy_has,
+    legacy_own_keys, legacy_set, reflect_dom_object,
 };
 use spacey_crow::machine::{
-    AccessorSpec, Args, Class, HostObject, JsResult, Local, MethodSpec, Obj, Scope, Tracer,
+    AccessorSpec, Args, Class, HostObject, HostView, JsResult, Local, MethodSpec, Obj, Scope,
+    Tracer, ViewFn, exact_view,
 };
 
 use crate::element::Element;
-use crate::node::{NodeDom, children_of};
-
-/// A nullable object result.
-fn object_or_null<'s>(s: &mut Scope<'s>, obj: Option<Local<'s, Obj>>) -> Local<'s> {
-    match obj {
-        Some(o) => o.value(),
-        None => s.null(),
-    }
-}
+use crate::node::Node;
+use crate::{object_or_null, reflector_value, root_of, this_root};
 
 // --- HTMLCollection --------------------------------------------------------
 
@@ -57,7 +53,7 @@ static HTML_COLLECTION_CLASS: Class = Class {
 pub struct HTMLCollection {
     reflector: Reflector,
     /// The node whose subtree the collection views.
-    root: NodeDom,
+    root: Dom<Node>,
     filter: Filter,
 }
 
@@ -66,6 +62,12 @@ impl HostObject for HTMLCollection {
 
     fn trace(&self, tracer: &mut Tracer) {
         self.root.trace(tracer);
+    }
+}
+
+impl HostView for HTMLCollection {
+    fn view_of(concrete: TypeId) -> Option<ViewFn<HTMLCollection>> {
+        exact_view::<HTMLCollection>(concrete)
     }
 }
 
@@ -79,14 +81,14 @@ impl DomObject for HTMLCollection {
 
 /// A new live collection of the elements under `root` that `filter`
 /// picks, reflected in the current realm.
-pub fn new_html_collection<'s>(
-    s: &mut Scope<'s>,
-    root: Local<'_, Obj>,
+pub fn new_html_collection(
+    s: &mut Scope<'_>,
+    root: &Node,
     filter: Filter,
-) -> JsResult<Local<'s, Obj>> {
+) -> JsResult<DomRoot<HTMLCollection>> {
     let collection = Box::new(HTMLCollection {
         reflector: Reflector::new(),
-        root: NodeDom::new(s, root),
+        root: Dom::from_ref(root),
         filter,
     });
     reflect_dom_object(s, collection)
@@ -94,88 +96,60 @@ pub fn new_html_collection<'s>(
 
 /// Appends the element descendants of `node` named `name` (any for `"*"`)
 /// to `out`, in tree order.
-fn descendants_named(
-    s: &mut Scope<'_>,
-    node: Local<'_, Obj>,
-    name: &str,
-    out: &mut Vec<Dom<Element>>,
-) {
-    for child in children_of(s, node) {
-        let NodeDom::Element(element) = child else {
+fn descendants_named(node: &Node, name: &str, out: &mut Vec<DomRoot<Element>>) {
+    for child in node.children() {
+        let Some(element) = child.downcast::<Element>() else {
             continue;
         };
-        // One inner scope per child, so the walk's locals do not pile up.
-        s.nested(|n| {
-            let local = element.root(n);
-            let matches = name == "*"
-                || with_dom::<Element, _>(n, local, |e| e.local_name() == name)
-                    .expect("an Element");
-            if matches {
-                out.push(element.clone());
-            }
-            descendants_named(n, local, name, out);
-        });
-    }
-}
-
-/// The elements `collection` holds now, in tree order.
-///
-/// Like [`children_of`]'s, the members are untraced copies: root the one
-/// needed before the tree changes or script runs.
-fn elements(s: &mut Scope<'_>, collection: Local<'_, Obj>) -> Vec<Dom<Element>> {
-    let (root, filter) =
-        with_dom::<HTMLCollection, _>(s, collection, |c| (c.root.clone(), c.filter.clone()))
-            .expect("an HTMLCollection");
-    s.nested(|n| {
-        let root = root.root(n);
-        match filter {
-            Filter::Children => children_of(n, root)
-                .into_iter()
-                .filter_map(|c| match c {
-                    NodeDom::Element(e) => Some(e),
-                    NodeDom::Document(_) | NodeDom::Text(_) => None,
-                })
-                .collect(),
-            Filter::TagName(name) => {
-                let mut out = Vec::new();
-                descendants_named(n, root, &name, &mut out);
-                out
-            }
+        if name == "*" || element.local_name() == name {
+            out.push(element.clone());
         }
-    })
+        descendants_named(element.upcast::<Node>(), name, out);
+    }
 }
 
 /// The id of `element`, if it has a non-empty one.
-fn id_of(s: &mut Scope<'_>, element: &Dom<Element>) -> Option<String> {
-    let local = element.root(s);
-    with_dom::<Element, _>(s, local, |e| e.attribute("id"))
-        .expect("an Element")
-        .filter(|id| !id.is_empty())
+fn id_of(element: &Element) -> Option<String> {
+    element.attribute("id").filter(|id| !id.is_empty())
 }
 
-/// `item(index)`: the element at `index`, if any.
-fn collection_item<'s>(
-    s: &mut Scope<'s>,
-    collection: Local<'_, Obj>,
-    index: u32,
-) -> Option<Local<'s, Obj>> {
-    let elements = elements(s, collection);
-    Some(elements.get(index as usize)?.root(s))
-}
-
-/// `namedItem(name)`: the first element whose id is `name`.
-fn named_item<'s>(
-    s: &mut Scope<'s>,
-    collection: Local<'_, Obj>,
-    name: &str,
-) -> Option<Local<'s, Obj>> {
-    if name.is_empty() {
-        return None;
+impl HTMLCollection {
+    /// The elements the collection holds now, in tree order, rooted.
+    fn elements(&self) -> Vec<DomRoot<Element>> {
+        let root = self.root.as_rooted();
+        match &self.filter {
+            Filter::Children => root
+                .children()
+                .into_iter()
+                .filter_map(|c| c.downcast::<Element>())
+                .collect(),
+            Filter::TagName(name) => {
+                let mut out = Vec::new();
+                descendants_named(&root, name, &mut out);
+                out
+            }
+        }
     }
-    let found = elements(s, collection)
-        .into_iter()
-        .find(|e| s.nested(|n| id_of(n, e)).as_deref() == Some(name))?;
-    Some(found.root(s))
+
+    /// `item(index)`: the element at `index`, if any.
+    fn item(&self, index: u32) -> Option<DomRoot<Element>> {
+        self.elements().into_iter().nth(index as usize)
+    }
+
+    /// `namedItem(name)`: the first element whose id is `name`.
+    fn named_item(&self, name: &str) -> Option<DomRoot<Element>> {
+        if name.is_empty() {
+            return None;
+        }
+        self.elements()
+            .into_iter()
+            .find(|e| id_of(e).as_deref() == Some(name))
+    }
+}
+
+/// The collection `this` reflects.
+fn collection_of(s: &mut Scope<'_>, this: Local<'_, Obj>) -> DomRoot<HTMLCollection> {
+    root_of::<HTMLCollection>(s, this).expect("an HTMLCollection")
 }
 
 impl LegacyPlatformObject for HTMLCollection {
@@ -184,7 +158,8 @@ impl LegacyPlatformObject for HTMLCollection {
         this: Local<'s, Obj>,
         index: u32,
     ) -> JsResult<Option<Local<'s>>> {
-        Ok(collection_item(s, this, index).map(|e| e.value()))
+        let item = collection_of(s, this).item(index);
+        Ok(item.map(|e| reflector_value(s, &*e)))
     }
 
     fn named_get<'s>(
@@ -192,14 +167,15 @@ impl LegacyPlatformObject for HTMLCollection {
         this: Local<'s, Obj>,
         name: &str,
     ) -> JsResult<Option<Local<'s>>> {
-        Ok(named_item(s, this, name).map(|e| e.value()))
+        let item = collection_of(s, this).named_item(name);
+        Ok(item.map(|e| reflector_value(s, &*e)))
     }
 
     /// The ids of the elements, in tree order, each once.
     fn supported_names(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<Vec<String>> {
         let mut names: Vec<String> = Vec::new();
-        for element in elements(s, this) {
-            if let Some(id) = s.nested(|n| id_of(n, &element))
+        for element in collection_of(s, this).elements() {
+            if let Some(id) = id_of(&element)
                 && !names.contains(&id)
             {
                 names.push(id);
@@ -209,7 +185,7 @@ impl LegacyPlatformObject for HTMLCollection {
     }
 
     fn length(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
-        Ok(elements(s, this).len() as u32)
+        Ok(collection_of(s, this).elements().len() as u32)
     }
 }
 
@@ -243,13 +219,13 @@ pub static HTML_COLLECTION: InterfaceSpec = InterfaceSpec {
 };
 
 fn get_collection_length<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &HTML_COLLECTION, "length")?;
-    let result = HTMLCollection::length(s, this)?;
+    let this = this_root::<HTMLCollection>(s, args, &HTML_COLLECTION, "length")?;
+    let result = this.elements().len() as u32;
     Ok(s.number(f64::from(result)))
 }
 
 fn collection_item_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &HTML_COLLECTION, "item")?;
+    let this = this_root::<HTMLCollection>(s, args, &HTML_COLLECTION, "item")?;
     check_arguments(s, args, 1, "HTMLCollection.item")?;
     let index: u32 = convert(
         s,
@@ -257,12 +233,12 @@ fn collection_item_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<L
         ConversionBehavior::Default,
         "HTMLCollection.item: Argument 1",
     )?;
-    let result = collection_item(s, this, index);
+    let result = this.item(index);
     Ok(object_or_null(s, result))
 }
 
 fn named_item_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &HTML_COLLECTION, "namedItem")?;
+    let this = this_root::<HTMLCollection>(s, args, &HTML_COLLECTION, "namedItem")?;
     check_arguments(s, args, 1, "HTMLCollection.namedItem")?;
     let name: String = convert(
         s,
@@ -270,7 +246,7 @@ fn named_item_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<
         StringificationBehavior::Default,
         "HTMLCollection.namedItem: Argument 1",
     )?;
-    let result = named_item(s, this, &name);
+    let result = this.named_item(&name);
     Ok(object_or_null(s, result))
 }
 
@@ -291,7 +267,7 @@ static NODE_LIST_CLASS: Class = Class {
 pub struct NodeList {
     reflector: Reflector,
     /// The node whose children the list views.
-    root: NodeDom,
+    root: Dom<Node>,
 }
 
 impl HostObject for NodeList {
@@ -299,6 +275,12 @@ impl HostObject for NodeList {
 
     fn trace(&self, tracer: &mut Tracer) {
         self.root.trace(tracer);
+    }
+}
+
+impl HostView for NodeList {
+    fn view_of(concrete: TypeId) -> Option<ViewFn<NodeList>> {
+        exact_view::<NodeList>(concrete)
     }
 }
 
@@ -311,27 +293,29 @@ impl DomObject for NodeList {
 }
 
 /// A new live list of `root`'s children, reflected in the current realm.
-pub fn new_node_list<'s>(s: &mut Scope<'s>, root: Local<'_, Obj>) -> JsResult<Local<'s, Obj>> {
+pub fn new_node_list(s: &mut Scope<'_>, root: &Node) -> JsResult<DomRoot<NodeList>> {
     let list = Box::new(NodeList {
         reflector: Reflector::new(),
-        root: NodeDom::new(s, root),
+        root: Dom::from_ref(root),
     });
     reflect_dom_object(s, list)
 }
 
-/// The children `list` views now; untraced copies, as [`children_of`]'s.
-fn list_children(s: &mut Scope<'_>, list: Local<'_, Obj>) -> Vec<NodeDom> {
-    let root = with_dom::<NodeList, _>(s, list, |l| l.root.clone()).expect("a NodeList");
-    s.nested(|n| {
-        let root = root.root(n);
-        children_of(n, root)
-    })
+impl NodeList {
+    /// The children the list views now, rooted.
+    fn children(&self) -> Vec<DomRoot<Node>> {
+        self.root.as_rooted().children()
+    }
+
+    /// `item(index)`: the child at `index`, if any.
+    fn item(&self, index: u32) -> Option<DomRoot<Node>> {
+        self.children().into_iter().nth(index as usize)
+    }
 }
 
-/// `item(index)`: the child at `index`, if any.
-fn list_item<'s>(s: &mut Scope<'s>, list: Local<'_, Obj>, index: u32) -> Option<Local<'s, Obj>> {
-    let children = list_children(s, list);
-    Some(children.get(index as usize)?.root(s))
+/// The list `this` reflects.
+fn list_of(s: &mut Scope<'_>, this: Local<'_, Obj>) -> DomRoot<NodeList> {
+    root_of::<NodeList>(s, this).expect("a NodeList")
 }
 
 impl LegacyPlatformObject for NodeList {
@@ -340,11 +324,12 @@ impl LegacyPlatformObject for NodeList {
         this: Local<'s, Obj>,
         index: u32,
     ) -> JsResult<Option<Local<'s>>> {
-        Ok(list_item(s, this, index).map(|n| n.value()))
+        let item = list_of(s, this).item(index);
+        Ok(item.map(|n| reflector_value(s, &*n)))
     }
 
     fn length(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
-        Ok(list_children(s, this).len() as u32)
+        Ok(list_of(s, this).children().len() as u32)
     }
 }
 
@@ -354,8 +339,8 @@ impl Iterable for NodeList {
     }
 
     fn iter_value<'s>(s: &mut Scope<'s>, this: Local<'s, Obj>, i: u32) -> JsResult<Local<'s>> {
-        let child = list_item(s, this, i).expect("an index below iter_len");
-        Ok(child.value())
+        let child = list_of(s, this).item(i).expect("an index below iter_len");
+        Ok(reflector_value(s, &*child))
     }
 }
 
@@ -391,13 +376,13 @@ pub static NODE_LIST: InterfaceSpec = InterfaceSpec {
 };
 
 fn get_list_length<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &NODE_LIST, "length")?;
-    let result = NodeList::length(s, this)?;
+    let this = this_root::<NodeList>(s, args, &NODE_LIST, "length")?;
+    let result = this.children().len() as u32;
     Ok(s.number(f64::from(result)))
 }
 
 fn list_item_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &NODE_LIST, "item")?;
+    let this = this_root::<NodeList>(s, args, &NODE_LIST, "item")?;
     check_arguments(s, args, 1, "NodeList.item")?;
     let index: u32 = convert(
         s,
@@ -405,7 +390,7 @@ fn list_item_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'
         ConversionBehavior::Default,
         "NodeList.item: Argument 1",
     )?;
-    let result = list_item(s, this, index);
+    let result = this.item(index);
     Ok(object_or_null(s, result))
 }
 

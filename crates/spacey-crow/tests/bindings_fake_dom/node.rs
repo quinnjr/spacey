@@ -4,32 +4,34 @@
 //
 // Copyright (c) 2025 Joseph R. Quinn
 
-//! `EventTarget` and `Node`: the tree every concrete node takes part in.
+//! `Node`: the tree every concrete node takes part in.
 //!
-//! The concrete node types (`Document`, `Element`, `Text`) are separate
-//! Rust types, because a reflector's class comes from its Rust type and
-//! each interface needs its own class. `Dom<T>` points at exactly one Rust
-//! type, so a tree field cannot be a `Dom<Node>`. Each concrete type embeds
-//! a [`Node`] (the tree fields) instead, and a tree field holds a
-//! [`NodeDom`]: a traced member of whichever concrete type the node is.
-//! [`with_node`] reaches the embedded `Node` of any node reflector.
+//! As in Crow, each concrete node type (`Document`, `Element`, `Text`)
+//! holds a [`Node`] as its parent part, and `Node` holds the
+//! [`EventTarget`] that holds the reflector. A tree field is a
+//! `Dom<Node>` or `MutNullableDom<Node>`: it points at the `Node` part of
+//! whichever concrete node it is, and [`Castable`] tells them apart.
 
+use std::any::TypeId;
 use std::cell::RefCell;
+use std::ptr;
 
 use spacey_crow::bindings::{
-    Dom, DomError, Fallible, InterfaceRoot, InterfaceSpec, StringificationBehavior, ToJsVal,
-    check_arguments, convert, this_object, throw_dom_error, with_dom,
+    Castable, DerivedFrom, Dom, DomError, DomObject, DomRoot, Fallible, HasParent, InterfaceSpec,
+    MutNullableDom, Reflector, StringificationBehavior, ToJsVal, check_arguments, convert,
+    throw_dom_error,
 };
 use spacey_crow::machine::{
-    AccessorSpec, Args, Class, ConstantSpec, ConstantValue, JsResult, Local, MethodSpec, Obj,
-    Scope, Tracer,
+    AccessorSpec, Args, Class, ConstantSpec, ConstantValue, HostObject, HostView, JsResult, Local,
+    MethodSpec, Scope, Tracer, ViewFn, exact_view,
 };
 
 use crate::collection::new_node_list;
 use crate::document::Document;
 use crate::element::Element;
-use crate::event::{EVENT_TARGET, EVENT_TARGET_CLASS, EventListeners};
+use crate::event::{EVENT_TARGET, EVENT_TARGET_CLASS, EventListeners, EventTarget};
 use crate::text::{Text, new_text};
+use crate::{interface_arg, nullable_interface_arg, object_or_null, reflector_value, this_root};
 
 // --- Node: Rust side -------------------------------------------------------
 
@@ -39,323 +41,262 @@ pub static NODE_CLASS: Class = Class {
     ..Class::new("Node")
 };
 
-/// What concrete node a reflector is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NodeKind {
-    /// A `Document`.
-    Document,
-    /// An `Element`.
-    Element,
-    /// A `Text`.
-    Text,
-}
-
-impl NodeKind {
-    /// The kind of the node reflector `obj`; `None` if it is not one.
-    pub fn of(s: &Scope<'_>, obj: Local<'_, Obj>) -> Option<NodeKind> {
-        if with_dom::<Element, _>(s, obj, |_| ()).is_some() {
-            Some(NodeKind::Element)
-        } else if with_dom::<Text, _>(s, obj, |_| ()).is_some() {
-            Some(NodeKind::Text)
-        } else if with_dom::<Document, _>(s, obj, |_| ()).is_some() {
-            Some(NodeKind::Document)
-        } else {
-            None
-        }
-    }
-
-    /// The `nodeType` value.
-    fn node_type(self) -> u16 {
-        match self {
-            NodeKind::Element => 1,
-            NodeKind::Text => 3,
-            NodeKind::Document => 9,
-        }
-    }
-}
-
-/// A traced member pointing at a node of any concrete type: the fake DOM's
-/// `Dom<Node>`.
-#[derive(Clone, Debug)]
-pub enum NodeDom {
-    /// A `Document`.
-    Document(Dom<Document>),
-    /// An `Element`.
-    Element(Dom<Element>),
-    /// A `Text`.
-    Text(Dom<Text>),
-}
-
-impl NodeDom {
-    /// A member pointing at the node reflector `obj`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `obj` is not a node reflector.
-    pub fn new(s: &mut Scope<'_>, obj: Local<'_, Obj>) -> NodeDom {
-        match NodeKind::of(s, obj).expect("NodeDom::new: not a node") {
-            NodeKind::Document => NodeDom::Document(Dom::new(s, obj)),
-            NodeKind::Element => NodeDom::Element(Dom::new(s, obj)),
-            NodeKind::Text => NodeDom::Text(Dom::new(s, obj)),
-        }
-    }
-
-    /// The target's reflector, rooted in `s`.
-    pub fn root<'s>(&self, s: &mut Scope<'s>) -> Local<'s, Obj> {
-        match self {
-            NodeDom::Document(d) => d.root(s),
-            NodeDom::Element(e) => e.root(s),
-            NodeDom::Text(t) => t.root(s),
-        }
-    }
-
-    /// Whether the target is `obj`.
-    pub fn is(&self, s: &mut Scope<'_>, obj: Local<'_, Obj>) -> bool {
-        match self {
-            NodeDom::Document(d) => d.is(s, obj),
-            NodeDom::Element(e) => e.is(s, obj),
-            NodeDom::Text(t) => t.is(s, obj),
-        }
-    }
-
-    /// Keeps the target alive; call it from the owner's `trace`.
-    pub fn trace(&self, tracer: &mut Tracer) {
-        match self {
-            NodeDom::Document(d) => d.trace(tracer),
-            NodeDom::Element(e) => e.trace(tracer),
-            NodeDom::Text(t) => t.trace(tracer),
-        }
-    }
-}
-
-/// The tree fields every concrete node embeds.
-#[derive(Debug, Default)]
+/// The `Node` part of every concrete node: the tree fields and the
+/// listeners.
 pub struct Node {
+    /// The parent part, which holds the reflector.
+    event_target: EventTarget,
     /// The parent node.
-    parent: RefCell<Option<NodeDom>>,
+    parent: MutNullableDom<Node>,
     /// The children, in tree order.
-    children: RefCell<Vec<NodeDom>>,
+    children: RefCell<Vec<Dom<Node>>>,
     /// The event listeners.
     pub listeners: EventListeners,
 }
 
-impl Node {
-    /// A node with no parent and no children.
-    pub fn new() -> Node {
-        Node::default()
-    }
+impl HostObject for Node {
+    const CLASS: &'static Class = &NODE_CLASS;
 
-    /// Reports the parent, the children and the listeners; call it from
-    /// the owner's `trace`.
-    pub fn trace(&self, tracer: &mut Tracer) {
+    /// Reports the parent, the children and the listeners; each concrete
+    /// node calls it from its own `trace`.
+    fn trace(&self, tracer: &mut Tracer) {
         self.listeners.trace(tracer);
-        if let Some(parent) = &*self.parent.borrow() {
-            parent.trace(tracer);
-        }
+        self.parent.trace(tracer);
         for child in self.children.borrow().iter() {
             child.trace(tracer);
         }
     }
 }
 
-/// Runs `f` on the [`Node`] embedded in the node reflector `obj`; `None` if
-/// `obj` is not a node. `f` cannot use the scope.
-pub fn with_node<R>(s: &Scope<'_>, obj: Local<'_, Obj>, f: impl FnOnce(&Node) -> R) -> Option<R> {
-    match NodeKind::of(s, obj)? {
-        NodeKind::Document => with_dom::<Document, _>(s, obj, |d| f(&d.node)),
-        NodeKind::Element => with_dom::<Element, _>(s, obj, |e| f(&e.node)),
-        NodeKind::Text => with_dom::<Text, _>(s, obj, |t| f(&t.node)),
+impl HostView for Node {
+    fn view_of(concrete: TypeId) -> Option<ViewFn<Node>> {
+        if concrete == TypeId::of::<Element>() {
+            return Some(|v| v.downcast_ref::<Element>().expect("an Element").as_parent());
+        }
+        if concrete == TypeId::of::<Text>() {
+            return Some(|v| v.downcast_ref::<Text>().expect("a Text").as_parent());
+        }
+        if concrete == TypeId::of::<Document>() {
+            return Some(|v| {
+                v.downcast_ref::<Document>()
+                    .expect("a Document")
+                    .as_parent()
+            });
+        }
+        exact_view::<Node>(concrete)
     }
 }
 
-/// The kind of `node`, known to be a node reflector.
-fn kind(s: &Scope<'_>, node: Local<'_, Obj>) -> NodeKind {
-    NodeKind::of(s, node).expect("a node reflector")
-}
+impl DomObject for Node {
+    const INTERFACE: &'static InterfaceSpec = &NODE;
 
-/// The parent of `node`.
-pub fn parent_of<'s>(s: &mut Scope<'s>, node: Local<'_, Obj>) -> Option<Local<'s, Obj>> {
-    let parent = with_node(s, node, |n| n.parent.borrow().clone()).expect("a node")?;
-    Some(parent.root(s))
-}
-
-/// The children of `node`, in tree order.
-///
-/// The returned members are copies that no `trace` reports: they stay valid
-/// only while `node` still holds the same children, so a caller must not
-/// mutate the tree, or do anything that may run script or collect after a
-/// child was removed, before it is done with them. Root a member (with
-/// [`NodeDom::root`]) to keep it beyond that.
-pub fn children_of(s: &Scope<'_>, node: Local<'_, Obj>) -> Vec<NodeDom> {
-    with_node(s, node, |n| n.children.borrow().clone()).expect("a node")
-}
-
-/// Whether `ancestor` is `node` or one of its ancestors.
-fn is_inclusive_ancestor(
-    s: &mut Scope<'_>,
-    ancestor: Local<'_, Obj>,
-    node: Local<'_, Obj>,
-) -> bool {
-    if s.strict_equals(node.value(), ancestor.value()) {
-        return true;
+    fn reflector(&self) -> &Reflector {
+        self.event_target.reflector()
     }
-    let mut current = parent_of(s, node);
-    while let Some(c) = current {
-        if s.strict_equals(c.value(), ancestor.value()) {
+}
+
+impl HasParent for Node {
+    type Parent = EventTarget;
+
+    fn as_parent(&self) -> &EventTarget {
+        &self.event_target
+    }
+}
+
+impl DerivedFrom<EventTarget> for Node {
+    fn as_base(&self) -> &EventTarget {
+        self.as_parent()
+    }
+}
+
+impl Castable for Node {}
+
+impl Node {
+    /// A node with no parent and no children, not yet reflected.
+    pub fn new_inherited() -> Node {
+        Node {
+            event_target: EventTarget::new_inherited(),
+            parent: MutNullableDom::default(),
+            children: RefCell::new(Vec::new()),
+            listeners: EventListeners::default(),
+        }
+    }
+
+    /// The `nodeType` value.
+    fn node_type(&self) -> u16 {
+        if self.is::<Element>() {
+            1
+        } else if self.is::<Text>() {
+            3
+        } else {
+            9
+        }
+    }
+
+    /// The parent node.
+    pub fn parent_node(&self) -> Option<DomRoot<Node>> {
+        self.parent.get()
+    }
+
+    /// The children, in tree order, rooted: they stay valid whatever the
+    /// tree or script does afterwards.
+    pub fn children(&self) -> Vec<DomRoot<Node>> {
+        self.children.borrow().iter().map(Dom::as_rooted).collect()
+    }
+
+    /// The first child.
+    fn first_child(&self) -> Option<DomRoot<Node>> {
+        self.children.borrow().first().map(Dom::as_rooted)
+    }
+
+    /// The last child.
+    fn last_child(&self) -> Option<DomRoot<Node>> {
+        self.children.borrow().last().map(Dom::as_rooted)
+    }
+
+    /// The position of `child` among the children.
+    fn index_of(&self, child: &Node) -> Option<usize> {
+        self.children
+            .borrow()
+            .iter()
+            .position(|c| ptr::eq(&*c.as_rooted(), child))
+    }
+
+    /// The sibling after this node.
+    fn next_sibling(&self) -> Option<DomRoot<Node>> {
+        let parent = self.parent_node()?;
+        let index = parent.index_of(self)?;
+        parent.children.borrow().get(index + 1).map(Dom::as_rooted)
+    }
+
+    /// Whether this node is `node` or one of its ancestors.
+    fn is_inclusive_ancestor_of(&self, node: &Node) -> bool {
+        if ptr::eq(self, node) {
             return true;
         }
-        current = parent_of(s, c);
+        let mut current = node.parent_node();
+        while let Some(c) = current {
+            if ptr::eq(self, &*c) {
+                return true;
+            }
+            current = c.parent_node();
+        }
+        false
     }
-    false
-}
 
-/// The DOM's pre-insert validity checks, for appending `node` to `parent`.
-fn ensure_pre_insert_validity(
-    s: &mut Scope<'_>,
-    node: Local<'_, Obj>,
-    parent: Local<'_, Obj>,
-) -> Fallible<()> {
-    let parent_kind = kind(s, parent);
-    let node_kind = kind(s, node);
-    if parent_kind == NodeKind::Text
-        || node_kind == NodeKind::Document
-        || is_inclusive_ancestor(s, node, parent)
-    {
-        return Err(DomError::HierarchyRequest);
-    }
-    if parent_kind == NodeKind::Document {
-        let has_element_child = children_of(s, parent)
-            .iter()
-            .any(|c| matches!(c, NodeDom::Element(_)));
-        if node_kind == NodeKind::Text || has_element_child {
+    /// The DOM's pre-insert validity checks, for appending `node` to this
+    /// node.
+    fn ensure_pre_insert_validity(&self, node: &Node) -> Fallible<()> {
+        if self.is::<Text>() || node.is::<Document>() || node.is_inclusive_ancestor_of(self) {
             return Err(DomError::HierarchyRequest);
         }
-    }
-    Ok(())
-}
-
-/// Appends `node` to `parent`'s children, without checks; `node` has no
-/// parent.
-fn insert(s: &mut Scope<'_>, node: Local<'_, Obj>, parent: Local<'_, Obj>) {
-    let child = NodeDom::new(s, node);
-    with_node(s, parent, |p| p.children.borrow_mut().push(child)).expect("a node");
-    let parent = NodeDom::new(s, parent);
-    with_node(s, node, |n| *n.parent.borrow_mut() = Some(parent)).expect("a node");
-}
-
-/// Removes `node` from its parent, `parent`.
-fn remove(s: &mut Scope<'_>, node: Local<'_, Obj>, parent: Local<'_, Obj>) {
-    let children = children_of(s, parent);
-    let index = children
-        .iter()
-        .position(|c| c.is(s, node))
-        .expect("a node is among its parent's children");
-    with_node(s, parent, |p| p.children.borrow_mut().remove(index)).expect("a node");
-    with_node(s, node, |n| n.parent.borrow_mut().take()).expect("a node");
-}
-
-/// Appends `node` to `parent`, removing it from its old parent first.
-pub fn append(s: &mut Scope<'_>, node: Local<'_, Obj>, parent: Local<'_, Obj>) -> Fallible<()> {
-    ensure_pre_insert_validity(s, node, parent)?;
-    append_unchecked(s, node, parent);
-    Ok(())
-}
-
-/// [`append`] after the caller has checked validity.
-fn append_unchecked(s: &mut Scope<'_>, node: Local<'_, Obj>, parent: Local<'_, Obj>) {
-    if let Some(old) = parent_of(s, node) {
-        remove(s, node, old);
-    }
-    insert(s, node, parent);
-}
-
-/// Appends each of `nodes` to `parent` in order, after checking every one
-/// (the DOM checks a fragment holding them all before inserting any).
-pub fn append_all(
-    s: &mut Scope<'_>,
-    nodes: &[Local<'_, Obj>],
-    parent: Local<'_, Obj>,
-) -> Fallible<()> {
-    for &node in nodes {
-        ensure_pre_insert_validity(s, node, parent)?;
-    }
-    for &node in nodes {
-        append_unchecked(s, node, parent);
-    }
-    Ok(())
-}
-
-/// Removes `child` from `parent`.
-fn remove_child(s: &mut Scope<'_>, parent: Local<'_, Obj>, child: Local<'_, Obj>) -> Fallible<()> {
-    let is_child = match parent_of(s, child) {
-        Some(p) => s.strict_equals(p.value(), parent.value()),
-        None => false,
-    };
-    if !is_child {
-        return Err(DomError::NotFound);
-    }
-    remove(s, child, parent);
-    Ok(())
-}
-
-/// The concatenated data of the `Text` descendants of `node`, in tree order.
-fn descendant_text(s: &mut Scope<'_>, node: Local<'_, Obj>, out: &mut String) {
-    for child in children_of(s, node) {
-        s.nested(|n| {
-            let child = child.root(n);
-            if kind(n, child) == NodeKind::Text {
-                with_dom::<Text, _>(n, child, |t| out.push_str(&t.data.borrow()));
-            } else {
-                descendant_text(n, child, out);
+        if self.is::<Document>() {
+            let has_element_child = self.children().iter().any(|c| c.is::<Element>());
+            if node.is::<Text>() || has_element_child {
+                return Err(DomError::HierarchyRequest);
             }
-        });
-    }
-}
-
-/// `textContent`'s getter.
-fn text_content(s: &mut Scope<'_>, node: Local<'_, Obj>) -> Option<String> {
-    match kind(s, node) {
-        NodeKind::Document => None,
-        NodeKind::Text => with_dom::<Text, _>(s, node, |t| t.data.borrow().clone()),
-        NodeKind::Element => {
-            let mut out = String::new();
-            descendant_text(s, node, &mut out);
-            Some(out)
         }
+        Ok(())
     }
-}
 
-/// `textContent`'s setter.
-fn set_text_content(s: &mut Scope<'_>, node: Local<'_, Obj>, value: String) -> Fallible<()> {
-    match kind(s, node) {
-        NodeKind::Document => {}
-        NodeKind::Text => {
-            with_dom::<Text, _>(s, node, |t| *t.data.borrow_mut() = value);
+    /// Appends `node` to the children, without checks; `node` has no
+    /// parent.
+    fn insert(&self, node: &Node) {
+        self.children.borrow_mut().push(Dom::from_ref(node));
+        node.parent.set(Some(self));
+    }
+
+    /// Removes `node`, one of the children.
+    fn remove(&self, node: &Node) {
+        let index = self
+            .index_of(node)
+            .expect("a node is among its parent's children");
+        self.children.borrow_mut().remove(index);
+        node.parent.set(None);
+    }
+
+    /// Appends `node`, removing it from its old parent first.
+    pub fn append(&self, node: &Node) -> Fallible<()> {
+        self.ensure_pre_insert_validity(node)?;
+        self.append_unchecked(node);
+        Ok(())
+    }
+
+    /// [`Node::append`] after the caller has checked validity.
+    fn append_unchecked(&self, node: &Node) {
+        if let Some(old) = node.parent_node() {
+            old.remove(node);
         }
-        NodeKind::Element => {
-            // Replace all: drop every child, then insert one `Text`.
-            let children = with_node(s, node, |n| n.children.take()).expect("a node");
-            for child in children {
-                s.nested(|n| {
-                    let child = child.root(n);
-                    with_node(n, child, |c| c.parent.borrow_mut().take());
-                });
-            }
-            if !value.is_empty() {
-                let text = new_text(s, value)?;
-                insert(s, text, node);
+        self.insert(node);
+    }
+
+    /// Appends each of `nodes` in order, after checking every one (the DOM
+    /// checks a fragment holding them all before inserting any).
+    pub fn append_all(&self, nodes: &[DomRoot<Node>]) -> Fallible<()> {
+        for node in nodes {
+            self.ensure_pre_insert_validity(node)?;
+        }
+        for node in nodes {
+            self.append_unchecked(node);
+        }
+        Ok(())
+    }
+
+    /// Removes `child`.
+    fn remove_child(&self, child: &Node) -> Fallible<()> {
+        let is_child = child.parent_node().is_some_and(|p| ptr::eq(&*p, self));
+        if !is_child {
+            return Err(DomError::NotFound);
+        }
+        self.remove(child);
+        Ok(())
+    }
+
+    /// Appends the concatenated data of the `Text` descendants, in tree
+    /// order, to `out`.
+    fn descendant_text(&self, out: &mut String) {
+        for child in self.children() {
+            match child.downcast::<Text>() {
+                Some(text) => out.push_str(&text.data.borrow()),
+                None => child.descendant_text(out),
             }
         }
     }
-    Ok(())
-}
 
-/// The sibling after `node`.
-fn next_sibling<'s>(s: &mut Scope<'s>, node: Local<'_, Obj>) -> Option<Local<'s, Obj>> {
-    let parent = parent_of(s, node)?;
-    let siblings = children_of(s, parent);
-    let index = siblings.iter().position(|c| c.is(s, node))?;
-    Some(siblings.get(index + 1)?.root(s))
+    /// `textContent`'s getter.
+    fn text_content(&self) -> Option<String> {
+        if let Some(text) = self.downcast::<Text>() {
+            return Some(text.data.borrow().clone());
+        }
+        if self.is::<Document>() {
+            return None;
+        }
+        let mut out = String::new();
+        self.descendant_text(&mut out);
+        Some(out)
+    }
+
+    /// `textContent`'s setter.
+    fn set_text_content(&self, s: &mut Scope<'_>, value: String) -> Fallible<()> {
+        if let Some(text) = self.downcast::<Text>() {
+            *text.data.borrow_mut() = value;
+            return Ok(());
+        }
+        if self.is::<Document>() {
+            return Ok(());
+        }
+        // Replace all: drop every child, then insert one `Text`.
+        let children = self.children();
+        self.children.borrow_mut().clear();
+        for child in children {
+            child.parent.set(None);
+        }
+        if !value.is_empty() {
+            let text = new_text(s, value)?;
+            self.insert(text.upcast::<Node>());
+        }
+        Ok(())
+    }
 }
 
 // --- Node: bindings --------------------------------------------------------
@@ -413,7 +354,7 @@ static NODE_ATTRIBUTES: [AccessorSpec; 7] = [
     AccessorSpec {
         name: "textContent",
         get: Some(get_text_content),
-        set: Some(set_text_content_binding),
+        set: Some(set_text_content),
         enumerable: true,
     },
 ];
@@ -428,7 +369,7 @@ static NODE_METHODS: [MethodSpec; 3] = [
     MethodSpec {
         name: "removeChild",
         arity: 1,
-        call: remove_child_binding,
+        call: remove_child,
         enumerable: true,
     },
     MethodSpec {
@@ -448,94 +389,84 @@ pub static NODE: InterfaceSpec = InterfaceSpec {
     ..InterfaceSpec::new("Node", &NODE_CLASS)
 };
 
-/// A nullable node result.
-fn node_or_null<'s>(s: &mut Scope<'s>, node: Option<Local<'s, Obj>>) -> Local<'s> {
-    match node {
-        Some(n) => n.value(),
-        None => s.null(),
-    }
-}
-
 fn get_node_type<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &NODE, "nodeType")?;
-    let result = kind(s, this).node_type();
-    Ok(result.to_js(s))
+    let this = this_root::<Node>(s, args, &NODE, "nodeType")?;
+    Ok(this.node_type().to_js(s))
 }
 
 fn get_parent_node<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &NODE, "parentNode")?;
-    let result = parent_of(s, this);
-    Ok(node_or_null(s, result))
+    let this = this_root::<Node>(s, args, &NODE, "parentNode")?;
+    let result = this.parent_node();
+    Ok(object_or_null(s, result))
 }
 
 fn get_child_nodes<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &NODE, "childNodes")?;
-    Ok(new_node_list(s, this)?.value())
+    let this = this_root::<Node>(s, args, &NODE, "childNodes")?;
+    let list = new_node_list(s, &this)?;
+    Ok(reflector_value(s, &*list))
 }
 
 fn get_first_child<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &NODE, "firstChild")?;
-    let result = children_of(s, this).first().map(|c| c.root(s));
-    Ok(node_or_null(s, result))
+    let this = this_root::<Node>(s, args, &NODE, "firstChild")?;
+    let result = this.first_child();
+    Ok(object_or_null(s, result))
 }
 
 fn get_last_child<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &NODE, "lastChild")?;
-    let result = children_of(s, this).last().map(|c| c.root(s));
-    Ok(node_or_null(s, result))
+    let this = this_root::<Node>(s, args, &NODE, "lastChild")?;
+    let result = this.last_child();
+    Ok(object_or_null(s, result))
 }
 
 fn get_next_sibling<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &NODE, "nextSibling")?;
-    let result = next_sibling(s, this);
-    Ok(node_or_null(s, result))
+    let this = this_root::<Node>(s, args, &NODE, "nextSibling")?;
+    let result = this.next_sibling();
+    Ok(object_or_null(s, result))
 }
 
 fn get_text_content<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &NODE, "textContent")?;
-    let result = text_content(s, this);
-    Ok(result.to_js(s))
+    let this = this_root::<Node>(s, args, &NODE, "textContent")?;
+    Ok(this.text_content().to_js(s))
 }
 
-fn set_text_content_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &NODE, "textContent")?;
+fn set_text_content<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+    let this = this_root::<Node>(s, args, &NODE, "textContent")?;
     let value: Option<String> = convert(
         s,
         args.get(0),
         StringificationBehavior::Default,
         "Node.textContent setter",
     )?;
-    match set_text_content(s, this, value.unwrap_or_default()) {
+    match this.set_text_content(s, value.unwrap_or_default()) {
         Ok(()) => Ok(s.undefined()),
         Err(e) => Err(throw_dom_error(s, e)),
     }
 }
 
 fn append_child<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &NODE, "appendChild")?;
+    let this = this_root::<Node>(s, args, &NODE, "appendChild")?;
     check_arguments(s, args, 1, "Node.appendChild")?;
-    let node: InterfaceRoot<'s> = convert(s, args.get(0), &NODE, "Node.appendChild: Argument 1")?;
-    match append(s, node.0, this) {
-        Ok(()) => Ok(node.0.value()),
+    let node = interface_arg::<Node>(s, args.get(0), &NODE, "Node.appendChild: Argument 1")?;
+    match this.append(&node) {
+        Ok(()) => Ok(reflector_value(s, &*node)),
         Err(e) => Err(throw_dom_error(s, e)),
     }
 }
 
-fn remove_child_binding<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &NODE, "removeChild")?;
+fn remove_child<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+    let this = this_root::<Node>(s, args, &NODE, "removeChild")?;
     check_arguments(s, args, 1, "Node.removeChild")?;
-    let child: InterfaceRoot<'s> = convert(s, args.get(0), &NODE, "Node.removeChild: Argument 1")?;
-    match remove_child(s, this, child.0) {
-        Ok(()) => Ok(child.0.value()),
+    let child = interface_arg::<Node>(s, args.get(0), &NODE, "Node.removeChild: Argument 1")?;
+    match this.remove_child(&child) {
+        Ok(()) => Ok(reflector_value(s, &*child)),
         Err(e) => Err(throw_dom_error(s, e)),
     }
 }
 
 fn contains<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &NODE, "contains")?;
+    let this = this_root::<Node>(s, args, &NODE, "contains")?;
     check_arguments(s, args, 1, "Node.contains")?;
-    let other: Option<InterfaceRoot<'s>> =
-        convert(s, args.get(0), &NODE, "Node.contains: Argument 1")?;
-    let result = other.is_some_and(|o| is_inclusive_ancestor(s, this, o.0));
+    let other = nullable_interface_arg::<Node>(s, args.get(0), &NODE, "Node.contains: Argument 1")?;
+    let result = other.is_some_and(|o| this.is_inclusive_ancestor_of(&o));
     Ok(result.to_js(s))
 }

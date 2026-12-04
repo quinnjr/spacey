@@ -383,6 +383,13 @@ Known limits of stage B:
   integer-to-pointer cast (`machine/heap.rs:290`), and Tree Borrows checks
   accesses through such pointers only loosely, so Miri can miss aliasing
   bugs on that path.
+- Miri with Stacked Borrows reports undefined behavior in `Heap::sweep`
+  (`machine/heap.rs`): the `&mut` to the cell is invalidated by the
+  `as_ref` in `external_erased`. Tree Borrows (what CI runs) passes.
+- Under `SPACEY_GC_ZEAL=1`, `embedder::tests::{test_heap_limit_terminates_runaway_allocation,
+  test_oom_hook_can_raise_limit, test_context_usable_after_out_of_memory}`
+  exceed their 10 s limit and `interrupt::tests::test_interrupt_during_native_sort`
+  hangs (already so before stage D).
 
 ## Binding Support (Stage C, done)
 
@@ -445,25 +452,40 @@ Known gaps of stage C:
   and iterator objects share a per-realm prototype that does not inherit
   from `%IteratorPrototype%`
 
-Deferred to stage D (the Crow port):
+Deferred to stage D (the Crow port), done in stage D part 1:
 
-- [ ] `[LegacyUnenumerableNamedProperties]`
-- [ ] An indexed setter on a prototype of the receiver
-- [ ] A `Dom` that can upcast, or the `NodeDom`-style enum for inheritance
-- [ ] Iterable methods that reject derived-interface receivers
-- [ ] `Maplike` keys of float type are compared with `==`, so a `NaN` key
+- [x] `[LegacyUnenumerableNamedProperties]`
+- [x] An indexed setter on a prototype of the receiver
+- [x] A `Dom` that can upcast, or the `NodeDom`-style enum for inheritance
+- [x] Iterable methods that reject derived-interface receivers
+- [x] `Maplike` keys of float type are compared with `==`, so a `NaN` key
   never matches itself as SameValueZero requires
-- [ ] The `DomError` variants Crow has that `spacey_crow::bindings` lacks:
+- [x] The `DomError` variants Crow has that `spacey_crow::bindings` lacks:
   `QuotaExceeded`, `InUseAttribute`, `Operation`, `NotReadable`,
   `Encoding`, `Data`, `Constraint`, and an equivalent of `JSFailed`
-- [ ] The callback lifetime model: callbacks are weak and kept alive only by
+- [x] The callback lifetime model: callbacks are weak and kept alive only by
   tracing; decide between that alone and a strong, `GlobalHandle`-backed
   variant for untraced holders (timers, tasks, promise reactions)
-- [ ] `DomRoot` as a strong stack root that derefs to `&T`, versus the
+- [x] `DomRoot` as a strong stack root that derefs to `&T`, versus the
   current `with_dom` pattern
-- [ ] `[LegacyUnforgeable]`, `[LegacyFactoryFunction]` and `[Global]` setup
-- [ ] Constructors ignore `new.target`, so interfaces cannot be subclassed
+- [x] `[LegacyUnforgeable]`, `[LegacyFactoryFunction]` and `[Global]` setup
+- [x] Constructors ignore `new.target`, so interfaces cannot be subclassed
   yet
+
+Stage D part 2 (Crow side of `docs/specs/2026-12-03-stage-d-crow-bindings-design.md`):
+
+- [ ] Vocabulary modules: `src/script_bindings` `root`, `reflector`, `trace`
+  and `JSContext` rewritten over `spacey_crow::bindings`
+- [ ] Generator: `codegen/codegen.py` emits against that vocabulary and
+  `spacey_crow::bindings`, interface kind by interface kind (plain,
+  callback, dictionary, enum, union, namespace, legacy platform object,
+  iterable, global)
+- [ ] Remaining runtime modules: every `src/script_bindings` module that
+  names `js::` ported or deleted
+- [ ] `NotSupportedError` stubs for the debugger operations
+  (`Debugger*.webidl`) and the Wasm paths (`buffer_source`,
+  `structuredclone`, the `js::` Wasm types)
+- [ ] `js` (mozjs) removed from Crow's `Cargo.toml`; unit tests green
 
 Later:
 
