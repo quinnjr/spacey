@@ -183,12 +183,23 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-'
 }
 
+/// A scanned token, with the tokens found later to come before it (a
+/// `Key`, and the `BlockMappingStart` it may open) in reverse order.
+/// Inserting there instead of into the queue keeps every insertion O(1)
+/// however far back the key is (flow mapping keys have no length limit).
+struct Slot {
+    before: Vec<Token>,
+    token: Token,
+}
+
 /// The scanner. Call [`Scanner::peek`] and [`Scanner::next`].
 pub(crate) struct Scanner {
     chars: Vec<char>,
     mark: Mark,
-    tokens: VecDeque<Token>,
-    /// How many tokens [`Scanner::next`] has handed out.
+    /// The tokens scanned but not yet handed out.
+    tokens: VecDeque<Slot>,
+    /// How many slots [`Scanner::next`] has finished handing out; a
+    /// simple key's `token_number` counts slots, not inserted tokens.
     tokens_taken: usize,
     started: bool,
     ended: bool,
@@ -276,7 +287,8 @@ impl Scanner {
     /// The next token, left in place.
     pub(crate) fn peek(&mut self) -> YResult<&Token> {
         self.fetch_more()?;
-        Ok(self.tokens.front().expect("fetch_more leaves a token"))
+        let slot = self.tokens.front().expect("fetch_more leaves a token");
+        Ok(slot.before.last().unwrap_or(&slot.token))
     }
 
     /// The kind of the next token.
@@ -287,8 +299,12 @@ impl Scanner {
     /// Takes the next token.
     pub(crate) fn next(&mut self) -> YResult<Token> {
         self.fetch_more()?;
+        let slot = self.tokens.front_mut().expect("fetch_more leaves a token");
+        if let Some(token) = slot.before.pop() {
+            return Ok(token);
+        }
         self.tokens_taken += 1;
-        Ok(self.tokens.pop_front().expect("fetch_more leaves a token"))
+        Ok(self.tokens.pop_front().expect("a slot").token)
     }
 
     fn fetch_more(&mut self) -> YResult<()> {
@@ -490,6 +506,19 @@ impl Scanner {
         }
     }
 
+    fn push_token(&mut self, token: Token) {
+        self.tokens.push_back(Slot {
+            before: Vec::new(),
+            token,
+        });
+    }
+
+    /// Puts `token` before every token of slot `number`, including those
+    /// already put there.
+    fn insert_token(&mut self, number: usize, token: Token) {
+        self.tokens[number - self.tokens_taken].before.push(token);
+    }
+
     fn increase_flow_level(&mut self, sequence: bool) {
         self.flow_sequences.push(sequence);
         self.simple_keys.push(SimpleKey::default());
@@ -528,8 +557,8 @@ impl Scanner {
             self.indent = col;
             let token = Token::new(kind, mark);
             match number {
-                Some(n) => self.tokens.insert(n - self.tokens_taken, token),
-                None => self.tokens.push_back(token),
+                Some(n) => self.insert_token(n, token),
+                None => self.push_token(token),
             }
         }
         Ok(())
@@ -541,7 +570,7 @@ impl Scanner {
             return;
         }
         while self.indent > col {
-            self.tokens.push_back(Token::new(Kind::BlockEnd, self.mark));
+            self.push_token(Token::new(Kind::BlockEnd, self.mark));
             self.indent = self.indents.pop().unwrap_or(-1);
         }
     }
@@ -554,8 +583,7 @@ impl Scanner {
             self.indent = -1;
             self.simple_key_allowed = true;
             self.simple_keys.push(SimpleKey::default());
-            self.tokens
-                .push_back(Token::new(Kind::StreamStart, self.mark));
+            self.push_token(Token::new(Kind::StreamStart, self.mark));
             return Ok(());
         }
         self.scan_to_next_token()?;
@@ -692,8 +720,7 @@ impl Scanner {
         self.remove_simple_key()?;
         self.simple_key_allowed = false;
         self.ended = true;
-        self.tokens
-            .push_back(Token::new(Kind::StreamEnd, self.mark));
+        self.push_token(Token::new(Kind::StreamEnd, self.mark));
         Ok(())
     }
 
@@ -702,7 +729,7 @@ impl Scanner {
         self.remove_simple_key()?;
         self.simple_key_allowed = false;
         if let Some(token) = self.scan_directive()? {
-            self.tokens.push_back(token);
+            self.push_token(token);
         }
         Ok(())
     }
@@ -724,7 +751,7 @@ impl Scanner {
             self.skip_line_end("'...'")?;
             self.bom_allowed = true;
         }
-        self.tokens.push_back(Token::new(kind, mark));
+        self.push_token(Token::new(kind, mark));
         Ok(())
     }
 
@@ -734,7 +761,7 @@ impl Scanner {
         self.simple_key_allowed = true;
         let mark = self.mark;
         self.skip();
-        self.tokens.push_back(Token::new(kind, mark));
+        self.push_token(Token::new(kind, mark));
         Ok(())
     }
 
@@ -745,7 +772,7 @@ impl Scanner {
         let mark = self.mark;
         self.skip();
         self.after_json_node = true;
-        self.tokens.push_back(Token::new(kind, mark));
+        self.push_token(Token::new(kind, mark));
         Ok(())
     }
 
@@ -754,7 +781,7 @@ impl Scanner {
         self.simple_key_allowed = true;
         let mark = self.mark;
         self.skip();
-        self.tokens.push_back(Token::new(Kind::FlowEntry, mark));
+        self.push_token(Token::new(Kind::FlowEntry, mark));
         Ok(())
     }
 
@@ -771,7 +798,7 @@ impl Scanner {
         self.simple_key_allowed = true;
         let mark = self.mark;
         self.skip();
-        self.tokens.push_back(Token::new(Kind::BlockEntry, mark));
+        self.push_token(Token::new(Kind::BlockEntry, mark));
         Ok(())
     }
 
@@ -787,7 +814,7 @@ impl Scanner {
         self.simple_key_allowed = self.flow_level == 0;
         let mark = self.mark;
         self.skip();
-        self.tokens.push_back(Token::new(Kind::Key, mark));
+        self.push_token(Token::new(Kind::Key, mark));
         Ok(())
     }
 
@@ -796,8 +823,7 @@ impl Scanner {
         if key.possible {
             self.check_block_indentation(key.mark)?;
             let token = Token::new(Kind::Key, key.mark);
-            self.tokens
-                .insert(key.token_number - self.tokens_taken, token);
+            self.insert_token(key.token_number, token);
             self.roll_indent(
                 key.mark.col,
                 Some(key.token_number),
@@ -826,7 +852,7 @@ impl Scanner {
         }
         let mark = self.mark;
         self.skip();
-        self.tokens.push_back(Token::new(Kind::Value, mark));
+        self.push_token(Token::new(Kind::Value, mark));
         Ok(())
     }
 
@@ -848,7 +874,7 @@ impl Scanner {
             };
             return self.error(format!("expected an {what} name"));
         }
-        self.tokens.push_back(Token::with_text(kind, mark, name));
+        self.push_token(Token::with_text(kind, mark, name));
         Ok(())
     }
 
@@ -856,7 +882,7 @@ impl Scanner {
         self.save_simple_key()?;
         self.simple_key_allowed = false;
         let token = self.scan_tag()?;
-        self.tokens.push_back(token);
+        self.push_token(token);
         Ok(())
     }
 
@@ -864,7 +890,7 @@ impl Scanner {
         self.remove_simple_key()?;
         self.simple_key_allowed = true;
         let token = self.scan_block_scalar(folded)?;
-        self.tokens.push_back(token);
+        self.push_token(token);
         Ok(())
     }
 
@@ -873,7 +899,7 @@ impl Scanner {
         self.simple_key_allowed = false;
         let token = self.scan_flow_scalar(single)?;
         self.after_json_node = true;
-        self.tokens.push_back(token);
+        self.push_token(token);
         Ok(())
     }
 
@@ -881,7 +907,7 @@ impl Scanner {
         self.save_simple_key()?;
         self.simple_key_allowed = false;
         let token = self.scan_plain_scalar()?;
-        self.tokens.push_back(token);
+        self.push_token(token);
         Ok(())
     }
 

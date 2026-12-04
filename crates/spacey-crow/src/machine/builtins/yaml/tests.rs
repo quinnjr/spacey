@@ -653,3 +653,18 @@ fn test_parse_rejects_bad_verbatim_tag_and_indicator() {
     assert!(error("YAML.parse('!<!> 12');").contains("invalid verbatim tag"));
     assert!(error("YAML.parse('|10\\n x');").contains("one digit"));
 }
+
+#[test]
+fn test_parse_nested_flow_mapping_keys_are_linear() {
+    // Every `:` puts a key far back in the token queue; that must not cost
+    // time proportional to the distance. (The keys are collections, so
+    // composing then fails.)
+    let src = "var n = 150000;
+        YAML.parse(new Array(n + 1).join('{') + 'a' + new Array(n + 1).join('}: 1'));";
+    assert!(error(src).contains("a mapping key must be a scalar"));
+    let src = "var n = 20000, s = new Array(n + 1).join('{k: ') + 'v' + new Array(n + 1).join('}');
+        var o = YAML.parse(s), d = 0;
+        while (typeof o === 'object') { o = o.k; d++; }
+        d + ',' + o;";
+    assert_eq!(ok(src), "20000,v");
+}
