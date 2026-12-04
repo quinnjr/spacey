@@ -65,7 +65,7 @@ fn eval(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     // The parser reads Rust strings: lone surrogates become U+FFFD.
     let source = source.to_rust_string_lossy();
     let (name, line) = caller_origin(cx);
-    cx.evaluate(&source, &crate::machine::ScriptOrigin { name: &name, line })
+    cx.evaluate_eval_code(&source, &crate::machine::ScriptOrigin { name: &name, line })
 }
 
 /// `parseInt(string, radix)` (ES5 15.1.2.2).

@@ -485,7 +485,18 @@ impl Context {
     /// });
     /// ```
     pub(crate) fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
-        self.evaluate_with(source, origin, false)
+        self.evaluate_with(source, origin, false, false)
+    }
+
+    /// [`Context::evaluate`] for the argument of `eval`, which is eval code
+    /// (ES5 10.4.2): when strict, its declarations stay out of the global
+    /// object.
+    pub(crate) fn evaluate_eval_code(
+        &mut self,
+        source: &str,
+        origin: &ScriptOrigin,
+    ) -> JsResult<Value> {
+        self.evaluate_with(source, origin, false, true)
     }
 
     /// [`Context::evaluate`] for TypeScript source: the parser strips the
@@ -495,7 +506,7 @@ impl Context {
         source: &str,
         origin: &ScriptOrigin,
     ) -> JsResult<Value> {
-        self.evaluate_with(source, origin, true)
+        self.evaluate_with(source, origin, true, false)
     }
 
     fn evaluate_with(
@@ -503,10 +514,11 @@ impl Context {
         source: &str,
         origin: &ScriptOrigin,
         typescript: bool,
+        eval_code: bool,
     ) -> JsResult<Value> {
         let entry = self.begin_entry();
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.evaluate_inner(source, origin, typescript)
+            self.evaluate_inner(source, origin, typescript, eval_code)
         }));
         self.end_entry(entry, result)
     }
@@ -517,6 +529,7 @@ impl Context {
         source: &str,
         origin: &ScriptOrigin,
         typescript: bool,
+        eval_code: bool,
     ) -> JsResult<Value> {
         if self.interrupt.terminating {
             // A native ignored a termination and evaluates more code.
@@ -540,6 +553,7 @@ impl Context {
                 let mut compiler = Compiler::new();
                 compiler.set_stack_budget(budget);
                 compiler.set_interrupt_check(&mut check);
+                compiler.set_eval_code(eval_code);
                 compiler.compile_script(&program)
             })
         };

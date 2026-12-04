@@ -649,6 +649,21 @@ impl<'a> Scanner<'a> {
             }
         }
 
+        // A legacy octal literal (ES5 Annex B.1.1): `0` and then only octal
+        // digits. With an 8 or 9 among them it reads as decimal instead.
+        // The parser rejects both forms in strict code.
+        if first == '0' && value.len() > 1 && value.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return match u64::from_str_radix(&value, 8) {
+                Ok(n) => TokenKind::Number(n as f64),
+                // Too many digits for `u64`: fold them in as floats.
+                Err(_) => TokenKind::Number(
+                    value
+                        .bytes()
+                        .fold(0.0, |n, b| n * 8.0 + f64::from(b - b'0')),
+                ),
+            };
+        }
+
         // Fractional part
         if self.peek() == Some('.') {
             value.push('.');
@@ -972,6 +987,18 @@ mod tests {
         assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 2.75));
         assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 255.0));
         assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 10.0));
+    }
+
+    #[test]
+    fn test_legacy_octal_numbers() {
+        let mut scanner = Scanner::new("0123 00 089 0777777777777777777777777 08.5");
+        assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 83.0));
+        assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 0.0));
+        assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 89.0));
+        assert!(
+            matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 8f64.powi(24) - 1.0)
+        );
+        assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 8.5));
     }
 
     #[test]

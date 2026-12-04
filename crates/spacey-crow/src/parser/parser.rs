@@ -295,6 +295,24 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Consumes the current number token, which in strict code must not be
+    /// a legacy octal literal or start with `0` and another digit (ES5
+    /// 7.8.3, Annex B.1.1, C).
+    fn advance_number(&mut self) -> Result<(), Error> {
+        if self.strict {
+            let span = self.current.span;
+            let text = self.source.get(span.start..span.end).unwrap_or_default();
+            let mut bytes = text.bytes();
+            if bytes.next() == Some(b'0') && bytes.next().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(Error::SyntaxError(
+                    "Octal literals are not allowed in strict mode".into(),
+                ));
+            }
+        }
+        self.advance();
+        Ok(())
+    }
+
     /// The source text of a string token between its quotes.
     fn token_text(&self, token: &Token) -> &'a str {
         let source: &'a str = self.source;
@@ -1217,7 +1235,7 @@ impl<'a> Parser<'a> {
         match &self.current.kind {
             TokenKind::Number(n) => {
                 let value = *n;
-                self.advance();
+                self.advance_number()?;
                 Ok(Expression::Literal(Literal::Number(value)))
             }
             TokenKind::String(s) => {
@@ -1559,7 +1577,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Number(n) => {
                 let key = PropertyKey::Literal(Literal::Number(*n));
-                self.advance();
+                self.advance_number()?;
                 key
             }
             _ => PropertyKey::Identifier(self.expect_identifier_name()?),

@@ -37,6 +37,15 @@ fn function_has_instance(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     ))
 }
 
+/// %ThrowTypeError% (ES5 13.2.3): throws a `TypeError` whenever it is
+/// called.
+fn throw_type_error(cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
+    Err(type_error(
+        cx,
+        "'caller', 'callee' and 'arguments' may not be accessed in strict mode",
+    ))
+}
+
 /// Gives `Function.prototype` its properties and defines `Function`.
 pub(crate) fn install(cx: &mut Context) {
     let proto = cx.realm.intrinsic(Intrinsic::FunctionPrototype);
@@ -54,6 +63,10 @@ pub(crate) fn install(cx: &mut Context) {
     );
     cx.realm
         .set_intrinsic(Intrinsic::FunctionHasInstance, has_instance);
+    // ES5 13.2.3: `length` 0 and not extensible.
+    let thrower = cx.new_native_function("", 0, throw_type_error, &[]);
+    thrower.prevent_extensions();
+    cx.realm.set_intrinsic(Intrinsic::ThrowTypeError, thrower);
     define_constructor(
         cx,
         "Function",

@@ -199,6 +199,9 @@ pub struct Compiler<'i> {
     stack_budget: usize,
     /// Polled with the stack guard, to interrupt a long compilation.
     interrupt: InterruptPoll<'i>,
+    /// Whether the program is eval code (ES5 10.1, 10.4.2), whose `var`
+    /// and function declarations are local when it is strict.
+    eval_code: bool,
 }
 
 impl<'i> Compiler<'i> {
@@ -220,7 +223,15 @@ impl<'i> Compiler<'i> {
             enclosing: Vec::new(),
             stack_budget: DEFAULT_STACK_BUDGET,
             interrupt: InterruptPoll::default(),
+            eval_code: false,
         }
+    }
+
+    /// Compiles the program as eval code: strict eval code then declares
+    /// its `var`s and functions in a new environment of its own, as script
+    /// locals, instead of on the global object (ES5 10.4.2 step 3).
+    pub(crate) fn set_eval_code(&mut self, eval_code: bool) {
+        self.eval_code = eval_code;
     }
 
     /// Makes the compiler call `check` now and then while it works (see
@@ -473,9 +484,15 @@ impl<'i> Compiler<'i> {
     /// any other statement of the body runs.
     fn hoist_declarations(&mut self, statements: &[Statement]) -> Result<(), Error> {
         let (var_names, func_decls) = Self::collect_hoisted(statements);
+        for name in &var_names {
+            self.check_strict_binding(name)?;
+        }
 
         let mut func_targets = Vec::with_capacity(func_decls.len());
-        if self.state.is_function {
+        // Only the script frame has `is_function` false, and strict eval
+        // code is the one script that keeps its declarations local.
+        let local = self.state.is_function || (self.eval_code && self.state.strict);
+        if local {
             // Names already declared in the body's scope (parameters, earlier
             // hoisted names) are reused; anything else, including the name
             // of a named function expression, gets a new slot.
@@ -714,8 +731,13 @@ impl<'i> Compiler<'i> {
         if let FunctionBody::Statements(statements) = body {
             self.state.strict |= has_use_strict(statements);
         }
+        // The function's own strictness covers its name and parameters.
+        if let Some(name) = name {
+            self.check_strict_binding(name)?;
+        }
         self.scope.begin_scope();
         for param in params {
+            self.check_strict_binding(&param.name)?;
             // Repeated names are allowed in non-strict code (ES3 10.1.3):
             // the last one wins. Slot `i` is still parameter `i`.
             if self.state.strict && self.scope.declared_here(&param.name) {
@@ -785,6 +807,36 @@ impl<'i> Compiler<'i> {
         idx
     }
 
+    /// In strict code, a `SyntaxError` for an identifier reference or label
+    /// that is a strict-only reserved word (ES5 7.6.1.2).
+    fn check_strict_reference(&self, name: &str) -> Result<(), Error> {
+        if self.state.strict && is_strict_reserved_word(name) {
+            return Err(Error::SyntaxError(format!(
+                "Unexpected reserved word '{name}' in strict mode"
+            )));
+        }
+        Ok(())
+    }
+
+    /// In strict code, a `SyntaxError` for declaring `name` as a variable,
+    /// function, parameter or catch parameter: `eval`, `arguments` (ES5
+    /// 12.2.1, 12.14.1, 13.1) or a strict-only reserved word.
+    fn check_strict_binding(&self, name: &str) -> Result<(), Error> {
+        self.check_strict_assignment(name)?;
+        self.check_strict_reference(name)
+    }
+
+    /// In strict code, a `SyntaxError` for assigning to `eval` or
+    /// `arguments` (ES5 11.13.1, 11.13.2, 11.3, 11.4.4, 11.4.5, 12.6.4).
+    fn check_strict_assignment(&self, name: &str) -> Result<(), Error> {
+        if self.state.strict && matches!(name, "eval" | "arguments") {
+            return Err(Error::SyntaxError(format!(
+                "'{name}' cannot be declared or assigned in strict mode"
+            )));
+        }
+        Ok(())
+    }
+
     /// Resolves a name, recording any capture it needs.
     ///
     /// Also returns how many `with` statements lie lexically between the
@@ -793,8 +845,10 @@ impl<'i> Compiler<'i> {
     /// # Errors
     ///
     /// A `SyntaxError` when a function would need more than `u16::MAX`
-    /// captures.
+    /// captures, or in strict code when `name` is a strict-only reserved
+    /// word.
     fn resolve(&mut self, name: &str) -> Result<(Binding, u16), Error> {
+        self.check_strict_reference(name)?;
         let own_withs = self.scope.with_depth;
         if let Some(local) = self.scope.resolve_local(name) {
             let withs = own_withs - local.with_depth;
@@ -940,6 +994,7 @@ impl<'i> Compiler<'i> {
 
     /// `[value] -> []` for an assignment to an identifier.
     fn emit_store_name(&mut self, name: &str) -> Result<(), Error> {
+        self.check_strict_assignment(name)?;
         let (binding, withs) = self.resolve(name)?;
         if withs == 0 {
             return self.emit_static_store(binding, name);
@@ -1140,6 +1195,12 @@ impl<'i> Compiler<'i> {
     /// `with` object, so every way out of the body (normal completion,
     /// exception, `return`, `break`, `continue`) restores the scope.
     fn compile_with_statement(&mut self, with_stmt: &WithStatement) -> Result<(), Error> {
+        if self.state.strict {
+            // ES5 12.10.1.
+            return Err(Error::SyntaxError(
+                "Strict mode code may not include a with statement".into(),
+            ));
+        }
         let nesting = self.scope.with_depth
             + self
                 .enclosing
@@ -1178,6 +1239,7 @@ impl<'i> Compiler<'i> {
 
     /// Compile labeled statement (ES3 Section 12.12).
     fn compile_labeled_statement(&mut self, labeled: &LabeledStatement) -> Result<(), Error> {
+        self.check_strict_reference(&labeled.label.name)?;
         let is_iteration = matches!(
             labeled.body.as_ref(),
             Statement::While(_)
@@ -1214,6 +1276,7 @@ impl<'i> Compiler<'i> {
                     self.emit_store_name(name)?;
                 }
             } else {
+                self.check_strict_binding(name)?;
                 match &declarator.init {
                     Some(init) => self.compile_expression(init)?,
                     None => {
@@ -1416,6 +1479,7 @@ impl<'i> Compiler<'i> {
                     if decl.kind == VariableKind::Var {
                         self.emit_store_name(name)?;
                     } else {
+                        self.check_strict_binding(name)?;
                         let slot = match self.scope.resolve(name) {
                             Some(slot) => slot,
                             None => self
@@ -1674,6 +1738,9 @@ impl<'i> Compiler<'i> {
         handler: &CatchClause,
         keep_value: bool,
     ) -> Result<(), Error> {
+        if let Some(param) = &handler.param {
+            self.check_strict_binding(&param.name)?;
+        }
         // An omitted parameter gets a slot no identifier can name.
         let name = handler
             .param
@@ -1794,6 +1861,7 @@ impl<'i> Compiler<'i> {
         match target {
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
+                self.check_strict_assignment(name)?;
                 let (binding, withs) = self.resolve(name)?;
                 if withs == 0 {
                     // [old] -> [(result,) new] -> [(result,) new]
@@ -2374,6 +2442,23 @@ fn has_use_strict(body: &[Statement]) -> bool {
             _ => None,
         })
         .any(|raw| raw == "use strict")
+}
+
+/// Whether `name` is a FutureReservedWord only in strict code (ES5
+/// 7.6.1.2).
+fn is_strict_reserved_word(name: &str) -> bool {
+    matches!(
+        name,
+        "implements"
+            | "interface"
+            | "let"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "static"
+            | "yield"
+    )
 }
 
 /// The `ArgCount` operand for `len` arguments or elements.

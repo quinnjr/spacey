@@ -123,11 +123,15 @@ pub(crate) enum Intrinsic {
     /// The function `Function.prototype[Symbol.hasInstance]`, which
     /// `instanceof` runs inline instead of calling.
     FunctionHasInstance,
+    /// %ThrowTypeError% (ES5 13.2.3), the one accessor function that
+    /// poisons `caller` and `arguments` of strict functions and `callee`
+    /// and `caller` of strict arguments objects.
+    ThrowTypeError,
 }
 
 impl Intrinsic {
     /// The last variant; the table has one entry per variant up to it.
-    const LAST: Intrinsic = Intrinsic::FunctionHasInstance;
+    const LAST: Intrinsic = Intrinsic::ThrowTypeError;
     /// The number of intrinsics.
     const COUNT: usize = Intrinsic::LAST as usize + 1;
 
