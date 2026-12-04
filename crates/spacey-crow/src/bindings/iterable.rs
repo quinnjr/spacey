@@ -1155,7 +1155,13 @@ fn iterable_for_each<'s, T: Iterable>(s: &mut Scope<'s>, args: &Args<'s>) -> JsR
 
 // Maplike.
 
-/// Runs `f` on the entries of the maplike `root`.
+/// Runs `f` on the entries of the maplike `root`, borrowed shared: a
+/// read from script while Rust holds `entries().borrow()` must not panic.
+fn read_map<T: Maplike, R>(root: &HostRoot<T>, f: impl FnOnce(&[(T::Key, T::Value)]) -> R) -> R {
+    f(&root.entries().borrow())
+}
+
+/// Runs `f` on the entries of the maplike `root`, to change them.
 fn with_map<T: Maplike, R>(
     root: &HostRoot<T>,
     f: impl FnOnce(&mut Vec<(T::Key, T::Value)>) -> R,
@@ -1170,7 +1176,7 @@ fn maplike_step<'s, T: Maplike>(
     kind: IterKind,
 ) -> JsResult<Option<Local<'s>>> {
     let root = checked_root::<T>(s, this);
-    let Some((key, value)) = with_map::<T, _>(&root, |e| e.get(i as usize).cloned()) else {
+    let Some((key, value)) = read_map::<T, _>(&root, |e| e.get(i as usize).cloned()) else {
         return Ok(None);
     };
     Ok(Some(match kind {
@@ -1186,7 +1192,7 @@ fn maplike_step<'s, T: Maplike>(
 fn maplike_get<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let (_, root) = this_root::<T>(s, args, "get")?;
     let key: T::Key = convert_default::<T, _>(s, args, 0, "get")?;
-    let found = with_map::<T, _>(&root, |e| {
+    let found = read_map::<T, _>(&root, |e| {
         e.iter()
             .find(|(k, _)| k.same_value_zero(&key))
             .map(|(_, v)| v.clone())
@@ -1200,7 +1206,7 @@ fn maplike_get<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<L
 fn maplike_has<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let (_, root) = this_root::<T>(s, args, "has")?;
     let key: T::Key = convert_default::<T, _>(s, args, 0, "has")?;
-    let found = with_map::<T, _>(&root, |e| e.iter().any(|(k, _)| k.same_value_zero(&key)));
+    let found = read_map::<T, _>(&root, |e| e.iter().any(|(k, _)| k.same_value_zero(&key)));
     Ok(s.boolean(found).value())
 }
 
@@ -1238,7 +1244,7 @@ fn maplike_for_each<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsRes
     let callback = for_each_callback(s, args, T::INTERFACE)?;
     let this_arg = args.get(1);
     let mut i = 0;
-    while let Some((key, value)) = with_map::<T, _>(&root, |e| e.get(i).cloned()) {
+    while let Some((key, value)) = read_map::<T, _>(&root, |e| e.get(i).cloned()) {
         // Each step's locals are released before the next.
         s.nested(|n| {
             let (key, value) = (key.to_js(n), value.to_js(n));
@@ -1275,13 +1281,19 @@ fn maplike_entries<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResu
 
 fn maplike_size<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let (_, root) = this_root::<T>(s, args, "size")?;
-    let len = with_map::<T, _>(&root, |e| e.len());
+    let len = read_map::<T, _>(&root, |e| e.len());
     Ok(s.number(len as f64))
 }
 
 // Setlike.
 
-/// Runs `f` on the keys of the setlike `root`.
+/// Runs `f` on the keys of the setlike `root`, borrowed shared: a read
+/// from script while Rust holds `entries().borrow()` must not panic.
+fn read_set<T: Setlike, R>(root: &HostRoot<T>, f: impl FnOnce(&[T::Key]) -> R) -> R {
+    f(&root.entries().borrow())
+}
+
+/// Runs `f` on the keys of the setlike `root`, to change them.
 fn with_set<T: Setlike, R>(root: &HostRoot<T>, f: impl FnOnce(&mut Vec<T::Key>) -> R) -> R {
     f(&mut root.entries().borrow_mut())
 }
@@ -1293,7 +1305,7 @@ fn setlike_step<'s, T: Setlike>(
     kind: IterKind,
 ) -> JsResult<Option<Local<'s>>> {
     let root = checked_root::<T>(s, this);
-    let Some(key) = with_set::<T, _>(&root, |e| e.get(i as usize).cloned()) else {
+    let Some(key) = read_set::<T, _>(&root, |e| e.get(i as usize).cloned()) else {
         return Ok(None);
     };
     let key = key.to_js(s);
@@ -1306,7 +1318,7 @@ fn setlike_step<'s, T: Setlike>(
 fn setlike_has<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let (_, root) = this_root::<T>(s, args, "has")?;
     let key: T::Key = convert_default::<T, _>(s, args, 0, "has")?;
-    let found = with_set::<T, _>(&root, |e| e.iter().any(|k| k.same_value_zero(&key)));
+    let found = read_set::<T, _>(&root, |e| e.iter().any(|k| k.same_value_zero(&key)));
     Ok(s.boolean(found).value())
 }
 
@@ -1342,7 +1354,7 @@ fn setlike_for_each<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsRes
     let callback = for_each_callback(s, args, T::INTERFACE)?;
     let this_arg = args.get(1);
     let mut i = 0;
-    while let Some(key) = with_set::<T, _>(&root, |e| e.get(i).cloned()) {
+    while let Some(key) = read_set::<T, _>(&root, |e| e.get(i).cloned()) {
         // Each step's locals are released before the next.
         s.nested(|n| {
             let key = key.to_js(n);
@@ -1379,7 +1391,7 @@ fn setlike_entries<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResu
 
 fn setlike_size<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let (_, root) = this_root::<T>(s, args, "size")?;
-    let len = with_set::<T, _>(&root, |e| e.len());
+    let len = read_set::<T, _>(&root, |e| e.len());
     Ok(s.number(len as f64))
 }
 
@@ -2074,6 +2086,31 @@ mod tests {
                 report.message,
                 "Cannot define '@@iterator' for interface Bag."
             );
+        });
+    }
+
+    #[test]
+    fn test_reads_from_script_while_rust_borrows_entries() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            install(s);
+            eval(s, "m.set('a', 1); t.add('p'); 0;");
+            let global = s.global_object();
+            let m = s.get(global, "m").unwrap();
+            let m = s.to_object_local(m).unwrap();
+            let t = s.get(global, "t").unwrap();
+            let t = s.to_object_local(t).unwrap();
+            let m = s.host_root::<TestMap>(m).unwrap();
+            let t = s.host_root::<TestSet>(t).unwrap();
+            let _map_entries = m.entries().borrow();
+            let _set_keys = t.entries().borrow();
+            let src = "var n = ''; m.forEach(function (v, k) { n += k + v; }); \
+                       t.forEach(function (v) { n += v; }); \
+                       m.get('a') === 1 && m.has('a') && m.size === 1 \
+                       && m.keys().next().value === 'a' && m.entries().next().value[1] === 1 \
+                       && t.has('p') && t.size === 1 && t.values().next().value === 'p' \
+                       && n === 'a1p';";
+            assert_eq!(eval(s, src), "true");
         });
     }
 
