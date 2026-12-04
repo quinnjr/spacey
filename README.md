@@ -74,7 +74,7 @@ See [TODO.md](./TODO.md) for the detailed implementation roadmap.
 
 ### Prerequisites
 
-- Rust 2024 edition (nightly)
+- Rust 1.100 or newer (the minimum supported version; stable is enough)
 - Cargo
 
 ### Build
