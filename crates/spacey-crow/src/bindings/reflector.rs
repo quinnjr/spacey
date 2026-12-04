@@ -1462,6 +1462,177 @@ impl<T: DomObject> MutNullableDom<T> {
         *self.ptr.borrow_mut() = value;
     }
 
+    /// Takes the target out, leaving the member empty: a root of the old
+    /// target, or `None` if it was empty.
+    ///
+    /// # Panics
+    ///
+    /// As [`Dom::as_rooted`], when the old target was collected (the
+    /// member is still emptied).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, MutNullableDom, Reflector,
+    ///     reflect_dom_object};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static TEXT_CLASS: Class = Class::new("Text");
+    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+    ///
+    /// struct Text {
+    ///     reflector: Reflector,
+    /// }
+    /// impl HostObject for Text {
+    ///     const CLASS: &'static Class = &TEXT_CLASS;
+    /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
+    /// }
+    /// impl DomObject for Text {
+    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+    ///     fn reflector(&self) -> &Reflector {
+    ///         &self.reflector
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
+    ///     let member = MutNullableDom::new(Some(&*text));
+    ///     assert!(member.take() == Some(text));
+    ///     assert!(member.get().is_none());
+    ///     assert!(member.take().is_none());
+    /// });
+    /// ```
+    pub fn take(&self) -> Option<DomRoot<T>> {
+        let old = self.ptr.borrow_mut().take();
+        old.as_ref().map(Dom::as_rooted)
+    }
+
+    /// A root of the target, first pointing the member at the object `cb`
+    /// makes if it is empty. No borrow of the member is held while `cb`
+    /// runs, so `cb` may read or set it (its result then wins).
+    ///
+    /// # Panics
+    ///
+    /// As [`Dom::as_rooted`], and as [`Dom::from_ref`] for the object
+    /// `cb` returns.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, MutNullableDom, Reflector,
+    ///     reflect_dom_object};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static TEXT_CLASS: Class = Class::new("Text");
+    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+    ///
+    /// struct Text {
+    ///     reflector: Reflector,
+    /// }
+    /// impl HostObject for Text {
+    ///     const CLASS: &'static Class = &TEXT_CLASS;
+    /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
+    /// }
+    /// impl DomObject for Text {
+    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+    ///     fn reflector(&self) -> &Reflector {
+    ///         &self.reflector
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let member = MutNullableDom::default();
+    ///     let made = member.or_init(|| {
+    ///         reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap()
+    ///     });
+    ///     assert!(member.get() == Some(made.clone()));
+    ///     let again = member.or_init(|| unreachable!("already set"));
+    ///     assert!(again == made);
+    /// });
+    /// ```
+    pub fn or_init<F>(&self, cb: F) -> DomRoot<T>
+    where
+        F: FnOnce() -> DomRoot<T>,
+    {
+        if let Some(target) = self.get() {
+            return target;
+        }
+        let target = cb();
+        self.set(Some(&*target));
+        target
+    }
+
+    /// Runs `cb` on the target, if any, and returns its result. The target
+    /// is rooted for the call and no borrow of the member is held, so `cb`
+    /// may call into script or change the member. Unlike Crow's, the
+    /// result is owned: a reference into the target cannot outlive the
+    /// root.
+    ///
+    /// # Panics
+    ///
+    /// As [`Dom::as_rooted`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{DomObject, InterfaceSpec, MutNullableDom, Reflector,
+    ///     reflect_dom_object};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static TEXT_CLASS: Class = Class::new("Text");
+    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+    ///
+    /// struct Text {
+    ///     reflector: Reflector,
+    /// }
+    /// impl HostObject for Text {
+    ///     const CLASS: &'static Class = &TEXT_CLASS;
+    /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
+    /// }
+    /// impl DomObject for Text {
+    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+    ///     fn reflector(&self) -> &Reflector {
+    ///         &self.reflector
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
+    ///     let member = MutNullableDom::new(Some(&*text));
+    ///     assert_eq!(member.if_is_some(|t| t.reflector().is_set()), Some(true));
+    ///     member.if_is_some(|_| member.set(None));
+    ///     assert!(member.if_is_some(|_| ()).is_none());
+    /// });
+    /// ```
+    pub fn if_is_some<F, R>(&self, cb: F) -> Option<R>
+    where
+        F: FnOnce(&T) -> R,
+    {
+        let target = self.get()?;
+        Some(cb(&target))
+    }
+
     /// Keeps the target, if any, alive for the collection in progress.
     /// Call it from the owner's [`HostObject::trace`].
     ///
@@ -1513,6 +1684,25 @@ impl<T: DomObject> MutNullableDom<T> {
     pub fn trace(&self, tracer: &mut Tracer) {
         if let Some(target) = &*self.ptr.borrow() {
             target.trace(tracer);
+        }
+    }
+}
+
+/// Whether both are empty or point at the same object.
+impl<T: DomObject> PartialEq for MutNullableDom<T> {
+    fn eq(&self, other: &Self) -> bool {
+        *self.ptr.borrow() == *other.ptr.borrow()
+    }
+}
+
+/// Whether the member is empty and `other` is `None`, or points at the
+/// object `other` is.
+impl<T: DomObject> PartialEq<Option<&T>> for MutNullableDom<T> {
+    fn eq(&self, other: &Option<&T>) -> bool {
+        match (&*self.ptr.borrow(), other) {
+            (None, None) => true,
+            (Some(member), Some(other)) => member == other,
+            _ => false,
         }
     }
 }
@@ -1856,6 +2046,58 @@ mod tests {
         });
         cx.scope(|s| s.collect_garbage());
         assert_eq!(matched.get(), Some(true));
+    }
+
+    #[test]
+    fn test_mut_nullable_dom_take_or_init_if_is_some() {
+        let mut cx = Context::new();
+        let dropped = Rc::new(Cell::new(false));
+        cx.scope(|s| {
+            let a = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
+            let b = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
+            let member = MutNullableDom::new(Some(&*a));
+            assert!(member == Some(&*a) && member != Some(&*b) && member != None);
+            assert!(member == MutNullableDom::new(Some(&*a)));
+            assert!(member != MutNullableDom::default());
+            // The callback may change the member: no borrow is held.
+            let seen = member.if_is_some(|t| {
+                member.set(Some(&*b));
+                ptr::eq(t, &*a)
+            });
+            assert_eq!(seen, Some(true));
+            assert!(member.take() == Some(b.clone()));
+            assert!(member == None && member.take().is_none());
+            assert!(member.if_is_some(|_| ()).is_none());
+            let got = member.or_init(|| {
+                member.set(Some(&*a));
+                b.clone()
+            });
+            assert!(got == b && member.get() == Some(b.clone()));
+            assert!(member.or_init(|| unreachable!()) == b);
+            assert!(MutNullableDom::<Thing>::default() == None);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "traced member read after its target was collected")]
+    fn test_mut_nullable_dom_take_of_collected_target_panics_and_empties() {
+        let mut cx = Context::new();
+        let dropped = Rc::new(Cell::new(false));
+        let a = cx.scope(|s| {
+            let a = reflect_dom_object(
+                s,
+                Box::new(Thing2 {
+                    reflector: Reflector::new(),
+                    next: MutNullableDom::default(),
+                }),
+            )
+            .unwrap();
+            let b = reflect_dom_object(s, Thing::new(&dropped)).unwrap();
+            a.next.set(Some(&*b));
+            a
+        });
+        cx.scope(|s| s.collect_garbage());
+        a.next.take();
     }
 
     #[test]
