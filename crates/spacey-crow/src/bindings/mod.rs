@@ -9,7 +9,8 @@
 //! Crow reaches this module through `spacey-crow-js`, which re-exports it
 //! as `js::spacey`. It provides:
 //!
-//! - **Per-realm evaluation** ([`evaluate_in_realm`], [`discard_realm`]):
+//! - **Per-realm evaluation** ([`evaluate_in_realm`],
+//!   [`evaluate_typescript_in_realm`], [`discard_realm`]):
 //!   one isolated Spacey engine per Crow global, keyed by a [`RealmId`].
 //! - **WebIDL interfaces** ([`InterfaceSpec`], [`interface_object`],
 //!   [`resolve_global_interface`], [`this_object`]): interface objects and
@@ -80,7 +81,7 @@ pub use iterable::{
 };
 pub use realm::{
     Completion, RealmId, ScriptError, ScriptErrorKind, discard_realm, evaluate_in_realm,
-    realm_count,
+    evaluate_typescript_in_realm, realm_count,
 };
 pub use reflector::{
     Dom, DomObject, MutNullableDom, Reflector, reflect_dom_object, reflect_dom_object_in_realm,
