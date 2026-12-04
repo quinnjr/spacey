@@ -591,6 +591,15 @@ pub enum OpCode {
     /// prototype chain play no part, and a repeated name replaces the
     /// earlier one.
     DefineField,
+    /// Define the getter of an accessor property of an object literal
+    /// (ES5 11.1.5), with the same operands and stack effect as
+    /// [`OpCode::DefineField`]; the value is the getter function. The
+    /// property becomes an enumerable, configurable accessor; a setter
+    /// already defined for the name is kept.
+    DefineGetter,
+    /// Define the setter of an accessor property of an object literal, as
+    /// [`OpCode::DefineGetter`] defines a getter.
+    DefineSetter,
 
     // Control flow
     /// Unconditional jump: `Jump(target)`, stack unchanged. Never crosses a

@@ -83,6 +83,7 @@ pub(crate) fn class_of(o: Gc<Object>) -> &'static str {
         ObjectKind::RegExp(_) => "RegExp",
         ObjectKind::Arguments(_) => "Arguments",
         ObjectKind::Math => "Math",
+        ObjectKind::Json => "JSON",
     }
 }
 

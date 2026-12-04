@@ -88,6 +88,8 @@ pub(crate) enum ObjectKind {
     Host(HostData),
     /// The `Math` object, an ordinary object whose `[[Class]]` is `Math`.
     Math,
+    /// The `JSON` object, an ordinary object whose `[[Class]]` is `JSON`.
+    Json,
     /// A realm's global object, an ordinary object that keeps its realm
     /// alive (see [`Realm`]).
     Global(Gc<Realm>),
@@ -884,7 +886,8 @@ impl Trace for Object {
             | ObjectKind::Number(_)
             | ObjectKind::Date(_)
             | ObjectKind::RegExp(_)
-            | ObjectKind::Math => {}
+            | ObjectKind::Math
+            | ObjectKind::Json => {}
         }
         let props = self.props.borrow();
         for v in &props.elements {

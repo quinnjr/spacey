@@ -2004,11 +2004,17 @@ impl<'i> Compiler<'i> {
     }
 
     /// An object literal (ES5 11.1.5): each property is defined on the
-    /// new object with `DefineField`, never assigned.
+    /// new object with `DefineField`, `DefineGetter` or `DefineSetter`,
+    /// never assigned.
     fn compile_object(&mut self, obj: &ObjectExpression) -> Result<(), Error> {
         self.emit(Instruction::simple(OpCode::NewObject));
 
         for prop in &obj.properties {
+            let define = match prop.kind {
+                PropertyKind::Init => OpCode::DefineField,
+                PropertyKind::Get => OpCode::DefineGetter,
+                PropertyKind::Set => OpCode::DefineSetter,
+            };
             let key_name = match &prop.key {
                 PropertyKey::Identifier(id) => id.name.clone(),
                 PropertyKey::Literal(Literal::StringUnits(units)) => {
@@ -2023,7 +2029,7 @@ impl<'i> Compiler<'i> {
                         OpCode::LoadConst,
                         Operand::Constant(key_idx),
                     ));
-                    self.emit(Instruction::simple(OpCode::DefineField));
+                    self.emit(Instruction::simple(define));
                     continue;
                 }
                 PropertyKey::Literal(lit) => match lit {
@@ -2042,7 +2048,7 @@ impl<'i> Compiler<'i> {
             self.compile_expression(&prop.value)?;
             let key_idx = self.string_constant(&key_name);
             self.emit(Instruction::with_operand(
-                OpCode::DefineField,
+                define,
                 Operand::Property(key_idx),
             ));
         }

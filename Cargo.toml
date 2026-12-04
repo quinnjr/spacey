@@ -10,6 +10,8 @@ exclude = ["crates/spacey-crow-js"]
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
+# Minimum supported Rust version; CI checks it in the `msrv` job.
+rust-version = "1.100"
 license = "MPL-2.0"
 authors = ["Joseph R. Quinn"]
 repository = "https://github.com/quinnjr/spacey"
@@ -23,6 +25,7 @@ tokio = { version = "1.42", features = ["rt-multi-thread", "fs", "sync", "macros
 name = "spacey"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -50,4 +53,4 @@ dirs = "5.0"
 cargo-husky = { version = "1.5", default-features = false, features = ["user-hooks"] }
 
 [package.metadata.husky]
-# See .husky/ directory for hook scripts
+# Hook scripts live in .cargo-husky/hooks; `cargo test` installs them.
