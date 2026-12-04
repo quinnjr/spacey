@@ -88,27 +88,27 @@ Most-used ES5 features in real-world code.
 Essential for modern web applications.
 
 ### 3.1 JSON Object
-- [ ] Add `JSON` global object
+- [x] Add `JSON` global object
 
 ### 3.2 JSON.parse
-- [ ] `JSON.parse(text)` - basic parsing
-- [ ] `JSON.parse(text, reviver)` - with transform function
-- [ ] Reviver called bottom-up (leaves first)
-- [ ] Throw `SyntaxError` on invalid JSON
+- [x] `JSON.parse(text)` - basic parsing
+- [x] `JSON.parse(text, reviver)` - with transform function
+- [x] Reviver called bottom-up (leaves first)
+- [x] Throw `SyntaxError` on invalid JSON
 
 ### 3.3 JSON.stringify
-- [ ] `JSON.stringify(value)` - basic serialization
-- [ ] `JSON.stringify(value, replacer)` - array or function replacer
-- [ ] `JSON.stringify(value, replacer, space)` - indentation
-- [ ] Handle `toJSON()` method on objects
-- [ ] Return `undefined` for functions, symbols, undefined
-- [ ] Throw `TypeError` on circular references
-- [ ] `NaN` and `Infinity` become `null`
+- [x] `JSON.stringify(value)` - basic serialization
+- [x] `JSON.stringify(value, replacer)` - array or function replacer
+- [x] `JSON.stringify(value, replacer, space)` - indentation
+- [x] Handle `toJSON()` method on objects
+- [x] Return `undefined` for functions, symbols, undefined
+- [x] Throw `TypeError` on circular references
+- [x] `NaN` and `Infinity` become `null`
 
 ### 3.4 JSON Grammar Compliance
-- [ ] Strict JSON grammar (no trailing commas, no single quotes)
-- [ ] Unicode `\uXXXX` escapes
-- [ ] Numbers (no hex, no leading zeros except `0.x`)
+- [x] Strict JSON grammar (no trailing commas, no single quotes)
+- [x] Unicode `\uXXXX` escapes
+- [x] Numbers (no hex, no leading zeros except `0.x`)
 
 **Milestone 3 Deliverable**: `JSON.parse` and `JSON.stringify` fully functional
 
@@ -365,7 +365,10 @@ collection and read a freed cell.
   its `object`, `global`, `class`, `embedder`, `function` and `interface`
   submodules). The interpreter, compiler, built-ins, `machine::interrupt`
   and the integration tests do not run under Miri, nor do the three embedder
-  heap-limit tests that depend on a 10 s wall-clock safety net
+  heap-limit tests that depend on a 10 s wall-clock safety net. For the
+  `Rc`-shared host-value path of stage D (`HostRoot`, `HostRef`, the sweep
+  dropping a value a root still shares) only Tree Borrows is verified;
+  Stacked Borrows already fails earlier in `Heap::sweep` (below)
 - [x] Criterion benchmarks (`cargo bench -p spacey-crow --bench engine`)
 
 Known limits of stage B:
@@ -380,6 +383,13 @@ Known limits of stage B:
   integer-to-pointer cast (`machine/heap.rs:290`), and Tree Borrows checks
   accesses through such pointers only loosely, so Miri can miss aliasing
   bugs on that path.
+- Miri with Stacked Borrows reports undefined behavior in `Heap::sweep`
+  (`machine/heap.rs`): the `&mut` to the cell is invalidated by the
+  `as_ref` in `external_erased`. Tree Borrows (what CI runs) passes.
+- Under `SPACEY_GC_ZEAL=1`, `embedder::tests::{test_heap_limit_terminates_runaway_allocation,
+  test_oom_hook_can_raise_limit, test_context_usable_after_out_of_memory}`
+  exceed their 10 s limit and `interrupt::tests::test_interrupt_during_native_sort`
+  hangs (already so before stage D).
 
 ## Binding Support (Stage C, done)
 
@@ -442,28 +452,79 @@ Known gaps of stage C:
   and iterator objects share a per-realm prototype that does not inherit
   from `%IteratorPrototype%`
 
-Deferred to stage D (the Crow port):
+Deferred to stage D (the Crow port), done in stage D part 1:
 
-- [ ] `[LegacyUnenumerableNamedProperties]`
-- [ ] An indexed setter on a prototype of the receiver
-- [ ] A `Dom` that can upcast, or the `NodeDom`-style enum for inheritance
-- [ ] Iterable methods that reject derived-interface receivers
-- [ ] `Maplike` keys of float type are compared with `==`, so a `NaN` key
+- [x] `[LegacyUnenumerableNamedProperties]`
+- [x] An indexed setter on a prototype of the receiver
+- [x] A `Dom` that can upcast, or the `NodeDom`-style enum for inheritance
+- [x] Iterable methods that reject derived-interface receivers
+- [x] `Maplike` keys of float type are compared with `==`, so a `NaN` key
   never matches itself as SameValueZero requires
-- [ ] The `DomError` variants Crow has that `spacey_crow::bindings` lacks:
+- [x] The `DomError` variants Crow has that `spacey_crow::bindings` lacks:
   `QuotaExceeded`, `InUseAttribute`, `Operation`, `NotReadable`,
   `Encoding`, `Data`, `Constraint`, and an equivalent of `JSFailed`
-- [ ] The callback lifetime model: callbacks are weak and kept alive only by
+- [x] The callback lifetime model: callbacks are weak and kept alive only by
   tracing; decide between that alone and a strong, `GlobalHandle`-backed
   variant for untraced holders (timers, tasks, promise reactions)
-- [ ] `DomRoot` as a strong stack root that derefs to `&T`, versus the
+- [x] `DomRoot` as a strong stack root that derefs to `&T`, versus the
   current `with_dom` pattern
-- [ ] `[LegacyUnforgeable]`, `[LegacyFactoryFunction]` and `[Global]` setup
-- [ ] Constructors ignore `new.target`, so interfaces cannot be subclassed
+- [x] `[LegacyUnforgeable]` and `[LegacyFactoryFunction]` setup
+- [ ] `[Global]` setup: done only in part. `create_global` links the
+  reflector, sets the interface prototype chain and defines the
+  unforgeables; the rest is listed in the known gaps below
+- [x] Constructors ignore `new.target`, so interfaces cannot be subclassed
   yet
+
+Stage D part 2 (Crow side of `docs/specs/2026-12-03-stage-d-crow-bindings-design.md`):
+
+- [ ] Vocabulary modules: `src/script_bindings` `root`, `reflector`, `trace`
+  and `JSContext` rewritten over `spacey_crow::bindings`
+- [ ] Generator: `codegen/codegen.py` emits against that vocabulary and
+  `spacey_crow::bindings`, interface kind by interface kind (plain,
+  callback, dictionary, enum, union, namespace, legacy platform object,
+  iterable, global)
+- [ ] Remaining runtime modules: every `src/script_bindings` module that
+  names `js::` ported or deleted
+- [ ] `NotSupportedError` stubs for the debugger operations
+  (`Debugger*.webidl`) and the Wasm paths (`buffer_source`,
+  `structuredclone`, the `js::` Wasm types)
+- [ ] `js` (mozjs) removed from Crow's `Cargo.toml`; unit tests green
+- [ ] The generator emits every interface's `HostView::view_of` table
+  mechanically, from the same inheritance table as `this_object`'s class
+  check, with a test that the two agree: a hand-written table missing a
+  derived type makes `upcast` and `DomRoot::from_ref` panic on it
+- [ ] Consider a debug-build check against a `DomRoot` or `HostRoot` stored
+  in a traced host value (a DOM struct field): such a root is strong, so it
+  keeps its target alive for the owner's whole life and leaks any cycle
+  through it; fields must be `Dom`, `MutNullableDom` or `HostRef`
+- [ ] `QuotaExceededError` as the WebIDL `DOMException` subclass carrying
+  `quota` and `requested` attributes; `DomError::QuotaExceeded` throws a
+  plain `DOMException` with code 22 for now
 
 Later:
 
+- [ ] Known gaps of the stage D part 1 items above:
+  - `[Global]`: the regular operations and attributes of a `[Global]`
+    interface are not defined on the global instance itself (they stay on
+    the interface prototype, so `window.hasOwnProperty('alert')` is
+    `false`); `InterfaceSpec` has no `[Global]` flag for it
+  - Operations, getters and setters do not take the realm's global as
+    `this` when called with `undefined` or `null` (`this_object` throws),
+    so an unqualified `addEventListener(...)` in a window throws where
+    WebIDL makes it act on `window`
+  - `[Global]`: the global's prototype is not immutable, so
+    `Object.setPrototypeOf(window, {})` succeeds where its
+    `[[SetPrototypeOf]]` must throw a `TypeError`
+  - `maplike_set` and `setlike_add` (`bindings/iterable.rs`) store a `-0`
+    key as `-0` instead of normalizing it to `+0` as `Map.prototype.set`
+    and `Set.prototype.add` do
+  - Stage E: `is_constructor` treats every `Function` as a constructor
+    (arrow functions and methods included)
+  - Stage E: script constructors do not receive an explicit new target
+    (`begin_call` with `Target::Script`)
+  - Stage E: `prototype_from_new_target` takes the fallback prototype's
+    realm with `realm_of_object` instead of `GetFunctionRealm` (which
+    unwraps bound functions and proxies)
 - [ ] `complete_descriptor` should `debug_assert` that a descriptor is not
   both a data and an accessor descriptor
 - [ ] Performance: legacy platform objects enter the hooks twice for a

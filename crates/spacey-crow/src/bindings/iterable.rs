@@ -24,12 +24,15 @@
 //! # Examples
 //!
 //! ```
+//! use std::any::TypeId;
+//!
 //! use spacey_crow::bindings::{
 //!     DomObject, InterfaceSpec, Iterable, Reflector, define_iterator_symbol,
-//!     interface_prototype, iterable_methods, reflect_dom_object, with_dom,
+//!     interface_prototype, iterable_methods, reflect_dom_object,
 //! };
 //! use spacey_crow::machine::{
-//!     Class, Context, HostObject, JsResult, Local, MethodSpec, Obj, Scope, ScriptOrigin,
+//!     Class, Context, HostObject, HostView, JsResult, Local, MethodSpec, Obj, Scope,
+//!     ScriptOrigin, ViewFn, exact_view,
 //! };
 //!
 //! static BAG_CLASS: Class = Class::new("Bag");
@@ -50,12 +53,17 @@
 //!         &self.reflector
 //!     }
 //! }
+//! impl HostView for Bag {
+//!     fn view_of(concrete: TypeId) -> Option<ViewFn<Bag>> {
+//!         exact_view::<Bag>(concrete)
+//!     }
+//! }
 //! impl Iterable for Bag {
 //!     fn iter_len(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
-//!         Ok(with_dom::<Bag, _>(s, this, |b| b.items.len() as u32).unwrap())
+//!         Ok(s.host_root::<Bag>(this).unwrap().items.len() as u32)
 //!     }
 //!     fn iter_value<'s>(s: &mut Scope<'s>, this: Local<'s, Obj>, i: u32) -> JsResult<Local<'s>> {
-//!         let item = with_dom::<Bag, _>(s, this, |b| b.items[i as usize]).unwrap();
+//!         let item = s.host_root::<Bag>(this).unwrap().items[i as usize];
 //!         Ok(s.string(item).value())
 //!     }
 //! }
@@ -64,7 +72,7 @@
 //! let origin = ScriptOrigin { name: "a.js", line: 1 };
 //! cx.scope(|s| {
 //!     let bag = Box::new(Bag { reflector: Reflector::new(), items: vec!["x", "y"] });
-//!     let bag = reflect_dom_object(s, bag).unwrap();
+//!     let bag = reflect_dom_object(s, bag).unwrap().reflector().get_jsobject(s);
 //!     let proto = interface_prototype(s, &BAG).unwrap();
 //!     define_iterator_symbol::<Bag>(s, proto).unwrap();
 //!     let global = s.global_object();
@@ -82,23 +90,31 @@ use std::ptr;
 use std::rc::Rc;
 
 use crate::machine::{
-    AccessorSpec, Args, Class, Descriptor, ErrorKind, HostFn, HostObject, JsResult, Local,
-    MethodSpec, Obj, RegistrySlot, Scope, Tracer, WeakHandle, WellKnown,
+    AccessorSpec, Args, Class, Descriptor, ErrorKind, HostFn, HostObject, HostRoot, JsResult,
+    Local, MethodSpec, Obj, RegistrySlot, Scope, Tracer, WeakHandle, WellKnown,
 };
 
-use crate::bindings::conversions::{ConversionResult, FromJsVal, ToJsVal};
+use crate::bindings::conversions::{
+    ByteString, ConversionResult, Finite, FromJsVal, ToJsVal, UsvString,
+};
 use crate::bindings::interface::{InterfaceSpec, define_or_throw, throw_illegal_receiver};
-use crate::bindings::reflector::{DomObject, with_dom};
+use crate::bindings::reflector::DomObject;
 
 /// A DOM object whose interface declares `iterable<V>` (a value iterable)
 /// or `iterable<K, V>` (a pair iterable). The methods take the reflector
-/// and read the object with [`with_dom`].
+/// and read the object with
+/// [`s.host_root::<T>(this)`](crate::machine::Scope::host_root), which also
+/// accepts a receiver of a type derived from `T`.
 ///
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::bindings::{DomObject, InterfaceSpec, Iterable, Reflector, with_dom};
-/// use spacey_crow::machine::{Class, HostObject, JsResult, Local, Obj, Scope};
+/// use std::any::TypeId;
+///
+/// use spacey_crow::bindings::{DomObject, InterfaceSpec, Iterable, Reflector};
+/// use spacey_crow::machine::{
+///     Class, HostObject, HostView, JsResult, Local, Obj, Scope, ViewFn, exact_view,
+/// };
 ///
 /// static PAIRS_CLASS: Class = Class::new("Pairs");
 /// static PAIRS: InterfaceSpec = InterfaceSpec::new("Pairs", &PAIRS_CLASS);
@@ -116,13 +132,18 @@ use crate::bindings::reflector::{DomObject, with_dom};
 ///         &self.reflector
 ///     }
 /// }
+/// impl HostView for Pairs {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Pairs>> {
+///         exact_view::<Pairs>(concrete)
+///     }
+/// }
 /// impl Iterable for Pairs {
 ///     const PAIR: bool = true;
 ///     fn iter_len(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
-///         Ok(with_dom::<Pairs, _>(s, this, |p| p.pairs.len() as u32).unwrap())
+///         Ok(s.host_root::<Pairs>(this).unwrap().pairs.len() as u32)
 ///     }
 ///     fn iter_value<'s>(s: &mut Scope<'s>, this: Local<'s, Obj>, i: u32) -> JsResult<Local<'s>> {
-///         let v = with_dom::<Pairs, _>(s, this, |p| p.pairs[i as usize].1).unwrap();
+///         let v = s.host_root::<Pairs>(this).unwrap().pairs[i as usize].1;
 ///         Ok(s.string(v).value())
 ///     }
 ///     fn iter_key<'s>(
@@ -130,7 +151,7 @@ use crate::bindings::reflector::{DomObject, with_dom};
 ///         this: Local<'s, Obj>,
 ///         i: u32,
 ///     ) -> JsResult<Option<Local<'s>>> {
-///         let k = with_dom::<Pairs, _>(s, this, |p| p.pairs[i as usize].0).unwrap();
+///         let k = s.host_root::<Pairs>(this).unwrap().pairs[i as usize].0;
 ///         Ok(Some(s.string(k).value()))
 ///     }
 /// }
@@ -171,6 +192,91 @@ pub trait Iterable: DomObject {
     }
 }
 
+/// Key equality for [`Maplike`] and [`Setlike`]: ECMAScript SameValueZero,
+/// so `NaN` equals `NaN` and `+0` equals `-0`. Every other type compares
+/// with `==`.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_crow::bindings::{ByteString, Finite, LikeKey, UsvString};
+///
+/// // Floats: NaN is its own key, and the zeroes are one key.
+/// assert!(f64::NAN.same_value_zero(&f64::NAN));
+/// assert!(0.0_f64.same_value_zero(&-0.0));
+/// assert!(f32::NAN.same_value_zero(&f32::NAN));
+/// assert!(0.0_f32.same_value_zero(&-0.0));
+/// assert!(!1.0_f64.same_value_zero(&2.0));
+/// assert!(!1.0_f32.same_value_zero(&f32::NAN));
+///
+/// // Finite floats cannot be NaN: compare the inner values.
+/// let (a, b) = (Finite::<f64>::new(0.0).unwrap(), Finite::<f64>::new(-0.0).unwrap());
+/// assert!(a.same_value_zero(&b));
+/// let (a, b) = (Finite::<f32>::new(0.0).unwrap(), Finite::<f32>::new(-0.0).unwrap());
+/// assert!(a.same_value_zero(&b));
+/// assert!(!a.same_value_zero(&Finite::<f32>::new(1.0).unwrap()));
+/// assert!(!Finite::<f64>::new(1.0).unwrap().same_value_zero(&Finite::<f64>::new(2.0).unwrap()));
+///
+/// // Everything else is `==`.
+/// assert!(true.same_value_zero(&true));
+/// assert!(!true.same_value_zero(&false));
+/// assert!(7_u8.same_value_zero(&7));
+/// assert!(!7_i64.same_value_zero(&8));
+/// assert!("a".to_string().same_value_zero(&"a".to_string()));
+/// assert!(!"a".to_string().same_value_zero(&"b".to_string()));
+/// assert!(UsvString("a".into()).same_value_zero(&UsvString("a".into())));
+/// assert!(!UsvString("a".into()).same_value_zero(&UsvString("b".into())));
+/// assert!(ByteString(vec![1]).same_value_zero(&ByteString(vec![1])));
+/// assert!(!ByteString(vec![1]).same_value_zero(&ByteString(vec![2])));
+/// ```
+pub trait LikeKey: Clone {
+    /// Whether `self` and `other` are the same key.
+    fn same_value_zero(&self, other: &Self) -> bool;
+}
+
+macro_rules! like_key_eq {
+    ($($t:ty),*) => {$(
+        impl LikeKey for $t {
+            fn same_value_zero(&self, other: &Self) -> bool {
+                self == other
+            }
+        }
+    )*};
+}
+
+like_key_eq!(
+    bool,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    String,
+    UsvString,
+    ByteString,
+    Finite<f32>,
+    Finite<f64>
+);
+
+macro_rules! like_key_float {
+    ($($t:ty),*) => {$(
+        impl LikeKey for $t {
+            fn same_value_zero(&self, other: &Self) -> bool {
+                self == other || (self.is_nan() && other.is_nan())
+            }
+        }
+    )*};
+}
+
+like_key_float!(f32, f64);
+
 /// A DOM object whose interface declares `maplike<K, V>` (or `readonly
 /// maplike<K, V>` when [`Maplike::READONLY`]). Keys and values convert
 /// with their default conversion options.
@@ -178,10 +284,11 @@ pub trait Iterable: DomObject {
 /// # Examples
 ///
 /// ```
+/// use std::any::TypeId;
 /// use std::cell::RefCell;
 ///
 /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Maplike, Reflector};
-/// use spacey_crow::machine::{Class, HostObject};
+/// use spacey_crow::machine::{Class, HostObject, HostView, ViewFn, exact_view};
 ///
 /// static SCORES_CLASS: Class = Class::new("Scores");
 /// static SCORES: InterfaceSpec = InterfaceSpec::new("Scores", &SCORES_CLASS);
@@ -199,6 +306,11 @@ pub trait Iterable: DomObject {
 ///         &self.reflector
 ///     }
 /// }
+/// impl HostView for Scores {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Scores>> {
+///         exact_view::<Scores>(concrete)
+///     }
+/// }
 /// impl Maplike for Scores {
 ///     type Key = String;
 ///     type Value = i32;
@@ -210,8 +322,8 @@ pub trait Iterable: DomObject {
 /// assert!(!Scores::READONLY);
 /// ```
 pub trait Maplike: DomObject {
-    /// The key type, compared with `==`.
-    type Key: for<'s> FromJsVal<'s, Config: Default> + ToJsVal + PartialEq + Clone;
+    /// The key type, compared with [`LikeKey::same_value_zero`].
+    type Key: for<'s> FromJsVal<'s, Config: Default> + ToJsVal + LikeKey;
     /// The value type.
     type Value: for<'s> FromJsVal<'s, Config: Default> + ToJsVal + Clone;
     /// Whether the map is `readonly`: no `set`, `delete` or `clear`.
@@ -229,10 +341,11 @@ pub trait Maplike: DomObject {
 /// # Examples
 ///
 /// ```
+/// use std::any::TypeId;
 /// use std::cell::RefCell;
 ///
 /// use spacey_crow::bindings::{DomObject, InterfaceSpec, Reflector, Setlike};
-/// use spacey_crow::machine::{Class, HostObject};
+/// use spacey_crow::machine::{Class, HostObject, HostView, ViewFn, exact_view};
 ///
 /// static TAGS_CLASS: Class = Class::new("Tags");
 /// static TAGS: InterfaceSpec = InterfaceSpec::new("Tags", &TAGS_CLASS);
@@ -250,6 +363,11 @@ pub trait Maplike: DomObject {
 ///         &self.reflector
 ///     }
 /// }
+/// impl HostView for Tags {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Tags>> {
+///         exact_view::<Tags>(concrete)
+///     }
+/// }
 /// impl Setlike for Tags {
 ///     type Key = String;
 ///     const READONLY: bool = true;
@@ -260,8 +378,8 @@ pub trait Maplike: DomObject {
 /// assert!(Tags::READONLY);
 /// ```
 pub trait Setlike: DomObject {
-    /// The key type, compared with `==`.
-    type Key: for<'s> FromJsVal<'s, Config: Default> + ToJsVal + PartialEq + Clone;
+    /// The key type, compared with [`LikeKey::same_value_zero`].
+    type Key: for<'s> FromJsVal<'s, Config: Default> + ToJsVal + LikeKey;
     /// Whether the set is `readonly`: no `add`, `delete` or `clear`.
     const READONLY: bool;
 
@@ -290,6 +408,11 @@ pub trait Setlike: DomObject {
 /// # impl DomObject for Bag {
 /// #     const INTERFACE: &'static InterfaceSpec = &BAG;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
+/// # }
+/// # impl spacey_crow::machine::HostView for Bag {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
 /// # }
 /// # impl Iterable for Bag {
 /// #     fn iter_len(_: &mut Scope<'_>, _: Local<'_, Obj>) -> JsResult<u32> { Ok(0) }
@@ -337,6 +460,11 @@ pub const fn iterable_methods<T: Iterable>() -> [MethodSpec; 4] {
 /// #     const INTERFACE: &'static InterfaceSpec = &BAG;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
 /// # }
+/// # impl spacey_crow::machine::HostView for Bag {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl Iterable for Bag {
 /// #     fn iter_len(_: &mut Scope<'_>, _: Local<'_, Obj>) -> JsResult<u32> { Ok(0) }
 /// #     fn iter_value<'s>(s: &mut Scope<'s>, _: Local<'s, Obj>, _: u32) -> JsResult<Local<'s>> {
@@ -381,6 +509,11 @@ pub fn define_iterator_symbol<T: Iterable>(
 /// #     const INTERFACE: &'static InterfaceSpec = &RO;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
 /// # }
+/// # impl spacey_crow::machine::HostView for Ro {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl Maplike for Ro {
 /// #     type Key = String;
 /// #     type Value = i32;
@@ -417,6 +550,11 @@ pub const fn maplike_methods<T: Maplike>() -> &'static [MethodSpec] {
 /// # impl DomObject for M {
 /// #     const INTERFACE: &'static InterfaceSpec = &M;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
+/// # }
+/// # impl spacey_crow::machine::HostView for M {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
 /// # }
 /// # impl Maplike for M {
 /// #     type Key = String;
@@ -455,6 +593,11 @@ pub const fn maplike_attributes<T: Maplike>() -> [AccessorSpec; 1] {
 /// # impl DomObject for Mp {
 /// #     const INTERFACE: &'static InterfaceSpec = &M;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
+/// # }
+/// # impl spacey_crow::machine::HostView for Mp {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
 /// # }
 /// # impl Maplike for Mp {
 /// #     type Key = String;
@@ -499,6 +642,11 @@ pub fn define_maplike_iterator_symbol<T: Maplike>(
 /// #     const INTERFACE: &'static InterfaceSpec = &TAGS;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
 /// # }
+/// # impl spacey_crow::machine::HostView for Tags {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
+/// # }
 /// # impl Setlike for Tags {
 /// #     type Key = String;
 /// #     const READONLY: bool = false;
@@ -534,6 +682,11 @@ pub const fn setlike_methods<T: Setlike>() -> &'static [MethodSpec] {
 /// # impl DomObject for Tags {
 /// #     const INTERFACE: &'static InterfaceSpec = &TAGS;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
+/// # }
+/// # impl spacey_crow::machine::HostView for Tags {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
 /// # }
 /// # impl Setlike for Tags {
 /// #     type Key = String;
@@ -571,6 +724,11 @@ pub const fn setlike_attributes<T: Setlike>() -> [AccessorSpec; 1] {
 /// # impl DomObject for Tags {
 /// #     const INTERFACE: &'static InterfaceSpec = &TAGS;
 /// #     fn reflector(&self) -> &Reflector { &self.reflector }
+/// # }
+/// # impl spacey_crow::machine::HostView for Tags {
+/// #     fn view_of(concrete: std::any::TypeId) -> Option<spacey_crow::machine::ViewFn<Self>> {
+/// #         spacey_crow::machine::exact_view::<Self>(concrete)
+/// #     }
 /// # }
 /// # impl Setlike for Tags {
 /// #     type Key = String;
@@ -663,9 +821,30 @@ fn this_dom<'s, T: DomObject>(
     member: &str,
 ) -> JsResult<Local<'s, Obj>> {
     match s.to_object_local(args.this()) {
-        Some(obj) if s.downcast::<T>(obj).is_some() => Ok(obj),
+        Some(obj) if s.host_root::<T>(obj).is_some() => Ok(obj),
         _ => Err(throw_illegal_receiver(s, T::INTERFACE, member)),
     }
+}
+
+/// `args.this()` as a rooted `T` (the receiver itself or a derived
+/// interface's object), with its object.
+fn this_root<'s, T: DomObject>(
+    s: &mut Scope<'s>,
+    args: &Args<'s>,
+    member: &str,
+) -> JsResult<(Local<'s, Obj>, HostRoot<T>)> {
+    let root = s
+        .to_object_local(args.this())
+        .and_then(|obj| s.host_root::<T>(obj).map(|root| (obj, root)));
+    match root {
+        Some(found) => Ok(found),
+        None => Err(throw_illegal_receiver(s, T::INTERFACE, member)),
+    }
+}
+
+/// A root of `this`, whose receiver was checked when the walk began.
+fn checked_root<T: DomObject>(s: &mut Scope<'_>, this: Local<'_, Obj>) -> HostRoot<T> {
+    s.host_root::<T>(this).expect("the receiver was checked")
 }
 
 /// `forEach`'s first argument, which must be callable.
@@ -976,15 +1155,18 @@ fn iterable_for_each<'s, T: Iterable>(s: &mut Scope<'s>, args: &Args<'s>) -> JsR
 
 // Maplike.
 
-/// Runs `f` on the entries of the maplike `this` (checked by
-/// [`this_dom`]).
+/// Runs `f` on the entries of the maplike `root`, borrowed shared: a
+/// read from script while Rust holds `entries().borrow()` must not panic.
+fn read_map<T: Maplike, R>(root: &HostRoot<T>, f: impl FnOnce(&[(T::Key, T::Value)]) -> R) -> R {
+    f(&root.entries().borrow())
+}
+
+/// Runs `f` on the entries of the maplike `root`, to change them.
 fn with_map<T: Maplike, R>(
-    s: &Scope<'_>,
-    this: Local<'_, Obj>,
+    root: &HostRoot<T>,
     f: impl FnOnce(&mut Vec<(T::Key, T::Value)>) -> R,
 ) -> R {
-    with_dom::<T, _>(s, this, |m| f(&mut m.entries().borrow_mut()))
-        .expect("the receiver was checked")
+    f(&mut root.entries().borrow_mut())
 }
 
 fn maplike_step<'s, T: Maplike>(
@@ -993,7 +1175,8 @@ fn maplike_step<'s, T: Maplike>(
     i: u32,
     kind: IterKind,
 ) -> JsResult<Option<Local<'s>>> {
-    let Some((key, value)) = with_map::<T, _>(s, this, |e| e.get(i as usize).cloned()) else {
+    let root = checked_root::<T>(s, this);
+    let Some((key, value)) = read_map::<T, _>(&root, |e| e.get(i as usize).cloned()) else {
         return Ok(None);
     };
     Ok(Some(match kind {
@@ -1007,10 +1190,12 @@ fn maplike_step<'s, T: Maplike>(
 }
 
 fn maplike_get<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_dom::<T>(s, args, "get")?;
+    let (_, root) = this_root::<T>(s, args, "get")?;
     let key: T::Key = convert_default::<T, _>(s, args, 0, "get")?;
-    let found = with_map::<T, _>(s, this, |e| {
-        e.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+    let found = read_map::<T, _>(&root, |e| {
+        e.iter()
+            .find(|(k, _)| k.same_value_zero(&key))
+            .map(|(_, v)| v.clone())
     });
     Ok(match found {
         Some(value) => value.to_js(s),
@@ -1019,45 +1204,47 @@ fn maplike_get<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<L
 }
 
 fn maplike_has<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_dom::<T>(s, args, "has")?;
+    let (_, root) = this_root::<T>(s, args, "has")?;
     let key: T::Key = convert_default::<T, _>(s, args, 0, "has")?;
-    let found = with_map::<T, _>(s, this, |e| e.iter().any(|(k, _)| *k == key));
+    let found = read_map::<T, _>(&root, |e| e.iter().any(|(k, _)| k.same_value_zero(&key)));
     Ok(s.boolean(found).value())
 }
 
 fn maplike_set<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_dom::<T>(s, args, "set")?;
+    let (this, root) = this_root::<T>(s, args, "set")?;
     let key: T::Key = convert_default::<T, _>(s, args, 0, "set")?;
     let value: T::Value = convert_default::<T, _>(s, args, 1, "set")?;
-    with_map::<T, _>(s, this, |e| match e.iter_mut().find(|(k, _)| *k == key) {
-        Some(entry) => entry.1 = value,
-        None => e.push((key, value)),
+    with_map::<T, _>(&root, |e| {
+        match e.iter_mut().find(|(k, _)| k.same_value_zero(&key)) {
+            Some(entry) => entry.1 = value,
+            None => e.push((key, value)),
+        }
     });
     Ok(this.value())
 }
 
 fn maplike_delete<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_dom::<T>(s, args, "delete")?;
+    let (_, root) = this_root::<T>(s, args, "delete")?;
     let key: T::Key = convert_default::<T, _>(s, args, 0, "delete")?;
-    let removed = with_map::<T, _>(s, this, |e| {
-        let at = e.iter().position(|(k, _)| *k == key);
+    let removed = with_map::<T, _>(&root, |e| {
+        let at = e.iter().position(|(k, _)| k.same_value_zero(&key));
         at.map(|i| e.remove(i)).is_some()
     });
     Ok(s.boolean(removed).value())
 }
 
 fn maplike_clear<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_dom::<T>(s, args, "clear")?;
-    with_map::<T, _>(s, this, Vec::clear);
+    let (_, root) = this_root::<T>(s, args, "clear")?;
+    with_map::<T, _>(&root, Vec::clear);
     Ok(s.undefined())
 }
 
 fn maplike_for_each<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_dom::<T>(s, args, "forEach")?;
+    let (this, root) = this_root::<T>(s, args, "forEach")?;
     let callback = for_each_callback(s, args, T::INTERFACE)?;
     let this_arg = args.get(1);
     let mut i = 0;
-    while let Some((key, value)) = with_map::<T, _>(s, this, |e| e.get(i).cloned()) {
+    while let Some((key, value)) = read_map::<T, _>(&root, |e| e.get(i).cloned()) {
         // Each step's locals are released before the next.
         s.nested(|n| {
             let (key, value) = (key.to_js(n), value.to_js(n));
@@ -1093,21 +1280,22 @@ fn maplike_entries<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResu
 }
 
 fn maplike_size<'s, T: Maplike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_dom::<T>(s, args, "size")?;
-    let len = with_map::<T, _>(s, this, |e| e.len());
+    let (_, root) = this_root::<T>(s, args, "size")?;
+    let len = read_map::<T, _>(&root, |e| e.len());
     Ok(s.number(len as f64))
 }
 
 // Setlike.
 
-/// Runs `f` on the keys of the setlike `this` (checked by [`this_dom`]).
-fn with_set<T: Setlike, R>(
-    s: &Scope<'_>,
-    this: Local<'_, Obj>,
-    f: impl FnOnce(&mut Vec<T::Key>) -> R,
-) -> R {
-    with_dom::<T, _>(s, this, |m| f(&mut m.entries().borrow_mut()))
-        .expect("the receiver was checked")
+/// Runs `f` on the keys of the setlike `root`, borrowed shared: a read
+/// from script while Rust holds `entries().borrow()` must not panic.
+fn read_set<T: Setlike, R>(root: &HostRoot<T>, f: impl FnOnce(&[T::Key]) -> R) -> R {
+    f(&root.entries().borrow())
+}
+
+/// Runs `f` on the keys of the setlike `root`, to change them.
+fn with_set<T: Setlike, R>(root: &HostRoot<T>, f: impl FnOnce(&mut Vec<T::Key>) -> R) -> R {
+    f(&mut root.entries().borrow_mut())
 }
 
 fn setlike_step<'s, T: Setlike>(
@@ -1116,7 +1304,8 @@ fn setlike_step<'s, T: Setlike>(
     i: u32,
     kind: IterKind,
 ) -> JsResult<Option<Local<'s>>> {
-    let Some(key) = with_set::<T, _>(s, this, |e| e.get(i as usize).cloned()) else {
+    let root = checked_root::<T>(s, this);
+    let Some(key) = read_set::<T, _>(&root, |e| e.get(i as usize).cloned()) else {
         return Ok(None);
     };
     let key = key.to_js(s);
@@ -1127,17 +1316,17 @@ fn setlike_step<'s, T: Setlike>(
 }
 
 fn setlike_has<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_dom::<T>(s, args, "has")?;
+    let (_, root) = this_root::<T>(s, args, "has")?;
     let key: T::Key = convert_default::<T, _>(s, args, 0, "has")?;
-    let found = with_set::<T, _>(s, this, |e| e.contains(&key));
+    let found = read_set::<T, _>(&root, |e| e.iter().any(|k| k.same_value_zero(&key)));
     Ok(s.boolean(found).value())
 }
 
 fn setlike_add<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_dom::<T>(s, args, "add")?;
+    let (this, root) = this_root::<T>(s, args, "add")?;
     let key: T::Key = convert_default::<T, _>(s, args, 0, "add")?;
-    with_set::<T, _>(s, this, |e| {
-        if !e.contains(&key) {
+    with_set::<T, _>(&root, |e| {
+        if !e.iter().any(|k| k.same_value_zero(&key)) {
             e.push(key);
         }
     });
@@ -1145,27 +1334,27 @@ fn setlike_add<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<L
 }
 
 fn setlike_delete<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_dom::<T>(s, args, "delete")?;
+    let (_, root) = this_root::<T>(s, args, "delete")?;
     let key: T::Key = convert_default::<T, _>(s, args, 0, "delete")?;
-    let removed = with_set::<T, _>(s, this, |e| {
-        let at = e.iter().position(|k| *k == key);
+    let removed = with_set::<T, _>(&root, |e| {
+        let at = e.iter().position(|k| k.same_value_zero(&key));
         at.map(|i| e.remove(i)).is_some()
     });
     Ok(s.boolean(removed).value())
 }
 
 fn setlike_clear<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_dom::<T>(s, args, "clear")?;
-    with_set::<T, _>(s, this, Vec::clear);
+    let (_, root) = this_root::<T>(s, args, "clear")?;
+    with_set::<T, _>(&root, Vec::clear);
     Ok(s.undefined())
 }
 
 fn setlike_for_each<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_dom::<T>(s, args, "forEach")?;
+    let (this, root) = this_root::<T>(s, args, "forEach")?;
     let callback = for_each_callback(s, args, T::INTERFACE)?;
     let this_arg = args.get(1);
     let mut i = 0;
-    while let Some(key) = with_set::<T, _>(s, this, |e| e.get(i).cloned()) {
+    while let Some(key) = read_set::<T, _>(&root, |e| e.get(i).cloned()) {
         // Each step's locals are released before the next.
         s.nested(|n| {
             let key = key.to_js(n);
@@ -1201,8 +1390,8 @@ fn setlike_entries<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResu
 }
 
 fn setlike_size<'s, T: Setlike>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_dom::<T>(s, args, "size")?;
-    let len = with_set::<T, _>(s, this, |e| e.len());
+    let (_, root) = this_root::<T>(s, args, "size")?;
+    let len = read_set::<T, _>(&root, |e| e.len());
     Ok(s.number(len as f64))
 }
 
@@ -1253,13 +1442,52 @@ mod tests {
             &self.reflector
         }
     }
+    impl crate::machine::HostView for Bag {
+        fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Self>> {
+            fn derived(value: &dyn std::any::Any) -> &Bag {
+                &value
+                    .downcast_ref::<DerivedBag>()
+                    .expect("a DerivedBag")
+                    .bag
+            }
+            if concrete == std::any::TypeId::of::<DerivedBag>() {
+                return Some(derived);
+            }
+            crate::machine::exact_view::<Self>(concrete)
+        }
+    }
     impl Iterable for Bag {
         fn iter_len(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
-            Ok(with_dom::<Bag, _>(s, this, |b| b.items.borrow().len() as u32).unwrap())
+            let bag = s.host_root::<Bag>(this).unwrap();
+            Ok(bag.items.borrow().len() as u32)
         }
         fn iter_value<'s>(s: &mut Scope<'s>, this: Local<'s, Obj>, i: u32) -> JsResult<Local<'s>> {
-            let item = with_dom::<Bag, _>(s, this, |b| b.items.borrow()[i as usize].clone());
-            Ok(s.string(&item.unwrap()).value())
+            let bag = s.host_root::<Bag>(this).unwrap();
+            let item = bag.items.borrow()[i as usize].clone();
+            Ok(s.string(&item).value())
+        }
+    }
+
+    // `DerivedBag`: a `Bag` with a `Bag` first, whose own interface adds nothing.
+
+    static DERIVED_BAG_CLASS: Class = Class::new("DerivedBag");
+    static DERIVED_BAG: InterfaceSpec = InterfaceSpec::new("DerivedBag", &DERIVED_BAG_CLASS);
+
+    struct DerivedBag {
+        bag: Bag,
+    }
+    impl HostObject for DerivedBag {
+        const CLASS: &'static Class = &DERIVED_BAG_CLASS;
+    }
+    impl DomObject for DerivedBag {
+        const INTERFACE: &'static InterfaceSpec = &DERIVED_BAG;
+        fn reflector(&self) -> &Reflector {
+            &self.bag.reflector
+        }
+    }
+    impl crate::machine::HostView for DerivedBag {
+        fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Self>> {
+            crate::machine::exact_view::<Self>(concrete)
         }
     }
 
@@ -1283,6 +1511,11 @@ mod tests {
         const INTERFACE: &'static InterfaceSpec = &PAIRS;
         fn reflector(&self) -> &Reflector {
             &self.reflector
+        }
+    }
+    impl crate::machine::HostView for Pairs {
+        fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Self>> {
+            crate::machine::exact_view::<Self>(concrete)
         }
     }
     impl Iterable for Pairs {
@@ -1328,6 +1561,11 @@ mod tests {
                     &self.reflector
                 }
             }
+            impl crate::machine::HostView for $ty {
+                fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Self>> {
+                    crate::machine::exact_view::<Self>(concrete)
+                }
+            }
             impl Maplike for $ty {
                 type Key = String;
                 type Value = Finite<f64>;
@@ -1365,6 +1603,11 @@ mod tests {
                     &self.reflector
                 }
             }
+            impl crate::machine::HostView for $ty {
+                fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Self>> {
+                    crate::machine::exact_view::<Self>(concrete)
+                }
+            }
             impl Setlike for $ty {
                 type Key = String;
                 const READONLY: bool = $readonly;
@@ -1385,32 +1628,50 @@ mod tests {
             reflector: Reflector::new(),
             items: RefCell::new(vec!["x".into(), "y".into()]),
         });
-        let bag = reflect_dom_object(s, bag).unwrap();
+        let bag = reflect_dom_object(s, bag)
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
         let pairs = Box::new(Pairs {
             reflector: Reflector::new(),
             pairs: vec![("a", "1"), ("b", "2")],
         });
-        let pairs = reflect_dom_object(s, pairs).unwrap();
+        let pairs = reflect_dom_object(s, pairs)
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
         let m = Box::new(TestMap {
             reflector: Reflector::new(),
             entries: RefCell::new(Vec::new()),
         });
-        let m = reflect_dom_object(s, m).unwrap();
+        let m = reflect_dom_object(s, m)
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
         let ro = Box::new(RoMap {
             reflector: Reflector::new(),
             entries: RefCell::new(vec![("k".into(), Finite::<f64>::new(7.0).unwrap())]),
         });
-        let ro = reflect_dom_object(s, ro).unwrap();
+        let ro = reflect_dom_object(s, ro)
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
         let t = Box::new(TestSet {
             reflector: Reflector::new(),
             entries: RefCell::new(Vec::new()),
         });
-        let t = reflect_dom_object(s, t).unwrap();
+        let t = reflect_dom_object(s, t)
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
         let rs = Box::new(RoSet {
             reflector: Reflector::new(),
             entries: RefCell::new(vec!["q".into()]),
         });
-        let rs = reflect_dom_object(s, rs).unwrap();
+        let rs = reflect_dom_object(s, rs)
+            .unwrap()
+            .reflector()
+            .get_jsobject(s);
 
         let proto = interface_prototype(s, &BAG).unwrap();
         define_iterator_symbol::<Bag>(s, proto).unwrap();
@@ -1596,6 +1857,33 @@ mod tests {
     }
 
     #[test]
+    fn test_iterable_methods_accept_derived_receiver() {
+        let mut cx = Context::new();
+        let got = cx.scope(|s| {
+            install(s);
+            let derived = Box::new(DerivedBag {
+                bag: Bag {
+                    reflector: Reflector::new(),
+                    items: RefCell::new(vec!["d1".into(), "d2".into()]),
+                },
+            });
+            let derived = reflect_dom_object(s, derived)
+                .unwrap()
+                .reflector()
+                .get_jsobject(s);
+            let global = s.global_object();
+            s.set(global, "derived", derived).unwrap();
+            eval(
+                s,
+                "var log = []; bag.forEach.call(derived, function (v) { log.push(v); }); \
+                 var it = bag.values.call(derived); \
+                 log.join() + '|' + it.next().value + '|' + it.next().value + '|' + it.next().done;",
+            )
+        });
+        assert_eq!(got, "d1,d2|d1|d2|true");
+    }
+
+    #[test]
     fn test_iterable_methods_reject_other_receivers() {
         assert_script(
             "var n = 0; \
@@ -1617,7 +1905,10 @@ mod tests {
                 reflector: Reflector::new(),
                 items: RefCell::new(vec!["x".into(), "y".into()]),
             });
-            let bag = reflect_dom_object(s, bag).unwrap();
+            let bag = reflect_dom_object(s, bag)
+                .unwrap()
+                .reflector()
+                .get_jsobject(s);
             let values = s.get(bag, "values").unwrap();
             let it = s.call(values, bag.value(), &[]).unwrap();
             let it = s.to_object_local(it).unwrap();
@@ -1639,6 +1930,66 @@ mod tests {
     }
 
     // Maplike.
+
+    static FLOAT_MAP_CLASS: Class = Class::new("FloatMap");
+    static FLOAT_MAP: InterfaceSpec = InterfaceSpec {
+        methods: maplike_methods::<FloatMap>(),
+        attributes: &maplike_attributes::<FloatMap>(),
+        ..InterfaceSpec::new("FloatMap", &FLOAT_MAP_CLASS)
+    };
+    struct FloatMap {
+        reflector: Reflector,
+        entries: RefCell<Vec<(f64, String)>>,
+    }
+    impl HostObject for FloatMap {
+        const CLASS: &'static Class = &FLOAT_MAP_CLASS;
+    }
+    impl DomObject for FloatMap {
+        const INTERFACE: &'static InterfaceSpec = &FLOAT_MAP;
+        fn reflector(&self) -> &Reflector {
+            &self.reflector
+        }
+    }
+    impl crate::machine::HostView for FloatMap {
+        fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Self>> {
+            crate::machine::exact_view::<Self>(concrete)
+        }
+    }
+    impl Maplike for FloatMap {
+        type Key = f64;
+        type Value = String;
+        const READONLY: bool = false;
+        fn entries(&self) -> &RefCell<Vec<(f64, String)>> {
+            &self.entries
+        }
+    }
+
+    #[test]
+    fn test_float_maplike_nan_key() {
+        let mut cx = Context::new();
+        let got = cx.scope(|s| {
+            let map = Box::new(FloatMap {
+                reflector: Reflector::new(),
+                entries: RefCell::new(Vec::new()),
+            });
+            let map = reflect_dom_object(s, map)
+                .unwrap()
+                .reflector()
+                .get_jsobject(s);
+            let global = s.global_object();
+            s.set(global, "m", map).unwrap();
+            eval(
+                s,
+                "m.set(NaN, '1'); var a = m.get(NaN) === '1' && m.has(NaN) && m.size === 1; \
+                 m.set(NaN, '2'); a = a && m.size === 1 && m.get(NaN) === '2'; \
+                 m.set(0, 'a'); a = a && m.get(-0) === 'a' && m.has(-0) && m.size === 2; \
+                 m.set(-0, 'b'); a = a && m.get(0) === 'b' && m.size === 2; \
+                 a = a && m['delete'](NaN) === true && m['delete'](NaN) === false && m.size === 1; \
+                 a;",
+            )
+        });
+        assert_eq!(got, "true");
+    }
 
     #[test]
     fn test_maplike_set_get_has_size() {
@@ -1735,6 +2086,31 @@ mod tests {
                 report.message,
                 "Cannot define '@@iterator' for interface Bag."
             );
+        });
+    }
+
+    #[test]
+    fn test_reads_from_script_while_rust_borrows_entries() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            install(s);
+            eval(s, "m.set('a', 1); t.add('p'); 0;");
+            let global = s.global_object();
+            let m = s.get(global, "m").unwrap();
+            let m = s.to_object_local(m).unwrap();
+            let t = s.get(global, "t").unwrap();
+            let t = s.to_object_local(t).unwrap();
+            let m = s.host_root::<TestMap>(m).unwrap();
+            let t = s.host_root::<TestSet>(t).unwrap();
+            let _map_entries = m.entries().borrow();
+            let _set_keys = t.entries().borrow();
+            let src = "var n = ''; m.forEach(function (v, k) { n += k + v; }); \
+                       t.forEach(function (v) { n += v; }); \
+                       m.get('a') === 1 && m.has('a') && m.size === 1 \
+                       && m.keys().next().value === 'a' && m.entries().next().value[1] === 1 \
+                       && t.has('p') && t.size === 1 && t.values().next().value === 'p' \
+                       && n === 'a1p';";
+            assert_eq!(eval(s, src), "true");
         });
     }
 

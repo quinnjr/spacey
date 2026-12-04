@@ -6,20 +6,24 @@
 
 //! `Document`: the root of the window's tree and the node factory.
 
+use std::any::TypeId;
 use std::cell::{Cell, RefCell};
 
 use spacey_crow::bindings::{
-    Dom, DomObject, Fallible, InterfaceSpec, Reflector, StringificationBehavior, check_arguments,
-    convert, reflect_dom_object, this_object, throw_dom_error, with_dom,
+    Castable, DerivedFrom, Dom, DomObject, DomRoot, HasParent, InterfaceSpec, Reflector,
+    StringificationBehavior, check_arguments, convert, reflect_dom_object, throw_dom_error,
 };
 use spacey_crow::machine::{
-    AccessorSpec, Args, Class, HostObject, JsResult, Local, MethodSpec, Obj, Scope, Tracer,
+    AccessorSpec, Args, Class, HostObject, HostView, JsResult, Local, MethodSpec, Scope, Tracer,
+    ViewFn, exact_view,
 };
 
 use crate::collection::{Filter, HTMLCollection, new_html_collection};
 use crate::element::{Element, new_element};
-use crate::node::{NODE, NODE_CLASS, Node, NodeDom, children_of};
+use crate::event::EventTarget;
+use crate::node::{NODE, NODE_CLASS, Node};
 use crate::text::new_text;
+use crate::{object_or_null, reflector_value, this_root};
 
 thread_local! {
     static DROPS: Cell<usize> = const { Cell::new(0) };
@@ -37,9 +41,8 @@ static DOCUMENT_CLASS: Class = Class {
 
 /// The Rust side of a `Document`.
 pub struct Document {
-    reflector: Reflector,
-    /// The tree fields.
-    pub node: Node,
+    /// The parent part.
+    node: Node,
     /// The collections `getElementsByTagName` returned, by name, so a name
     /// gives the same object each time.
     tag_collections: RefCell<Vec<(String, Dom<HTMLCollection>)>>,
@@ -62,57 +65,99 @@ impl HostObject for Document {
     }
 }
 
+impl HostView for Document {
+    fn view_of(concrete: TypeId) -> Option<ViewFn<Document>> {
+        exact_view::<Document>(concrete)
+    }
+}
+
 impl DomObject for Document {
     const INTERFACE: &'static InterfaceSpec = &DOCUMENT;
 
     fn reflector(&self) -> &Reflector {
-        &self.reflector
+        self.node.reflector()
     }
 }
 
-/// A new, empty `Document`, reflected in the current realm.
-pub fn new_document<'s>(s: &mut Scope<'s>) -> Fallible<Local<'s, Obj>> {
-    let document = Box::new(Document {
-        reflector: Reflector::new(),
-        node: Node::new(),
-        tag_collections: RefCell::new(Vec::new()),
-    });
-    Ok(reflect_dom_object(s, document)?)
+impl HasParent for Document {
+    type Parent = Node;
+
+    fn as_parent(&self) -> &Node {
+        &self.node
+    }
 }
 
-/// The document element: the first `Element` child of `document`.
-fn document_element<'s>(s: &mut Scope<'s>, document: Local<'_, Obj>) -> Option<Local<'s, Obj>> {
-    let element = children_of(s, document)
-        .into_iter()
-        .find(|c| matches!(c, NodeDom::Element(_)))?;
-    Some(element.root(s))
+impl DerivedFrom<Node> for Document {
+    fn as_base(&self) -> &Node {
+        self.as_parent()
+    }
+}
+
+impl DerivedFrom<EventTarget> for Document {
+    fn as_base(&self) -> &EventTarget {
+        self.as_parent().as_parent()
+    }
+}
+
+impl Castable for Document {}
+
+/// A new, empty `Document`, reflected in the current realm.
+pub fn new_document(s: &mut Scope<'_>) -> JsResult<DomRoot<Document>> {
+    let document = Box::new(Document {
+        node: Node::new_inherited(),
+        tag_collections: RefCell::new(Vec::new()),
+    });
+    reflect_dom_object(s, document)
 }
 
 /// The first `Element` among the descendants of `node`, in tree order,
 /// whose `id` attribute is `id`.
-fn element_by_id<'s>(s: &mut Scope<'s>, node: Local<'_, Obj>, id: &str) -> Option<Local<'s, Obj>> {
-    for child in children_of(s, node) {
-        let NodeDom::Element(element) = child else {
+fn element_by_id(node: &Node, id: &str) -> Option<DomRoot<Element>> {
+    for child in node.children() {
+        let Some(element) = child.downcast::<Element>() else {
             continue;
         };
-        // One inner scope per child, so the walk's locals do not pile up.
-        let found = s.nested(|n| {
-            let element = element.root(n);
-            let matches =
-                with_dom::<Element, _>(n, element, |e| e.attribute("id").as_deref() == Some(id))
-                    .expect("an Element");
-            let found = if matches {
-                Some(element)
-            } else {
-                element_by_id(n, element, id)
-            };
-            found.map(|f| n.global(f))
-        });
-        if let Some(found) = found {
-            return Some(s.local(&found));
+        if element.attribute("id").as_deref() == Some(id) {
+            return Some(element);
+        }
+        if let Some(found) = element_by_id(element.upcast::<Node>(), id) {
+            return Some(found);
         }
     }
     None
+}
+
+impl Document {
+    /// The document element: the first `Element` child.
+    fn document_element(&self) -> Option<DomRoot<Element>> {
+        self.node
+            .children()
+            .into_iter()
+            .find_map(|c| c.downcast::<Element>())
+    }
+
+    /// The live collection of the elements named `name` under this
+    /// document, made on the first call for `name` and the same object
+    /// after that.
+    fn elements_by_tag_name(
+        &self,
+        s: &mut Scope<'_>,
+        name: String,
+    ) -> JsResult<DomRoot<HTMLCollection>> {
+        let cached = self
+            .tag_collections
+            .borrow()
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, c)| c.as_rooted());
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        let collection = new_html_collection(s, &self.node, Filter::TagName(name.clone()))?;
+        let member = Dom::from_ref(&*collection);
+        self.tag_collections.borrow_mut().push((name, member));
+        Ok(collection)
+    }
 }
 
 static DOCUMENT_ATTRIBUTES: [AccessorSpec; 1] = [AccessorSpec {
@@ -121,32 +166,6 @@ static DOCUMENT_ATTRIBUTES: [AccessorSpec; 1] = [AccessorSpec {
     set: None,
     enumerable: true,
 }];
-
-/// The live collection of the elements named `name` under `document`,
-/// made on the first call for `name` and the same object after that.
-fn elements_by_tag_name<'s>(
-    s: &mut Scope<'s>,
-    document: Local<'s, Obj>,
-    name: String,
-) -> JsResult<Local<'s, Obj>> {
-    let cached = with_dom::<Document, _>(s, document, |d| {
-        let collections = d.tag_collections.borrow();
-        collections
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, c)| c.clone())
-    })
-    .expect("a Document");
-    if let Some(cached) = cached {
-        return Ok(cached.root(s));
-    }
-    let collection = new_html_collection(s, document, Filter::TagName(name.clone()))?;
-    let member = Dom::new(s, collection);
-    with_dom::<Document, _>(s, document, |d| {
-        d.tag_collections.borrow_mut().push((name, member));
-    });
-    Ok(collection)
-}
 
 static DOCUMENT_METHODS: [MethodSpec; 4] = [
     MethodSpec {
@@ -183,22 +202,14 @@ pub static DOCUMENT: InterfaceSpec = InterfaceSpec {
     ..InterfaceSpec::new("Document", &DOCUMENT_CLASS)
 };
 
-/// A nullable object result.
-fn object_or_null<'s>(s: &mut Scope<'s>, obj: Option<Local<'s, Obj>>) -> Local<'s> {
-    match obj {
-        Some(o) => o.value(),
-        None => s.null(),
-    }
-}
-
 fn get_document_element<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &DOCUMENT, "documentElement")?;
-    let result = document_element(s, this);
+    let this = this_root::<Document>(s, args, &DOCUMENT, "documentElement")?;
+    let result = this.document_element();
     Ok(object_or_null(s, result))
 }
 
 fn create_element<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    this_object(s, args, &DOCUMENT, "createElement")?;
+    this_root::<Document>(s, args, &DOCUMENT, "createElement")?;
     check_arguments(s, args, 1, "Document.createElement")?;
     let local_name: String = convert(
         s,
@@ -207,13 +218,13 @@ fn create_element<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>>
         "Document.createElement: Argument 1",
     )?;
     match new_element(s, local_name) {
-        Ok(element) => Ok(element.value()),
+        Ok(element) => Ok(reflector_value(s, &*element)),
         Err(e) => Err(throw_dom_error(s, e)),
     }
 }
 
 fn create_text_node<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    this_object(s, args, &DOCUMENT, "createTextNode")?;
+    this_root::<Document>(s, args, &DOCUMENT, "createTextNode")?;
     check_arguments(s, args, 1, "Document.createTextNode")?;
     let data: String = convert(
         s,
@@ -221,14 +232,12 @@ fn create_text_node<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s
         StringificationBehavior::Default,
         "Document.createTextNode: Argument 1",
     )?;
-    match new_text(s, data) {
-        Ok(text) => Ok(text.value()),
-        Err(e) => Err(throw_dom_error(s, e)),
-    }
+    let text = new_text(s, data)?;
+    Ok(reflector_value(s, &*text))
 }
 
 fn get_element_by_id<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &DOCUMENT, "getElementById")?;
+    let this = this_root::<Document>(s, args, &DOCUMENT, "getElementById")?;
     check_arguments(s, args, 1, "Document.getElementById")?;
     let id: String = convert(
         s,
@@ -239,13 +248,13 @@ fn get_element_by_id<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'
     let result = if id.is_empty() {
         None
     } else {
-        element_by_id(s, this, &id)
+        element_by_id(this.upcast::<Node>(), &id)
     };
     Ok(object_or_null(s, result))
 }
 
 fn get_elements_by_tag_name<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
-    let this = this_object(s, args, &DOCUMENT, "getElementsByTagName")?;
+    let this = this_root::<Document>(s, args, &DOCUMENT, "getElementsByTagName")?;
     check_arguments(s, args, 1, "Document.getElementsByTagName")?;
     let name: String = convert(
         s,
@@ -253,5 +262,6 @@ fn get_elements_by_tag_name<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<
         StringificationBehavior::Default,
         "Document.getElementsByTagName: Argument 1",
     )?;
-    Ok(elements_by_tag_name(s, this, name)?.value())
+    let collection = this.elements_by_tag_name(s, name)?;
+    Ok(reflector_value(s, &*collection))
 }

@@ -53,8 +53,10 @@ mod class;
 mod embedder;
 mod function;
 mod global;
+mod host_root;
 mod interface;
 mod object;
+mod view;
 
 pub(crate) use class::TypedHost;
 pub use class::{Class, DefineHook, HostObject, OwnPropertyHook};
@@ -62,8 +64,10 @@ pub use embedder::{EMBEDDER_DATA_SLOTS, RealmHandle};
 pub(crate) use function::call_host;
 pub use function::{Args, HostFn};
 pub use global::{GlobalHandle, PinnedKey, WeakHandle};
+pub use host_root::{AnyHostRef, COLLECTED, HostRef, HostRoot};
 pub use interface::{AccessorSpec, ConstantSpec, ConstantValue, MethodSpec, RegistrySlot};
 pub use object::{Descriptor, IntoKey, Key};
+pub use view::{HostView, ViewFn, exact_view};
 
 mod sealed {
     use crate::machine::Value;

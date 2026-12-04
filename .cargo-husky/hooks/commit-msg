@@ -1,56 +1,26 @@
 #!/bin/sh
-# Commit-msg hook: validate conventional commit format
-# This ensures commit messages follow the git-flow conventions
+# Commit-msg hook: check the message with commitlint
+# Conventional Commits, as configured in commitlint.config.mjs; CI runs the
+# same check on every pull request.
 
-commit_msg_file=$1
-commit_msg=$(cat "$commit_msg_file")
+set -e
 
-# Skip merge commits
-if echo "$commit_msg" | grep -qE "^Merge "; then
+if ! command -v npx >/dev/null 2>&1; then
+    echo "⚠️  npx not found, skipping commitlint. CI still checks commit messages."
     exit 0
 fi
 
-# Conventional commit pattern:
-# type(scope): description
-# type: description
-# type!: description (breaking change)
-# type(scope)!: description (breaking change)
-pattern="^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9_-]+\))?\!?: .{1,50}"
-
-if ! echo "$commit_msg" | head -1 | grep -qE "$pattern"; then
-    echo "❌ Invalid commit message format!"
+root=$(git rev-parse --show-toplevel)
+# A branch from before the switch to commitlint has no config to check with.
+if [ ! -f "$root/commitlint.config.mjs" ]; then
+    exit 0
+fi
+if ! npx --yes -p @commitlint/cli@21 -p @commitlint/config-conventional@21 \
+    commitlint --config "$root/commitlint.config.mjs" --edit "$1"; then
     echo ""
-    echo "Commit message: $(echo "$commit_msg" | head -1)"
-    echo ""
-    echo "Expected format: <type>(<scope>): <description>"
-    echo ""
-    echo "Types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert"
-    echo ""
-    echo "Scopes (optional): lexer, parser, ast, compiler, vm, runtime, builtins, gc, repl, cli, node"
-    echo ""
-    echo "Examples:"
-    echo "  feat(lexer): add support for template literals"
-    echo "  fix(parser): handle trailing commas in arrays"
-    echo "  docs: update README with build instructions"
-    echo "  chore: update dependencies"
-    echo "  feat(runtime)!: change Value enum representation"
-    echo ""
+    echo "❌ Invalid commit message. Expected: <type>(<scope>): <description>"
+    echo "   Types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert"
+    echo "   Example: feat(lexer): add support for template literals"
     exit 1
 fi
-
-# Check that description doesn't start with capital letter
-first_char=$(echo "$commit_msg" | head -1 | sed 's/.*: //' | cut -c1)
-if echo "$first_char" | grep -qE "^[A-Z]$"; then
-    echo "⚠️  Warning: Commit description should start with lowercase"
-    echo "   Got: $(echo "$commit_msg" | head -1)"
-    # Warning only, don't block
-fi
-
-# Check description doesn't end with period
-if echo "$commit_msg" | head -1 | grep -qE "\.$"; then
-    echo "⚠️  Warning: Commit description should not end with a period"
-    # Warning only, don't block
-fi
-
 echo "✅ Commit message format OK"
-
