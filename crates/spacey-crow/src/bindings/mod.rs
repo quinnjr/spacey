@@ -59,7 +59,10 @@ mod iterable;
 mod realm;
 mod reflector;
 
-pub use callback::{CallbackError, CallbackFunction, CallbackInterface, ExceptionHandling};
+pub use callback::{
+    CallbackError, CallbackFunction, CallbackInterface, ExceptionHandling, RootedCallbackFunction,
+    RootedCallbackInterface,
+};
 pub use conversions::{
     ByteString, ConversionBehavior, ConversionResult, Finite, FromJsVal, Record,
     StringificationBehavior, ToJsVal, UsvString, convert, dictionary_object, find_enum_value,

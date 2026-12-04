@@ -43,7 +43,7 @@
 use std::rc::Rc;
 
 use crate::machine::{
-    COLLECTED, ErrorKind, JsResult, Local, Obj, Scope, Thrown, Tracer, WeakHandle,
+    COLLECTED, ErrorKind, GlobalHandle, JsResult, Local, Obj, Scope, Thrown, Tracer, WeakHandle,
 };
 
 use crate::bindings::conversions::{ConversionResult, FromJsVal};
@@ -121,6 +121,38 @@ fn invoke<'s>(
         Err(thrown) => Err(handle_exception(n, thrown, mode)),
     })?;
     Ok(s.local(&result))
+}
+
+/// Calls `operation` of the callback interface object `object`; the path
+/// shared by [`CallbackInterface`] and [`RootedCallbackInterface`].
+fn invoke_operation<'s>(
+    s: &mut Scope<'s>,
+    object: Local<'_, Obj>,
+    operation: &str,
+    this: Local<'_>,
+    args: &[Local<'_>],
+    mode: ExceptionHandling,
+) -> Result<Local<'s>, CallbackError> {
+    if s.is_callable(object) {
+        return invoke(s, object, this, args, mode);
+    }
+    // The lookup, and the `TypeError` when it finds no function, run in
+    // the object's realm.
+    let realm = s.realm_of_object(object);
+    let f = s.enter_realm(&realm, |n| {
+        let f = match n.get(object, operation) {
+            Ok(v) => n.to_object_local(v).filter(|f| n.is_callable(*f)),
+            Err(thrown) => return Err(handle_exception(n, thrown, mode)),
+        };
+        let Some(f) = f else {
+            let message = format!("Property '{operation}' is not callable.");
+            let thrown = n.throw_error(ErrorKind::Type, &message);
+            return Err(handle_exception(n, thrown, mode));
+        };
+        Ok(n.global(f))
+    })?;
+    let f = s.local(&f);
+    invoke(s, f, object.value(), args, mode)
 }
 
 /// A WebIDL callback function: a callable object that Rust holds and calls
@@ -258,6 +290,124 @@ impl CallbackFunction {
     ///     let r = callback.call(s, this, &[], ExceptionHandling::Rethrow);
     ///     assert!(matches!(r, Err(CallbackError::Thrown(_))));
     ///     assert!(s.has_pending_exception());
+    /// });
+    /// ```
+    pub fn call<'s>(
+        &self,
+        s: &mut Scope<'s>,
+        this: Local<'_>,
+        args: &[Local<'_>],
+        mode: ExceptionHandling,
+    ) -> Result<Local<'s>, CallbackError> {
+        let f = self.callable(s);
+        invoke(s, f, this, args, mode)
+    }
+
+    /// A strongly rooted form of this callback, for holding it outside any
+    /// traced object, such as in a timer or a task.
+    ///
+    /// # Panics
+    ///
+    /// As [`CallbackFunction::callable`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::bindings::{CallbackFunction, ExceptionHandling};
+    /// use spacey_crow::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// let rooted = cx.scope(|s| {
+    ///     let f = s.evaluate("(function () { return 3; });", &origin).unwrap();
+    ///     let f = s.to_object_local(f).unwrap();
+    ///     CallbackFunction::new(s, f).unwrap().to_rooted(s)
+    /// });
+    /// cx.scope(|s| {
+    ///     s.collect_garbage();
+    ///     let this = s.undefined();
+    ///     let r = rooted.call(s, this, &[], ExceptionHandling::Rethrow).unwrap();
+    ///     assert_eq!(s.as_number(r), Some(3.0));
+    /// });
+    /// ```
+    pub fn to_rooted(&self, s: &mut Scope<'_>) -> RootedCallbackFunction {
+        let f = self.callable(s);
+        RootedCallbackFunction {
+            callable: Rc::new(s.global(f)),
+        }
+    }
+}
+
+/// A [`CallbackFunction`] held strongly: it keeps the function alive until
+/// it (and its clones) are dropped, so it needs no `trace` and can live in
+/// a timer, a task or a promise reaction rather than in a traced object.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_crow::bindings::{CallbackFunction, ExceptionHandling};
+/// use spacey_crow::machine::{Context, ScriptOrigin};
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// cx.scope(|s| {
+///     let f = s.evaluate("(function (a) { return a + 1; });", &origin).unwrap();
+///     let f = s.to_object_local(f).unwrap();
+///     let rooted = CallbackFunction::new(s, f).unwrap().to_rooted(s);
+///     let (this, a) = (s.undefined(), s.number(1.0));
+///     let r = rooted.call(s, this, &[a], ExceptionHandling::Rethrow).unwrap();
+///     assert_eq!(s.as_number(r), Some(2.0));
+/// });
+/// ```
+#[derive(Clone, Debug)]
+pub struct RootedCallbackFunction {
+    callable: Rc<GlobalHandle<Obj>>,
+}
+
+impl RootedCallbackFunction {
+    /// The function, rooted in `s`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::bindings::CallbackFunction;
+    /// use spacey_crow::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     let f = s.evaluate("(function () {});", &origin).unwrap();
+    ///     let f = s.to_object_local(f).unwrap();
+    ///     let rooted = CallbackFunction::new(s, f).unwrap().to_rooted(s);
+    ///     let back = rooted.callable(s);
+    ///     assert!(s.strict_equals(back.value(), f.value()));
+    /// });
+    /// ```
+    pub fn callable<'s>(&self, s: &mut Scope<'s>) -> Local<'s, Obj> {
+        s.local(&self.callable)
+    }
+
+    /// Calls the function with `this` and `args`, in the function's realm.
+    ///
+    /// # Errors
+    ///
+    /// As [`CallbackFunction::call`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::bindings::{CallbackError, CallbackFunction, ExceptionHandling};
+    /// use spacey_crow::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     let f = s.evaluate("(function () { throw 1; });", &origin).unwrap();
+    ///     let f = s.to_object_local(f).unwrap();
+    ///     let rooted = CallbackFunction::new(s, f).unwrap().to_rooted(s);
+    ///     let this = s.undefined();
+    ///     let r = rooted.call(s, this, &[], ExceptionHandling::Report);
+    ///     assert!(matches!(r, Err(CallbackError::Reported)));
     /// });
     /// ```
     pub fn call<'s>(
@@ -440,27 +590,120 @@ impl CallbackInterface {
         args: &[Local<'_>],
         mode: ExceptionHandling,
     ) -> Result<Local<'s>, CallbackError> {
-        let object = s.upgrade(&self.object).expect(COLLECTED);
-        if s.is_callable(object) {
-            return invoke(s, object, this, args, mode);
+        let object = self.object(s);
+        invoke_operation(s, object, operation, this, args, mode)
+    }
+}
+
+impl CallbackInterface {
+    /// A strongly rooted form of this callback, for holding it outside any
+    /// traced object, such as in a timer or a task.
+    ///
+    /// # Panics
+    ///
+    /// As [`CallbackInterface::object`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::bindings::CallbackInterface;
+    /// use spacey_crow::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let o = s.new_object();
+    ///     let rooted = CallbackInterface::new(s, o).to_rooted(s);
+    ///     let back = rooted.object(s);
+    ///     assert!(s.strict_equals(back.value(), o.value()));
+    /// });
+    /// ```
+    pub fn to_rooted(&self, s: &mut Scope<'_>) -> RootedCallbackInterface {
+        let o = self.object(s);
+        RootedCallbackInterface {
+            object: Rc::new(s.global(o)),
         }
-        // The lookup, and the `TypeError` when it finds no function, run in
-        // the object's realm.
-        let realm = s.realm_of_object(object);
-        let f = s.enter_realm(&realm, |n| {
-            let f = match n.get(object, operation) {
-                Ok(v) => n.to_object_local(v).filter(|f| n.is_callable(*f)),
-                Err(thrown) => return Err(handle_exception(n, thrown, mode)),
-            };
-            let Some(f) = f else {
-                let message = format!("Property '{operation}' is not callable.");
-                let thrown = n.throw_error(ErrorKind::Type, &message);
-                return Err(handle_exception(n, thrown, mode));
-            };
-            Ok(n.global(f))
-        })?;
-        let f = s.local(&f);
-        invoke(s, f, object.value(), args, mode)
+    }
+}
+
+/// A [`CallbackInterface`] held strongly: it keeps the object alive until
+/// it (and its clones) are dropped, so it needs no `trace`.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_crow::bindings::{CallbackInterface, ExceptionHandling};
+/// use spacey_crow::machine::{Context, ScriptOrigin};
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// cx.scope(|s| {
+///     let o = s.evaluate("({handleEvent: function () { return 4; }});", &origin).unwrap();
+///     let o = s.to_object_local(o).unwrap();
+///     let rooted = CallbackInterface::new(s, o).to_rooted(s);
+///     let this = s.undefined();
+///     let r = rooted
+///         .call_operation(s, "handleEvent", this, &[], ExceptionHandling::Rethrow)
+///         .unwrap();
+///     assert_eq!(s.as_number(r), Some(4.0));
+/// });
+/// ```
+#[derive(Clone, Debug)]
+pub struct RootedCallbackInterface {
+    object: Rc<GlobalHandle<Obj>>,
+}
+
+impl RootedCallbackInterface {
+    /// The object, rooted in `s`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::bindings::CallbackInterface;
+    /// use spacey_crow::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let o = s.new_object();
+    ///     let rooted = CallbackInterface::new(s, o).to_rooted(s);
+    ///     let back = rooted.object(s);
+    ///     assert!(s.strict_equals(back.value(), o.value()));
+    /// });
+    /// ```
+    pub fn object<'s>(&self, s: &mut Scope<'s>) -> Local<'s, Obj> {
+        s.local(&self.object)
+    }
+
+    /// Calls the operation `operation`, as [`CallbackInterface::call_operation`].
+    ///
+    /// # Errors
+    ///
+    /// As [`CallbackInterface::call_operation`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::bindings::{CallbackError, CallbackInterface, ExceptionHandling};
+    /// use spacey_crow::machine::Context;
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let o = s.new_object();
+    ///     let rooted = CallbackInterface::new(s, o).to_rooted(s);
+    ///     let this = s.undefined();
+    ///     let r = rooted.call_operation(s, "go", this, &[], ExceptionHandling::Report);
+    ///     assert!(matches!(r, Err(CallbackError::Reported)));
+    /// });
+    /// ```
+    pub fn call_operation<'s>(
+        &self,
+        s: &mut Scope<'s>,
+        operation: &str,
+        this: Local<'_>,
+        args: &[Local<'_>],
+        mode: ExceptionHandling,
+    ) -> Result<Local<'s>, CallbackError> {
+        let object = self.object(s);
+        invoke_operation(s, object, operation, this, args, mode)
     }
 }
 
@@ -1068,6 +1311,72 @@ mod tests {
         cx.scope(|s| s.collect_garbage());
         cx.scope(|s| {
             callback.callable(s);
+        });
+    }
+
+    #[test]
+    fn test_rooted_callback_survives_without_owner() {
+        let mut cx = Context::new();
+        let (held, weak) = cx.scope(|s| {
+            let f = object(s, "(function () { return 5; });");
+            let o = object(s, "({handleEvent: function () { return 6; }})");
+            let weak = s.weak(f);
+            let held = vec![
+                CallbackFunction::new(s, f).unwrap().to_rooted(s),
+                CallbackFunction::new(s, f).unwrap().to_rooted(s),
+            ];
+            let iface = CallbackInterface::new(s, o).to_rooted(s);
+            ((held, iface), weak)
+        });
+        cx.scope(|s| s.collect_garbage());
+        cx.scope(|s| {
+            assert!(!weak.is_cleared());
+            let ((fns, iface), this) = (&held, s.undefined());
+            for f in fns {
+                let r = f.call(s, this, &[], ExceptionHandling::Rethrow).unwrap();
+                assert_eq!(s.as_number(r), Some(5.0));
+            }
+            let r = iface
+                .call_operation(s, "handleEvent", this, &[], ExceptionHandling::Rethrow)
+                .unwrap();
+            assert_eq!(s.as_number(r), Some(6.0));
+            let back = fns[0].callable(s);
+            let o = iface.object(s);
+            assert!(s.is_callable(back));
+            assert!(!s.is_callable(o));
+        });
+    }
+
+    #[test]
+    fn test_rooted_callback_released_on_drop() {
+        let mut cx = Context::new();
+        let (rooted, fweak, oweak) = cx.scope(|s| {
+            let f = object(s, "(function () {});");
+            let o = object(s, "({})");
+            let rooted = (
+                CallbackFunction::new(s, f).unwrap().to_rooted(s),
+                CallbackInterface::new(s, o).to_rooted(s),
+            );
+            (rooted, s.weak(f), s.weak(o))
+        });
+        cx.scope(|s| s.collect_garbage());
+        assert!(!fweak.is_cleared() && !oweak.is_cleared());
+        drop(rooted);
+        cx.scope(|s| s.collect_garbage());
+        assert!(fweak.is_cleared() && oweak.is_cleared());
+    }
+
+    #[test]
+    fn test_rooted_interface_reports_missing_operation() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let log = record_reports(s);
+            let o = object(s, "({})");
+            let rooted = CallbackInterface::new(s, o).to_rooted(s);
+            let this = s.undefined();
+            let r = rooted.call_operation(s, "go", this, &[], ExceptionHandling::Report);
+            assert!(matches!(r, Err(CallbackError::Reported)));
+            assert_eq!(*log.borrow(), ["TypeError: Property 'go' is not callable."]);
         });
     }
 }
