@@ -1720,9 +1720,7 @@ impl<'a> Parser<'a> {
         // `new` has already lexed the first token in the old mode. Before
         // anything is consumed, lex it again so that a script may start with
         // a TypeScript-only keyword such as `type` or `interface`.
-        let at_start = self.previous.kind == TokenKind::Eof
-            && self.previous.span == crate::lexer::Span::new(0, 0);
-        if at_start {
+        if self.at_start() {
             self.scanner = if enabled {
                 Scanner::new_typescript(self.source)
             } else {
@@ -1732,6 +1730,12 @@ impl<'a> Parser<'a> {
         } else {
             self.scanner.set_typescript_mode(enabled);
         }
+    }
+
+    /// Whether no token has been consumed yet: `previous` is still the `Eof`
+    /// placeholder at offset 0 that `new` and `new_typescript` start with.
+    fn at_start(&self) -> bool {
+        self.previous.kind == TokenKind::Eof && self.previous.span == crate::lexer::Span::new(0, 0)
     }
 
     /// Check if the parser is in TypeScript mode.

@@ -456,6 +456,7 @@ mod tests {
         assert_eq!(error.kind, ScriptErrorKind::Type);
         discard_realm(realm);
     }
+
     #[test]
     fn test_evaluate_typescript_in_realm_strips_annotations() {
         let realm = RealmId(150);

@@ -530,8 +530,11 @@ impl Context {
             // they hold no heap values, so the handler may run script and
             // collect. A termination aborts them.
             let mut check = || self.poll_interrupt().is_ok();
-            let mut parser = Parser::new(source);
-            parser.set_typescript_mode(typescript);
+            let mut parser = if typescript {
+                Parser::new_typescript(source)
+            } else {
+                Parser::new(source)
+            };
             parser.set_stack_budget(budget);
             parser.set_interrupt_check(&mut check);
             let program = parser.parse_program();

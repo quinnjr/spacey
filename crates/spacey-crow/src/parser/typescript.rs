@@ -279,6 +279,7 @@ mod tests {
         let program = parse_ts("let dir: 'north' | 'south' | 'east' | 'west' = 'north';");
         assert_eq!(program.body.len(), 1);
     }
+
     #[test]
     fn test_set_typescript_mode_relexes_leading_type_keyword() {
         // `new` lexes the first token before the mode is switched on.
@@ -296,5 +297,18 @@ mod tests {
         parser.set_typescript_mode(false);
         let program = parser.parse_program().expect("Should parse");
         assert!(matches!(program.body[0], Statement::Expression(_)));
+    }
+
+    #[test]
+    fn test_set_typescript_mode_mid_parse_applies_to_later_tokens() {
+        // Mid-parse, the current token (`0`) is already lexed; the mode
+        // applies from the token after it.
+        let mut parser = Parser::new("var a = 1; 0; type B = number;");
+        parser.parse_statement().expect("Should parse");
+        parser.set_typescript_mode(true);
+        let rest = parser.parse_program().expect("Should parse");
+        assert_eq!(rest.body.len(), 2);
+        assert!(matches!(rest.body[0], Statement::Expression(_)));
+        assert!(matches!(rest.body[1], Statement::Empty));
     }
 }
