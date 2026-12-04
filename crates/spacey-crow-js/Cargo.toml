@@ -9,6 +9,8 @@
 name = "spacey-crow-js"
 version = "0.1.0"
 edition = "2024"
+# Spacey's minimum supported Rust version (the workspace excludes this crate).
+rust-version = "1.100"
 license = "MPL-2.0"
 authors = ["Joseph R. Quinn"]
 repository = "https://github.com/quinnjr/spacey"
