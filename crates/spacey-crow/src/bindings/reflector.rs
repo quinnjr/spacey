@@ -734,6 +734,56 @@ impl<T: DomObject> DomRoot<T> {
         DomRoot(root)
     }
 
+    /// A root of the object whose reflector is `obj`, viewed as a `T`: the
+    /// object itself or its `T` part. `None` if `obj` is not the reflector
+    /// of a DOM object whose concrete type `T`'s [`HostView`] accepts (a
+    /// plain object, another interface, or a host object never passed to
+    /// [`reflect_dom_object`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::any::TypeId;
+    ///
+    /// use spacey_crow::bindings::{DomObject, DomRoot, InterfaceSpec, Reflector, reflect_dom_object};
+    /// use spacey_crow::machine::{Class, Context, HostObject, HostView, ViewFn, exact_view};
+    ///
+    /// static TEXT_CLASS: Class = Class::new("Text");
+    /// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+    ///
+    /// struct Text {
+    ///     reflector: Reflector,
+    /// }
+    /// impl HostObject for Text {
+    ///     const CLASS: &'static Class = &TEXT_CLASS;
+    /// }
+    /// impl HostView for Text {
+    ///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+    ///         exact_view::<Text>(concrete)
+    ///     }
+    /// }
+    /// impl DomObject for Text {
+    ///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+    ///     fn reflector(&self) -> &Reflector {
+    ///         &self.reflector
+    ///     }
+    /// }
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
+    ///     let obj = text.reflector().get_jsobject(s);
+    ///     assert!(DomRoot::<Text>::from_local(s, obj).unwrap() == text);
+    ///     let plain = s.new_object();
+    ///     assert!(DomRoot::<Text>::from_local(s, plain).is_none());
+    /// });
+    /// ```
+    pub fn from_local<'s>(s: &mut Scope<'s>, obj: Local<'_, Obj>) -> Option<DomRoot<T>> {
+        s.host_root::<T>(obj)
+            .filter(|root| root.reflector().is_set())
+            .map(DomRoot)
+    }
+
     /// A traced member pointing at this object.
     ///
     /// # Examples

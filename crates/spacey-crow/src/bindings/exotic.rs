@@ -56,9 +56,9 @@ use crate::bindings::reflector::DomObject;
 /// use std::cell::RefCell;
 ///
 /// use spacey_crow::bindings::{
-///     DomObject, InterfaceSpec, LegacyPlatformObject, Reflector, legacy_define, legacy_delete,
-///     legacy_get, legacy_get_own, legacy_has, legacy_own_keys, legacy_set, reflect_dom_object,
-///     with_dom,
+///     DomObject, DomRoot, InterfaceSpec, LegacyPlatformObject, Reflector, legacy_define,
+///     legacy_delete, legacy_get, legacy_get_own, legacy_has, legacy_own_keys, legacy_set,
+///     reflect_dom_object,
 /// };
 /// use spacey_crow::machine::{
 ///     Class, Context, HostObject, HostView, JsResult, Local, Obj, Scope, ScriptOrigin, ViewFn,
@@ -101,24 +101,28 @@ use crate::bindings::reflector::DomObject;
 ///         this: Local<'s, Obj>,
 ///         index: u32,
 ///     ) -> JsResult<Option<Local<'s>>> {
-///         let item =
-///             with_dom::<Words, _>(s, this, |w| w.items.borrow().get(index as usize).cloned());
-///         Ok(item.flatten().map(|item| s.string(&item).value()))
+///         let Some(words) = DomRoot::<Words>::from_local(s, this) else {
+///             return Ok(None);
+///         };
+///         let item = words.items.borrow().get(index as usize).cloned();
+///         Ok(item.map(|item| s.string(&item).value()))
 ///     }
 ///     fn named_get<'s>(
 ///         s: &mut Scope<'s>,
 ///         this: Local<'s, Obj>,
 ///         name: &str,
 ///     ) -> JsResult<Option<Local<'s>>> {
-///         let known =
-///             with_dom::<Words, _>(s, this, |w| w.items.borrow().iter().any(|i| i == name));
-///         Ok((known == Some(true)).then(|| s.string(name).value()))
+///         let known = DomRoot::<Words>::from_local(s, this)
+///             .is_some_and(|w| w.items.borrow().iter().any(|i| i == name));
+///         Ok(known.then(|| s.string(name).value()))
 ///     }
 ///     fn supported_names(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<Vec<String>> {
-///         Ok(with_dom::<Words, _>(s, this, |w| w.items.borrow().clone()).unwrap_or_default())
+///         let words = DomRoot::<Words>::from_local(s, this);
+///         Ok(words.map(|w| w.items.borrow().clone()).unwrap_or_default())
 ///     }
 ///     fn length(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
-///         Ok(with_dom::<Words, _>(s, this, |w| w.items.borrow().len() as u32).unwrap_or(0))
+///         let words = DomRoot::<Words>::from_local(s, this);
+///         Ok(words.map_or(0, |w| w.items.borrow().len() as u32))
 ///     }
 /// }
 ///

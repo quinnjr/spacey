@@ -34,7 +34,7 @@ use spacey_crow::bindings::{
     DomObject, DomRoot, InterfaceRoot, InterfaceSpec, convert, error_info_from_exception,
     this_object,
 };
-use spacey_crow::machine::{Args, Context, JsResult, Local, Obj, RealmHandle, Scope, ScriptOrigin};
+use spacey_crow::machine::{Args, Context, JsResult, Local, RealmHandle, Scope, ScriptOrigin};
 
 pub use window::{new_window, new_window_in};
 
@@ -42,12 +42,6 @@ const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
     name: "fake_dom.js",
     line: 1,
 };
-
-/// A root of the `T` that `obj` reflects, or of the `T` part of an object
-/// derived from `T`; `None` if `obj` is neither.
-pub fn root_of<T: DomObject>(s: &mut Scope<'_>, obj: Local<'_, Obj>) -> Option<DomRoot<T>> {
-    s.host_root::<T>(obj).map(|root| DomRoot::from_ref(&*root))
-}
 
 /// The `this` of `member`, an instance of `spec` (or of an interface
 /// derived from it), rooted as its Rust type `T`. Throws the WebIDL
@@ -59,7 +53,7 @@ pub fn this_root<'s, T: DomObject>(
     member: &str,
 ) -> JsResult<DomRoot<T>> {
     let this = this_object(s, args, spec, member)?;
-    Ok(root_of::<T>(s, this).expect("an instance of the interface is its Rust type"))
+    Ok(DomRoot::<T>::from_local(s, this).expect("an instance of the interface is its Rust type"))
 }
 
 /// The argument `v`, of the interface type `spec`, rooted as its Rust type
@@ -71,7 +65,7 @@ pub fn interface_arg<'s, T: DomObject>(
     context: &str,
 ) -> JsResult<DomRoot<T>> {
     let arg: InterfaceRoot<'s> = convert(s, v, spec, context)?;
-    Ok(root_of::<T>(s, arg.0).expect("an instance of the interface is its Rust type"))
+    Ok(DomRoot::<T>::from_local(s, arg.0).expect("an instance of the interface is its Rust type"))
 }
 
 /// The nullable argument `v`, as [`interface_arg`].
@@ -82,7 +76,9 @@ pub fn nullable_interface_arg<'s, T: DomObject>(
     context: &str,
 ) -> JsResult<Option<DomRoot<T>>> {
     let arg: Option<InterfaceRoot<'s>> = convert(s, v, spec, context)?;
-    Ok(arg.map(|a| root_of::<T>(s, a.0).expect("an instance of the interface is its Rust type")))
+    Ok(arg.map(|a| {
+        DomRoot::<T>::from_local(s, a.0).expect("an instance of the interface is its Rust type")
+    }))
 }
 
 /// The reflector of `obj`, as a script value.

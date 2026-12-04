@@ -32,7 +32,7 @@ use crate::element::Element;
 use crate::node::Node;
 use crate::text::Text;
 use crate::window::Window;
-use crate::{interface_arg, object_or_null, reflector_value, root_of, this_root};
+use crate::{interface_arg, object_or_null, reflector_value, this_root};
 
 // --- Listener lists --------------------------------------------------------
 
@@ -198,7 +198,7 @@ pub static EVENT_TARGET: InterfaceSpec = InterfaceSpec {
 /// on nodes only, so another `EventTarget` (the `Window`) is refused.
 fn this_target<'s>(s: &mut Scope<'s>, args: &Args<'s>, member: &str) -> JsResult<DomRoot<Node>> {
     let this = this_object(s, args, &EVENT_TARGET, member)?;
-    match root_of::<Node>(s, this) {
+    match DomRoot::<Node>::from_local(s, this) {
         Some(node) => Ok(node),
         None => {
             let message =
@@ -519,14 +519,14 @@ mod tests {
 
     use super::{Event, dispatch, fire};
     use crate::node::Node;
-    use crate::{assert_script, collect, element, in_window, new_window, root_of, run, run_fresh};
+    use crate::{assert_script, collect, element, in_window, new_window, run, run_fresh};
 
     /// The global variable `name`, a `T`, rooted.
     fn global_root<T: DomObject>(s: &mut Scope<'_>, name: &str) -> DomRoot<T> {
         let global = s.global_object();
         let v = s.get(global, name).unwrap();
         let obj = s.to_object_local(v).unwrap();
-        root_of::<T>(s, obj).unwrap()
+        DomRoot::<T>::from_local(s, obj).unwrap()
     }
 
     /// `gc()`: collects garbage from inside script.

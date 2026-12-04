@@ -24,7 +24,7 @@ use spacey_crow::machine::{
 
 use crate::element::Element;
 use crate::node::Node;
-use crate::{object_or_null, reflector_value, root_of, this_root};
+use crate::{object_or_null, reflector_value, this_root};
 
 // --- HTMLCollection --------------------------------------------------------
 
@@ -149,7 +149,7 @@ impl HTMLCollection {
 
 /// The collection `this` reflects.
 fn collection_of(s: &mut Scope<'_>, this: Local<'_, Obj>) -> DomRoot<HTMLCollection> {
-    root_of::<HTMLCollection>(s, this).expect("an HTMLCollection")
+    DomRoot::<HTMLCollection>::from_local(s, this).expect("an HTMLCollection")
 }
 
 impl LegacyPlatformObject for HTMLCollection {
@@ -315,7 +315,7 @@ impl NodeList {
 
 /// The list `this` reflects.
 fn list_of(s: &mut Scope<'_>, this: Local<'_, Obj>) -> DomRoot<NodeList> {
-    root_of::<NodeList>(s, this).expect("a NodeList")
+    DomRoot::<NodeList>::from_local(s, this).expect("a NodeList")
 }
 
 impl LegacyPlatformObject for NodeList {

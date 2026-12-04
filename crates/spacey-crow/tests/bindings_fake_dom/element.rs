@@ -23,7 +23,7 @@ use crate::collection::{Filter, new_html_collection};
 use crate::event::EventTarget;
 use crate::node::{NODE, NODE_CLASS, Node};
 use crate::text::new_text;
-use crate::{reflector_value, root_of, this_root};
+use crate::{reflector_value, this_root};
 
 thread_local! {
     static DROPS: Cell<usize> = const { Cell::new(0) };
@@ -171,7 +171,7 @@ enum NodeOrString {
 /// member; anything else becomes a string. `context` names the argument.
 fn node_or_string<'s>(s: &mut Scope<'s>, v: Local<'s>, context: &str) -> JsResult<NodeOrString> {
     if let ConversionResult::Success(node) = InterfaceRoot::from_js(s, v, &NODE)? {
-        let node = root_of::<Node>(s, node.0).expect("a Node reflector is a Node");
+        let node = DomRoot::<Node>::from_local(s, node.0).expect("a Node reflector is a Node");
         return Ok(NodeOrString::Node(node));
     }
     convert::<String>(s, v, StringificationBehavior::Default, context).map(NodeOrString::String)

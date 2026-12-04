@@ -645,6 +645,32 @@ mod tests {
     }
 
     #[test]
+    fn test_dom_root_from_local_accepts_derived_types_only() {
+        let mut cx = Context::new();
+        let dropped = Rc::new(Cell::new(false));
+        cx.scope(|s| {
+            let element = reflect_dom_object(s, new_element()).unwrap();
+            let obj = element.reflector().get_jsobject(s);
+            let as_element = DomRoot::<Element>::from_local(s, obj).expect("an Element");
+            assert!(as_element == element);
+            let as_node = DomRoot::<Node>::from_local(s, obj).expect("an Element is a Node");
+            assert!(ptr::eq(&*as_node, &element.node));
+            let as_target = DomRoot::<EventTarget>::from_local(s, obj).expect("an EventTarget");
+            assert!(ptr::eq(&*as_target, &element.node.event_target));
+            assert!(DomRoot::<Text>::from_local(s, obj).is_none());
+
+            let text = reflect_dom_object(s, new_text(&dropped)).unwrap();
+            let obj = text.reflector().get_jsobject(s);
+            assert!(DomRoot::<Element>::from_local(s, obj).is_none());
+
+            let plain = s.new_object();
+            assert!(DomRoot::<Node>::from_local(s, plain).is_none());
+            let unreflected = s.new_host_object(None, new_element());
+            assert!(DomRoot::<Element>::from_local(s, unreflected).is_none());
+        });
+    }
+
+    #[test]
     fn test_upcast_ref_and_root() {
         let mut cx = Context::new();
         let element = cx.scope(|s| reflect_dom_object(s, new_element()).unwrap());
