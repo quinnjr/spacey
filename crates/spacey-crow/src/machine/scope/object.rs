@@ -817,7 +817,7 @@ impl<'s> Scope<'s> {
     }
 
     /// Applies `new` to `callee` with `args`, with `new_target` as the
-    /// constructor `new.target` reports ([`Args::new_target`]) and as the
+    /// constructor `new.target` reports ([`Args::new_target`](super::Args::new_target)) and as the
     /// object a script constructor takes its prototype from, as
     /// `Reflect.construct` would.
     ///

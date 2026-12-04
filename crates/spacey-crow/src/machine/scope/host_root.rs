@@ -327,7 +327,7 @@ impl<T: HostView> HostRoot<T> {
     }
 
     /// The object's identity: the address of its shared value, the same
-    /// for every handle to the object (see the [module docs](self)). It
+    /// for every handle to the object. It
     /// is unique among live objects while this root lives. Do not
     /// dereference it.
     ///
@@ -681,7 +681,7 @@ impl AnyHostRef {
     }
 
     /// The target's identity: the address of its shared value, the same
-    /// for every handle to the object (see the [module docs](self)). It
+    /// for every handle to the object. It
     /// needs no rooting, and is unique among live objects while this
     /// reference lives, even after the target is collected. Do not
     /// dereference it.
