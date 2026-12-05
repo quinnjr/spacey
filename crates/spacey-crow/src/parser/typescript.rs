@@ -901,4 +901,77 @@ mod eval_tests {
             11.0
         );
     }
+
+    /// Runs `f` on a thread with a stack large enough to reach the parser's
+    /// own nesting limit, as the engine's callers do.
+    fn on_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_defaults_nested_past_the_limit_fail_fast() {
+        let started = std::time::Instant::now();
+        for depth in [60, 200] {
+            let source = format!("{}1{};", "(a = ".repeat(depth), ")".repeat(depth));
+            assert!(eval_ts(&source).is_err());
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_long_chains_in_namespaces_and_enums_do_not_overflow() {
+        on_big_stack(|| {
+            let chain = vec!["x"; 3000].join("+");
+            let namespace = format!("namespace N {{ export var x = 1; var y = {chain}; }} 1;");
+            let chain = vec!["A"; 3000].join("+");
+            let enumeration = format!("enum E {{ A = 1, B = {chain} }} E.B;");
+            for source in [namespace, enumeration] {
+                // Parsed as outside a namespace: either result, but no abort.
+                let _ = Engine::new().eval_typescript(&source);
+            }
+        });
+    }
+
+    #[test]
+    fn test_dotted_namespace_sees_outer_exports() {
+        assert_eq!(
+            number(
+                "namespace A { export var y = 1; export namespace C { export var q = 2; } } \
+                 namespace A.B { export var z = y + C.q; } A.B.z;"
+            ),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_same_named_inner_namespaces_merge_within_one_parent() {
+        assert_eq!(
+            eval_ts(
+                "namespace Outer { namespace Inner { export var a = 1; } \
+                 namespace Inner { export var b = typeof a; } export var r = Inner.b; } Outer.r;"
+            )
+            .unwrap(),
+            OwnedValue::String("number".into())
+        );
+    }
+
+    #[test]
+    fn test_enum_members_of_earlier_declarations() {
+        assert_eq!(number("enum E { A = 1 } enum E { B = A + 1 } E.B;"), 2.0);
+    }
+
+    #[test]
+    fn test_less_than_chains_stay_linear() {
+        let chain = vec!["a"; 2000].join("<");
+        let source = format!("var a = 1; var r = String({chain}<2); r.length;");
+        let started = std::time::Instant::now();
+        let ts = eval_ts(&source);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(ts, Engine::new().eval(&source), "TS and JS agree");
+    }
 }
