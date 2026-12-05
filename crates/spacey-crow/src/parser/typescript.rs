@@ -1350,8 +1350,14 @@ mod eval_tests {
                  return Object.keys(F).join(); } return g(); } f();",
                 "B",
             ),
+            // `tsc` 5: in `E.A`, `E` is the enum; in `E["A"]`, the parameter.
             (
                 "enum E { A = 'a' } function g(E: any) { enum F { B = E.A } \
+                 return Object.keys(F).join(); } g({ A: 'z' });",
+                "B",
+            ),
+            (
+                "enum E { A = 'a' } function g(E: any) { enum F { B = E['A'] } \
                  return Object.keys(F).join(); } g({ A: 'z' });",
                 "B,z",
             ),
@@ -1446,45 +1452,61 @@ mod eval_tests {
     }
 
     #[test]
-    fn test_hoisted_declarations_hide_enums_in_constants() {
-        let cases = [
+    fn test_hoisted_declarations_hide_enums_in_constants_by_value_only() {
+        // `tsc` 5: a variable or function hides an outer enum in `E["A"]`,
+        // wherever in the function it is declared, but not in `E.A`.
+        for (source, expected) in [
             (
                 "enum E { A = 1 } function f() { if (true) { var E = {A: 7} } \
-                 enum F { B = E.A } return F.B } f();",
+                 enum F { B = E['A'] } return F.B } f();",
                 7.0,
             ),
             (
-                "enum E { A = 1 } function g() { enum F { B = E.A } var E = { A: 9 }; \
-                 return typeof F.B } typeof g();",
-                f64::NAN,
+                "enum E { A = 1 } function f() { if (true) { var E = {A: 7} } \
+                 enum F { B = E.A } return F.B } f();",
+                1.0,
             ),
             (
-                "enum E { A = 1 } function h() { enum F { B = E.A } function E() {} \
+                "enum E { A = 1 } function h() { enum F { B = E['A'] } function E() {} \
                  return F.B === undefined ? 5 : 6 } h();",
                 5.0,
+            ),
+            (
+                "enum E { A = 1 } function g() { enum F { B = E.A } return F.B; \
+                 var E = { A: 2 }; } g();",
+                1.0,
             ),
             (
                 "enum E { A = 1 } function k() { enum F { B = E.A } return F.B } k();",
                 1.0,
             ),
-        ];
-        for (source, expected) in cases {
-            if expected.is_nan() {
-                assert!(eval_ts(source).is_err(), "{source}");
-            } else {
-                assert_eq!(number(source), expected, "{source}");
-            }
+        ] {
+            assert_eq!(number(source), expected, "{source}");
         }
+        assert!(
+            eval_ts(
+                "enum E { A = 1 } function g() { enum F { B = E['A'] } var E = { A: 9 }; \
+                 return F.B } g();"
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn test_namespace_exports_hide_enums_in_constants() {
         for (source, expected) in [
+            // A value another declaration exports hides it in `E["A"]`.
+            (
+                "enum E { A = 1 } namespace N { export var E = { A: 9 }; } \
+                 namespace N { enum F { B = E['A'] } export var r = F.B } N.r;",
+                9.0,
+            ),
             (
                 "enum E { A = 1 } namespace N { export var E = { A: 9 }; } \
                  namespace N { enum F { B = E.A } export var r = F.B } N.r;",
-                9.0,
+                1.0,
             ),
+            // A namespace or an enum it exports hides it in either form.
             (
                 "enum E { A = 1 } namespace N { export namespace E { export var A = 9 } } \
                  namespace N { enum F { B = E.A } export var r = F.B } N.r;",
@@ -1500,11 +1522,43 @@ mod eval_tests {
         }
         assert!(
             eval_ts(
-                "enum E { A = 1 } namespace N { enum F { B = E.A } export var r = F.B } \
+                "enum E { A = 1 } namespace N { enum F { B = E['A'] } export var r = F.B } \
                  namespace N { export var E = { A: 9 }; } N.r;"
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_import_aliases_resolve_to_their_enums_in_constants() {
+        for (source, expected) in [
+            (
+                "namespace N { export enum E { A = 's' } } import X = N.E; \
+                 enum F { B = X.A } Object.keys(F).join();",
+                "B",
+            ),
+            (
+                "namespace N { export enum E { A = 's' } } import X = N.E; import Y = X; \
+                 enum F { B = Y['A'] } Object.keys(F).join();",
+                "B",
+            ),
+            (
+                "enum E { A = 's' } namespace M { export var E = { A: 't' }; } \
+                 function f() { import E = M.E; enum F { B = E.A } return Object.keys(F).join(); } f();",
+                "B,t",
+            ),
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String(expected.into())),
+                "{source}"
+            );
+        }
+        // An alias of itself is followed only so far, and is not constant.
+        assert!(matches!(
+            eval_ts("import Z = Z; enum F { B = Z.A }"),
+            Err(crate::Error::TypeError(_))
+        ));
     }
 
     #[test]
@@ -1636,8 +1690,13 @@ mod eval_tests {
             ),
             (
                 "enum E { A = 1 } namespace N { export var E = { A: 6 }; } \
-                 namespace N.M { enum F { X = E.A } export var r = F.X; } N.M.r;",
+                 namespace N.M { enum F { X = E['A'] } export var r = F.X; } N.M.r;",
                 6.0,
+            ),
+            (
+                "enum E { A = 1 } namespace N { export var E = { A: 6 }; } \
+                 namespace N.M { enum F { X = E.A } export var r = F.X; } N.M.r;",
+                1.0,
             ),
         ] {
             assert_eq!(number(source), expected, "{source}");

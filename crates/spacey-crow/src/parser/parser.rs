@@ -312,10 +312,10 @@ pub struct Parser<'a> {
     /// TypeScript: the names that `var` and function declarations declare
     /// in each function, namespace body or the program, by the offset its
     /// body starts at (`usize::MAX` for the program), as found so far.
-    hoisted_names: HashMap<usize, HashSet<String>>,
+    hoisted_names: HashMap<usize, HashMap<String, Binding>>,
     /// TypeScript: [`Parser::hoisted_names`] as the first pass found them,
     /// so that a name declared further on hides an enum all the same.
-    known_hoisted_names: HashMap<usize, HashSet<String>>,
+    known_hoisted_names: HashMap<usize, HashMap<String, Binding>>,
     /// TypeScript: whether the enum being parsed is ambient, `declare enum`,
     /// whose members' values are known but which emits nothing.
     ambient_enum: bool,
@@ -1081,14 +1081,14 @@ impl<'a> Parser<'a> {
     /// whose `var` and function declarations, those further on included,
     /// it declares too; `None` for a block.
     fn enter_enum_scope(&mut self, namespace: Option<String>, hoisting: Option<usize>) {
-        let mut names: HashMap<String, Option<String>> = self
+        let mut names: HashMap<String, Binding> = self
             .pending_parameters
             .drain(..)
-            .map(|name| (name, None))
+            .map(|name| (name, Binding::Value))
             .collect();
         if let Some(hoisted) = hoisting.and_then(|key| self.known_hoisted_names.get(&key)) {
-            for name in hoisted {
-                names.entry(name.clone()).or_insert(None);
+            for (name, binding) in hoisted {
+                names.entry(name.clone()).or_insert_with(|| binding.clone());
             }
         }
         self.enum_scopes.push(EnumScope {
@@ -1128,17 +1128,41 @@ impl<'a> Parser<'a> {
         };
         // Merged with an enum, it is the enum's: their keys are the same.
         match scope.names.get_mut(&name.name) {
-            Some(entry @ None) => *entry = Some(key),
-            Some(Some(_)) => {}
+            Some(Binding::Entity(Some(_))) => {}
+            Some(entry) => *entry = Binding::Entity(Some(key)),
             None => {
-                scope.names.insert(name.name.clone(), Some(key));
+                scope
+                    .names
+                    .insert(name.name.clone(), Binding::Entity(Some(key)));
             }
         }
+        // Before its declaration, its members are not known.
         if let Some(hoisting) = scope.hoisting {
             self.hoisted_names
                 .entry(hoisting)
                 .or_default()
-                .insert(name.name.clone());
+                .insert(name.name.clone(), Binding::Entity(None));
+        }
+    }
+
+    /// TypeScript: notes the alias `import name = path`, which stands for
+    /// what `path` names, hoisted as `var`.
+    fn note_import_alias(&mut self, name: &Identifier, path: &[Identifier]) {
+        let binding = Binding::Alias(path.iter().map(|part| part.name.clone()).collect());
+        let Some(scope) = self
+            .enum_scopes
+            .iter_mut()
+            .rev()
+            .find(|scope| scope.hoisting.is_some())
+        else {
+            return;
+        };
+        scope.names.insert(name.name.clone(), binding.clone());
+        if let Some(hoisting) = scope.hoisting {
+            self.hoisted_names
+                .entry(hoisting)
+                .or_default()
+                .insert(name.name.clone(), binding);
         }
     }
 
@@ -1158,12 +1182,16 @@ impl<'a> Parser<'a> {
         let Some(scope) = scope else {
             return;
         };
-        scope.names.entry(name.name.clone()).or_insert(None);
+        scope
+            .names
+            .entry(name.name.clone())
+            .or_insert(Binding::Value);
         if hoisted && let Some(key) = scope.hoisting {
             self.hoisted_names
                 .entry(key)
                 .or_default()
-                .insert(name.name.clone());
+                .entry(name.name.clone())
+                .or_insert(Binding::Value);
         }
     }
 
@@ -3800,6 +3828,7 @@ impl<'a> Parser<'a> {
         }
         let path = self.parse_dotted_name()?;
         self.consume_semicolon()?;
+        self.note_import_alias(&id, &path);
         let init = guarded_entity(&id, &path);
         Ok(Statement::VariableDeclaration(VariableDeclaration {
             kind: VariableKind::Var,
@@ -4091,7 +4120,7 @@ impl<'a> Parser<'a> {
         if let Some(scope) = self.enum_scopes.last_mut() {
             scope
                 .names
-                .insert(enum_name.name.clone(), Some(key.clone()));
+                .insert(enum_name.name.clone(), Binding::Entity(Some(key.clone())));
         }
         // A value may name another enum, which a declaration further on
         // may hide: the second pass sees them all.
@@ -4129,8 +4158,8 @@ impl<'a> Parser<'a> {
         let enum_scopes = &self.enum_scopes;
         let enum_values = &self.enum_values;
         let exports = [&self.known_namespace_exports, &self.namespace_exports];
-        let others = |path: &[&str], member: &str| {
-            resolve_enum(enum_scopes, enum_values, &exports, path)
+        let others = |path: &[&str], member: &str, dotted: bool| {
+            resolve_enum(enum_scopes, enum_values, &exports, path, dotted)
                 .and_then(|values| values.get(member).cloned())
         };
         let mut qualifier =
@@ -4315,12 +4344,31 @@ impl ConstValue {
     }
 }
 
-/// A scope, for [`resolve_enum`]: the names it declares, each the key of
-/// an enum or, for any other declaration, `None`; and, for a namespace
-/// body, the namespace's key, under which its exported enums are found.
+/// What a name declares, for [`resolve_enum`].
+#[derive(Debug, Clone, PartialEq)]
+enum Binding {
+    /// A parameter, variable or function: a value only.
+    Value,
+    /// An enum or a namespace, by its key; `None` before its declaration.
+    Entity(Option<String>),
+    /// `import name = A.B`: what the dotted name stands for.
+    Alias(Vec<String>),
+}
+
+/// The value of a member of another enum: by the enum's dotted name, the
+/// member, and whether the member is named with a dot (see
+/// [`resolve_enum`]).
+type OtherEnums<'a> = dyn Fn(&[&str], &str, bool) -> Option<ConstValue> + 'a;
+
+/// The most import aliases [`resolve_enum`] follows, one to the next.
+const MAX_ALIAS_HOPS: usize = 16;
+
+/// A scope, for [`resolve_enum`]: the names it declares; and, for a
+/// namespace body, the namespace's key, under which its exported enums
+/// are found.
 #[derive(Default)]
 struct EnumScope {
-    names: HashMap<String, Option<String>>,
+    names: HashMap<String, Binding>,
     namespace: Option<String>,
     /// For the scope of a function, namespace body or program, which `var`
     /// and function declarations go to, its key in
@@ -4332,17 +4380,33 @@ struct EnumScope {
 }
 
 /// The member values of the enum that the dotted name `path` refers to
-/// from the innermost of `scopes`, if it is a known enum: a name declared
-/// in a nearer scope by anything but an enum hides it.
+/// from the innermost of `scopes`, if it is a known enum, as `tsc` 5
+/// resolves it in an enum member's value. In `E.A` (`dotted`), `E` names
+/// a namespace or an enum, and a parameter or variable `E` does not hide
+/// an outer enum; in `E["A"]` it names a value, and any declaration of
+/// `E` but an enum hides it.
 ///
 /// In a namespace body, a name exported by any declaration of the
 /// namespace (`exports`, the known and the found so far, by namespace key)
-/// is a member of it, which hides an outer enum unless it is an enum.
+/// is a member of it: a namespace, in `E.A`, or any value, in `E["A"]`,
+/// hides an outer enum.
 fn resolve_enum<'v>(
     scopes: &[EnumScope],
     values: &'v HashMap<String, HashMap<String, ConstValue>>,
     exports: &[&HashMap<String, HashSet<String>>],
     path: &[&str],
+    dotted: bool,
+) -> Option<&'v HashMap<String, ConstValue>> {
+    resolve_enum_through_aliases(scopes, values, exports, path, dotted, MAX_ALIAS_HOPS)
+}
+
+fn resolve_enum_through_aliases<'v>(
+    scopes: &[EnumScope],
+    values: &'v HashMap<String, HashMap<String, ConstValue>>,
+    exports: &[&HashMap<String, HashSet<String>>],
+    path: &[&str],
+    dotted: bool,
+    hops: usize,
 ) -> Option<&'v HashMap<String, ConstValue>> {
     let (first, rest) = path.split_first()?;
     let with_rest = |base: &str| {
@@ -4353,22 +4417,45 @@ fn resolve_enum<'v>(
         }
         key
     };
-    for scope in scopes.iter().rev() {
-        if let Some(entry) = scope.names.get(*first) {
-            return entry.as_ref().and_then(|key| values.get(&with_rest(key)));
+    for (depth, scope) in scopes.iter().enumerate().rev() {
+        match scope.names.get(*first) {
+            Some(Binding::Value) if dotted => {}
+            Some(Binding::Value) => return None,
+            Some(Binding::Entity(key)) => {
+                return key.as_ref().and_then(|key| values.get(&with_rest(key)));
+            }
+            Some(Binding::Alias(target)) => {
+                let hops = hops.checked_sub(1)?;
+                let mut full: Vec<&str> = target.iter().map(String::as_str).collect();
+                full.extend_from_slice(rest);
+                return resolve_enum_through_aliases(
+                    &scopes[..=depth],
+                    values,
+                    exports,
+                    &full,
+                    true,
+                    hops,
+                );
+            }
+            None => {}
         }
         if let Some(namespace) = &scope.namespace {
             let key = format!("{namespace}.{first}");
             if values.contains_key(&key) {
                 return values.get(&with_rest(&key));
             }
-            let exported = exports.iter().any(|exports| {
-                exports
-                    .get(namespace)
-                    .is_some_and(|names| names.contains(*first))
-            });
-            if exported {
-                return None;
+            let hidden = if dotted {
+                // A namespace of that name.
+                exports.iter().any(|exports| exports.contains_key(&key))
+            } else {
+                exports.iter().any(|exports| {
+                    exports
+                        .get(namespace)
+                        .is_some_and(|names| names.contains(*first))
+                })
+            };
+            if hidden {
+                return values.get(&with_rest(&key));
             }
         }
     }
@@ -4385,7 +4472,7 @@ fn evaluate_constant(
     value: &Expression,
     own: &[&str],
     values: &HashMap<String, ConstValue>,
-    others: &dyn Fn(&[&str], &str) -> Option<ConstValue>,
+    others: &OtherEnums<'_>,
 ) -> Option<ConstValue> {
     let evaluate = |expression: &Expression| evaluate_constant(expression, own, values, others);
     match value {
@@ -4422,13 +4509,13 @@ fn evaluate_constant(
             }
         }
         Expression::Member(_) => {
-            let (path, member) = enum_reference(value)?;
+            let (path, member, dotted) = enum_reference(value)?;
             if let [name] = path.as_slice()
                 && own.contains(name)
             {
                 return values.get(member).cloned();
             }
-            others(&path, member)
+            others(&path, member, dotted)
         }
         _ => None,
     }
@@ -4444,9 +4531,9 @@ impl ConstValue {
     }
 }
 
-/// `E.A`, `E["A"]` or `N.E.A`, as the dotted name of the enum and the
-/// member.
-fn enum_reference(expression: &Expression) -> Option<(Vec<&str>, &str)> {
+/// `E.A`, `E["A"]` or `N.E.A`, as the dotted name of the enum, the
+/// member, and whether the member is named with a dot.
+fn enum_reference(expression: &Expression) -> Option<(Vec<&str>, &str, bool)> {
     let Expression::Member(MemberExpression {
         object,
         property,
@@ -4483,7 +4570,7 @@ fn enum_reference(expression: &Expression) -> Option<(Vec<&str>, &str)> {
         }
     }
     path.reverse();
-    Some((path, member))
+    Some((path, member, !computed))
 }
 
 /// `a operator b` for two numbers, as JavaScript computes it, for the
