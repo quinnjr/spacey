@@ -3,6 +3,7 @@
 use super::{Span, Token, TokenKind};
 
 /// A scanner that tokenizes JavaScript source code.
+#[derive(Clone)]
 pub struct Scanner<'a> {
     source: &'a str,
     chars: std::iter::Peekable<std::str::CharIndices<'a>>,

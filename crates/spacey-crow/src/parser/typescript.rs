@@ -87,7 +87,7 @@
 //! | `skip_type_alias` | Skip `type Foo = ...;` |
 //! | `skip_interface` | Skip `interface Foo { ... }` |
 //! | `skip_declare_statement` | Skip `declare ...` ambient declarations |
-//! | `skip_namespace` | Skip `namespace Foo { ... }` |
+//! | `parse_namespace_declaration` | Lower `namespace Foo { ... }` to JavaScript |
 //! | `skip_decorators` | Skip `@decorator` annotations |
 //! | `skip_access_modifiers` | Skip `public/private/protected` |
 //! | `parse_enum_declaration` | Convert enum to JavaScript |
@@ -166,11 +166,15 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_ts_namespace_skipped() {
+    fn test_parse_ts_namespace_lowered_to_block() {
         let program = parse_ts("namespace Utils { export function helper() {} }");
-        // Namespaces are skipped
+        // `var Utils; (function (Utils) { ... })(Utils || (Utils = {}));`
         assert_eq!(program.body.len(), 1);
-        assert!(matches!(program.body[0], Statement::Empty));
+        let Statement::Block(block) = &program.body[0] else {
+            panic!("expected a block, got {:?}", program.body[0]);
+        };
+        assert!(matches!(block.body[0], Statement::VariableDeclaration(_)));
+        assert!(matches!(block.body[1], Statement::Expression(_)));
     }
 
     #[test]
@@ -329,5 +333,242 @@ mod tests {
         let rest = parser.parse_program().expect("Should parse");
         assert_eq!(rest.body.len(), 2);
         assert!(matches!(rest.body[1], Statement::Expression(_)));
+    }
+}
+
+/// TypeScript syntax evaluated end to end, so the erased or lowered program
+/// is checked by what it does.
+#[cfg(test)]
+mod eval_tests {
+    use crate::{Engine, Error, OwnedValue};
+
+    fn eval_ts(source: &str) -> Result<OwnedValue, Error> {
+        Engine::new().eval_typescript(source)
+    }
+
+    fn number(source: &str) -> f64 {
+        match eval_ts(source) {
+            Ok(OwnedValue::Number(n)) => n,
+            other => panic!("{source}: expected a number, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_namespace_exported_const_is_a_property() {
+        assert_eq!(number("namespace N { export const a = 1; } N.a;"), 1.0);
+    }
+
+    #[test]
+    fn test_namespace_exported_function_is_callable() {
+        assert_eq!(
+            number("namespace N { export function f() { return 2; } } N.f();"),
+            2.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_unexported_names_stay_private() {
+        assert_eq!(
+            number(
+                "namespace N { const hidden = 1; export var v = hidden + 1; } \
+                 N.v + (typeof N.hidden === 'undefined' ? 0 : 100);"
+            ),
+            2.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_dotted_name_nests_objects() {
+        assert_eq!(
+            number("namespace A.B { export function f() { return 3; } } A.B.f();"),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_declarations_merge() {
+        assert_eq!(
+            number(
+                "namespace N { export const a = 1; } namespace N { export const b = 2; } \
+                 N.a + N.b;"
+            ),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_exported_nested_namespace_and_enum() {
+        assert_eq!(
+            number(
+                "namespace Outer { export namespace Inner { export const x = 4; } \
+                 export enum E { A, B } } Outer.Inner.x + Outer.E.B;"
+            ),
+            5.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_exported_function_sees_its_namespace() {
+        assert_eq!(
+            number(
+                "namespace N { export const base = 10; \
+                 export function add(n: number): number { return N.base + n; } } N.add(5);"
+            ),
+            15.0
+        );
+    }
+
+    #[test]
+    fn test_typescript_keywords_are_identifiers_in_bindings() {
+        assert_eq!(
+            number(
+                "var type = 1, is = 2, namespace = 3, declare = 4, readonly = 5, \
+                 keyof = 6, any = 7; type + is + namespace + declare + readonly + keyof + any;"
+            ),
+            28.0
+        );
+    }
+
+    #[test]
+    fn test_typescript_keywords_are_identifiers_as_parameters() {
+        assert_eq!(
+            number("function f(type: number, is: number) { return type * is; } f(3, 4);"),
+            12.0
+        );
+    }
+
+    #[test]
+    fn test_type_keyword_starts_an_assignment_when_not_an_alias() {
+        assert_eq!(number("var type = 1; type = 5; type;"), 5.0);
+    }
+
+    #[test]
+    fn test_type_keyword_before_a_newline_is_an_identifier() {
+        assert_eq!(number("var type = 2, Foo = 3; type\nFoo;"), 3.0);
+    }
+
+    #[test]
+    fn test_angle_bracket_assertion_is_erased() {
+        assert_eq!(number("var x = <number>(1 + 1); x;"), 2.0);
+    }
+
+    #[test]
+    fn test_this_parameter_is_erased() {
+        assert_eq!(
+            number("function f(this: any, a: number) { return a; } f(3);"),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_arrow_parameter_and_return_annotations_are_erased() {
+        assert_eq!(
+            number("var g = (a: number, b?: number): number => a * 2; g(4);"),
+            8.0
+        );
+    }
+
+    #[test]
+    fn test_type_predicate_return_type_is_erased() {
+        assert_eq!(
+            number(
+                "function isS(x: unknown): x is string { return typeof x === 'string'; } \
+                 isS('a') ? 1 : 0;"
+            ),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_tuple_type_is_erased() {
+        assert_eq!(
+            number("var t: [string, number, ...boolean[]] = ['a', 1]; t[1];"),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_satisfies_is_erased() {
+        assert_eq!(number("var s = (1 + 1) satisfies number; s;"), 2.0);
+    }
+
+    #[test]
+    fn test_generic_arrow_function_type_parameters_are_erased() {
+        assert_eq!(number("var id = <T,>(x: T): T => x; id(6);"), 6.0);
+    }
+
+    #[test]
+    fn test_asserts_return_type_is_erased() {
+        assert_eq!(
+            number(
+                "function check(x: unknown): asserts x is number { if (typeof x !== 'number') \
+                 { throw new Error('no'); } } check(1); 1;"
+            ),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_nested_generic_assertion_is_erased() {
+        assert_eq!(number("var a = <Array<number>>[7]; a[0];"), 7.0);
+    }
+
+    #[test]
+    fn test_nested_parentheses_are_not_reparsed_exponentially() {
+        // Each `(` is first tried as a typed arrow function; without
+        // remembering the failures this took minutes at this depth.
+        let depth = 40;
+        let source = format!("{}1{};", "(a = ".repeat(depth), ")".repeat(depth));
+        let started = std::time::Instant::now();
+        assert_eq!(number(&source), 1.0);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_typed_arrow_parameter_defaults() {
+        assert_eq!(
+            number("var g = (a: number = 4, b?: number): number => a; g();"),
+            4.0
+        );
+    }
+
+    #[test]
+    fn test_typed_arrow_body_error_is_reported() {
+        let error = eval_ts("var g = (a: number) => { var = 1; };").unwrap_err();
+        assert!(!error.to_string().contains("RightParen"), "{error}");
+    }
+
+    #[test]
+    fn test_conditional_consequent_is_not_an_arrow_with_return_type() {
+        assert_eq!(
+            number("var c = false, a = 1, b = 2; var r = c ? (a) : b => 9; r(0);"),
+            9.0
+        );
+        assert_eq!(
+            number("var c = true; var r = c ? (a): number => a : null; r(3);"),
+            3.0
+        );
+        assert_eq!(
+            number(
+                "var c = true; var f = c ? g((a): number => a) : 0; function g(h) { return h(5); } f;"
+            ),
+            5.0
+        );
+    }
+
+    #[test]
+    fn test_import_alias_is_a_variable() {
+        assert_eq!(
+            number(
+                "namespace A.B { export const x = 8; } import X = A.B; \
+                 namespace N { export import Y = A.B; } X.x + N.Y.x;"
+            ),
+            16.0
+        );
+    }
+
+    #[test]
+    fn test_import_require_is_rejected() {
+        assert!(eval_ts("import fs = require('fs');").is_err());
     }
 }
