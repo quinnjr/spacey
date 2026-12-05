@@ -89,6 +89,16 @@ struct LoopContext {
 }
 
 /// Per-function compilation state that is not part of the output.
+/// A `finally` block being compiled in code that keeps a completion value:
+/// the hidden local its expression statements store to, the completion
+/// local around it, and how many jump scopes enclose it.
+#[derive(Debug)]
+struct FinallyValue {
+    value: u16,
+    outer: u16,
+    jump_scopes: usize,
+}
+
 #[derive(Debug, Default)]
 struct FunctionState {
     /// Stack of loop/switch/label contexts for break/continue
@@ -120,6 +130,10 @@ struct FunctionState {
     /// statement needed it. A script frame's locals start `undefined`, the
     /// completion value before any expression statement runs.
     completion: Option<u16>,
+    /// The `finally` blocks being compiled, innermost last, whose own
+    /// completion value a `break` or `continue` out of them takes (see
+    /// `compile_try_statement`).
+    finally_values: Vec<FinallyValue>,
     /// Slots of the body's top-level `let`/`const` bindings, declared ahead
     /// by hoisting and not yet reached by their declaration.
     predeclared: Vec<usize>,
@@ -383,7 +397,21 @@ impl<'i> Compiler<'i> {
         } else {
             ctx.break_held
         };
-        let jump_idx = if self.state.cleanups > ctx.cleanups {
+        let leaves_cleanups = self.state.cleanups > ctx.cleanups;
+        // Leaving a `finally` block this way, the try statement completes
+        // with the block's value (ES5 12.14), innermost first.
+        let leaving: Vec<(u16, u16)> = self
+            .state
+            .finally_values
+            .iter()
+            .rev()
+            .take_while(|finally| ctx_idx < finally.jump_scopes)
+            .map(|finally| (finally.value, finally.outer))
+            .collect();
+        for (value, outer) in leaving {
+            self.copy_local(value, outer);
+        }
+        let jump_idx = if leaves_cleanups {
             self.emit(Instruction::with_operand(
                 OpCode::Leave,
                 Operand::Leave { target: 0, depth },
@@ -1206,14 +1234,7 @@ impl<'i> Compiler<'i> {
             Statement::Expression(expr) => {
                 self.compile_expression(&expr.expression)?;
                 if self.state.wants_completion {
-                    let slot = match self.state.completion {
-                        Some(slot) => slot,
-                        None => {
-                            let slot = self.scope.declare_hidden()? as u16;
-                            self.state.completion = Some(slot);
-                            slot
-                        }
-                    };
+                    let slot = self.completion_slot()?;
                     self.emit(Instruction::with_operand(
                         OpCode::StoreLocal,
                         Operand::Local(slot),
@@ -1281,6 +1302,29 @@ impl<'i> Compiler<'i> {
             Some(last) if last.0 == pc => last.1 = line,
             _ => lines.push((pc, line)),
         }
+    }
+
+    /// The hidden local that holds the completion value, declared the
+    /// first time it is needed.
+    fn completion_slot(&mut self) -> Result<u16, Error> {
+        if let Some(slot) = self.state.completion {
+            return Ok(slot);
+        }
+        let slot = self.scope.declare_hidden()? as u16;
+        self.state.completion = Some(slot);
+        Ok(slot)
+    }
+
+    /// Copies local `from` into local `to`.
+    fn copy_local(&mut self, from: u16, to: u16) {
+        self.emit(Instruction::with_operand(
+            OpCode::LoadLocal,
+            Operand::Local(from),
+        ));
+        self.emit(Instruction::with_operand(
+            OpCode::StoreLocal,
+            Operand::Local(to),
+        ));
     }
 
     /// Compiles statements in order.
@@ -1725,9 +1769,26 @@ impl<'i> Compiler<'i> {
     ///                 EndFinally
     /// after:
     /// ```
+    ///
+    /// Where a completion value is kept, the statement's is that of the try
+    /// block; or, when an exception is caught, the catch block's, so the
+    /// value from before the statement is restored as the catch block
+    /// starts; or, when the `finally` block ends by `break` or `continue`,
+    /// that block's (ES5 12.14), kept apart until then. A block without an
+    /// expression statement leaves the value from before the statement.
     fn compile_try_statement(&mut self, try_stmt: &TryStatement) -> Result<(), Error> {
         let depth = self.state.held;
         let has_finally = try_stmt.finalizer.is_some();
+        // The completion local, and the value it had as the statement
+        // started.
+        let saved = if self.state.wants_completion {
+            let completion = self.completion_slot()?;
+            let saved = self.scope.declare_hidden()? as u16;
+            self.copy_local(completion, saved);
+            Some((completion, saved))
+        } else {
+            None
+        };
         let start = self.bytecode.instructions.len();
         let mut to_after = Vec::new();
         let mut to_finally = None;
@@ -1751,7 +1812,7 @@ impl<'i> Compiler<'i> {
         if let Some(handler) = &try_stmt.handler {
             catch_target = Some(end as u32);
             self.scope.begin_scope();
-            let result = self.compile_catch_clause(handler);
+            let result = self.compile_catch_clause(handler, saved);
             self.scope.end_scope();
             result?;
             if has_finally {
@@ -1772,12 +1833,29 @@ impl<'i> Compiler<'i> {
             self.state.held = self.held_plus(2)?;
             // A finally block that completes normally does not change the
             // completion value.
-            let wants = std::mem::replace(&mut self.state.wants_completion, false);
+            // Its expression statements store to a local of its own,
+            // which starts with the value from before the statement.
+            let finally_value = match saved {
+                Some((completion, saved)) => {
+                    let value = self.scope.declare_hidden()? as u16;
+                    self.copy_local(saved, value);
+                    self.state.finally_values.push(FinallyValue {
+                        value,
+                        outer: completion,
+                        jump_scopes: self.state.loop_stack.len(),
+                    });
+                    Some(self.state.completion.replace(value))
+                }
+                None => None,
+            };
             let result = finalizer
                 .body
                 .iter()
                 .try_for_each(|stmt| self.compile_statement(stmt));
-            self.state.wants_completion = wants;
+            if let Some(completion) = finally_value {
+                self.state.completion = completion;
+                self.state.finally_values.pop();
+            }
             result?;
             self.state.held -= 2;
             self.emit(Instruction::simple(OpCode::EndFinally));
@@ -1797,7 +1875,14 @@ impl<'i> Compiler<'i> {
     }
 
     /// Binds the catch parameter to a fresh slot and compiles the catch body.
-    fn compile_catch_clause(&mut self, handler: &CatchClause) -> Result<(), Error> {
+    ///
+    /// With `saved`, the completion local and the value it had as the try
+    /// statement started, which the catch block starts from.
+    fn compile_catch_clause(
+        &mut self,
+        handler: &CatchClause,
+        saved: Option<(u16, u16)>,
+    ) -> Result<(), Error> {
         if let Some(param) = &handler.param {
             self.check_strict_binding(&param.name)?;
         }
@@ -1817,6 +1902,9 @@ impl<'i> Compiler<'i> {
             OpCode::StoreLocal,
             Operand::Local(slot),
         ));
+        if let Some((completion, saved)) = saved {
+            self.copy_local(saved, completion);
+        }
         self.compile_statement_list(&handler.body.body)
     }
 

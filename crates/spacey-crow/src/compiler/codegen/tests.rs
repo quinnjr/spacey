@@ -1123,7 +1123,9 @@ fn test_catch_without_parameter_binds_hidden_slot() {
             })],
         })
         .expect("should compile");
-    assert_eq!(script.local_count, 1);
+    // The catch slot, and in script code the completion value and its
+    // value as the try statement starts.
+    assert_eq!(script.local_count, 3);
     let catch = script.code.handlers[0].catch_target.unwrap() as usize;
     assert_eq!(
         script.code.instructions[catch + 1].opcode,
