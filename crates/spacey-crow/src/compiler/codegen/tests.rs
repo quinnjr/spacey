@@ -1057,9 +1057,8 @@ fn test_for_in_member_target_stores_property() {
 
 #[test]
 fn test_for_in_let_declares_local() {
-    // Not the statement whose value is the script's: that for-in would
-    // also take a hidden completion-value local.
-    let script = compile_script_ok("for (let k in o) {} 0;");
+    // No expression statement: no hidden completion-value local either.
+    let script = compile_script_ok("for (let k in o) {}");
     assert_eq!(script.local_count, 1);
 }
 

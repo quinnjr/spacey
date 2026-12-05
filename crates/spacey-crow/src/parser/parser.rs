@@ -5643,6 +5643,21 @@ mod tests {
             ("var w = 5;", OwnedValue::Undefined),
             ("", OwnedValue::Undefined),
             ("1; 2;", OwnedValue::Number(2.0)),
+            ("1; if (1) {}", OwnedValue::Number(1.0)),
+            ("1; if (0) 2;", OwnedValue::Number(1.0)),
+            ("1; if (0) 2; else 3;", OwnedValue::Number(3.0)),
+            ("1; while (0) {}", OwnedValue::Number(1.0)),
+            ("1; for (var i = 0; i < 3; i++) i;", OwnedValue::Number(2.0)),
+            ("1; do { break; } while (1);", OwnedValue::Number(1.0)),
+            (
+                "3; try { throw 1 } catch (e) { var c; }",
+                OwnedValue::Number(3.0),
+            ),
+            ("3; try { 4 } finally { 5 }", OwnedValue::Number(4.0)),
+            ("1; l: var x;", OwnedValue::Number(1.0)),
+            ("1; switch (1) { case 1: 2; }", OwnedValue::Number(2.0)),
+            ("1; (function () { 9; })();", OwnedValue::Undefined),
+            ("if (0) 1;", OwnedValue::Undefined),
         ] {
             assert_eq!(eval(source).unwrap(), expected, "{source:?}");
         }

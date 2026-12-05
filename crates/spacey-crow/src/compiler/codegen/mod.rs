@@ -113,9 +113,12 @@ struct FunctionState {
     is_function: bool,
     /// The line table (see [`FunctionTemplate::lines`])
     lines: Vec<(u32, u32)>,
-    /// The hidden local that expression statements store their value in
-    /// while a statement whose completion value is needed is compiled (see
-    /// `compile_with_completion`).
+    /// Whether expression statements store their value as the completion
+    /// value: in script code, outside `finally` blocks.
+    wants_completion: bool,
+    /// The hidden local that holds the completion value, once an expression
+    /// statement needed it. A script frame's locals start `undefined`, the
+    /// completion value before any expression statement runs.
     completion: Option<u16>,
     /// Slots of the body's top-level `let`/`const` bindings, declared ahead
     /// by hoisting and not yet reached by their declaration.
@@ -700,8 +703,26 @@ impl<'i> Compiler<'i> {
             || self.eval_scope.as_ref().is_some_and(|scope| scope.strict);
         self.hoist_declarations(&program.body)?;
 
-        // Leaves the script's completion value on the stack.
-        self.compile_statement_list(&program.body, true)?;
+        // The completion value (ES5 14): the value of the last expression
+        // statement that ran, kept in a hidden local that each expression
+        // statement stores to, and `undefined` if none ran. A statement that
+        // runs none, such as `var x;` or `if (false) 1;`, leaves it as it
+        // was (ES5 12.1-12.14).
+        self.state.wants_completion = true;
+        let body = self.compile_statement_list(&program.body);
+        self.state.wants_completion = false;
+        body?;
+        match self.state.completion.take() {
+            Some(slot) => {
+                self.emit(Instruction::with_operand(
+                    OpCode::LoadLocal,
+                    Operand::Local(slot),
+                ));
+            }
+            None => {
+                self.emit(Instruction::simple(OpCode::LoadUndefined));
+            }
+        }
 
         // Direct eval code runs as a closure and returns its completion.
         let end = if self.eval_scope.is_some() {
@@ -855,7 +876,7 @@ impl<'i> Compiler<'i> {
             FunctionBody::Statements(statements) => {
                 self.hoist_declarations(statements)?;
                 for stmt in statements {
-                    self.compile_statement(stmt, false)?;
+                    self.compile_statement(stmt)?;
                 }
                 // Implicit return undefined if no explicit return
                 self.emit(Instruction::simple(OpCode::LoadUndefined));
@@ -1178,15 +1199,21 @@ impl<'i> Compiler<'i> {
     // Statement Compilation
     // ========================================================================
 
-    fn compile_statement(&mut self, stmt: &Statement, keep_value: bool) -> Result<(), Error> {
+    fn compile_statement(&mut self, stmt: &Statement) -> Result<(), Error> {
         self.guard_stack()?;
         self.mark_line(stmt.line());
         match stmt {
             Statement::Expression(expr) => {
                 self.compile_expression(&expr.expression)?;
-                if keep_value {
-                    // The value of the script's last statement.
-                } else if let Some(slot) = self.state.completion {
+                if self.state.wants_completion {
+                    let slot = match self.state.completion {
+                        Some(slot) => slot,
+                        None => {
+                            let slot = self.scope.declare_hidden()? as u16;
+                            self.state.completion = Some(slot);
+                            slot
+                        }
+                    };
                     self.emit(Instruction::with_operand(
                         OpCode::StoreLocal,
                         Operand::Local(slot),
@@ -1195,17 +1222,6 @@ impl<'i> Compiler<'i> {
                     self.emit(Instruction::simple(OpCode::Pop));
                 }
                 return Ok(());
-            }
-            Statement::While(_)
-            | Statement::DoWhile(_)
-            | Statement::For(_)
-            | Statement::ForIn(_)
-            | Statement::Switch(_)
-            | Statement::With(_)
-            | Statement::Labeled(_)
-                if keep_value =>
-            {
-                return self.compile_with_completion(stmt);
             }
             Statement::Return(ret) => {
                 if let Some(arg) = &ret.argument {
@@ -1216,8 +1232,8 @@ impl<'i> Compiler<'i> {
                 self.emit(Instruction::simple(OpCode::Return));
                 return Ok(());
             }
-            Statement::Block(block) => return self.compile_statement_list(&block.body, keep_value),
-            Statement::If(if_stmt) => return self.compile_if_statement(if_stmt, keep_value),
+            Statement::Block(block) => self.compile_statement_list(&block.body)?,
+            Statement::If(if_stmt) => self.compile_if_statement(if_stmt)?,
             Statement::Throw(throw_stmt) => {
                 self.compile_expression(&throw_stmt.argument)?;
                 self.emit(Instruction::simple(OpCode::Throw));
@@ -1239,7 +1255,7 @@ impl<'i> Compiler<'i> {
             }
             Statement::DoWhile(do_while) => self.compile_do_while_statement(do_while)?,
             Statement::Switch(switch_stmt) => self.compile_switch_statement(switch_stmt)?,
-            Statement::Try(try_stmt) => return self.compile_try_statement(try_stmt, keep_value),
+            Statement::Try(try_stmt) => self.compile_try_statement(try_stmt)?,
             // Function declarations are instantiated when hoisted.
             Statement::FunctionDeclaration(_) | Statement::Empty => {}
             Statement::With(with_stmt) => self.compile_with_statement(with_stmt)?,
@@ -1249,29 +1265,6 @@ impl<'i> Compiler<'i> {
                 self.emit(Instruction::simple(OpCode::Nop));
             }
         }
-        // Statements without a value produce undefined
-        if keep_value {
-            self.emit(Instruction::simple(OpCode::LoadUndefined));
-        }
-        Ok(())
-    }
-
-    /// Compiles a loop, `switch`, labelled or `with` statement that must
-    /// leave its completion value (ES3 12.6, 12.10-12.12): the value of the
-    /// last expression statement its body ran, kept when the body is left
-    /// by `break` or `continue`, and `undefined` if none ran. Expression
-    /// statements in the body store into a hidden local, loaded at the end;
-    /// `finally` blocks do not (their normal completion has no effect).
-    fn compile_with_completion(&mut self, stmt: &Statement) -> Result<(), Error> {
-        let index = self.scope.declare_hidden()? as u16;
-        let slot = Operand::Local(index);
-        self.emit(Instruction::simple(OpCode::LoadUndefined));
-        self.emit(Instruction::with_operand(OpCode::StoreLocal, slot.clone()));
-        let outer = self.state.completion.replace(index);
-        let result = self.compile_statement(stmt, false);
-        self.state.completion = outer;
-        result?;
-        self.emit(Instruction::with_operand(OpCode::LoadLocal, slot));
         Ok(())
     }
 
@@ -1290,28 +1283,10 @@ impl<'i> Compiler<'i> {
         }
     }
 
-    /// Compiles statements in order; with `keep_value`, the last one leaves
-    /// its value on the stack (`undefined` for an empty list).
-    fn compile_statement_list(
-        &mut self,
-        body: &[Statement],
-        keep_value: bool,
-    ) -> Result<(), Error> {
-        // The value is the last statement's that has one: a statement
-        // with an empty completion, such as `var x;`, leaves the value
-        // before it (ES5 12.1, 14).
-        let value_index = if keep_value {
-            body.iter().rposition(|stmt| !has_empty_completion(stmt))
-        } else {
-            None
-        };
-        for (i, stmt) in body.iter().enumerate() {
-            self.compile_statement(stmt, value_index == Some(i))?;
-        }
-        if keep_value && value_index.is_none() {
-            self.emit(Instruction::simple(OpCode::LoadUndefined));
-        }
-        Ok(())
+    /// Compiles statements in order.
+    fn compile_statement_list(&mut self, body: &[Statement]) -> Result<(), Error> {
+        body.iter()
+            .try_for_each(|stmt| self.compile_statement(stmt))
     }
 
     /// Compile with statement (ES3 Section 12.10).
@@ -1342,7 +1317,7 @@ impl<'i> Compiler<'i> {
         let start = self.bytecode.instructions.len();
         self.state.cleanups += 1;
         self.scope.with_depth += 1;
-        let body = self.compile_statement(&with_stmt.body, false);
+        let body = self.compile_statement(&with_stmt.body);
         self.scope.with_depth -= 1;
         self.state.cleanups -= 1;
         body?;
@@ -1377,11 +1352,11 @@ impl<'i> Compiler<'i> {
         self.state.pending_label = Some(labeled.label.name.clone());
         if is_iteration {
             // The loop or switch picks the label up in `enter_loop`.
-            self.compile_statement(&labeled.body, false)?;
+            self.compile_statement(&labeled.body)?;
         } else {
             let held = self.state.held;
             self.enter_loop(JumpScope::Label, held, held);
-            self.compile_statement(&labeled.body, false)?;
+            self.compile_statement(&labeled.body)?;
             let end = self.bytecode.instructions.len();
             self.exit_loop(end, None);
         }
@@ -1431,11 +1406,7 @@ impl<'i> Compiler<'i> {
         Ok(())
     }
 
-    fn compile_if_statement(
-        &mut self,
-        if_stmt: &IfStatement,
-        keep_value: bool,
-    ) -> Result<(), Error> {
+    fn compile_if_statement(&mut self, if_stmt: &IfStatement) -> Result<(), Error> {
         // Compile condition
         self.compile_expression(&if_stmt.test)?;
 
@@ -1446,7 +1417,7 @@ impl<'i> Compiler<'i> {
         ));
 
         // Compile then branch
-        self.compile_statement(&if_stmt.consequent, keep_value)?;
+        self.compile_statement(&if_stmt.consequent)?;
 
         if let Some(alternate) = &if_stmt.alternate {
             // Jump over else branch
@@ -1455,14 +1426,7 @@ impl<'i> Compiler<'i> {
                 Operand::Jump(0), // Placeholder
             ));
             self.patch_jump_here(jump_to_else);
-            self.compile_statement(alternate, keep_value)?;
-            self.patch_jump_here(jump_to_end);
-        } else if keep_value {
-            // Jump over the undefined push
-            let jump_to_end = self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
-            self.patch_jump_here(jump_to_else);
-            // Push undefined for when condition is false
-            self.emit(Instruction::simple(OpCode::LoadUndefined));
+            self.compile_statement(alternate)?;
             self.patch_jump_here(jump_to_end);
         } else {
             self.patch_jump_here(jump_to_else);
@@ -1481,7 +1445,7 @@ impl<'i> Compiler<'i> {
             OpCode::JumpIfFalse,
             Operand::Jump(0),
         ));
-        self.compile_statement(&while_stmt.body, false)?;
+        self.compile_statement(&while_stmt.body)?;
         // Code after a nested body belongs to the loop statement again.
         self.mark_line(while_stmt.line);
         self.emit(Instruction::with_operand(
@@ -1524,7 +1488,7 @@ impl<'i> Compiler<'i> {
             None
         };
 
-        self.compile_statement(&for_stmt.body, false)?;
+        self.compile_statement(&for_stmt.body)?;
         // The update belongs to the `for` statement, not to its body.
         self.mark_line(for_stmt.line);
 
@@ -1648,7 +1612,7 @@ impl<'i> Compiler<'i> {
             }
         }
 
-        self.compile_statement(body, false)?;
+        self.compile_statement(body)?;
         // The back edge and `ForInDone` belong to the loop statement.
         self.mark_line(line);
         self.emit(Instruction::with_operand(
@@ -1670,7 +1634,7 @@ impl<'i> Compiler<'i> {
         self.enter_loop(JumpScope::Loop, held, held);
 
         let loop_start = self.bytecode.instructions.len();
-        self.compile_statement(&do_while.body, false)?;
+        self.compile_statement(&do_while.body)?;
         // The test belongs to the `do` statement, not to its body.
         self.mark_line(do_while.line);
 
@@ -1727,7 +1691,7 @@ impl<'i> Compiler<'i> {
         for case in &switch_stmt.cases {
             case_body_starts.push(self.bytecode.instructions.len());
             for stmt in &case.consequent {
-                self.compile_statement(stmt, false)?;
+                self.compile_statement(stmt)?;
             }
         }
 
@@ -1761,25 +1725,9 @@ impl<'i> Compiler<'i> {
     ///                 EndFinally
     /// after:
     /// ```
-    ///
-    /// With `keep_value`, the statement leaves its completion value (ES3
-    /// 12.14): that of the try block, or of the catch block if it ran.
-    /// Without `finally` each block leaves it on the stack. A `finally` block
-    /// expects only its completion record above the handler's stack depth,
-    /// so with one the blocks store their value in a hidden local, which is
-    /// loaded after the `finally` block completes normally.
-    fn compile_try_statement(
-        &mut self,
-        try_stmt: &TryStatement,
-        keep_value: bool,
-    ) -> Result<(), Error> {
+    fn compile_try_statement(&mut self, try_stmt: &TryStatement) -> Result<(), Error> {
         let depth = self.state.held;
         let has_finally = try_stmt.finalizer.is_some();
-        let completion = if keep_value && has_finally {
-            Some(Operand::Local(self.scope.declare_hidden()? as u16))
-        } else {
-            None
-        };
         let start = self.bytecode.instructions.len();
         let mut to_after = Vec::new();
         let mut to_finally = None;
@@ -1787,10 +1735,7 @@ impl<'i> Compiler<'i> {
         if has_finally {
             self.state.cleanups += 1;
         }
-        self.compile_statement_list(&try_stmt.block.body, keep_value)?;
-        if let Some(slot) = &completion {
-            self.emit(Instruction::with_operand(OpCode::StoreLocal, slot.clone()));
-        }
+        self.compile_statement_list(&try_stmt.block.body)?;
         if has_finally {
             self.emit(Instruction::simple(OpCode::NormalCompletion));
             if try_stmt.handler.is_some() {
@@ -1806,12 +1751,9 @@ impl<'i> Compiler<'i> {
         if let Some(handler) = &try_stmt.handler {
             catch_target = Some(end as u32);
             self.scope.begin_scope();
-            let result = self.compile_catch_clause(handler, keep_value);
+            let result = self.compile_catch_clause(handler);
             self.scope.end_scope();
             result?;
-            if let Some(slot) = &completion {
-                self.emit(Instruction::with_operand(OpCode::StoreLocal, slot.clone()));
-            }
             if has_finally {
                 self.emit(Instruction::simple(OpCode::NormalCompletion));
             } else {
@@ -1830,12 +1772,12 @@ impl<'i> Compiler<'i> {
             self.state.held = self.held_plus(2)?;
             // A finally block that completes normally does not change the
             // completion value.
-            let completion = self.state.completion.take();
+            let wants = std::mem::replace(&mut self.state.wants_completion, false);
             let result = finalizer
                 .body
                 .iter()
-                .try_for_each(|stmt| self.compile_statement(stmt, false));
-            self.state.completion = completion;
+                .try_for_each(|stmt| self.compile_statement(stmt));
+            self.state.wants_completion = wants;
             result?;
             self.state.held -= 2;
             self.emit(Instruction::simple(OpCode::EndFinally));
@@ -1843,9 +1785,6 @@ impl<'i> Compiler<'i> {
 
         for jump in to_after {
             self.patch_jump_here(jump);
-        }
-        if let Some(slot) = completion {
-            self.emit(Instruction::with_operand(OpCode::LoadLocal, slot));
         }
         self.bytecode.handlers.push(Handler {
             start: start as u32,
@@ -1858,11 +1797,7 @@ impl<'i> Compiler<'i> {
     }
 
     /// Binds the catch parameter to a fresh slot and compiles the catch body.
-    fn compile_catch_clause(
-        &mut self,
-        handler: &CatchClause,
-        keep_value: bool,
-    ) -> Result<(), Error> {
+    fn compile_catch_clause(&mut self, handler: &CatchClause) -> Result<(), Error> {
         if let Some(param) = &handler.param {
             self.check_strict_binding(&param.name)?;
         }
@@ -1882,7 +1817,7 @@ impl<'i> Compiler<'i> {
             OpCode::StoreLocal,
             Operand::Local(slot),
         ));
-        self.compile_statement_list(&handler.body.body, keep_value)
+        self.compile_statement_list(&handler.body.body)
     }
 
     // ========================================================================
@@ -2698,23 +2633,4 @@ impl Default for Compiler<'_> {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Whether `stmt` always completes with an empty value, leaving the value
-/// of the statements before it as the completion value: a variable or
-/// function declaration, an empty or `debugger` statement, or a block of
-/// only those.
-fn has_empty_completion(stmt: &Statement) -> bool {
-    let mut pending = vec![stmt];
-    while let Some(stmt) = pending.pop() {
-        match stmt {
-            Statement::VariableDeclaration(_)
-            | Statement::FunctionDeclaration(_)
-            | Statement::Empty
-            | Statement::Debugger => {}
-            Statement::Block(block) => pending.extend(&block.body),
-            _ => return false,
-        }
-    }
-    true
 }
