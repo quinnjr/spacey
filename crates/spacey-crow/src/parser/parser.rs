@@ -2520,6 +2520,12 @@ impl<'a> Parser<'a> {
         if self.check(&TokenKind::Abstract) && self.scanner.peek_token().kind == TokenKind::New {
             self.advance();
         }
+        // `unique symbol`
+        if self.check_identifier("unique")
+            && self.scanner.peek_token().kind == TokenKind::Identifier("symbol".into())
+        {
+            self.advance();
+        }
         // A TypeScript keyword that is not a type operator names a type or
         // a parameter here: `asserts type is T`.
         if !matches!(
@@ -2746,7 +2752,14 @@ impl<'a> Parser<'a> {
         self.advance();
         // A trailing comma is allowed, as in `<T,>(x: T) => x`.
         while !self.check(&TokenKind::GreaterThan) {
-            if self.check(&TokenKind::In) || self.check(&TokenKind::Out) {
+            // Modifiers, `in`, `out` and `const`, unless the name follows.
+            while matches!(
+                self.current.kind,
+                TokenKind::In | TokenKind::Out | TokenKind::Const
+            ) && !matches!(
+                self.scanner.peek_token().kind,
+                TokenKind::Comma | TokenKind::GreaterThan | TokenKind::Extends | TokenKind::Equal
+            ) {
                 self.advance();
             }
             self.expect_identifier()?;

@@ -1130,4 +1130,15 @@ mod eval_tests {
             }
         });
     }
+
+    #[test]
+    fn test_type_parameter_modifiers_and_unique_symbol() {
+        assert_eq!(
+            number(
+                "function f<const T, in out U, out>(x: T): T { return x; } \
+                 declare const s: unique symbol; var u: unique; f<number, 1, 2>(4);"
+            ),
+            4.0
+        );
+    }
 }
