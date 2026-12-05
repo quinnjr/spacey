@@ -659,4 +659,124 @@ mod eval_tests {
         let error = eval_ts("var g = (...args: any[]) => args;").unwrap_err();
         assert!(error.to_string().contains("Rest parameters"), "{error}");
     }
+
+    #[test]
+    fn test_namespace_sees_exports_of_later_declarations() {
+        assert_eq!(
+            number(
+                "namespace N { export function f() { return x + g(); } } \
+                 namespace N { export var x = 1; export function g() { return 6; } } N.f();"
+            ),
+            7.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_parameter_cannot_be_shadowed() {
+        assert_eq!(
+            number(
+                "namespace N { export var x = 1; \
+                 export function f(N) { return x; } \
+                 export function g() { var N = 5; return x; } \
+                 export function h() { return [1].map(function (N) { return x; })[0]; } } \
+                 namespace N { try { throw 0; } catch (N) { N = x; } } \
+                 N.f(5) + N.g() + N.h();"
+            ),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_nested_namespace_with_the_same_name() {
+        assert_eq!(
+            number(
+                "namespace N { export var x = 1; function f() { return x; } \
+                 export namespace N { export var v = 2; } export var w = 3; \
+                 export var r = f(); } N.w + N.r + N.N.v;"
+            ),
+            6.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_dotted_name_exports_inner_namespace() {
+        assert_eq!(
+            number("namespace A.B { export var x = 7; } namespace A { export var y = B.x; } A.y;"),
+            7.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_unexported_nested_namespaces_stay_separate() {
+        assert_eq!(
+            number(
+                "var x = 5; namespace A { namespace B { export var x = 1; } } \
+                 namespace A { namespace B { export function f() { return x; } } \
+                 export var g = B.f; } A.g();"
+            ),
+            5.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_use_strict_directive_with_exported_function() {
+        assert_eq!(
+            number(
+                "namespace N { 'use strict'; export function f() { return this === undefined; } } \
+                 N.f.call(undefined) ? 1 : 0;"
+            ),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_export_declare_is_qualified() {
+        assert_eq!(
+            number(
+                "namespace N { export declare var x: number; export declare function d(): void; \
+                 export function f() { return x; } } N.x = 4; N.f();"
+            ),
+            4.0
+        );
+    }
+
+    #[test]
+    fn test_function_overload_signatures_are_erased() {
+        assert_eq!(
+            number(
+                "function f(a: string): number; function f(a: number): number; \
+                 function f(a: any): number { return 9; } f(1);"
+            ),
+            9.0
+        );
+    }
+
+    #[test]
+    fn test_modifier_keywords_as_parameter_names() {
+        assert_eq!(
+            number("function f(readonly: number, public) { return readonly + public; } f(1, 2);"),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_const_enum_is_lowered() {
+        assert_eq!(number("const enum E { A = 2, B } E.B;"), 3.0);
+    }
+
+    #[test]
+    fn test_non_null_assertion_respects_asi() {
+        assert_eq!(number("var x = 1, y = false; var r = x\n!y; r;"), 1.0);
+    }
+
+    #[test]
+    fn test_typed_arrow_attempt_does_not_lower_the_nesting_limit() {
+        let depth = 25;
+        let source = format!(
+            "var a = 1; var r = {}1{}; r;",
+            "(a, (a = ".repeat(depth),
+            "))".repeat(depth)
+        );
+        assert!(eval_ts(&source).is_ok() == crate::Engine::new().eval(&source).is_ok());
+    }
 }

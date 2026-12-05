@@ -137,14 +137,12 @@ const NESTING_TOO_DEEP: &str = "nesting too deep";
 
 /// Whether an error met while trying one reading of ambiguous TypeScript
 /// syntax ends the parse, rather than calling for another reading: an
-/// interrupt, running out of stack, or a rest parameter (which only a
-/// parameter list can have).
+/// interrupt, or a rest parameter (which only a parameter list can have).
+/// Running out of stack is not: another reading may need less.
 fn is_decisive(error: &Error) -> bool {
     match error {
         Error::Terminated => true,
-        Error::SyntaxError(message) => {
-            message == NESTING_TOO_DEEP || message == REST_PARAMETERS_UNSUPPORTED
-        }
+        Error::SyntaxError(message) => message == REST_PARAMETERS_UNSUPPORTED,
         _ => false,
     }
 }
@@ -211,8 +209,12 @@ pub struct Parser<'a> {
     /// TypeScript: the names each namespace, by dotted path, has exported
     /// so far, which its later declarations see as members.
     namespace_exports: HashMap<String, HashSet<String>>,
-    /// TypeScript: the namespace that the enum or namespace about to be
-    /// parsed is exported from, which it binds through.
+    /// TypeScript: the names each namespace exports in the whole program,
+    /// found by a first parse (see [`Parser::parse_program`]).
+    known_namespace_exports: HashMap<String, HashSet<String>>,
+    /// TypeScript: the parameter holding the namespace object that the
+    /// enum or namespace about to be parsed is exported from, which it
+    /// binds through.
     export_parent: Option<Identifier>,
 }
 
@@ -236,6 +238,7 @@ impl<'a> Parser<'a> {
             in_conditional_consequent: false,
             namespace_path: Vec::new(),
             namespace_exports: HashMap::new(),
+            known_namespace_exports: HashMap::new(),
             export_parent: None,
         }
     }
@@ -259,6 +262,7 @@ impl<'a> Parser<'a> {
             in_conditional_consequent: false,
             namespace_path: Vec::new(),
             namespace_exports: HashMap::new(),
+            known_namespace_exports: HashMap::new(),
             export_parent: None,
         }
     }
@@ -336,8 +340,24 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses the source code into a Program AST node.
+    ///
+    /// In TypeScript a namespace may be declared several times, and each
+    /// declaration sees the names the others export. So when a program
+    /// declares namespaces, it is parsed twice: the first parse finds all
+    /// the exports, and the second lowers each declaration knowing them.
     pub fn parse_program(&mut self) -> Result<Program, Error> {
         let _scope = StackScope::enter();
+        let start = self.is_typescript_mode().then(|| self.snapshot());
+        let program = self.parse_program_once()?;
+        let Some(start) = start.filter(|_| !self.namespace_exports.is_empty()) else {
+            return Ok(program);
+        };
+        self.known_namespace_exports = std::mem::take(&mut self.namespace_exports);
+        self.restore(start);
+        self.parse_program_once()
+    }
+
+    fn parse_program_once(&mut self) -> Result<Program, Error> {
         let body = self.parse_body()?;
         if !self.is_at_end() {
             // `parse_body` stops at a `}` that closes nothing.
@@ -485,6 +505,15 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Enum => {
                     // Parse enum and convert to JavaScript
+                    return self.parse_enum_declaration();
+                }
+                TokenKind::Const
+                    if self
+                        .peek_on_same_line()
+                        .is_some_and(|next| next.kind == TokenKind::Enum) =>
+                {
+                    // `const enum`: lowered like any enum.
+                    self.advance();
                     return self.parse_enum_declaration();
                 }
                 TokenKind::Import if self.next_is_name_on_same_line() => {
@@ -678,9 +707,15 @@ impl<'a> Parser<'a> {
         // TypeScript: skip return type annotation
         self.skip_return_type()?;
 
+        // TypeScript: an overload signature has no body, and is erased.
+        if self.is_typescript_mode() && !self.check(&TokenKind::LeftBrace) {
+            self.consume_semicolon()?;
+            return Ok(Statement::Empty);
+        }
+
         self.expect(&TokenKind::LeftBrace)?;
 
-        let body = with_parameter_defaults(self.parse_function_body()?, defaults);
+        let body = with_parameter_defaults(self.parse_function_body()?, defaults)?;
 
         self.expect(&TokenKind::RightBrace)?;
 
@@ -1333,7 +1368,10 @@ impl<'a> Parser<'a> {
                     argument: Box::new(expr),
                     prefix: false,
                 });
-            } else if self.check(&TokenKind::Bang) && self.is_typescript_mode() {
+            } else if self.check(&TokenKind::Bang)
+                && self.is_typescript_mode()
+                && !self.newline_before()
+            {
                 // TypeScript non-null assertion: x!
                 self.advance();
                 // The expression stays the same, we just skip the !
@@ -1488,7 +1526,7 @@ impl<'a> Parser<'a> {
         self.skip_return_type()?;
 
         self.expect(&TokenKind::LeftBrace)?;
-        let body = with_parameter_defaults(self.parse_function_body()?, defaults);
+        let body = with_parameter_defaults(self.parse_function_body()?, defaults)?;
         self.expect(&TokenKind::RightBrace)?;
 
         Ok(Expression::Function(FunctionExpression {
@@ -1693,7 +1731,7 @@ impl<'a> Parser<'a> {
             // in the consequent of an enclosing conditional.
             let stmts = self.with_in_allowed(true, Self::parse_function_body)?;
             self.expect(&TokenKind::RightBrace)?;
-            ArrowBody::Block(with_parameter_defaults(stmts, defaults))
+            ArrowBody::Block(with_parameter_defaults(stmts, defaults)?)
         } else {
             // Expression body
             let expr = self.parse_assignment()?;
@@ -1903,7 +1941,7 @@ impl<'a> Parser<'a> {
         self.skip_return_type()?;
 
         self.expect(&TokenKind::LeftBrace)?;
-        let body = with_parameter_defaults(self.parse_function_body()?, defaults);
+        let body = with_parameter_defaults(self.parse_function_body()?, defaults)?;
         self.expect(&TokenKind::RightBrace)?;
 
         Ok(Expression::Function(FunctionExpression {
@@ -2538,7 +2576,9 @@ impl<'a> Parser<'a> {
     /// Declarations with the same name merge into one object, and so do
     /// exported nested namespaces and enums, which bind through their
     /// parent: `(I = N.I || (N.I = {}))`. See [`Parser::parse_namespace_body`]
-    /// for the exports.
+    /// for the exports. Unlike in the sketch above, each function's
+    /// parameter has a name source code cannot spell (see
+    /// [`namespace_parameter`]), so no local name can shadow it.
     fn parse_namespace_declaration(&mut self) -> Result<Statement, Error> {
         let parent = self.export_parent.take();
         let start = self.current.span.start;
@@ -2549,10 +2589,27 @@ impl<'a> Parser<'a> {
             names.push(self.expect_identifier()?);
         }
         let innermost = names.last().expect("a namespace has a name").clone();
+
+        // The namespace's key in `namespace_exports`: its dotted path, in
+        // which a namespace that is neither top-level nor exported is
+        // marked with its offset, as each such declaration is its own.
         let outer_depth = self.namespace_path.len();
-        self.namespace_path
-            .extend(names.iter().map(|name| name.name.clone()));
-        let body = self.parse_namespace_body(&innermost);
+        let first = if parent.is_some() || outer_depth == 0 {
+            names[0].name.clone()
+        } else {
+            format!("{}#{start}", names[0].name)
+        };
+        self.namespace_path.push(first);
+        for name in &names[1..] {
+            // In `namespace A.B`, `A` exports `B`.
+            let outer = self.namespace_path.join(".");
+            self.namespace_exports
+                .entry(outer)
+                .or_default()
+                .insert(name.name.clone());
+            self.namespace_path.push(name.name.clone());
+        }
+        let body = self.parse_namespace_body(&namespace_parameter(&innermost));
         self.namespace_path.truncate(outer_depth);
         let mut body = body?;
         let span = self.span_from(start);
@@ -2560,12 +2617,13 @@ impl<'a> Parser<'a> {
         for depth in (0..names.len()).rev() {
             let name = &names[depth];
             // `A || (A = {})`, or `B = A.B || (A.B = {})` when nested in a
-            // dotted name or exported from an enclosing namespace.
+            // dotted name or exported from an enclosing namespace, whose
+            // object is its function's parameter.
             let parent = match depth.checked_sub(1) {
-                Some(outer) => Some(&names[outer]),
-                None => parent.as_ref(),
+                Some(outer) => Some(namespace_parameter(&names[outer])),
+                None => parent.clone(),
             };
-            let slot = match parent {
+            let slot = match &parent {
                 Some(parent) => member(ident(parent), name),
                 None => ident(name),
             };
@@ -2577,7 +2635,7 @@ impl<'a> Parser<'a> {
             };
             let function = Expression::Function(FunctionExpression {
                 id: None,
-                params: vec![name.clone()],
+                params: vec![namespace_parameter(name)],
                 body,
                 is_async: false,
                 is_generator: false,
@@ -2590,6 +2648,42 @@ impl<'a> Parser<'a> {
             body = vec![var_declaration(name), expression_statement(call)];
         }
         Ok(Statement::Block(BlockStatement { body }))
+    }
+
+    /// Skips `declare ...` after an `export` in a namespace body, returning
+    /// the names it exports: those of `declare var a: T, b;` and `declare
+    /// function f(): T;`, which exist at run time on the namespace object.
+    fn skip_exported_declare(&mut self) -> Result<Vec<String>, Error> {
+        let next = self.scanner.peek_token().kind;
+        let mut names = Vec::new();
+        match next {
+            TokenKind::Var | TokenKind::Let | TokenKind::Const => {
+                self.advance(); // `declare`
+                self.advance(); // the variable keyword
+                loop {
+                    names.push(self.expect_identifier()?.name);
+                    self.skip_optional_type_annotation()?;
+                    if !self.check(&TokenKind::Comma) {
+                        break;
+                    }
+                    self.advance();
+                }
+                self.consume_semicolon()?;
+            }
+            TokenKind::Function => {
+                self.advance(); // `declare`
+                self.advance(); // `function`
+                names.push(self.expect_identifier()?.name);
+                self.skip_type_parameters()?;
+                self.expect(&TokenKind::LeftParen)?;
+                self.parse_parameters()?;
+                self.expect(&TokenKind::RightParen)?;
+                self.skip_return_type()?;
+                self.consume_semicolon()?;
+            }
+            _ => self.skip_declare_statement()?,
+        }
+        Ok(names)
     }
 
     /// Parses `import X = A.B.C;`, an alias for a namespace member, and
@@ -2629,6 +2723,11 @@ impl<'a> Parser<'a> {
     /// to it at the start of the body, and every reference to an exported
     /// variable, or to a name exported by another declaration of the same
     /// namespace, becomes a property access (see [`ExportQualifier`]).
+    ///
+    /// `name` is the parameter that holds the namespace object. All the
+    /// declarations of the namespace are known up front (see
+    /// [`Parser::parse_program`]), so a reference to a name that a later
+    /// declaration exports is qualified too.
     fn parse_namespace_body(&mut self, name: &Identifier) -> Result<Vec<Statement>, Error> {
         self.expect(&TokenKind::LeftBrace)?;
         let mut hoisted = Vec::new();
@@ -2638,6 +2737,10 @@ impl<'a> Parser<'a> {
             let is_export = self.check(&TokenKind::Export);
             if is_export {
                 self.advance();
+                if self.check(&TokenKind::Declare) {
+                    exported.extend(self.skip_exported_declare()?);
+                    continue;
+                }
                 let binds_through_parent = matches!(
                     &self.current.kind,
                     TokenKind::Namespace | TokenKind::Enum
@@ -2681,7 +2784,9 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&TokenKind::RightBrace)?;
-        hoisted.extend(body);
+        // The exported functions are assigned first, as they are hoisted,
+        // but after the directive prologue, which must stay first.
+        let mut body = insert_after_directives(body, hoisted);
 
         let path = self.namespace_path.join(".");
         let mut exports = self
@@ -2689,13 +2794,16 @@ impl<'a> Parser<'a> {
             .get(&path)
             .cloned()
             .unwrap_or_default();
+        if let Some(known) = self.known_namespace_exports.get(&path) {
+            exports.extend(known.iter().cloned());
+        }
         exports.extend(exported.iter().cloned());
-        ExportQualifier::new(name, &exports).qualify_body(&mut hoisted);
+        ExportQualifier::new(name, &exports).qualify_body(&mut body);
         self.namespace_exports
             .entry(path)
             .or_default()
             .extend(exported);
-        Ok(hoisted)
+        Ok(body)
     }
 
     /// Skip access modifiers: `public`, `private`, `protected`, `readonly`
@@ -2703,6 +2811,8 @@ impl<'a> Parser<'a> {
         if !self.is_typescript_mode() {
             return Ok(());
         }
+        // A modifier is one only before the parameter's name; otherwise,
+        // as in `function f(readonly: number)`, it is the name.
         while matches!(
             self.current.kind,
             TokenKind::Public
@@ -2712,7 +2822,8 @@ impl<'a> Parser<'a> {
                 | TokenKind::Abstract
                 | TokenKind::Override
                 | TokenKind::Accessor
-        ) {
+        ) && self.next_is_name_on_same_line()
+        {
             self.advance();
         }
         Ok(())
@@ -2921,9 +3032,37 @@ fn parameter_default(name: &Identifier, value: Expression) -> Statement {
 }
 
 /// `body` with the statements that apply parameter defaults (see
-/// [`parameter_default`]) put after its directive prologue, so a
+/// [`parameter_default`]) put after its directive prologue. A function
+/// with default values may not have a Use Strict Directive (ES2016
+/// 14.1.2), as its parameters would be read before it applied.
+fn with_parameter_defaults(
+    body: Vec<Statement>,
+    defaults: Vec<Statement>,
+) -> Result<Vec<Statement>, Error> {
+    if defaults.is_empty() {
+        return Ok(body);
+    }
+    let use_strict = body
+        .iter()
+        .map_while(|statement| match statement {
+            Statement::Expression(ExpressionStatement {
+                directive: Some(directive),
+                ..
+            }) => Some(directive),
+            _ => None,
+        })
+        .any(|directive| directive == "use strict");
+    if use_strict {
+        return Err(Error::SyntaxError(
+            "\"use strict\" not allowed in function with default parameter values".into(),
+        ));
+    }
+    Ok(insert_after_directives(body, defaults))
+}
+
+/// `body` with `statements` put after its directive prologue, so that a
 /// `"use strict"` directive still comes first.
-fn with_parameter_defaults(mut body: Vec<Statement>, defaults: Vec<Statement>) -> Vec<Statement> {
+fn insert_after_directives(mut body: Vec<Statement>, statements: Vec<Statement>) -> Vec<Statement> {
     let directives = body
         .iter()
         .take_while(|statement| {
@@ -2936,8 +3075,17 @@ fn with_parameter_defaults(mut body: Vec<Statement>, defaults: Vec<Statement>) -
             )
         })
         .count();
-    body.splice(directives..directives, defaults);
+    body.splice(directives..directives, statements);
     body
+}
+
+/// The parameter of the function a namespace `name` is lowered to, which
+/// holds the namespace object. Its name cannot be written in source code,
+/// so no declaration in the namespace can shadow it.
+fn namespace_parameter(name: &Identifier) -> Identifier {
+    Identifier {
+        name: format!("{}#namespace", name.name),
+    }
 }
 
 fn ident(name: &Identifier) -> Expression {
@@ -3676,13 +3824,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parameter_default_keeps_use_strict_directive_first() {
-        let result =
-            eval("function f(a = 1) { 'use strict'; return this === undefined ? a : 0; } f();");
-        assert_eq!(result.unwrap(), crate::OwnedValue::Number(1.0));
-    }
-
-    #[test]
     fn test_parameter_default_in_function_expression_and_setter() {
         let result = eval(
             "var v; var o = { set x(n = 4) { v = n; } }; o.x = undefined; \
@@ -3713,5 +3854,11 @@ mod tests {
                 .contains("Rest parameters are not supported"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn test_parameter_default_with_use_strict_is_rejected() {
+        assert!(eval("function f(a = 1) { 'use strict'; return a; }").is_err());
+        assert!(eval("var g = (a = 1) => { 'use strict'; return a; };").is_err());
     }
 }
