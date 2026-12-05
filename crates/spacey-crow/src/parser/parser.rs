@@ -135,6 +135,10 @@ fn next_token(scanner: &mut Scanner<'_>) -> Token {
 /// The message of the error for a rest parameter.
 const REST_PARAMETERS_UNSUPPORTED: &str = "Rest parameters are not supported";
 
+/// The most type argument lists that may nest, `A<B<C>>`: deeper, `<` is
+/// read as less-than.
+const MAX_TYPE_ARGUMENT_DEPTH: usize = 64;
+
 /// The most names a dotted name, `A.B.C` after `namespace` or in
 /// `import X = A.B.C`, may have.
 const MAX_DOTTED_NAMES: usize = 256;
@@ -228,6 +232,10 @@ impl Parameters {
                 "Destructuring parameters are not supported".into(),
             ));
         }
+        // A list with defaults may not repeat a name (ES2015 14.1.2).
+        if !self.defaults.is_empty() {
+            reject_duplicate_parameters(&self.names)?;
+        }
         Ok((self.names, self.defaults))
     }
 }
@@ -301,9 +309,19 @@ pub struct Parser<'a> {
     /// TypeScript: the parameters of the function whose body is parsed
     /// next, which its scope declares.
     pending_parameters: Vec<String>,
+    /// TypeScript: the names that `var` and function declarations declare
+    /// in each function, namespace body or the program, by the offset its
+    /// body starts at (`usize::MAX` for the program), as found so far.
+    hoisted_names: HashMap<usize, HashSet<String>>,
+    /// TypeScript: [`Parser::hoisted_names`] as the first pass found them,
+    /// so that a name declared further on hides an enum all the same.
+    known_hoisted_names: HashMap<usize, HashSet<String>>,
     /// TypeScript: whether the enum being parsed is ambient, `declare enum`,
     /// whose members' values are known but which emits nothing.
     ambient_enum: bool,
+    /// TypeScript: how many type argument lists are being read, one inside
+    /// another.
+    type_argument_depth: usize,
     /// TypeScript: the offsets of `<` from which type arguments could not
     /// be read, so a `<` is tried once (see [`Parser::skip_type_arguments`]).
     failed_type_arguments: HashSet<usize>,
@@ -311,7 +329,7 @@ pub struct Parser<'a> {
     /// with namespaces, which only finds their exports.
     first_pass: bool,
     /// TypeScript: whether a namespace declaration has been parsed.
-    saw_namespace: bool,
+    needs_second_pass: bool,
     /// TypeScript: the names each namespace exports in the whole program,
     /// found by a first parse (see [`Parser::parse_program`]).
     known_namespace_exports: HashMap<String, HashSet<String>>,
@@ -348,10 +366,13 @@ impl<'a> Parser<'a> {
             enum_values: HashMap::new(),
             enum_scopes: Vec::new(),
             pending_parameters: Vec::new(),
+            hoisted_names: HashMap::new(),
+            known_hoisted_names: HashMap::new(),
             ambient_enum: false,
             failed_type_arguments: HashSet::new(),
+            type_argument_depth: 0,
             first_pass: false,
-            saw_namespace: false,
+            needs_second_pass: false,
             known_namespace_exports: HashMap::new(),
             export_parent: None,
         }
@@ -383,10 +404,13 @@ impl<'a> Parser<'a> {
             enum_values: HashMap::new(),
             enum_scopes: Vec::new(),
             pending_parameters: Vec::new(),
+            hoisted_names: HashMap::new(),
+            known_hoisted_names: HashMap::new(),
             ambient_enum: false,
             failed_type_arguments: HashSet::new(),
+            type_argument_depth: 0,
             first_pass: false,
-            saw_namespace: false,
+            needs_second_pass: false,
             known_namespace_exports: HashMap::new(),
             export_parent: None,
         }
@@ -496,19 +520,20 @@ impl<'a> Parser<'a> {
 
     fn parse_typescript_program_twice(&mut self) -> Result<Program, Error> {
         let start = self.snapshot();
-        self.enum_scopes = vec![EnumScope::default()];
+        self.enter_program_enum_scope();
         let _scope = StackScope::enter();
         self.first_pass = true;
         let program = self.parse_program_once();
         self.first_pass = false;
         let program = program?;
-        if !self.saw_namespace {
+        if !self.needs_second_pass {
             return Ok(program);
         }
         self.known_namespace_exports = std::mem::take(&mut self.namespace_exports);
         self.enum_members.clear();
         self.enum_values.clear();
-        self.enum_scopes = vec![EnumScope::default()];
+        self.known_hoisted_names = std::mem::take(&mut self.hoisted_names);
+        self.enter_program_enum_scope();
         self.restore(start);
         self.parse_program_once()
     }
@@ -788,7 +813,7 @@ impl<'a> Parser<'a> {
         loop {
             let id = self.expect_identifier()?;
             if self.is_typescript_mode() {
-                self.note_declared_name(&id);
+                self.note_declared_name(&id, kind == VariableKind::Var);
             }
 
             // TypeScript: Skip type annotation (e.g., let x: number)
@@ -836,7 +861,7 @@ impl<'a> Parser<'a> {
             return Ok(Statement::Empty);
         };
         if self.is_typescript_mode() {
-            self.note_declared_name(&id);
+            self.note_declared_name(&id, true);
             self.note_parameters(&params);
         }
 
@@ -989,6 +1014,9 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     self.advance();
+                    if self.check(&TokenKind::RightParen) {
+                        break;
+                    }
                     continue;
                 }
 
@@ -1008,6 +1036,10 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 self.advance();
+                // TypeScript: a trailing comma, `(a, b,)`.
+                if self.is_typescript_mode() && self.check(&TokenKind::RightParen) {
+                    break;
+                }
             }
         }
 
@@ -1030,8 +1062,9 @@ impl<'a> Parser<'a> {
     /// (see [`Parser::declaration_scope`]).
     #[inline(never)]
     fn parse_function_body_ts(&mut self) -> Result<Vec<Statement>, Error> {
-        let outer_scope = self.declaration_scope.replace(self.current.span.start);
-        self.enter_enum_scope(None);
+        let start = self.current.span.start;
+        let outer_scope = self.declaration_scope.replace(start);
+        self.enter_enum_scope(None, Some(start));
         let body = self.parse_body();
         self.enum_scopes.pop();
         self.declaration_scope = outer_scope;
@@ -1040,13 +1073,32 @@ impl<'a> Parser<'a> {
 
     /// TypeScript: enters a scope for [`resolve_enum`], which declares the
     /// pending parameters; inside the namespace whose key is `namespace`.
-    fn enter_enum_scope(&mut self, namespace: Option<String>) {
-        let names = self
+    /// `hoisting` is the key of a function, namespace body or the program,
+    /// whose `var` and function declarations, those further on included,
+    /// it declares too; `None` for a block.
+    fn enter_enum_scope(&mut self, namespace: Option<String>, hoisting: Option<usize>) {
+        let mut names: HashMap<String, Option<String>> = self
             .pending_parameters
             .drain(..)
             .map(|name| (name, None))
             .collect();
-        self.enum_scopes.push(EnumScope { names, namespace });
+        if let Some(hoisted) = hoisting.and_then(|key| self.known_hoisted_names.get(&key)) {
+            for name in hoisted {
+                names.entry(name.clone()).or_insert(None);
+            }
+        }
+        self.enum_scopes.push(EnumScope {
+            names,
+            namespace,
+            hoisting,
+            renamed: Vec::new(),
+        });
+    }
+
+    /// TypeScript: starts the scopes of a pass with the program's.
+    fn enter_program_enum_scope(&mut self) {
+        self.enum_scopes.clear();
+        self.enter_enum_scope(None, Some(usize::MAX));
     }
 
     /// TypeScript: notes the parameters of the function whose body is
@@ -1058,10 +1110,27 @@ impl<'a> Parser<'a> {
     }
 
     /// TypeScript: notes a name the current scope declares, which shadows
-    /// an enum of the same name in an enclosing scope.
-    fn note_declared_name(&mut self, name: &Identifier) {
-        if let Some(scope) = self.enum_scopes.last_mut() {
-            scope.names.entry(name.name.clone()).or_insert(None);
+    /// an enum of the same name in an enclosing scope. A `var` or function
+    /// declaration (`hoisted`) declares it in the enclosing function,
+    /// namespace body or program, from its start.
+    fn note_declared_name(&mut self, name: &Identifier, hoisted: bool) {
+        let scope = if hoisted {
+            self.enum_scopes
+                .iter_mut()
+                .rev()
+                .find(|scope| scope.hoisting.is_some())
+        } else {
+            self.enum_scopes.last_mut()
+        };
+        let Some(scope) = scope else {
+            return;
+        };
+        scope.names.entry(name.name.clone()).or_insert(None);
+        if hoisted && let Some(key) = scope.hoisting {
+            self.hoisted_names
+                .entry(key)
+                .or_default()
+                .insert(name.name.clone());
         }
     }
 
@@ -1363,11 +1432,20 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_block_statements_ts(&mut self) -> Result<Vec<Statement>, Error> {
         let outer_scope = self.declaration_scope.replace(self.current.span.start);
-        self.enter_enum_scope(None);
+        self.enter_enum_scope(None, None);
         let body = self.parse_statement_list();
-        self.enum_scopes.pop();
+        let scope = self.enum_scopes.pop();
         self.declaration_scope = outer_scope;
-        body
+        let mut body = body?;
+        // The enums declared in the block are its own, held in variables
+        // of their own (see `block_enum_variable`).
+        if let Some(scope) = scope
+            && !scope.renamed.is_empty()
+        {
+            ExportQualifier::renaming(&scope.renamed, self.stack_budget, &mut self.interrupt)
+                .qualify_block(&mut body)?;
+        }
+        Ok(body)
     }
 
     /// Statements up to a `}` or the end.
@@ -1398,7 +1476,7 @@ impl<'a> Parser<'a> {
         loop {
             let id = self.expect_identifier()?;
             if self.is_typescript_mode() {
-                self.note_declared_name(&id);
+                self.note_declared_name(&id, kind == VariableKind::Var);
             }
 
             // TypeScript: Skip type annotation
@@ -1756,6 +1834,10 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 self.advance();
+                // TypeScript: a trailing comma, `f(a, b,)`.
+                if self.is_typescript_mode() && self.check(&TokenKind::RightParen) {
+                    break;
+                }
             }
         }
 
@@ -1844,8 +1926,9 @@ impl<'a> Parser<'a> {
                     flags: f,
                 }))
             }
-            TokenKind::Slash => {
-                // This could be a regex literal - rescan as regex
+            TokenKind::Slash | TokenKind::SlashEqual => {
+                // This could be a regex literal - rescan as regex, `/=/`
+                // included
                 let start = self.current.span.start;
                 let regex_token = self.scanner.rescan_as_regex(start);
                 let span = regex_token.span;
@@ -1937,7 +2020,8 @@ impl<'a> Parser<'a> {
     /// its own (see [`Parser::enter_enum_scope`]).
     #[inline(never)]
     fn parse_arrow_expression_body_ts(&mut self) -> Result<Expression, Error> {
-        self.enter_enum_scope(None);
+        // A body of its own, in which nothing is hoisted.
+        self.enter_enum_scope(None, Some(self.current.span.start));
         let body = self.parse_assignment();
         self.enum_scopes.pop();
         body
@@ -2839,9 +2923,15 @@ impl<'a> Parser<'a> {
             | TokenKind::Null => {
                 self.advance();
             }
-            TokenKind::Identifier(_) => {
+            TokenKind::Identifier(name) => {
+                // A keyword type, `number`, takes no type arguments: in
+                // `x as number < 2` the `<` compares.
+                let keyword_type = matches!(
+                    name.as_str(),
+                    "number" | "string" | "boolean" | "symbol" | "bigint" | "object" | "undefined"
+                );
                 self.advance();
-                if self.check(&TokenKind::LessThan) {
+                if self.check(&TokenKind::LessThan) && !keyword_type {
                     self.with_conditional_extends(false, Self::skip_type_arguments)?;
                 }
                 while self.check(&TokenKind::Dot) {
@@ -3130,6 +3220,20 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_type_arguments_from_less_than(&mut self) -> Result<(), Error> {
+        // Type arguments nest only so deep in any real program: deeper, as
+        // in a long chain `a < b < c < ...` read as `a<b<c<...>>>`, it is
+        // not type arguments. That keeps the try from running out of stack,
+        // which would end the parse (see `Parser::ran_out_of_stack`).
+        if self.type_argument_depth == MAX_TYPE_ARGUMENT_DEPTH {
+            return Err(Error::SyntaxError("Type arguments nest too deep".into()));
+        }
+        self.type_argument_depth += 1;
+        let result = self.skip_type_argument_list();
+        self.type_argument_depth -= 1;
+        result
+    }
+
+    fn skip_type_argument_list(&mut self) -> Result<(), Error> {
         self.advance();
         if !self.check(&TokenKind::GreaterThan) {
             self.skip_type()?;
@@ -3433,7 +3537,7 @@ impl<'a> Parser<'a> {
     /// parameter has a name source code cannot spell (see
     /// [`namespace_parameter`]), so no local name can shadow it.
     fn parse_namespace_declaration(&mut self) -> Result<Statement, Error> {
-        self.saw_namespace = true;
+        self.needs_second_pass = true;
         let parent = self.export_parent.take();
         let start = self.current.span.start;
         self.advance(); // `namespace` or `module`
@@ -3699,7 +3803,8 @@ impl<'a> Parser<'a> {
         // The body is a function's: its directive prologue may make it
         // strict, and that ends with it.
         let outer_strict = self.strict;
-        self.enter_enum_scope(Some(self.namespace_path.join(".")));
+        let body_start = self.current.span.start;
+        self.enter_enum_scope(Some(self.namespace_path.join(".")), Some(body_start));
         let result = self.parse_namespace_body_statements(name);
         self.enum_scopes.pop();
         self.strict = outer_strict;
@@ -3917,15 +4022,48 @@ impl<'a> Parser<'a> {
                 .names
                 .insert(enum_name.name.clone(), Some(key.clone()));
         }
+        // A value may name another enum, which a declaration further on
+        // may hide: the second pass sees them all.
+        if members.iter().any(|(_, value)| {
+            value
+                .as_ref()
+                .is_some_and(|value| !matches!(value, Expression::Literal(_)))
+        }) {
+            self.needs_second_pass = true;
+        }
+        let first_declaration = !self.enum_members.contains_key(&key);
         let mut names = self.enum_members.remove(&key).unwrap_or_default();
         names.extend(members.iter().map(|(name, _)| name.clone()));
         let mut values = self.enum_values.remove(&key).unwrap_or_default();
+        // An enum declared in a block is the block's own: it is held in a
+        // variable of its own, to which the block's references are renamed.
+        let in_block = self
+            .enum_scopes
+            .last()
+            .is_some_and(|scope| scope.hoisting.is_none());
+        let variable = if in_block && !ambient {
+            let variable = block_enum_variable(&enum_name, &key);
+            if let Some(scope) = self.enum_scopes.last_mut()
+                && !scope
+                    .renamed
+                    .iter()
+                    .any(|(name, _)| *name == enum_name.name)
+            {
+                scope
+                    .renamed
+                    .push((enum_name.name.clone(), variable.clone()));
+            }
+            variable
+        } else {
+            enum_name.clone()
+        };
         let object = enum_parameter(&enum_name, start);
         let sets = [&names];
         let enum_scopes = &self.enum_scopes;
         let enum_values = &self.enum_values;
+        let exports = [&self.known_namespace_exports, &self.namespace_exports];
         let others = |path: &[&str], member: &str| {
-            resolve_enum(enum_scopes, enum_values, path)
+            resolve_enum(enum_scopes, enum_values, &exports, path)
                 .and_then(|values| values.get(member).cloned())
         };
         let mut qualifier =
@@ -4019,13 +4157,18 @@ impl<'a> Parser<'a> {
         // source code cannot spell (see [`enum_parameter`]).
         let slot = match &parent {
             Some(parent) => member(ident(parent), &enum_name),
-            None => ident(&enum_name),
+            None => ident(&variable),
         };
-        let object_argument = logical_or(slot.clone(), assign(slot, empty_object()));
-        let argument = if parent.is_some() {
-            assign(ident(&enum_name), object_argument)
+        let argument = if in_block && first_declaration {
+            // A new object each time the block runs, as `tsc`'s `let`.
+            assign(slot, empty_object())
         } else {
-            object_argument
+            logical_or(slot.clone(), assign(slot, empty_object()))
+        };
+        let argument = if parent.is_some() {
+            assign(ident(&enum_name), argument)
+        } else {
+            argument
         };
         let function = Expression::Function(FunctionExpression {
             id: None,
@@ -4040,7 +4183,7 @@ impl<'a> Parser<'a> {
             arguments: vec![argument],
         });
         Ok(Statement::Block(BlockStatement {
-            body: vec![var_declaration(&enum_name), expression_statement(call)],
+            body: vec![var_declaration(&variable), expression_statement(call)],
         }))
     }
 }
@@ -4095,14 +4238,26 @@ impl ConstValue {
 struct EnumScope {
     names: HashMap<String, Option<String>>,
     namespace: Option<String>,
+    /// For the scope of a function, namespace body or program, which `var`
+    /// and function declarations go to, its key in
+    /// [`Parser::hoisted_names`]; `None` for a block.
+    hoisting: Option<usize>,
+    /// For a block, the enums declared in it, each with the variable that
+    /// holds it in place of its name (see [`block_enum_variable`]).
+    renamed: Vec<(String, Identifier)>,
 }
 
 /// The member values of the enum that the dotted name `path` refers to
 /// from the innermost of `scopes`, if it is a known enum: a name declared
 /// in a nearer scope by anything but an enum hides it.
+///
+/// In a namespace body, a name exported by any declaration of the
+/// namespace (`exports`, the known and the found so far, by namespace key)
+/// is a member of it, which hides an outer enum unless it is an enum.
 fn resolve_enum<'v>(
     scopes: &[EnumScope],
     values: &'v HashMap<String, HashMap<String, ConstValue>>,
+    exports: &[&HashMap<String, HashSet<String>>],
     path: &[&str],
 ) -> Option<&'v HashMap<String, ConstValue>> {
     let (first, rest) = path.split_first()?;
@@ -4118,10 +4273,19 @@ fn resolve_enum<'v>(
         if let Some(entry) = scope.names.get(*first) {
             return entry.as_ref().and_then(|key| values.get(&with_rest(key)));
         }
-        if let Some(namespace) = &scope.namespace
-            && let Some(found) = values.get(&with_rest(&format!("{namespace}.{first}")))
-        {
-            return Some(found);
+        if let Some(namespace) = &scope.namespace {
+            let key = format!("{namespace}.{first}");
+            if values.contains_key(&key) {
+                return values.get(&with_rest(&key));
+            }
+            let exported = exports.iter().any(|exports| {
+                exports
+                    .get(namespace)
+                    .is_some_and(|names| names.contains(*first))
+            });
+            if exported {
+                return None;
+            }
         }
     }
     values.get(&with_rest(first))
@@ -4304,8 +4468,8 @@ fn parenthesized_arrow_parameters(
     arrow_parameters(expr)
 }
 
-/// Arrow functions may not repeat a parameter name, even outside strict
-/// code (ES2015 14.2.1).
+/// Arrow functions, and functions with parameter defaults, may not repeat
+/// a parameter name, even outside strict code (ES2015 14.1.2, 14.2.1).
 #[inline(never)]
 fn reject_duplicate_parameters(params: &[Identifier]) -> Result<(), Error> {
     let mut seen = HashSet::new();
@@ -4313,7 +4477,7 @@ fn reject_duplicate_parameters(params: &[Identifier]) -> Result<(), Error> {
         return Ok(());
     }
     Err(Error::SyntaxError(
-        "Duplicate parameter name in an arrow function".into(),
+        "Duplicate parameter name not allowed in this context".into(),
     ))
 }
 
@@ -4515,6 +4679,15 @@ fn insert_after_directives(mut body: Vec<Statement>, statements: Vec<Statement>)
 fn namespace_parameter(name: &Identifier, start: usize, depth: usize) -> Identifier {
     Identifier {
         name: format!("{}#namespace{start}.{depth}", name.name),
+    }
+}
+
+/// The variable that holds an enum `name` declared in a block, whose key
+/// is `key`: its name cannot be written in source code, so it is the
+/// block's own.
+fn block_enum_variable(name: &Identifier, key: &str) -> Identifier {
+    Identifier {
+        name: format!("{}#block:{key}", name.name),
     }
 }
 
@@ -5437,5 +5610,23 @@ mod tests {
         assert!(eval("for (var k = (x) => 'a' in {a: 1}; false;) {}").is_err());
         assert!(eval("for (var k = ((x) => 'a' in {a: 1}); false;) {} 1;").is_ok());
         assert!(eval("var t = (x) => 'a' in {a: 1}; t();").is_ok());
+    }
+
+    #[test]
+    fn test_regex_literal_may_start_with_equals() {
+        assert_eq!(
+            eval("/=/.source;").unwrap(),
+            crate::OwnedValue::String("=".into())
+        );
+        assert_eq!(
+            eval("var a = 6; a /= 2; a;").unwrap(),
+            crate::OwnedValue::Number(3.0)
+        );
+    }
+
+    #[test]
+    fn test_functions_with_defaults_reject_duplicate_parameters() {
+        assert!(eval("function f(a = 1, a) {}").is_err());
+        assert!(eval("function f(a, a) { return a; } f(1, 2);").is_ok());
     }
 }

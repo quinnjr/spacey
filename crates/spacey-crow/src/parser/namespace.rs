@@ -31,6 +31,9 @@ pub(super) struct ExportQualifier<'a, 'i> {
     stack_budget: usize,
     /// The parser's interrupt check, polled as the rewrite goes.
     interrupt: &'a mut InterruptPoll<'i>,
+    /// Names to rewrite as other names, rather than as members: each name
+    /// and the variable that stands for it.
+    renames: &'a [(String, Identifier)],
 }
 
 impl<'a, 'i> ExportQualifier<'a, 'i> {
@@ -45,7 +48,35 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
             scopes: Vec::new(),
             stack_budget,
             interrupt,
+            renames: &[],
         }
+    }
+
+    /// A rewrite of each of the names in `renames` as the variable that
+    /// stands for it: the enums a block declares (see
+    /// [`ExportQualifier::qualify_block`]).
+    pub(super) fn renaming(
+        renames: &'a [(String, Identifier)],
+        stack_budget: usize,
+        interrupt: &'a mut InterruptPoll<'i>,
+    ) -> Self {
+        Self {
+            layers: Vec::new(),
+            scopes: Vec::new(),
+            stack_budget,
+            interrupt,
+            renames,
+        }
+    }
+
+    /// Rewrites the statements of a block, whose own `let` and `const`
+    /// declarations shadow the names.
+    ///
+    /// # Errors
+    ///
+    /// A `SyntaxError` when the block nests deeper than the stack budget.
+    pub(super) fn qualify_block(&mut self, body: &mut [Statement]) -> Result<(), Error> {
+        self.block(body)
     }
 
     /// Adds a namespace enclosing the ones already added, whose object is
@@ -121,6 +152,17 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
         let result = f(self);
         self.scopes.pop();
         result
+    }
+
+    /// The variable that stands for `name`, unless a local declaration
+    /// shadows it.
+    fn renamed(&self, name: &str) -> Option<&'a Identifier> {
+        let renames: &'a [(String, Identifier)] = self.renames;
+        let (_, variable) = renames.iter().find(|(renamed, _)| renamed == name)?;
+        if self.scopes.iter().any(|scope| scope.contains(name)) {
+            return None;
+        }
+        Some(variable)
     }
 
     /// The object of the namespace that exports `name`, unless a local
@@ -287,6 +329,10 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
         self.guard_stack()?;
         loop {
             if let Expression::Identifier(id) = &*expression {
+                if let Some(variable) = self.renamed(&id.name) {
+                    *expression = Expression::Identifier(variable.clone());
+                    return Ok(());
+                }
                 if let Some(namespace) = self.exporter(&id.name) {
                     let property = id.clone();
                     *expression = Expression::Member(MemberExpression {

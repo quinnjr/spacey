@@ -1444,4 +1444,138 @@ mod eval_tests {
             4.0
         );
     }
+
+    #[test]
+    fn test_hoisted_declarations_hide_enums_in_constants() {
+        let cases = [
+            (
+                "enum E { A = 1 } function f() { if (true) { var E = {A: 7} } \
+                 enum F { B = E.A } return F.B } f();",
+                7.0,
+            ),
+            (
+                "enum E { A = 1 } function g() { enum F { B = E.A } var E = { A: 9 }; \
+                 return typeof F.B } typeof g();",
+                f64::NAN,
+            ),
+            (
+                "enum E { A = 1 } function h() { enum F { B = E.A } function E() {} \
+                 return F.B === undefined ? 5 : 6 } h();",
+                5.0,
+            ),
+            (
+                "enum E { A = 1 } function k() { enum F { B = E.A } return F.B } k();",
+                1.0,
+            ),
+        ];
+        for (source, expected) in cases {
+            if expected.is_nan() {
+                assert!(eval_ts(source).is_err(), "{source}");
+            } else {
+                assert_eq!(number(source), expected, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_namespace_exports_hide_enums_in_constants() {
+        for (source, expected) in [
+            (
+                "enum E { A = 1 } namespace N { export var E = { A: 9 }; } \
+                 namespace N { enum F { B = E.A } export var r = F.B } N.r;",
+                9.0,
+            ),
+            (
+                "enum E { A = 1 } namespace N { export namespace E { export var A = 9 } } \
+                 namespace N { enum F { B = E.A } export var r = F.B } N.r;",
+                9.0,
+            ),
+            (
+                "enum E { A = 1 } namespace N { export enum E { A = 4 } } \
+                 namespace N { enum F { B = E.A } export var r = F.B } N.r;",
+                4.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+        assert!(
+            eval_ts(
+                "enum E { A = 1 } namespace N { enum F { B = E.A } export var r = F.B } \
+                 namespace N { export var E = { A: 9 }; } N.r;"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_block_enums_are_their_own() {
+        let cases = [
+            ("enum E { A } { enum E { B } } E[0];", "A"),
+            ("enum E { A } { enum E { B } var r = E[0]; } r;", "B"),
+            (
+                "function f() { let E = 7; if (true) { enum E { A } } return String(E) } f();",
+                "7",
+            ),
+            (
+                "var r = []; for (var i = 0; i < 2; i++) { enum E { A } r.push(E) } \
+                 String(r[0] !== r[1]);",
+                "true",
+            ),
+            (
+                "{ enum E { A = 3 } enum E { B = A + 1 } var s = E.B + ',' + E[4]; } s;",
+                "4,B",
+            ),
+            (
+                "{ enum E { A } function g() { return E[0] } var t = g(); } t;",
+                "A",
+            ),
+            (
+                "{ enum E { A } { let E = 'inner'; var u = E; } } u;",
+                "inner",
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(
+                eval_ts(source).unwrap(),
+                OwnedValue::String(expected.into()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_trailing_commas_in_parameters_and_arguments() {
+        assert_eq!(
+            number(
+                "function f(x: number, y: number,) { return x + y } \
+                 var g = (x: number,) => x; var h = (x,) => x; f(1, 2,) + g(3,) + h(4)"
+            ),
+            10.0
+        );
+    }
+
+    #[test]
+    fn test_keyword_types_take_no_type_arguments() {
+        assert_eq!(
+            eval_ts("var x: any = 1; String(x as number < 2);").unwrap(),
+            OwnedValue::String("true".into())
+        );
+        assert_eq!(
+            eval_ts("var y: any = 'a'; String(y as string > 'b');").unwrap(),
+            OwnedValue::String("false".into())
+        );
+    }
+
+    #[test]
+    fn test_long_less_than_chains() {
+        let mut source = String::from("var a = 1, b = 2; String(a");
+        // As long as plain JavaScript reads: type arguments are not tried
+        // past a nesting limit of their own.
+        for _ in 0..1000 {
+            source.push_str(" < b");
+        }
+        source.push_str(");");
+        let result = on_big_stack(move || eval_ts(&source));
+        assert_eq!(result.unwrap(), OwnedValue::String("true".into()));
+    }
 }
