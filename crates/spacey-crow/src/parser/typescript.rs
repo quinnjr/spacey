@@ -1141,4 +1141,99 @@ mod eval_tests {
             4.0
         );
     }
+
+    #[test]
+    fn test_long_dotted_names_fail_fast() {
+        let started = std::time::Instant::now();
+        let path = vec!["A"; 20_000].join(".");
+        assert!(eval_ts(&format!("var A = {{}}; import X = {path}; 1;")).is_err());
+        assert!(eval_ts(&format!("namespace {path} {{ export var x = 1; }} 1;")).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_import_alias_of_a_long_path() {
+        let path = vec!["A"; 200].join(".");
+        let source = format!("var A: any = {{}}; A.A = A; import X = {path}; X === A;");
+        assert_eq!(eval_ts(&source).unwrap(), OwnedValue::Boolean(true));
+        assert_eq!(
+            eval_ts("var A: any = { B: null }; import X = A.B.C; typeof X;").unwrap(),
+            OwnedValue::String("undefined".into())
+        );
+    }
+
+    #[test]
+    fn test_namespace_exporting_an_uninitialised_variable_is_instantiated() {
+        assert_eq!(
+            number("namespace N { export var count: number; } N.count = 1; N.count;"),
+            1.0
+        );
+        assert_eq!(
+            eval_ts("namespace N { export var x: number; } 'x' in N;").unwrap(),
+            OwnedValue::Boolean(false)
+        );
+    }
+
+    #[test]
+    fn test_many_declarations_of_one_enum_stay_linear() {
+        let source: String = (0..20_000)
+            .map(|i| format!("enum E {{ A{i} = {i} }}\n"))
+            .collect();
+        let started = std::time::Instant::now();
+        assert!(eval_ts(&format!("{source}E.A19999;")).is_ok());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_declare_without_semicolons() {
+        assert_eq!(
+            number("declare var process: any\nvar count = 0\ncount = count + 1\ncount"),
+            1.0
+        );
+        assert_eq!(
+            number(
+                "declare var x: { a: number }, y: { b: string };\n\
+                 declare function f(a: string): void\ndeclare let z: number\n\
+                 declare type T = number\ndeclare interface I { a: 1 }\n\
+                 declare namespace D { var q: number }\n2"
+            ),
+            2.0
+        );
+    }
+
+    #[test]
+    fn test_array_type_does_not_cross_a_line_break() {
+        assert_eq!(number("var v: number\n[1, 2].length"), 2.0);
+    }
+
+    #[test]
+    fn test_type_predicates_patterns_and_infer_constraints_in_types() {
+        assert_eq!(
+            number(
+                "var t: (x: number) => x is 5; var u: (x: any) => asserts x; \
+                 var p: ({ a }: { a: number }, [b]: number[]) => void; \
+                 var o: ({ a: number })[] = []; \
+                 type F<T> = T extends [infer U extends string] ? U : never; \
+                 type G<T> = T extends infer U extends string ? U : never; 3"
+            ),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_enum_string_constants_have_no_reverse_mapping() {
+        assert_eq!(
+            eval_ts("enum E { A = 'a' + 'b', B = A, C = A + 1 } Object.keys(E).join();").unwrap(),
+            OwnedValue::String("A,B,C".into())
+        );
+        assert_eq!(
+            eval_ts("enum E { A = 1 + 1 } Object.keys(E).join();").unwrap(),
+            OwnedValue::String("2,A".into())
+        );
+    }
+
+    #[test]
+    fn test_enum_declaration_leaves_no_value() {
+        assert_eq!(eval_ts("enum E { A }").unwrap(), OwnedValue::Undefined);
+    }
 }

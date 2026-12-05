@@ -447,6 +447,23 @@ impl TokenKind {
         )
     }
 
+    /// Returns true if this token starts a prefix operation: `++`, `--`,
+    /// `!`, `-`, `+`, `typeof`, `void`, `delete` or `~`.
+    pub fn is_prefix_operator(&self) -> bool {
+        matches!(
+            self,
+            TokenKind::PlusPlus
+                | TokenKind::MinusMinus
+                | TokenKind::Bang
+                | TokenKind::Minus
+                | TokenKind::Plus
+                | TokenKind::Typeof
+                | TokenKind::Void
+                | TokenKind::Delete
+                | TokenKind::Tilde
+        )
+    }
+
     /// Returns true if this token is a literal.
     pub fn is_literal(&self) -> bool {
         matches!(
