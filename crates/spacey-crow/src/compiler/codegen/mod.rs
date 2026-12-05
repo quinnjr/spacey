@@ -700,16 +700,8 @@ impl<'i> Compiler<'i> {
             || self.eval_scope.as_ref().is_some_and(|scope| scope.strict);
         self.hoist_declarations(&program.body)?;
 
-        let len = program.body.len();
-        for (i, stmt) in program.body.iter().enumerate() {
-            let is_last = i == len - 1;
-            self.compile_statement(stmt, is_last)?;
-        }
-
-        // Ensure there's always a value on stack
-        if program.body.is_empty() {
-            self.emit(Instruction::simple(OpCode::LoadUndefined));
-        }
+        // Leaves the script's completion value on the stack.
+        self.compile_statement_list(&program.body, true)?;
 
         // Direct eval code runs as a closure and returns its completion.
         let end = if self.eval_scope.is_some() {
@@ -1305,10 +1297,18 @@ impl<'i> Compiler<'i> {
         body: &[Statement],
         keep_value: bool,
     ) -> Result<(), Error> {
+        // The value is the last statement's that has one: a statement
+        // with an empty completion, such as `var x;`, leaves the value
+        // before it (ES5 12.1, 14).
+        let value_index = if keep_value {
+            body.iter().rposition(|stmt| !has_empty_completion(stmt))
+        } else {
+            None
+        };
         for (i, stmt) in body.iter().enumerate() {
-            self.compile_statement(stmt, keep_value && i == body.len() - 1)?;
+            self.compile_statement(stmt, value_index == Some(i))?;
         }
-        if body.is_empty() && keep_value {
+        if keep_value && value_index.is_none() {
             self.emit(Instruction::simple(OpCode::LoadUndefined));
         }
         Ok(())
@@ -2698,4 +2698,23 @@ impl Default for Compiler<'_> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether `stmt` always completes with an empty value, leaving the value
+/// of the statements before it as the completion value: a variable or
+/// function declaration, an empty or `debugger` statement, or a block of
+/// only those.
+fn has_empty_completion(stmt: &Statement) -> bool {
+    let mut pending = vec![stmt];
+    while let Some(stmt) = pending.pop() {
+        match stmt {
+            Statement::VariableDeclaration(_)
+            | Statement::FunctionDeclaration(_)
+            | Statement::Empty
+            | Statement::Debugger => {}
+            Statement::Block(block) => pending.extend(&block.body),
+            _ => return false,
+        }
+    }
+    true
 }

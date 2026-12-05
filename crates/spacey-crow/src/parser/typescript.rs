@@ -1578,4 +1578,18 @@ mod eval_tests {
         let result = on_big_stack(move || eval_ts(&source));
         assert_eq!(result.unwrap(), OwnedValue::String("true".into()));
     }
+
+    #[test]
+    fn test_erased_declarations_keep_the_completion_value() {
+        assert_eq!(
+            number(
+                // A namespace runs code, as `tsc` emits it: it goes first.
+                "namespace Q { export var q = 1 } 1; type T = number; \
+                 interface I { a: T } declare var d: any; \
+                 function f(x: number): number; function f(x: any) { return x } \
+                 import R = Q.q;"
+            ),
+            1.0
+        );
+    }
 }

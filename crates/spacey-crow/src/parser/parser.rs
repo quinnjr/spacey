@@ -5629,4 +5629,22 @@ mod tests {
         assert!(eval("function f(a = 1, a) {}").is_err());
         assert!(eval("function f(a, a) { return a; } f(1, 2);").is_ok());
     }
+
+    #[test]
+    fn test_statements_without_a_value_keep_the_completion_value() {
+        use crate::OwnedValue;
+        for (source, expected) in [
+            ("1; var x;", OwnedValue::Number(1.0)),
+            ("1; ;", OwnedValue::Number(1.0)),
+            ("1; function f() {}", OwnedValue::Number(1.0)),
+            ("1; { var y = 2; ; }", OwnedValue::Number(1.0)),
+            ("{ 2; var z; }", OwnedValue::Number(2.0)),
+            ("1; debugger;", OwnedValue::Number(1.0)),
+            ("var w = 5;", OwnedValue::Undefined),
+            ("", OwnedValue::Undefined),
+            ("1; 2;", OwnedValue::Number(2.0)),
+        ] {
+            assert_eq!(eval(source).unwrap(), expected, "{source:?}");
+        }
+    }
 }
