@@ -994,4 +994,140 @@ mod eval_tests {
             13.0
         );
     }
+
+    #[test]
+    fn test_deeply_nested_template_types_do_not_overflow() {
+        let depth = 60_000;
+        let source = format!(
+            "var v: {}string{} = 1; v;",
+            "`${".repeat(depth),
+            "}`".repeat(depth)
+        );
+        assert_eq!(number(&source), 1.0);
+    }
+
+    #[test]
+    fn test_template_types_skip_strings_and_comments_in_substitutions() {
+        assert_eq!(
+            number("var v: `a${ /* ` } */ 'x}' | \"`\" // `\n }b` = 1; v;"),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_same_named_enums_in_different_functions_stay_apart() {
+        assert_eq!(
+            eval_ts(
+                "var A = 5; function f() { enum E { A = 1 } return E.A; } \
+                 function g() { enum E { B = A } return E.B; } f() + ',' + g();"
+            )
+            .unwrap(),
+            OwnedValue::String("1,5".into())
+        );
+        assert_eq!(
+            number(
+                "enum E { A = 1 } function g() { var A = 7; enum E { B = A } return E.B; } g();"
+            ),
+            7.0
+        );
+        assert_eq!(
+            number("var A = 3; { enum E { A = 1 } } { enum E { B = A } } 1;"),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_same_named_namespaces_in_different_functions_stay_apart() {
+        assert_eq!(
+            number(
+                "var x = 9; function f() { namespace N { export var x = 1; } return N.x; } \
+                 function g() { namespace N { export var y = x; } return N.y; } f() + g();"
+            ),
+            10.0
+        );
+    }
+
+    #[test]
+    fn test_parenthesized_types() {
+        assert_eq!(
+            number(
+                "type A = { a: 1 }; type B = { b: 2 }; \
+                 var v: (string | number)[] = [1]; var w: (A & B) | (Array<number>) = [2]; \
+                 var f = (x: (string | number)): number => +x; v[0] + w[0] + f(3);"
+            ),
+            6.0
+        );
+    }
+
+    #[test]
+    fn test_const_assertions() {
+        assert_eq!(
+            number("var a = ['x', 'y'] as const; var b = <const>[1]; a.length + b[0];"),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_more_type_forms() {
+        assert_eq!(
+            number(
+                "let x: -1 | 1 = -1; let f: <T>(y: T) => T = (y) => y; \
+                 let c: new <T>() => object; let d: abstract new () => object; \
+                 type K = abstract new () => object; x + f(3);"
+            ),
+            2.0
+        );
+    }
+
+    #[test]
+    fn test_catch_annotation_and_definite_assignment() {
+        assert_eq!(
+            number(
+                "let x!: number; x = 2; try { throw 1; } catch (e: unknown) { x += e as number; } x;"
+            ),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_keyword_labels_in_break_and_continue() {
+        assert_eq!(
+            number(
+                "var n = 0; type: for (;;) { module: for (;;) { n++; if (n > 2) { break type; } continue type; } } n;"
+            ),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_type_alias_must_end_its_statement() {
+        assert!(eval_ts("type T = number 5").is_err());
+        assert_eq!(number("type T = number\n5"), 5.0);
+    }
+
+    #[test]
+    fn test_new_with_type_arguments_and_no_arguments() {
+        assert_eq!(
+            number(
+                "function C() { this.v = 4; } var c = new C<number>; var d = new C<number>\n(c.v); d.v;"
+            ),
+            4.0
+        );
+    }
+
+    #[test]
+    fn test_nesting_out_of_stack_in_a_tried_reading_is_reported() {
+        on_big_stack(|| {
+            let depth = 2000;
+            let source = format!(
+                "{}1{};",
+                "(x = (y: number) => ".repeat(depth),
+                ")".repeat(depth)
+            );
+            match Engine::new().eval_typescript(&source) {
+                Err(Error::SyntaxError(message)) => assert_eq!(message, "nesting too deep"),
+                other => panic!("expected nesting too deep, got {other:?}"),
+            }
+        });
+    }
 }

@@ -241,8 +241,13 @@ pub struct Parser<'a> {
     /// TypeScript: the names each namespace, by dotted path, has exported
     /// so far, which its later declarations see as members.
     namespace_exports: HashMap<String, HashSet<String>>,
-    /// TypeScript: the offset of the namespace declaration being parsed.
-    namespace_declaration: Option<usize>,
+    /// TypeScript: the offset of the innermost namespace declaration,
+    /// function body or block being parsed, if any: same-named enums and
+    /// namespaces that are not exported merge only within one of these.
+    declaration_scope: Option<usize>,
+    /// Whether the stack budget ran out at some point, perhaps while trying
+    /// one reading of ambiguous TypeScript syntax that was then given up.
+    ran_out_of_stack: bool,
     /// TypeScript: the members each enum, by its key (see
     /// [`Parser::declaration_key`]), has declared so far.
     enum_members: HashMap<String, HashSet<String>>,
@@ -283,7 +288,8 @@ impl<'a> Parser<'a> {
             in_conditional_consequent: false,
             namespace_path: Vec::new(),
             namespace_exports: HashMap::new(),
-            namespace_declaration: None,
+            declaration_scope: None,
+            ran_out_of_stack: false,
             enum_members: HashMap::new(),
             failed_type_arguments: HashSet::new(),
             first_pass: false,
@@ -312,7 +318,8 @@ impl<'a> Parser<'a> {
             in_conditional_consequent: false,
             namespace_path: Vec::new(),
             namespace_exports: HashMap::new(),
-            namespace_declaration: None,
+            declaration_scope: None,
+            ran_out_of_stack: false,
             enum_members: HashMap::new(),
             failed_type_arguments: HashSet::new(),
             first_pass: false,
@@ -354,6 +361,7 @@ impl<'a> Parser<'a> {
     fn guard_stack(&mut self) -> Result<(), Error> {
         self.interrupt.poll()?;
         if stack_budget::exceeds(self.stack_budget) {
+            self.ran_out_of_stack = true;
             return Err(Error::SyntaxError(NESTING_TOO_DEEP.into()));
         }
         Ok(())
@@ -412,6 +420,18 @@ impl<'a> Parser<'a> {
     /// that declares namespaces twice.
     #[inline(never)]
     fn parse_typescript_program(&mut self) -> Result<Program, Error> {
+        let program = self.parse_typescript_program_twice();
+        match program {
+            // The stack ran out while one reading was tried, and the reading
+            // tried instead failed in its own way: the nesting is to blame.
+            Err(Error::SyntaxError(_)) if self.ran_out_of_stack => {
+                Err(Error::SyntaxError(NESTING_TOO_DEEP.into()))
+            }
+            program => program,
+        }
+    }
+
+    fn parse_typescript_program_twice(&mut self) -> Result<Program, Error> {
         let start = self.snapshot();
         let _scope = StackScope::enter();
         self.first_pass = true;
@@ -625,6 +645,9 @@ impl<'a> Parser<'a> {
         self.advance(); // consume 'break'
 
         // A label must be on the same line (ES3 7.9.1 restricted production).
+        if !self.newline_before() {
+            self.ts_keyword_as_identifier();
+        }
         if !self.newline_before()
             && let TokenKind::Identifier(label) = &self.current.kind
         {
@@ -643,6 +666,9 @@ impl<'a> Parser<'a> {
         self.advance(); // consume 'continue'
 
         // A label must be on the same line (ES3 7.9.1 restricted production).
+        if !self.newline_before() {
+            self.ts_keyword_as_identifier();
+        }
         if !self.newline_before()
             && let TokenKind::Identifier(label) = &self.current.kind
         {
@@ -685,6 +711,7 @@ impl<'a> Parser<'a> {
             let id = self.expect_identifier()?;
 
             // TypeScript: Skip type annotation (e.g., let x: number)
+            self.skip_definite_assignment();
             self.skip_type_annotation()?;
 
             let init = if self.check(&TokenKind::Equal) {
@@ -772,7 +799,7 @@ impl<'a> Parser<'a> {
                 return Ok(Some(Statement::Empty));
             }
             TokenKind::Namespace if self.next_is_name_on_same_line() => {
-                return self.parse_namespace_declaration().map(Some);
+                return self.parse_declaration_scope().map(Some);
             }
             TokenKind::Abstract
                 if self
@@ -799,7 +826,7 @@ impl<'a> Parser<'a> {
                 return self.parse_import_alias().map(Some);
             }
             TokenKind::Identifier(word) if word == "module" && self.next_is_name_on_same_line() => {
-                return self.parse_namespace_declaration().map(Some);
+                return self.parse_declaration_scope().map(Some);
             }
             _ => {}
         }
@@ -888,7 +915,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function_body(&mut self) -> Result<Vec<Statement>, Error> {
-        self.parse_body()
+        let outer_scope = self.declaration_scope.replace(self.current.span.start);
+        let body = self.parse_body();
+        self.declaration_scope = outer_scope;
+        body
     }
 
     fn parse_if_statement(&mut self) -> Result<Statement, Error> {
@@ -1134,6 +1164,8 @@ impl<'a> Parser<'a> {
             let param = if self.check(&TokenKind::LeftParen) {
                 self.advance();
                 let id = self.expect_identifier()?;
+                // TypeScript: `catch (e: unknown)`.
+                self.skip_type_annotation()?;
                 self.expect(&TokenKind::RightParen)?;
                 Some(id)
             } else {
@@ -1168,12 +1200,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block_body(&mut self) -> Result<BlockStatement, Error> {
-        let mut body = Vec::new();
-        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
-            body.push(self.parse_statement()?);
-        }
+        let body = self.parse_block_statements()?;
         self.expect(&TokenKind::RightBrace)?;
         Ok(BlockStatement { body })
+    }
+
+    /// The statements of a block, up to its `}`.
+    fn parse_block_statements(&mut self) -> Result<Vec<Statement>, Error> {
+        let outer_scope = self.declaration_scope.replace(self.current.span.start);
+        let mut body = Vec::new();
+        let mut result = Ok(());
+        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
+            match self.parse_statement() {
+                Ok(statement) => body.push(statement),
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
+        }
+        self.declaration_scope = outer_scope;
+        result.map(|()| body)
     }
 
     fn check_identifier(&self, name: &str) -> bool {
@@ -1195,6 +1242,7 @@ impl<'a> Parser<'a> {
             let id = self.expect_identifier()?;
 
             // TypeScript: Skip type annotation
+            self.skip_definite_assignment();
             self.skip_type_annotation()?;
 
             let init = if self.check(&TokenKind::Equal) {
@@ -1238,14 +1286,8 @@ impl<'a> Parser<'a> {
 
     fn parse_block_statement(&mut self) -> Result<Statement, Error> {
         self.advance(); // consume '{'
-        let mut body = Vec::new();
-
-        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
-            body.push(self.parse_statement()?);
-        }
-
+        let body = self.parse_block_statements()?;
         self.expect(&TokenKind::RightBrace)?;
-
         Ok(Statement::Block(BlockStatement { body }))
     }
 
@@ -1484,9 +1526,15 @@ impl<'a> Parser<'a> {
                 && self.is_typescript_mode()
                 && !self.newline_before()
             {
-                // TypeScript type assertion or check: `x as Type`, `x satisfies Type`
+                // TypeScript type assertion or check: `x as Type`, `x satisfies Type`,
+                // `x as const`
+                let is_as = self.check(&TokenKind::As);
                 self.advance();
-                self.skip_type()?;
+                if is_as && self.check(&TokenKind::Const) {
+                    self.advance();
+                } else {
+                    self.skip_type()?;
+                }
                 // The expression stays the same, type is erased
             } else {
                 break;
@@ -1820,6 +1868,41 @@ impl<'a> Parser<'a> {
         Ok(false)
     }
 
+    /// TypeScript: [`Parser::skip_call_type_arguments`] after `new C`, where
+    /// the arguments may be left out: `new C<T>;`. The type arguments are
+    /// then followed by what cannot continue an expression: a line break,
+    /// or a token that ends one.
+    #[inline(never)]
+    fn skip_new_type_arguments(&mut self) -> Result<bool, Error> {
+        if !self.is_typescript_mode() {
+            return Ok(false);
+        }
+        let snapshot = self.snapshot();
+        match self.skip_type_arguments() {
+            Ok(()) => {
+                let ends = self.newline_before()
+                    || self.is_at_end()
+                    || matches!(
+                        self.current.kind,
+                        TokenKind::LeftParen
+                            | TokenKind::Semicolon
+                            | TokenKind::RightParen
+                            | TokenKind::RightBracket
+                            | TokenKind::RightBrace
+                            | TokenKind::Comma
+                            | TokenKind::Colon
+                    );
+                if ends {
+                    return Ok(true);
+                }
+            }
+            Err(error) if is_decisive(&error) => return Err(error),
+            Err(_) => {}
+        }
+        self.restore(snapshot);
+        Ok(false)
+    }
+
     /// TypeScript: parses an expression that starts with `<`, either a
     /// generic arrow function (`<T,>(x: T) => x`) or a type assertion
     /// (`<number>x`); both erase to the expression after the `>`.
@@ -1831,7 +1914,12 @@ impl<'a> Parser<'a> {
             return Ok(arrow);
         }
         self.advance(); // consume '<'
-        self.skip_type()?;
+        if self.check(&TokenKind::Const) {
+            // `<const>x`
+            self.advance();
+        } else {
+            self.skip_type()?;
+        }
         self.expect_type_close()?;
         self.parse_unary()
     }
@@ -1936,8 +2024,8 @@ impl<'a> Parser<'a> {
 
         // Allow member access but not function calls
         loop {
-            if self.check(&TokenKind::LessThan) && self.skip_call_type_arguments()? {
-                // TypeScript: `new C<T>()`; the arguments follow.
+            if self.check(&TokenKind::LessThan) && self.skip_new_type_arguments()? {
+                // TypeScript: `new C<T>()`, or `new C<T>` with no arguments.
                 break;
             }
             if self.check(&TokenKind::Dot) {
@@ -2331,6 +2419,17 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// TypeScript: skips the `!` of a definite assignment assertion,
+    /// `let x!: number`.
+    fn skip_definite_assignment(&mut self) {
+        if self.is_typescript_mode()
+            && self.check(&TokenKind::Bang)
+            && self.scanner.peek_token().kind == TokenKind::Colon
+        {
+            self.advance();
+        }
+    }
+
     /// Skip an optional type annotation with `?:` syntax.
     fn skip_optional_type_annotation(&mut self) -> Result<bool, Error> {
         if !self.is_typescript_mode() {
@@ -2417,6 +2516,10 @@ impl<'a> Parser<'a> {
 
     /// Skip a primary type expression.
     fn skip_primary_type(&mut self) -> Result<(), Error> {
+        // `abstract new () => T`
+        if self.check(&TokenKind::Abstract) && self.scanner.peek_token().kind == TokenKind::New {
+            self.advance();
+        }
         // A TypeScript keyword that is not a type operator names a type or
         // a parameter here: `asserts type is T`.
         if !matches!(
@@ -2481,16 +2584,45 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.expect_identifier()?;
             }
-            TokenKind::This | TokenKind::New => {
+            // A negative number literal type, `-1`.
+            TokenKind::Minus => {
+                self.advance();
+                if !matches!(self.current.kind, TokenKind::Number(_)) {
+                    return Err(Error::SyntaxError(
+                        "Expected a number after '-' in a type".into(),
+                    ));
+                }
+                self.advance();
+            }
+            // A generic function type, `<T>(x: T) => T`.
+            TokenKind::LessThan => {
+                self.skip_type_parameters()?;
+                self.skip_function_type()?;
+            }
+            TokenKind::This => {
                 self.advance();
                 if self.check(&TokenKind::LeftParen) {
                     self.skip_parenthesized_type()?;
                 }
             }
+            // A constructor type, `new <T>(x: T) => C`.
+            TokenKind::New => {
+                self.advance();
+                self.skip_type_parameters()?;
+                self.skip_function_type()?;
+            }
             _ => return Ok(()),
         }
         self.skip_type_postfix()?;
         Ok(())
+    }
+
+    /// Skips the `(params) => T` of a function or constructor type.
+    fn skip_function_type(&mut self) -> Result<(), Error> {
+        if !self.check(&TokenKind::LeftParen) {
+            return Err(Error::SyntaxError("Expected '(' in a function type".into()));
+        }
+        self.skip_parenthesized_type()
     }
 
     /// Skips a template literal type, `` `a${string}-${T}` ``, from its
@@ -2658,7 +2790,8 @@ impl<'a> Parser<'a> {
                 } else if names_parameter {
                     self.ts_keyword_as_identifier();
                 }
-                if let TokenKind::Identifier(_) = &self.current.kind {
+                // Otherwise, as in `(string | number)[]`, it starts a type.
+                if names_parameter && let TokenKind::Identifier(_) = &self.current.kind {
                     self.advance();
                     if self.check(&TokenKind::Question) {
                         self.advance();
@@ -2808,10 +2941,7 @@ impl<'a> Parser<'a> {
         self.skip_type_parameters()?;
         self.expect(&TokenKind::Equal)?;
         self.skip_type()?;
-        if self.check(&TokenKind::Semicolon) {
-            self.advance();
-        }
-        Ok(())
+        self.consume_semicolon()
     }
 
     /// Skip a complete interface declaration: `interface Name<T> extends A, B { ... }`
@@ -2888,7 +3018,7 @@ impl<'a> Parser<'a> {
     /// for the exports. Unlike in the sketch above, each function's
     /// parameter has a name source code cannot spell (see
     /// [`namespace_parameter`]), so no local name can shadow it.
-    fn parse_namespace_declaration(&mut self) -> Result<Statement, Error> {
+    fn parse_declaration_scope(&mut self) -> Result<Statement, Error> {
         self.saw_namespace = true;
         let parent = self.export_parent.take();
         let start = self.current.span.start;
@@ -2917,9 +3047,9 @@ impl<'a> Parser<'a> {
             self.namespace_path.push(name.name.clone());
             keys.push(self.namespace_path.join("."));
         }
-        let outer_declaration = self.namespace_declaration.replace(start);
+        let outer_declaration = self.declaration_scope.replace(start);
         let body = self.parse_namespace_body(&namespace_parameter(&innermost));
-        self.namespace_declaration = outer_declaration;
+        self.declaration_scope = outer_declaration;
         self.namespace_path.truncate(outer_depth);
         let mut body = body?;
         let span = self.span_from(start);
@@ -2984,10 +3114,10 @@ impl<'a> Parser<'a> {
     /// The segment of a dotted path, as `Parser::namespace_path` holds,
     /// for a namespace or enum `name` declared here: its name, or, when it
     /// is neither exported nor at the top level, its name and the offset
-    /// of the namespace declaration around it, as declarations of the same
-    /// name merge only within one declaration of the enclosing namespace.
+    /// of the namespace declaration, function body or block around it, as
+    /// declarations of the same name merge only within one of those.
     fn declaration_segment(&self, name: &Identifier, exported: bool) -> String {
-        match self.namespace_declaration {
+        match self.declaration_scope {
             Some(enclosing) if !exported => format!("{}#{enclosing}", name.name),
             _ => name.name.clone(),
         }
@@ -3433,22 +3563,31 @@ fn arrow_expression_body(expr: Expression, defaults: Vec<Statement>) -> ArrowBod
 
 /// The byte offset just past the template literal whose backtick is at
 /// byte `start` of `source`, or `None` when it does not end. Substitutions
-/// are skipped by their braces, and strings and templates inside them as
-/// well, so their braces and backticks do not count.
+/// are skipped by their braces, and strings, comments and templates inside
+/// them as well, so their braces and backticks do not count. Nested
+/// templates are tracked on a stack of their own, not by recursion, so no
+/// depth of nesting overflows.
 fn template_end(source: &str, start: usize) -> Option<usize> {
     let bytes = source.as_bytes();
     let mut i = start + 1;
-    // Per open substitution, the brace depth within it.
-    let mut substitutions: Vec<usize> = Vec::new();
+    // Per open template, `None` while in its text, or the brace depth
+    // within the substitution being read.
+    let mut templates: Vec<Option<usize>> = vec![None];
     loop {
         let byte = *bytes.get(i)?;
-        match substitutions.last_mut() {
-            // In the text of the template.
+        let top = templates.last_mut()?;
+        match top {
+            // In the text of a template.
             None => match byte {
                 b'\\' => i += 1,
-                b'`' => return Some(i + 1),
+                b'`' => {
+                    templates.pop();
+                    if templates.is_empty() {
+                        return Some(i + 1);
+                    }
+                }
                 b'$' if bytes.get(i + 1) == Some(&b'{') => {
-                    substitutions.push(0);
+                    *top = Some(0);
                     i += 1;
                 }
                 _ => {}
@@ -3456,9 +3595,7 @@ fn template_end(source: &str, start: usize) -> Option<usize> {
             // In a substitution.
             Some(depth) => match byte {
                 b'{' => *depth += 1,
-                b'}' if *depth == 0 => {
-                    substitutions.pop();
-                }
+                b'}' if *depth == 0 => *top = None,
                 b'}' => *depth -= 1,
                 b'\'' | b'"' => {
                     i += 1;
@@ -3469,7 +3606,19 @@ fn template_end(source: &str, start: usize) -> Option<usize> {
                         i += 1;
                     }
                 }
-                b'`' => i = template_end(source, i)? - 1,
+                b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                    while !matches!(bytes.get(i + 1), None | Some(b'\n' | b'\r')) {
+                        i += 1;
+                    }
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while !(bytes.get(i)? == &b'*' && bytes.get(i + 1) == Some(&b'/')) {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                b'`' => templates.push(None),
                 _ => {}
             },
         }
