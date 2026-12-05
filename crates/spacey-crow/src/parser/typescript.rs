@@ -974,4 +974,24 @@ mod eval_tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(ts, Engine::new().eval(&source), "TS and JS agree");
     }
+
+    #[test]
+    fn test_template_literal_types_are_erased() {
+        assert_eq!(
+            number("type L = `a${string}`; var l: `x${number}` | 'y' = 'y'; l.length;"),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_declare_const_enum_members_are_usable() {
+        assert_eq!(
+            number(
+                "declare const enum E { A = 1, B } \
+                 namespace N { export declare const enum F { X = 5 } export var v = F.X; } \
+                 E.A + E.B + N.v + N.F.X;"
+            ),
+            13.0
+        );
+    }
 }

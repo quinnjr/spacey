@@ -48,6 +48,14 @@ impl<'a> Scanner<'a> {
         self.typescript_mode
     }
 
+    /// Moves the scanner to byte `pos` of the source, a character boundary,
+    /// from which the next token is scanned.
+    pub(crate) fn seek(&mut self, pos: usize) {
+        self.current_pos = pos;
+        self.base = pos;
+        self.chars = self.source[pos..].char_indices().peekable();
+    }
+
     /// Peeks at the next token without consuming it.
     /// Note: This is relatively expensive as it clones internal state.
     pub fn peek_token(&self) -> Token {

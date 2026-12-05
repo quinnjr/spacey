@@ -96,12 +96,13 @@ fn has_octal_escape(raw: &str) -> bool {
     false
 }
 
-/// The next token of `scanner`, with `static`, `yield` and `let` read as
-/// identifiers where they are ones.
+/// The next token of `scanner`, with `static`, `yield`, `async`, `await`
+/// and `let` read as identifiers where they are ones.
 ///
-/// In ES5 non-strict code all three are identifiers (they are reserved only
-/// in strict code, which the compiler checks). `static` and `yield` start no
-/// syntax this parser knows, so they are always identifiers here; `let`
+/// `async` and `await` are not reserved in ES5 at all, and `static`,
+/// `yield` and `let` only in strict code, which the compiler checks. All
+/// but `let` start no syntax this parser knows, so they are always
+/// identifiers here; `let`
 /// starts a declaration when a name, `[` or `{` follows it (as the ES2015
 /// lookahead restrictions have it), and is an identifier otherwise.
 fn next_token(scanner: &mut Scanner<'_>) -> Token {
@@ -109,6 +110,8 @@ fn next_token(scanner: &mut Scanner<'_>) -> Token {
     let name = match token.kind {
         TokenKind::Static => "static",
         TokenKind::Yield => "yield",
+        TokenKind::Async => "async",
+        TokenKind::Await => "await",
         TokenKind::Let => {
             // Any name but the operators `in` and `instanceof` (TypeScript
             // contextual keywords included) makes a declaration.
@@ -756,6 +759,13 @@ impl<'a> Parser<'a> {
             TokenKind::Interface if self.next_is_name_on_same_line() => {
                 self.skip_interface()?;
                 return Ok(Some(Statement::Empty));
+            }
+            TokenKind::Declare if self.declares_const_enum() => {
+                // `declare const enum`: `tsc` inlines its members where they
+                // are used; the enum object does the same at run time.
+                self.advance(); // `declare`
+                self.advance(); // `const`
+                return self.parse_enum_declaration().map(Some);
             }
             TokenKind::Declare if self.next_starts_ambient_declaration() => {
                 self.skip_declare_statement()?;
@@ -2276,6 +2286,13 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Whether the current `declare` starts `declare const enum`.
+    fn declares_const_enum(&self) -> bool {
+        let mut scanner = self.scanner.clone();
+        scanner.next_token().kind == TokenKind::Const
+            && scanner.next_token().kind == TokenKind::Enum
+    }
+
     /// Whether the next token, on the same line, starts the declaration in
     /// a `declare` statement: `declare const x: T;`, `declare function f();`.
     fn next_starts_ambient_declaration(&self) -> bool {
@@ -2455,6 +2472,8 @@ impl<'a> Parser<'a> {
             TokenKind::LeftBrace => {
                 self.skip_object_type()?;
             }
+            // A template literal type, `` `a${string}` ``.
+            TokenKind::Template(_) => self.skip_template_literal_type()?,
             TokenKind::String(_) | TokenKind::Number(_) | TokenKind::True | TokenKind::False => {
                 self.advance();
             }
@@ -2471,6 +2490,19 @@ impl<'a> Parser<'a> {
             _ => return Ok(()),
         }
         self.skip_type_postfix()?;
+        Ok(())
+    }
+
+    /// Skips a template literal type, `` `a${string}-${T}` ``, from its
+    /// opening backtick. The scanner stops a template at its first `${`, so
+    /// the source is skipped as text, past each substitution (in which
+    /// strings and nested templates may appear), to the closing backtick.
+    fn skip_template_literal_type(&mut self) -> Result<(), Error> {
+        let start = self.current.span.start;
+        let end = template_end(self.source, start)
+            .ok_or_else(|| Error::SyntaxError("Unterminated template literal type".into()))?;
+        self.scanner.seek(end);
+        self.advance();
         Ok(())
     }
 
@@ -3110,12 +3142,13 @@ impl<'a> Parser<'a> {
             if is_export {
                 in_prologue = false;
                 self.advance();
-                if self.check(&TokenKind::Declare) {
+                if self.check(&TokenKind::Declare) && !self.declares_const_enum() {
                     exported.extend(self.skip_exported_declare()?);
                     continue;
                 }
                 let binds_through_parent = match &self.current.kind {
                     TokenKind::Namespace | TokenKind::Enum => true,
+                    TokenKind::Declare => true,
                     TokenKind::Identifier(word) => word == "module",
                     TokenKind::Const => self.scanner.peek_token().kind == TokenKind::Enum,
                     _ => false,
@@ -3396,6 +3429,52 @@ fn arrow_expression_body(expr: Expression, defaults: Vec<Statement>) -> ArrowBod
         line: 0,
     }));
     ArrowBody::Block(stmts)
+}
+
+/// The byte offset just past the template literal whose backtick is at
+/// byte `start` of `source`, or `None` when it does not end. Substitutions
+/// are skipped by their braces, and strings and templates inside them as
+/// well, so their braces and backticks do not count.
+fn template_end(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut i = start + 1;
+    // Per open substitution, the brace depth within it.
+    let mut substitutions: Vec<usize> = Vec::new();
+    loop {
+        let byte = *bytes.get(i)?;
+        match substitutions.last_mut() {
+            // In the text of the template.
+            None => match byte {
+                b'\\' => i += 1,
+                b'`' => return Some(i + 1),
+                b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                    substitutions.push(0);
+                    i += 1;
+                }
+                _ => {}
+            },
+            // In a substitution.
+            Some(depth) => match byte {
+                b'{' => *depth += 1,
+                b'}' if *depth == 0 => {
+                    substitutions.pop();
+                }
+                b'}' => *depth -= 1,
+                b'\'' | b'"' => {
+                    i += 1;
+                    while *bytes.get(i)? != byte {
+                        if bytes[i] == b'\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                b'`' => i = template_end(source, i)? - 1,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
 }
 
 /// The parameters of an arrow function, from the parenthesised expression
@@ -4331,5 +4410,12 @@ mod tests {
         assert!(eval("var f = (b, (a)) => a;").is_err());
         assert!(eval("var f = (a = (1)) => a; f();").is_ok());
         assert!(eval("var f = (a) => ((a)); f(1);").is_ok());
+    }
+
+    #[test]
+    fn test_async_and_await_are_identifiers() {
+        assert!(eval("var async = 1, await = 2; async + await;").is_ok());
+        assert!(eval("function async(await) { return await; } async(3);").is_ok());
+        assert!(eval("var o = { async: 1 }; o.async;").is_ok());
     }
 }
