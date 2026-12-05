@@ -1331,4 +1331,117 @@ mod eval_tests {
     fn test_multi_line_template_type_ends_at_its_backtick() {
         assert_eq!(number("var v: `a\nb`\n[1, 2].length"), 2.0);
     }
+
+    #[test]
+    fn test_enum_string_constants_resolve_through_scopes() {
+        let cases = [
+            (
+                "namespace App { export enum Kind { A = 'a' } export namespace Sub { \
+                 export enum K2 { B = Kind.A } } } Object.keys(App.Sub.K2).join();",
+                "B",
+            ),
+            (
+                "enum E { A = 'a' } namespace N { enum F { B = E.A } \
+                 export var k = Object.keys(F).join(); } N.k;",
+                "B",
+            ),
+            (
+                "function f() { enum E { A = 'a' } function g() { enum F { B = E.A } \
+                 return Object.keys(F).join(); } return g(); } f();",
+                "B",
+            ),
+            (
+                "enum E { A = 'a' } function g(E: any) { enum F { B = E.A } \
+                 return Object.keys(F).join(); } g({ A: 'z' });",
+                "B,z",
+            ),
+            (
+                "enum A { X = 'x' } enum B { Y = A['X'] } String(B['x']);",
+                "undefined",
+            ),
+            (
+                "enum E { A = 's', B = E['A'] } String(E['s']);",
+                "undefined",
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(
+                eval_ts(source).unwrap(),
+                OwnedValue::String(expected.into()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_enum_constants_are_folded() {
+        assert_eq!(
+            eval_ts(
+                "enum E { A = 1 << 3, B = A | 1, C = ~B, D = -A % 3, S = 'n' + A } \
+                 [E.A, E.B, E.C, E.D, E.S, E[9]].join();"
+            )
+            .unwrap(),
+            OwnedValue::String("8,9,-10,-2,n8,B".into())
+        );
+    }
+
+    #[test]
+    fn test_same_named_nested_namespaces_keep_their_own_objects() {
+        for (source, expected) in [
+            (
+                "namespace A { export var x = 1; export namespace A { export var y = x; } } A.A.y;",
+                1.0,
+            ),
+            (
+                "namespace A { export var x = 1; export namespace A { export function g() { return x } } } A.A.g();",
+                1.0,
+            ),
+            (
+                "namespace A { export var y = 2 } namespace A.A { export var z = y } A.A.z;",
+                2.0,
+            ),
+            (
+                "namespace A { export var x = 1; export namespace B { export namespace A { \
+                 export var y = x; } } } A.B.A.y;",
+                1.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn test_enum_initialiser_function_parameter_named_like_the_enum() {
+        assert_eq!(
+            number("enum E { A = 1, B = (function (E) { return A; })(0) } E.B;"),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_ambient_enum_members_fold_into_other_enums() {
+        assert_eq!(
+            number("declare enum D { X = 1 } enum E { A = D.X } E.A;"),
+            1.0
+        );
+        assert_eq!(
+            number(
+                "namespace N { export declare enum D { X = 2 } export enum E { A = D.X + 1 } } N.E.A;"
+            ),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_rarer_type_forms() {
+        assert_eq!(
+            number(
+                "type C = 1n | -1n; function a(this: any): asserts this {} \
+                 function b(this: any): asserts this is object {} \
+                 declare const x = 1; var o = { y: 1 }; var t: typeof o.y; \
+                 function f<T>(v: T) { return v; } var g: typeof f<number>; 4"
+            ),
+            4.0
+        );
+    }
 }
