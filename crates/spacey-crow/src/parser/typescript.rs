@@ -1236,4 +1236,99 @@ mod eval_tests {
     fn test_enum_declaration_leaves_no_value() {
         assert_eq!(eval_ts("enum E { A }").unwrap(), OwnedValue::Undefined);
     }
+
+    #[test]
+    fn test_running_out_of_stack_in_a_tried_reading_never_changes_meaning() {
+        on_big_stack(|| {
+            // Somewhere in this range the typed-arrow attempt runs out of
+            // stack inside `f<Object>(1)` while the plain reading does not.
+            for depth in (50..400).step_by(7) {
+                let source = format!(
+                    "function f(v) {{ return 'called'; }} var a; String({}f<Object>(1){});",
+                    "(a = ".repeat(depth),
+                    ")".repeat(depth)
+                );
+                match Engine::new().eval_typescript(&source) {
+                    Ok(value) => assert_eq!(value, OwnedValue::String("called".into())),
+                    Err(Error::SyntaxError(message)) => assert_eq!(message, "nesting too deep"),
+                    Err(other) => panic!("unexpected error {other:?}"),
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_destructuring_parameters_in_signatures() {
+        assert_eq!(
+            number(
+                "declare function df({ a, b }: { a: number; b: number }): void; \
+                 interface I { m({ a }: { a: number }): void } \
+                 type T = { m([a, b]: number[]): void }; \
+                 function ov({ a }: { a: number }): number; function ov(o) { return o.a; } \
+                 ov({ a: 5 });"
+            ),
+            5.0
+        );
+        assert!(eval_ts("function g({ a }) { return a; }").is_err());
+    }
+
+    #[test]
+    fn test_set_typescript_mode_reads_async_and_let_as_names() {
+        for source in [
+            "var async = 1; async + 1;",
+            "async + 1;",
+            "var await = 2; await;",
+        ] {
+            let mut parser = crate::parser::Parser::new(source);
+            parser.set_typescript_mode(true);
+            assert!(parser.parse_program().is_ok(), "{source}");
+        }
+    }
+
+    #[test]
+    fn test_empty_types_are_rejected() {
+        assert!(eval_ts("var x: = 5;").is_err());
+        assert!(eval_ts("let y: ;").is_err());
+        assert!(eval_ts("1 as ;").is_err());
+        assert_eq!(
+            number("type T =\n  | 'a'\n  | 'b';\ntype U = & { a: 1 };\n1"),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_typeof_this_type() {
+        assert_eq!(number("let t: typeof this; 1"), 1.0);
+    }
+
+    #[test]
+    fn test_enum_string_members_across_declarations_and_enums() {
+        assert_eq!(
+            eval_ts(
+                "enum E { A = 'a' } enum E { B = A } enum F { C = E.A, D = E.B + 'x' } \
+                 Object.keys(E).join() + '/' + Object.keys(F).join();"
+            )
+            .unwrap(),
+            OwnedValue::String("A,B/C,D".into())
+        );
+    }
+
+    #[test]
+    fn test_dotted_namespace_with_a_large_body_is_qualified_once() {
+        let names: Vec<String> = (0..48).map(|i| format!("A{i}")).collect();
+        let body = "x = x + 1;\n".repeat(50_000);
+        let source = format!(
+            "namespace {} {{ export var x = 0; {body} }} {}.x;",
+            names.join("."),
+            names.join(".")
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(number(&source), 50_000.0);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_multi_line_template_type_ends_at_its_backtick() {
+        assert_eq!(number("var v: `a\nb`\n[1, 2].length"), 2.0);
+    }
 }

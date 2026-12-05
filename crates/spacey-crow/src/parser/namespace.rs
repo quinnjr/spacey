@@ -14,34 +14,50 @@ use std::collections::HashSet;
 
 use crate::Error;
 use crate::ast::*;
-use crate::stack_budget;
+use crate::stack_budget::{self, InterruptPoll};
 
 use super::parser::NESTING_TOO_DEEP;
 
 /// Rewrites references to exported names as members of the namespace.
-pub(super) struct ExportQualifier<'a> {
-    namespace: &'a Identifier,
-    /// The exported names, as the union of these sets.
-    exports: &'a [&'a HashSet<String>],
+pub(super) struct ExportQualifier<'a, 'i> {
+    /// The namespaces whose exports are rewritten, innermost first: each
+    /// one's object, and its exported names as the union of the sets. A
+    /// name goes to the first namespace that exports it.
+    layers: Vec<(&'a Identifier, &'a [&'a HashSet<String>])>,
     /// The names declared by each enclosing scope, innermost last.
     scopes: Vec<HashSet<String>>,
     /// Stack bytes the rewrite may use, as the parser's (see
     /// [`crate::stack_budget`]).
     stack_budget: usize,
+    /// The parser's interrupt check, polled as the rewrite goes.
+    interrupt: &'a mut InterruptPoll<'i>,
 }
 
-impl<'a> ExportQualifier<'a> {
+impl<'a, 'i> ExportQualifier<'a, 'i> {
     pub(super) fn new(
         namespace: &'a Identifier,
         exports: &'a [&'a HashSet<String>],
         stack_budget: usize,
+        interrupt: &'a mut InterruptPoll<'i>,
     ) -> Self {
         Self {
-            namespace,
-            exports,
+            layers: vec![(namespace, exports)],
             scopes: Vec::new(),
             stack_budget,
+            interrupt,
         }
+    }
+
+    /// Adds a namespace enclosing the ones already added, whose object is
+    /// `namespace`, and whose exports, the union of `exports`, are
+    /// rewritten when no inner namespace exports the name: the outer
+    /// names of a dotted declaration, `namespace A.B { ... }`.
+    pub(super) fn add_outer(
+        &mut self,
+        namespace: &'a Identifier,
+        exports: &'a [&'a HashSet<String>],
+    ) {
+        self.layers.push((namespace, exports));
     }
 
     /// Qualifies the statements of a namespace body, whose own local
@@ -51,11 +67,15 @@ impl<'a> ExportQualifier<'a> {
     ///
     /// A `SyntaxError` when the body nests deeper than the stack budget.
     pub(super) fn qualify_body(&mut self, body: &mut [Statement]) -> Result<(), Error> {
-        if self.exports.iter().all(|set| set.is_empty()) {
+        if self
+            .layers
+            .iter()
+            .all(|(_, exports)| exports.iter().all(|set| set.is_empty()))
+        {
             return Ok(());
         }
         // The namespace object is the parameter of the body's function.
-        let namespace = self.namespace.clone();
+        let namespace = self.layers[0].0.clone();
         self.function(std::slice::from_ref(&namespace), body)
     }
 
@@ -70,7 +90,8 @@ impl<'a> ExportQualifier<'a> {
         self.expression(expression)
     }
 
-    fn guard_stack(&self) -> Result<(), Error> {
+    fn guard_stack(&mut self) -> Result<(), Error> {
+        self.interrupt.poll()?;
         if stack_budget::exceeds(self.stack_budget) {
             return Err(Error::SyntaxError(NESTING_TOO_DEEP.into()));
         }
@@ -102,9 +123,16 @@ impl<'a> ExportQualifier<'a> {
         result
     }
 
-    fn is_export(&self, name: &str) -> bool {
-        self.exports.iter().any(|set| set.contains(name))
-            && !self.scopes.iter().any(|scope| scope.contains(name))
+    /// The object of the namespace that exports `name`, unless a local
+    /// declaration shadows it.
+    fn exporter(&self, name: &str) -> Option<&'a Identifier> {
+        if self.scopes.iter().any(|scope| scope.contains(name)) {
+            return None;
+        }
+        self.layers
+            .iter()
+            .find(|(_, exports)| exports.iter().any(|set| set.contains(name)))
+            .map(|(namespace, _)| *namespace)
     }
 
     fn statements(&mut self, statements: &mut [Statement]) -> Result<(), Error> {
@@ -259,10 +287,10 @@ impl<'a> ExportQualifier<'a> {
         self.guard_stack()?;
         loop {
             if let Expression::Identifier(id) = &*expression {
-                if self.is_export(&id.name) {
+                if let Some(namespace) = self.exporter(&id.name) {
                     let property = id.clone();
                     *expression = Expression::Member(MemberExpression {
-                        object: Box::new(Expression::Identifier(self.namespace.clone())),
+                        object: Box::new(Expression::Identifier(namespace.clone())),
                         property: MemberProperty::Identifier(property),
                         computed: false,
                     });
@@ -453,7 +481,8 @@ mod tests {
         let mut body = Parser::new(source).parse_program().unwrap().body;
         let namespace = Identifier { name: "N".into() };
         let exports: HashSet<String> = exports.iter().map(|name| (*name).to_owned()).collect();
-        ExportQualifier::new(&namespace, &[&exports], usize::MAX)
+        let mut interrupt = InterruptPoll::default();
+        ExportQualifier::new(&namespace, &[&exports], usize::MAX, &mut interrupt)
             .qualify_body(&mut body)
             .unwrap();
         body
