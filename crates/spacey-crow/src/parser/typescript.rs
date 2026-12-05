@@ -1789,6 +1789,23 @@ mod eval_tests {
     #[test]
     fn test_exported_import_aliases_resolve_across_declarations() {
         for (source, expected) in [
+            // What an alias names is found where it is declared.
+            (
+                "namespace L { export enum E { A = 1 } } \
+                 namespace N { namespace L { export enum E { A = 7 } } export import X = L.E; } \
+                 namespace N { export enum F { B = X.A, C } } N.F.B * 10 + N.F.C;",
+                78.0,
+            ),
+            (
+                "namespace M { export enum E { A = 2 } } namespace N { export import X = M.E; } \
+                 namespace N { namespace M { export enum E { A = 5 } } export enum F { B = X.A } } N.F.B;",
+                2.0,
+            ),
+            (
+                "namespace N { export import X = N.G; export enum G { A = 's' } } \
+                 namespace N { export enum F { B = X.A } } N.F.B === 's' && N.F['s'] === undefined ? 1 : 0;",
+                1.0,
+            ),
             (
                 "enum X { A = 1 } namespace M { export enum E { A = 2 } } \
                  namespace N { export import X = M.E; } \

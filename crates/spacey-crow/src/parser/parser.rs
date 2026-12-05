@@ -336,10 +336,13 @@ pub struct Parser<'a> {
     /// TypeScript: the import aliases namespaces export, by the alias's
     /// dotted key, `N.X` for `export import X = M.E` in `N`, with what
     /// they name, as found so far.
-    namespace_aliases: HashMap<String, Vec<String>>,
+    namespace_aliases: HashMap<String, Option<String>>,
     /// TypeScript: [`Parser::namespace_aliases`] as the first pass found
     /// them.
-    known_namespace_aliases: HashMap<String, Vec<String>>,
+    known_namespace_aliases: HashMap<String, Option<String>>,
+    /// TypeScript: the keys of the enums the first pass found, so that an
+    /// enum declared further on in a namespace is known to be one.
+    known_enum_keys: HashSet<String>,
     /// TypeScript: the name and the dotted name of the import alias read
     /// last.
     last_import_alias: Option<(String, Vec<String>)>,
@@ -386,6 +389,7 @@ impl<'a> Parser<'a> {
             known_namespace_exports: HashMap::new(),
             namespace_aliases: HashMap::new(),
             known_namespace_aliases: HashMap::new(),
+            known_enum_keys: HashSet::new(),
             last_import_alias: None,
             export_parent: None,
         }
@@ -427,6 +431,7 @@ impl<'a> Parser<'a> {
             known_namespace_exports: HashMap::new(),
             namespace_aliases: HashMap::new(),
             known_namespace_aliases: HashMap::new(),
+            known_enum_keys: HashSet::new(),
             last_import_alias: None,
             export_parent: None,
         }
@@ -547,6 +552,7 @@ impl<'a> Parser<'a> {
         }
         self.known_namespace_exports = std::mem::take(&mut self.namespace_exports);
         self.known_namespace_aliases = std::mem::take(&mut self.namespace_aliases);
+        self.known_enum_keys = self.enum_values.keys().cloned().collect();
         self.enum_members.clear();
         self.enum_values.clear();
         self.known_hoisted_names = std::mem::take(&mut self.hoisted_names);
@@ -1090,6 +1096,15 @@ impl<'a> Parser<'a> {
         self.enum_scopes.pop();
         self.declaration_scope = outer_scope;
         body
+    }
+
+    /// TypeScript: what the namespaces export, for [`resolve_enum`].
+    fn namespace_members(&self) -> NamespaceMembers<'_> {
+        NamespaceMembers {
+            exports: [&self.known_namespace_exports, &self.namespace_exports],
+            aliases: [&self.known_namespace_aliases, &self.namespace_aliases],
+            enums: &self.known_enum_keys,
+        }
     }
 
     /// TypeScript: enters a scope for [`resolve_enum`], which declares the
@@ -4000,7 +4015,16 @@ impl<'a> Parser<'a> {
                 && let Some((alias, target)) = self.last_import_alias.take()
             {
                 let key = format!("{}.{alias}", self.namespace_path.join("."));
-                self.namespace_aliases.insert(key, target);
+                // What it names, found where it is declared.
+                let target: Vec<&str> = target.iter().map(String::as_str).collect();
+                let resolved = resolve_entity(
+                    &self.enum_scopes,
+                    &self.enum_values,
+                    &self.namespace_members(),
+                    &target,
+                    true,
+                );
+                self.namespace_aliases.insert(key, resolved);
             }
             // A namespace inside is instantiated if it emits anything.
             if !type_only.unwrap_or(matches!(statement, Statement::Empty)) {
@@ -4191,6 +4215,7 @@ impl<'a> Parser<'a> {
         let namespace_members = NamespaceMembers {
             exports: [&self.known_namespace_exports, &self.namespace_exports],
             aliases: [&self.known_namespace_aliases, &self.namespace_aliases],
+            enums: &self.known_enum_keys,
         };
         let others = |path: &[&str], member: &str, dotted: bool| {
             resolve_enum(enum_scopes, enum_values, &namespace_members, path, dotted)
@@ -4396,26 +4421,13 @@ type OtherEnums<'a> = dyn Fn(&[&str], &str, bool) -> Option<ConstValue> + 'a;
 
 /// What the namespaces export, as [`resolve_enum`] looks it up: the
 /// names, by namespace key, and the import aliases, by their keys, each
-/// as the first pass found them and as found so far.
+/// with the key of what it names, found where it is declared; each as the
+/// first pass found them and as found so far; and the keys of the enums
+/// the first pass found.
 struct NamespaceMembers<'a> {
     exports: [&'a HashMap<String, HashSet<String>>; 2],
-    aliases: [&'a HashMap<String, Vec<String>>; 2],
-}
-
-/// The enum that `target.rest` names, `target` being what an import alias
-/// stands for, from `scopes`, following at most `hops` more aliases.
-fn follow_alias<'v>(
-    scopes: &[EnumScope],
-    values: &'v HashMap<String, HashMap<String, ConstValue>>,
-    members: &NamespaceMembers<'_>,
-    target: &[String],
-    rest: &[&str],
-    hops: usize,
-) -> Option<&'v HashMap<String, ConstValue>> {
-    let hops = hops.checked_sub(1)?;
-    let mut full: Vec<&str> = target.iter().map(String::as_str).collect();
-    full.extend_from_slice(rest);
-    resolve_enum_through_aliases(scopes, values, members, &full, true, hops)
+    aliases: [&'a HashMap<String, Option<String>>; 2],
+    enums: &'a HashSet<String>,
 }
 
 /// The most import aliases [`resolve_enum`] follows, one to the next.
@@ -4445,9 +4457,9 @@ struct EnumScope {
 /// `E` but an enum hides it.
 ///
 /// In a namespace body, a name exported by any declaration of the
-/// namespace (`exports`, the known and the found so far, by namespace key)
-/// is a member of it: a namespace, in `E.A`, or any value, in `E["A"]`,
-/// hides an outer enum.
+/// namespace (`members`) is a member of it: a namespace or an enum, in
+/// `E.A`, or any value, in `E["A"]`, hides an outer enum, and an import
+/// alias stands for what it names.
 fn resolve_enum<'v>(
     scopes: &[EnumScope],
     values: &'v HashMap<String, HashMap<String, ConstValue>>,
@@ -4455,17 +4467,30 @@ fn resolve_enum<'v>(
     path: &[&str],
     dotted: bool,
 ) -> Option<&'v HashMap<String, ConstValue>> {
-    resolve_enum_through_aliases(scopes, values, members, path, dotted, MAX_ALIAS_HOPS)
+    values.get(&resolve_entity(scopes, values, members, path, dotted)?)
 }
 
-fn resolve_enum_through_aliases<'v>(
+/// The key of the enum or namespace that the dotted name `path` refers to
+/// from the innermost of `scopes`, as [`resolve_enum`] finds it; `None`
+/// when it is not one, or not known.
+fn resolve_entity(
     scopes: &[EnumScope],
-    values: &'v HashMap<String, HashMap<String, ConstValue>>,
+    values: &HashMap<String, HashMap<String, ConstValue>>,
+    members: &NamespaceMembers<'_>,
+    path: &[&str],
+    dotted: bool,
+) -> Option<String> {
+    resolve_entity_through_aliases(scopes, values, members, path, dotted, MAX_ALIAS_HOPS)
+}
+
+fn resolve_entity_through_aliases(
+    scopes: &[EnumScope],
+    values: &HashMap<String, HashMap<String, ConstValue>>,
     members: &NamespaceMembers<'_>,
     path: &[&str],
     dotted: bool,
     hops: usize,
-) -> Option<&'v HashMap<String, ConstValue>> {
+) -> Option<String> {
     let (first, rest) = path.split_first()?;
     let with_rest = |base: &str| {
         let mut key = base.to_owned();
@@ -4479,22 +4504,32 @@ fn resolve_enum_through_aliases<'v>(
         match scope.names.get(*first) {
             Some(Binding::Value) if dotted => {}
             Some(Binding::Value) => return None,
-            Some(Binding::Entity(key)) => {
-                return key.as_ref().and_then(|key| values.get(&with_rest(key)));
-            }
+            Some(Binding::Entity(key)) => return key.as_deref().map(with_rest),
             Some(Binding::Alias(target)) => {
-                return follow_alias(&scopes[..=depth], values, members, target, rest, hops);
+                // An alias in scope is declared in one of these scopes.
+                let hops = hops.checked_sub(1)?;
+                let mut full: Vec<&str> = target.iter().map(String::as_str).collect();
+                full.extend_from_slice(rest);
+                return resolve_entity_through_aliases(
+                    &scopes[..=depth],
+                    values,
+                    members,
+                    &full,
+                    true,
+                    hops,
+                );
             }
             None => {}
         }
         if let Some(namespace) = &scope.namespace {
             let key = format!("{namespace}.{first}");
-            if values.contains_key(&key) {
-                return values.get(&with_rest(&key));
+            if values.contains_key(&key) || members.enums.contains(&key) {
+                return Some(with_rest(&key));
             }
-            // An import alias another declaration of the namespace exports.
+            // An import alias another declaration of the namespace exports:
+            // what it names was found where it is declared.
             if let Some(target) = members.aliases.iter().find_map(|aliases| aliases.get(&key)) {
-                return follow_alias(&scopes[..=depth], values, members, target, rest, hops);
+                return target.as_deref().map(with_rest);
             }
             let exports = &members.exports;
             let hidden = if dotted {
@@ -4508,11 +4543,11 @@ fn resolve_enum_through_aliases<'v>(
                 })
             };
             if hidden {
-                return values.get(&with_rest(&key));
+                return Some(with_rest(&key));
             }
         }
     }
-    values.get(&with_rest(first))
+    Some(with_rest(first))
 }
 
 /// The value of the enum member value `value` when it is a constant
@@ -5938,5 +5973,21 @@ mod tests {
         ] {
             assert_eq!(eval(source).unwrap(), expected, "{source:?}");
         }
+    }
+
+    #[test]
+    fn test_try_statements_reuse_their_hidden_slots() {
+        let mut source = String::new();
+        for _ in 0..100 {
+            source.push_str("try { 1 } catch (e) { 2 } finally { 3 } ");
+        }
+        let program = Parser::new(&source).parse_program().unwrap();
+        let script = crate::compiler::Compiler::new()
+            .compile_script(&program)
+            .unwrap();
+        // The completion value, a saved value and a finally block's value,
+        // and the catch parameters.
+        assert!(script.local_count < 110, "{}", script.local_count);
+        assert_eq!(eval(&source).unwrap(), crate::OwnedValue::Number(1.0));
     }
 }

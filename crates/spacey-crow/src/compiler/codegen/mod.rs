@@ -134,6 +134,9 @@ struct FunctionState {
     /// completion value a `break` or `continue` out of them takes (see
     /// `compile_try_statement`).
     finally_values: Vec<FinallyValue>,
+    /// Hidden locals a finished try statement held its saved completion
+    /// values in, free for the next one.
+    spare_slots: Vec<u16>,
     /// Slots of the body's top-level `let`/`const` bindings, declared ahead
     /// by hoisting and not yet reached by their declaration.
     predeclared: Vec<usize>,
@@ -1315,6 +1318,15 @@ impl<'i> Compiler<'i> {
         Ok(slot)
     }
 
+    /// A hidden local for a value a try statement saves: a spare one, or a
+    /// new one.
+    fn spare_slot(&mut self) -> Result<u16, Error> {
+        match self.state.spare_slots.pop() {
+            Some(slot) => Ok(slot),
+            None => Ok(self.scope.declare_hidden()? as u16),
+        }
+    }
+
     /// Copies local `from` into local `to`.
     fn copy_local(&mut self, from: u16, to: u16) {
         self.emit(Instruction::with_operand(
@@ -1783,7 +1795,7 @@ impl<'i> Compiler<'i> {
         // started.
         let saved = if self.state.wants_completion {
             let completion = self.completion_slot()?;
-            let saved = self.scope.declare_hidden()? as u16;
+            let saved = self.spare_slot()?;
             self.copy_local(completion, saved);
             Some((completion, saved))
         } else {
@@ -1837,7 +1849,7 @@ impl<'i> Compiler<'i> {
             // which starts with the value from before the statement.
             let finally_value = match saved {
                 Some((completion, saved)) => {
-                    let value = self.scope.declare_hidden()? as u16;
+                    let value = self.spare_slot()?;
                     self.copy_local(saved, value);
                     self.state.finally_values.push(FinallyValue {
                         value,
@@ -1854,7 +1866,9 @@ impl<'i> Compiler<'i> {
                 .try_for_each(|stmt| self.compile_statement(stmt));
             if let Some(completion) = finally_value {
                 self.state.completion = completion;
-                self.state.finally_values.pop();
+                if let Some(finally) = self.state.finally_values.pop() {
+                    self.state.spare_slots.push(finally.value);
+                }
             }
             result?;
             self.state.held -= 2;
@@ -1871,6 +1885,9 @@ impl<'i> Compiler<'i> {
             finally_target,
             stack_depth: depth,
         });
+        if let Some((_, saved)) = saved {
+            self.state.spare_slots.push(saved);
+        }
         Ok(())
     }
 
