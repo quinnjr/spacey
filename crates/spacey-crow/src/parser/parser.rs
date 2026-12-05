@@ -336,10 +336,10 @@ pub struct Parser<'a> {
     /// TypeScript: the import aliases namespaces export, by the alias's
     /// dotted key, `N.X` for `export import X = M.E` in `N`, with what
     /// they name, as found so far.
-    namespace_aliases: HashMap<String, Option<String>>,
+    namespace_aliases: HashMap<String, AliasTarget>,
     /// TypeScript: [`Parser::namespace_aliases`] as the first pass found
     /// them.
-    known_namespace_aliases: HashMap<String, Option<String>>,
+    known_namespace_aliases: HashMap<String, AliasTarget>,
     /// TypeScript: the keys of the enums the first pass found, so that an
     /// enum declared further on in a namespace is known to be one.
     known_enum_keys: HashSet<String>,
@@ -1096,6 +1096,41 @@ impl<'a> Parser<'a> {
         self.enum_scopes.pop();
         self.declaration_scope = outer_scope;
         body
+    }
+
+    /// TypeScript: how to find what an exported import alias names, the
+    /// dotted name `path`, from where it is declared: the declarations of
+    /// the scopes it is in are fixed, so a name one of them declares is
+    /// found now; the members of the namespaces it is in may grow, so they
+    /// are looked up when it is used (see [`AliasTarget`]).
+    fn alias_target(&self, path: Vec<String>) -> AliasTarget {
+        let members = self.namespace_members();
+        let mut steps = Vec::new();
+        for (depth, scope) in self.enum_scopes.iter().enumerate().rev() {
+            match scope.names.get(&path[0]) {
+                Some(Binding::Value) | None => {}
+                Some(Binding::Entity(key)) => {
+                    steps.push(AliasStep::Found(key.clone()));
+                    break;
+                }
+                Some(Binding::Alias(target)) => {
+                    let target: Vec<&str> = target.iter().map(String::as_str).collect();
+                    let key = resolve_entity(
+                        &self.enum_scopes[..=depth],
+                        &self.enum_values,
+                        &members,
+                        &target,
+                        true,
+                    );
+                    steps.push(AliasStep::Found(key));
+                    break;
+                }
+            }
+            if let Some(namespace) = &scope.namespace {
+                steps.push(AliasStep::Namespace(namespace.clone()));
+            }
+        }
+        AliasTarget { path, steps }
     }
 
     /// TypeScript: what the namespaces export, for [`resolve_enum`].
@@ -4015,16 +4050,9 @@ impl<'a> Parser<'a> {
                 && let Some((alias, target)) = self.last_import_alias.take()
             {
                 let key = format!("{}.{alias}", self.namespace_path.join("."));
-                // What it names, found where it is declared.
-                let target: Vec<&str> = target.iter().map(String::as_str).collect();
-                let resolved = resolve_entity(
-                    &self.enum_scopes,
-                    &self.enum_values,
-                    &self.namespace_members(),
-                    &target,
-                    true,
-                );
-                self.namespace_aliases.insert(key, resolved);
+                // What it names, looked up from where it is declared.
+                let target = self.alias_target(target);
+                self.namespace_aliases.insert(key, target);
             }
             // A namespace inside is instantiated if it emits anything.
             if !type_only.unwrap_or(matches!(statement, Statement::Empty)) {
@@ -4426,8 +4454,113 @@ type OtherEnums<'a> = dyn Fn(&[&str], &str, bool) -> Option<ConstValue> + 'a;
 /// the first pass found.
 struct NamespaceMembers<'a> {
     exports: [&'a HashMap<String, HashSet<String>>; 2],
-    aliases: [&'a HashMap<String, Option<String>>; 2],
+    aliases: [&'a HashMap<String, AliasTarget>; 2],
     enums: &'a HashSet<String>,
+}
+
+impl NamespaceMembers<'_> {
+    /// The import alias `key` (`N.X`) names, as found so far, or else as
+    /// the first pass found it.
+    fn alias(&self, key: &str) -> Option<&AliasTarget> {
+        let [known, current] = self.aliases;
+        current.get(key).or_else(|| known.get(key))
+    }
+}
+
+/// What an exported import alias names: the dotted name `path`, looked up
+/// from where the alias is declared by `steps`, innermost first; and as a
+/// global name if none finds it.
+#[derive(Debug, Clone)]
+struct AliasTarget {
+    path: Vec<String>,
+    steps: Vec<AliasStep>,
+}
+
+/// A step of looking up the first name of an [`AliasTarget`].
+#[derive(Debug, Clone)]
+enum AliasStep {
+    /// A scope around the alias declares it: the key of the enum or
+    /// namespace it is, if it is one.
+    Found(Option<String>),
+    /// The members of the namespace with this key, as known when the alias
+    /// is used.
+    Namespace(String),
+}
+
+/// The key of `base.rest`, `base` being the key of an enum or namespace:
+/// a part that is an import alias a namespace exports stands for what it
+/// names, following at most `hops` more aliases.
+fn extend_key(
+    mut key: String,
+    rest: &[&str],
+    values: &HashMap<String, HashMap<String, ConstValue>>,
+    members: &NamespaceMembers<'_>,
+    hops: usize,
+) -> Option<String> {
+    for (index, part) in rest.iter().enumerate() {
+        key.push('.');
+        key.push_str(part);
+        if values.contains_key(&key) || members.enums.contains(&key) {
+            continue;
+        }
+        if let Some(alias) = members.alias(&key) {
+            return resolve_alias_target(alias, values, members, &rest[index + 1..], hops);
+        }
+    }
+    Some(key)
+}
+
+/// The key of what `target.rest` names (see [`AliasTarget`]), following at
+/// most `hops` more aliases.
+fn resolve_alias_target(
+    target: &AliasTarget,
+    values: &HashMap<String, HashMap<String, ConstValue>>,
+    members: &NamespaceMembers<'_>,
+    rest: &[&str],
+    hops: usize,
+) -> Option<String> {
+    let hops = hops.checked_sub(1)?;
+    let (first, more) = target.path.split_first()?;
+    let mut base = None;
+    for step in &target.steps {
+        match step {
+            AliasStep::Found(key) => {
+                base = Some(key.clone()?);
+                break;
+            }
+            AliasStep::Namespace(namespace) => {
+                let key = format!("{namespace}.{first}");
+                if values.contains_key(&key) || members.enums.contains(&key) {
+                    base = Some(key);
+                    break;
+                }
+                if let Some(alias) = members.alias(&key) {
+                    base = Some(resolve_alias_target(alias, values, members, &[], hops)?);
+                    break;
+                }
+                if members
+                    .exports
+                    .iter()
+                    .any(|exports| exports.contains_key(&key))
+                {
+                    base = Some(key);
+                    break;
+                }
+            }
+        }
+    }
+    let parts: Vec<&str> = more
+        .iter()
+        .map(String::as_str)
+        .chain(rest.iter().copied())
+        .collect();
+    extend_key(
+        base.unwrap_or_else(|| first.clone()),
+        &parts,
+        values,
+        members,
+        hops,
+    )
 }
 
 /// The most import aliases [`resolve_enum`] follows, one to the next.
@@ -4492,19 +4625,13 @@ fn resolve_entity_through_aliases(
     hops: usize,
 ) -> Option<String> {
     let (first, rest) = path.split_first()?;
-    let with_rest = |base: &str| {
-        let mut key = base.to_owned();
-        for part in rest {
-            key.push('.');
-            key.push_str(part);
-        }
-        key
-    };
     for (depth, scope) in scopes.iter().enumerate().rev() {
         match scope.names.get(*first) {
             Some(Binding::Value) if dotted => {}
             Some(Binding::Value) => return None,
-            Some(Binding::Entity(key)) => return key.as_deref().map(with_rest),
+            Some(Binding::Entity(key)) => {
+                return extend_key(key.clone()?, rest, values, members, hops);
+            }
             Some(Binding::Alias(target)) => {
                 // An alias in scope is declared in one of these scopes.
                 let hops = hops.checked_sub(1)?;
@@ -4524,12 +4651,12 @@ fn resolve_entity_through_aliases(
         if let Some(namespace) = &scope.namespace {
             let key = format!("{namespace}.{first}");
             if values.contains_key(&key) || members.enums.contains(&key) {
-                return Some(with_rest(&key));
+                return extend_key(key, rest, values, members, hops);
             }
             // An import alias another declaration of the namespace exports:
-            // what it names was found where it is declared.
-            if let Some(target) = members.aliases.iter().find_map(|aliases| aliases.get(&key)) {
-                return target.as_deref().map(with_rest);
+            // what it names is looked up from where it is declared.
+            if let Some(target) = members.alias(&key) {
+                return resolve_alias_target(target, values, members, rest, hops);
             }
             let exports = &members.exports;
             let hidden = if dotted {
@@ -4543,11 +4670,11 @@ fn resolve_entity_through_aliases(
                 })
             };
             if hidden {
-                return Some(with_rest(&key));
+                return extend_key(key, rest, values, members, hops);
             }
         }
     }
-    Some(with_rest(first))
+    extend_key((*first).to_owned(), rest, values, members, hops)
 }
 
 /// The value of the enum member value `value` when it is a constant

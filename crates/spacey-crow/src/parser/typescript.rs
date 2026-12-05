@@ -1789,6 +1789,31 @@ mod eval_tests {
     #[test]
     fn test_exported_import_aliases_resolve_across_declarations() {
         for (source, expected) in [
+            // Chains of aliases, in any order and across declarations.
+            (
+                "enum Y { A = 100 } namespace M { export enum E { A = 1 } } \
+                 namespace N { export import X = Y; } namespace N { export import Y = M.E; } \
+                 namespace N { export enum F { B = X.A } } N.F.B;",
+                1.0,
+            ),
+            (
+                "enum Y { A = 100 } namespace M { export enum E { A = 1 } } \
+                 namespace N { export import X = Y; export import Y = M.E; } \
+                 namespace N { export enum F { B = X.A } } N.F.B;",
+                1.0,
+            ),
+            (
+                "enum Z { A = 100 } namespace M { export enum E { A = 1 } } \
+                 namespace N { export import X = Y; export import Y = Z; export import Z = M.E; } \
+                 namespace N { export enum F { B = X.A } } N.F.B;",
+                1.0,
+            ),
+            (
+                "namespace M { export enum E { A = 's' } } \
+                 namespace N { export import X = Y; export import Y = M.E; } \
+                 enum G { B = N.X.A } G.B === 's' && G['s'] === undefined ? 1 : 0;",
+                1.0,
+            ),
             // What an alias names is found where it is declared.
             (
                 "namespace L { export enum E { A = 1 } } \
