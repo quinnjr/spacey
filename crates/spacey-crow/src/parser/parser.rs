@@ -1196,19 +1196,21 @@ impl<'a> Parser<'a> {
         // Merged with an enum, it is the enum's: their keys are the same.
         match scope.names.get_mut(&name.name) {
             Some(Binding::Entity(Some(_))) => {}
-            Some(entry) => *entry = Binding::Entity(Some(key)),
+            Some(entry) => *entry = Binding::Entity(Some(key.clone())),
             None => {
                 scope
                     .names
-                    .insert(name.name.clone(), Binding::Entity(Some(key)));
+                    .insert(name.name.clone(), Binding::Entity(Some(key.clone())));
             }
         }
-        // Before its declaration, its members are not known.
+        // Before its declaration, in the second pass, it is known all the
+        // same: its key is the same in both, though the values of its enums
+        // are known only once they are declared.
         if let Some(hoisting) = scope.hoisting {
             self.hoisted_names
                 .entry(hoisting)
                 .or_default()
-                .insert(name.name.clone(), Binding::Entity(None));
+                .insert(name.name.clone(), Binding::Entity(Some(key)));
         }
     }
 
@@ -4489,13 +4491,13 @@ enum AliasStep {
 
 /// The key of `base.rest`, `base` being the key of an enum or namespace:
 /// a part that is an import alias a namespace exports stands for what it
-/// names, following at most `hops` more aliases.
+/// names, following at most `hops` more aliases in all.
 fn extend_key(
     mut key: String,
     rest: &[&str],
     values: &HashMap<String, HashMap<String, ConstValue>>,
     members: &NamespaceMembers<'_>,
-    hops: usize,
+    hops: &mut usize,
 ) -> Option<String> {
     for (index, part) in rest.iter().enumerate() {
         key.push('.');
@@ -4511,15 +4513,15 @@ fn extend_key(
 }
 
 /// The key of what `target.rest` names (see [`AliasTarget`]), following at
-/// most `hops` more aliases.
+/// most `hops` more aliases in all.
 fn resolve_alias_target(
     target: &AliasTarget,
     values: &HashMap<String, HashMap<String, ConstValue>>,
     members: &NamespaceMembers<'_>,
     rest: &[&str],
-    hops: usize,
+    hops: &mut usize,
 ) -> Option<String> {
-    let hops = hops.checked_sub(1)?;
+    *hops = hops.checked_sub(1)?;
     let (first, more) = target.path.split_first()?;
     let mut base = None;
     for step in &target.steps {
@@ -4563,8 +4565,9 @@ fn resolve_alias_target(
     )
 }
 
-/// The most import aliases [`resolve_enum`] follows, one to the next.
-const MAX_ALIAS_HOPS: usize = 16;
+/// The most import aliases [`resolve_enum`] follows in all to resolve one
+/// name, so that it takes linear time however aliases name one another.
+const MAX_ALIAS_HOPS: usize = 64;
 
 /// A scope, for [`resolve_enum`]: the names it declares; and, for a
 /// namespace body, the namespace's key, under which its exported enums
@@ -4613,7 +4616,8 @@ fn resolve_entity(
     path: &[&str],
     dotted: bool,
 ) -> Option<String> {
-    resolve_entity_through_aliases(scopes, values, members, path, dotted, MAX_ALIAS_HOPS)
+    let mut budget = MAX_ALIAS_HOPS;
+    resolve_entity_through_aliases(scopes, values, members, path, dotted, &mut budget)
 }
 
 fn resolve_entity_through_aliases(
@@ -4622,7 +4626,7 @@ fn resolve_entity_through_aliases(
     members: &NamespaceMembers<'_>,
     path: &[&str],
     dotted: bool,
-    hops: usize,
+    hops: &mut usize,
 ) -> Option<String> {
     let (first, rest) = path.split_first()?;
     for (depth, scope) in scopes.iter().enumerate().rev() {
@@ -4634,7 +4638,7 @@ fn resolve_entity_through_aliases(
             }
             Some(Binding::Alias(target)) => {
                 // An alias in scope is declared in one of these scopes.
-                let hops = hops.checked_sub(1)?;
+                *hops = hops.checked_sub(1)?;
                 let mut full: Vec<&str> = target.iter().map(String::as_str).collect();
                 full.extend_from_slice(rest);
                 return resolve_entity_through_aliases(

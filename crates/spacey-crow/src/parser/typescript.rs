@@ -1853,4 +1853,39 @@ mod eval_tests {
             assert_eq!(number(source), expected, "{source}");
         }
     }
+
+    #[test]
+    fn test_alias_chains_resolve_in_linear_time() {
+        let mut source = String::from(
+            "namespace N { export enum E { A = 1 } } namespace N { export import L0 = N; } ",
+        );
+        for i in 1..16 {
+            let previous = i - 1;
+            source.push_str(&format!(
+                "namespace N {{ export import L{i} = L{previous}.L{previous}; }} "
+            ));
+        }
+        source.push_str("enum G { ");
+        for i in 0..300 {
+            source.push_str(&format!("M{i} = N.L15.E.A, "));
+        }
+        source.push_str("} G.M0;");
+        let started = std::time::Instant::now();
+        // However many aliases a name's lookup would take, it follows only
+        // so many, and the value is then not constant.
+        assert_eq!(number(&source), 1.0);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_alias_to_a_namespace_declared_further_on_folds() {
+        assert_eq!(
+            eval_ts(
+                "namespace N { export import X = E; namespace E { export enum A { Q = 't' } } } \
+                 namespace N { export enum G { B = X.A.Q } } [N.G.B, N.G['t']] + '';"
+            )
+            .unwrap(),
+            OwnedValue::String("t,".into())
+        );
+    }
 }
