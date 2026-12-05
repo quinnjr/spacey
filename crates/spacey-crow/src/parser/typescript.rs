@@ -571,4 +571,92 @@ mod eval_tests {
     fn test_import_require_is_rejected() {
         assert!(eval_ts("import fs = require('fs');").is_err());
     }
+
+    #[test]
+    fn test_typed_arrow_inside_arrow_block_in_conditional_consequent() {
+        assert_eq!(
+            number(
+                "var c = true; var f = c ? x => { var g = (a): number => a; return g(3); } \
+                 : null; f(0);"
+            ),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_exported_nested_namespaces_merge() {
+        assert_eq!(
+            number(
+                "namespace O { export namespace I { export const a = 1; } } \
+                 namespace O { export namespace I { export const b = 2; } } O.I.a + O.I.b;"
+            ),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_enums_merge() {
+        assert_eq!(
+            number(
+                "namespace N { export enum E { A, B } } namespace N { export enum E { C = 2 } } \
+                 enum T { X } enum T { Y = 1 } N.E.A + N.E.C + T.X + T.Y;"
+            ),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_merged_declaration_sees_earlier_exports() {
+        assert_eq!(
+            number(
+                "namespace N { export const a = 1; export function f() { return 10; } } \
+                 namespace N { export const b = a + f(); } N.b;"
+            ),
+            11.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_exported_variable_is_live() {
+        assert_eq!(
+            number(
+                "namespace N { export var count = 0; export function inc() { count++; } \
+                 export function get() { return count; } } \
+                 N.inc(); N.inc(); N.count = N.count + 10; N.get();"
+            ),
+            12.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_local_names_shadow_exports() {
+        assert_eq!(
+            number(
+                "namespace N { export var x = 1; \
+                 export function f(x: number) { return x; } \
+                 export function g() { var x = 5; return x; } \
+                 export function h() { try { throw 7; } catch (x) { return x; } } } \
+                 N.f(2) + N.g() + N.h() + N.x;"
+            ),
+            15.0
+        );
+    }
+
+    #[test]
+    fn test_module_keyword_declares_a_namespace() {
+        assert_eq!(number("module M { export const v = 4; } M.v;"), 4.0);
+        assert_eq!(number("var module = 2; module;"), 2.0);
+    }
+
+    #[test]
+    fn test_as_after_a_newline_starts_a_new_statement() {
+        // `as` on the next line is not an assertion: ASI ends `var o = 1`.
+        assert_eq!(number("var as = 5; var o = 1\nas;"), 5.0);
+    }
+
+    #[test]
+    fn test_typed_rest_arrow_reports_rest_parameters() {
+        let error = eval_ts("var g = (...args: any[]) => args;").unwrap_err();
+        assert!(error.to_string().contains("Rest parameters"), "{error}");
+    }
 }

@@ -1,10 +1,12 @@
 //! The main parser implementation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::Error;
 use crate::ast::*;
 use crate::lexer::{Scanner, Token, TokenKind};
+
+use super::namespace::ExportQualifier;
 use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, InterruptPoll, StackScope};
 
 /// The tallest expression chain the parser builds without recursing, such
@@ -127,6 +129,26 @@ fn next_token(scanner: &mut Scanner<'_>) -> Token {
     token
 }
 
+/// The message of the error for a rest parameter.
+const REST_PARAMETERS_UNSUPPORTED: &str = "Rest parameters are not supported";
+
+/// The message of the error for nesting beyond the stack budget.
+const NESTING_TOO_DEEP: &str = "nesting too deep";
+
+/// Whether an error met while trying one reading of ambiguous TypeScript
+/// syntax ends the parse, rather than calling for another reading: an
+/// interrupt, running out of stack, or a rest parameter (which only a
+/// parameter list can have).
+fn is_decisive(error: &Error) -> bool {
+    match error {
+        Error::Terminated => true,
+        Error::SyntaxError(message) => {
+            message == NESTING_TOO_DEEP || message == REST_PARAMETERS_UNSUPPORTED
+        }
+        _ => false,
+    }
+}
+
 /// The error for an octal escape in strict code.
 fn octal_escape_error() -> Error {
     Error::SyntaxError("Octal escape sequences are not allowed in strict mode".into())
@@ -183,6 +205,15 @@ pub struct Parser<'a> {
     /// Whether the parser is in the consequent of a conditional, `c ? here
     /// : d`, outside any brackets or function there.
     in_conditional_consequent: bool,
+    /// TypeScript: the names of the namespaces being parsed, outermost
+    /// first.
+    namespace_path: Vec<String>,
+    /// TypeScript: the names each namespace, by dotted path, has exported
+    /// so far, which its later declarations see as members.
+    namespace_exports: HashMap<String, HashSet<String>>,
+    /// TypeScript: the namespace that the enum or namespace about to be
+    /// parsed is exported from, which it binds through.
+    export_parent: Option<Identifier>,
 }
 
 impl<'a> Parser<'a> {
@@ -203,6 +234,9 @@ impl<'a> Parser<'a> {
             interrupt: InterruptPoll::default(),
             failed_typed_arrows: HashSet::new(),
             in_conditional_consequent: false,
+            namespace_path: Vec::new(),
+            namespace_exports: HashMap::new(),
+            export_parent: None,
         }
     }
 
@@ -223,6 +257,9 @@ impl<'a> Parser<'a> {
             interrupt: InterruptPoll::default(),
             failed_typed_arrows: HashSet::new(),
             in_conditional_consequent: false,
+            namespace_path: Vec::new(),
+            namespace_exports: HashMap::new(),
+            export_parent: None,
         }
     }
 
@@ -258,7 +295,7 @@ impl<'a> Parser<'a> {
     fn guard_stack(&mut self) -> Result<(), Error> {
         self.interrupt.poll()?;
         if stack_budget::exceeds(self.stack_budget) {
-            return Err(Error::SyntaxError("nesting too deep".into()));
+            return Err(Error::SyntaxError(NESTING_TOO_DEEP.into()));
         }
         Ok(())
     }
@@ -452,6 +489,11 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Import if self.next_is_name_on_same_line() => {
                     return self.parse_import_alias();
+                }
+                TokenKind::Identifier(word)
+                    if word == "module" && self.next_is_name_on_same_line() =>
+                {
+                    return self.parse_namespace_declaration();
                 }
                 _ => {}
             }
@@ -684,9 +726,7 @@ impl<'a> Parser<'a> {
                 // Rest parameters would need the engine to gather the
                 // remaining arguments; refuse them rather than bind only one.
                 if self.check(&TokenKind::Ellipsis) {
-                    return Err(Error::SyntaxError(
-                        "Rest parameters are not supported".into(),
-                    ));
+                    return Err(Error::SyntaxError(REST_PARAMETERS_UNSUPPORTED.into()));
                 }
 
                 let name = self.expect_identifier()?;
@@ -1299,6 +1339,7 @@ impl<'a> Parser<'a> {
                 // The expression stays the same, we just skip the !
             } else if (self.check(&TokenKind::As) || self.check(&TokenKind::Satisfies))
                 && self.is_typescript_mode()
+                && !self.newline_before()
             {
                 // TypeScript type assertion or check: `x as Type`, `x satisfies Type`
                 self.advance();
@@ -1554,11 +1595,16 @@ impl<'a> Parser<'a> {
             let body = parser.parse_arrow_function_body(start, head.params, head.defaults, false);
             Ok(Some((body, head.has_return_type)))
         });
-        if let Ok(Some((arrow, has_return_type))) = attempt {
-            let arrow = arrow?;
-            if !(in_consequent && has_return_type) || self.check(&TokenKind::Colon) {
-                return Ok(Some(arrow));
+        match attempt {
+            Ok(Some((arrow, has_return_type))) => {
+                let arrow = arrow?;
+                if !(in_consequent && has_return_type) || self.check(&TokenKind::Colon) {
+                    return Ok(Some(arrow));
+                }
             }
+            // Another reading would fail the same way, so these stand.
+            Err(error) if is_decisive(&error) => return Err(error),
+            Ok(None) | Err(_) => {}
         }
         self.restore(snapshot);
         self.failed_typed_arrows.insert(key);
@@ -1643,7 +1689,9 @@ impl<'a> Parser<'a> {
         let body = if self.check(&TokenKind::LeftBrace) {
             // Block body
             self.advance();
-            let stmts = self.parse_function_body()?;
+            // A function body starts afresh: `in` is allowed and it is not
+            // in the consequent of an enclosing conditional.
+            let stmts = self.with_in_allowed(true, Self::parse_function_body)?;
             self.expect(&TokenKind::RightBrace)?;
             ArrowBody::Block(with_parameter_defaults(stmts, defaults))
         } else {
@@ -2475,8 +2523,9 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Parses `namespace A.B { ... }` and lowers it to JavaScript as `tsc`
-    /// does, so its code runs and its exports land on a shared object:
+    /// Parses `namespace A.B { ... }` (or `module A.B { ... }`) and lowers
+    /// it to JavaScript as `tsc` does, so its code runs and its exports land
+    /// on a shared object:
     ///
     /// ```javascript
     /// var A;
@@ -2486,36 +2535,45 @@ impl<'a> Parser<'a> {
     /// })(A || (A = {}));
     /// ```
     ///
-    /// Declarations with the same name merge into one object. An exported
-    /// declaration in the body is also assigned to the namespace object
-    /// (`export const x = 1` adds `B.x = x` after it), at the start of the
-    /// body for a function, which is hoisted. Unlike `tsc`, later
-    /// assignments to an exported variable inside the body do not update
-    /// the namespace's property.
+    /// Declarations with the same name merge into one object, and so do
+    /// exported nested namespaces and enums, which bind through their
+    /// parent: `(I = N.I || (N.I = {}))`. See [`Parser::parse_namespace_body`]
+    /// for the exports.
     fn parse_namespace_declaration(&mut self) -> Result<Statement, Error> {
+        let parent = self.export_parent.take();
         let start = self.current.span.start;
-        self.expect(&TokenKind::Namespace)?;
+        self.advance(); // `namespace` or `module`
         let mut names = vec![self.expect_identifier()?];
         while self.check(&TokenKind::Dot) {
             self.advance();
             names.push(self.expect_identifier()?);
         }
         let innermost = names.last().expect("a namespace has a name").clone();
-        let mut body = self.parse_namespace_body(&innermost)?;
+        let outer_depth = self.namespace_path.len();
+        self.namespace_path
+            .extend(names.iter().map(|name| name.name.clone()));
+        let body = self.parse_namespace_body(&innermost);
+        self.namespace_path.truncate(outer_depth);
+        let mut body = body?;
         let span = self.span_from(start);
 
         for depth in (0..names.len()).rev() {
             let name = &names[depth];
-            // `A || (A = {})`, or `B = A.B || (A.B = {})` when nested.
-            let slot = match depth.checked_sub(1) {
-                Some(parent) => member(ident(&names[parent]), name),
+            // `A || (A = {})`, or `B = A.B || (A.B = {})` when nested in a
+            // dotted name or exported from an enclosing namespace.
+            let parent = match depth.checked_sub(1) {
+                Some(outer) => Some(&names[outer]),
+                None => parent.as_ref(),
+            };
+            let slot = match parent {
+                Some(parent) => member(ident(parent), name),
                 None => ident(name),
             };
             let object = logical_or(slot.clone(), assign(slot, empty_object()));
-            let argument = if depth == 0 {
-                object
-            } else {
+            let argument = if parent.is_some() {
                 assign(ident(name), object)
+            } else {
+                object
             };
             let function = Expression::Function(FunctionExpression {
                 id: None,
@@ -2564,36 +2622,79 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parses the `{ ... }` body of the namespace `name`, assigning each
-    /// exported declaration to the namespace object.
+    /// Parses the `{ ... }` body of the namespace `name`, whose dotted path
+    /// is `self.namespace_path`, and exports its members as `tsc` does: an
+    /// exported variable lives only on the namespace object (`export var
+    /// x = 1` becomes `name.x = 1`), an exported function is also assigned
+    /// to it at the start of the body, and every reference to an exported
+    /// variable, or to a name exported by another declaration of the same
+    /// namespace, becomes a property access (see [`ExportQualifier`]).
     fn parse_namespace_body(&mut self, name: &Identifier) -> Result<Vec<Statement>, Error> {
         self.expect(&TokenKind::LeftBrace)?;
         let mut hoisted = Vec::new();
         let mut body = Vec::new();
+        let mut exported = HashSet::new();
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
-            let exported = self.check(&TokenKind::Export);
-            if exported {
+            let is_export = self.check(&TokenKind::Export);
+            if is_export {
                 self.advance();
+                let binds_through_parent = matches!(
+                    &self.current.kind,
+                    TokenKind::Namespace | TokenKind::Enum
+                ) || matches!(&self.current.kind, TokenKind::Identifier(word) if word == "module");
+                if binds_through_parent {
+                    self.export_parent = Some(name.clone());
+                }
             }
-            let statement = self.parse_statement()?;
-            let exports = if exported {
-                exported_names(&statement)
-            } else {
-                Vec::new()
-            };
-            let is_function = matches!(statement, Statement::FunctionDeclaration(_));
-            body.push(statement);
-            for export in exports {
-                let property = assign(member(ident(name), &export), ident(&export));
-                if is_function {
-                    hoisted.push(expression_statement(property));
-                } else {
-                    body.push(expression_statement(property));
+            let statement = self.parse_statement();
+            self.export_parent = None;
+            let statement = statement?;
+            if !is_export {
+                body.push(statement);
+                continue;
+            }
+            match statement {
+                Statement::VariableDeclaration(declaration) => {
+                    for declarator in declaration.declarations {
+                        if let Some(init) = declarator.init {
+                            let property = member(ident(name), &declarator.id);
+                            body.push(expression_statement(assign(property, init)));
+                        }
+                        exported.insert(declarator.id.name);
+                    }
+                }
+                Statement::FunctionDeclaration(ref function) => {
+                    let id = function.id.clone();
+                    hoisted.push(expression_statement(assign(
+                        member(ident(name), &id),
+                        ident(&id),
+                    )));
+                    exported.insert(id.name);
+                    body.push(statement);
+                }
+                other => {
+                    // An enum or a nested namespace, already bound to
+                    // `name` through its parent.
+                    exported.extend(exported_names(&other).into_iter().map(|id| id.name));
+                    body.push(other);
                 }
             }
         }
         self.expect(&TokenKind::RightBrace)?;
         hoisted.extend(body);
+
+        let path = self.namespace_path.join(".");
+        let mut exports = self
+            .namespace_exports
+            .get(&path)
+            .cloned()
+            .unwrap_or_default();
+        exports.extend(exported.iter().cloned());
+        ExportQualifier::new(name, &exports).qualify_body(&mut hoisted);
+        self.namespace_exports
+            .entry(path)
+            .or_default()
+            .extend(exported);
         Ok(hoisted)
     }
 
@@ -2648,6 +2749,7 @@ impl<'a> Parser<'a> {
     /// Color["Blue"] = 2; Color[2] = "Blue";
     /// ```
     fn parse_enum_declaration(&mut self) -> Result<Statement, Error> {
+        let parent = self.export_parent.take();
         self.expect(&TokenKind::Enum)?;
 
         // Get the enum name
@@ -2678,13 +2780,18 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RightBrace)?;
 
         // Generate JavaScript AST
-        // var EnumName = {};
+        // `var E = E || (E = {});`, or `var E = N.E || (N.E = {});` when
+        // exported from the namespace `N`, so declarations of `E` merge.
+        let slot = match &parent {
+            Some(parent) => member(ident(parent), &enum_name),
+            None => ident(&enum_name),
+        };
         let var_decl = Statement::VariableDeclaration(VariableDeclaration {
             line: 0,
             kind: VariableKind::Var,
             declarations: vec![VariableDeclarator {
                 id: enum_name.clone(),
-                init: Some(Expression::Object(ObjectExpression { properties: vec![] })),
+                init: Some(logical_or(slot.clone(), assign(slot, empty_object()))),
             }],
         });
 
