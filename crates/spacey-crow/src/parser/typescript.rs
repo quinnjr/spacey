@@ -1592,4 +1592,138 @@ mod eval_tests {
             1.0
         );
     }
+
+    #[test]
+    fn test_namespaces_hide_enums_in_constants() {
+        for (source, expected) in [
+            (
+                "enum E { A = 1 } namespace N { namespace E { export var A = 14; } \
+                 enum F { X = E.A } export var r = F.X; } N.r;",
+                14.0,
+            ),
+            (
+                "enum E { A = 1 } function f() { namespace E { export var A = 14; } \
+                 enum F { X = E.A } return F.X; } f();",
+                14.0,
+            ),
+            (
+                "namespace N { export enum E { A = 6 } } enum F { X = N.E.A } F[6] === 'X' ? 1 : 0;",
+                1.0,
+            ),
+            (
+                "enum E { A = 2 } namespace E { export var b = 1; } enum F { X = E.A } F[2] === 'X' ? 1 : 0;",
+                1.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+        assert!(
+            eval_ts(
+                "enum E { A = 1 } namespace N { enum F { X = E.A } export var r = F.X; \
+                 namespace E { export var A = 11; } } N.r;"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_dotted_namespaces_see_outer_exports_in_constants() {
+        for (source, expected) in [
+            (
+                "enum E { A = 1 } namespace N { export enum E { A = 5 } } \
+                 namespace N.M { enum F { X = E.A } export var r = F.X; } N.M.r;",
+                5.0,
+            ),
+            (
+                "enum E { A = 1 } namespace N { export var E = { A: 6 }; } \
+                 namespace N.M { enum F { X = E.A } export var r = F.X; } N.M.r;",
+                6.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn test_many_enums_in_one_block_parse_in_linear_time() {
+        let mut source = String::from("{ ");
+        for i in 0..10_000 {
+            source.push_str(&format!("enum E{i} {{ A }} "));
+        }
+        for i in 0..10_000 {
+            source.push_str(&format!("E{i}.A; "));
+        }
+        source.push_str("} 1");
+        let started = std::time::Instant::now();
+        assert_eq!(number(&source), 1.0);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_namespaces_are_instantiated_as_tsc_decides() {
+        for (source, expected) in [
+            (
+                "namespace N { export declare var x: number; } typeof N;",
+                "object",
+            ),
+            ("namespace N { ; } typeof N;", "object"),
+            ("namespace N { declare var y: number; } typeof N;", "object"),
+            (
+                "namespace N { interface I {} type T = 1; } typeof N;",
+                "undefined",
+            ),
+            ("namespace N { import X = Math; } typeof N;", "undefined"),
+            (
+                "namespace N { namespace M { interface I {} } } typeof N;",
+                "undefined",
+            ),
+            (
+                "namespace N { namespace M { var z = 1; } } typeof N;",
+                "object",
+            ),
+            (
+                "namespace N { export import X = Math; } typeof N.X;",
+                "object",
+            ),
+        ] {
+            assert_eq!(
+                eval_ts(source).unwrap(),
+                OwnedValue::String(expected.into()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_enum_member_after_a_string_member_needs_a_value() {
+        assert!(eval_ts("enum E { A = 's', B }").is_err());
+        assert_eq!(number("enum E { A = 's', B = 2 } E.B;"), 2.0);
+        assert_eq!(number("var v = 3; enum E { A = v, B } E.B;"), 4.0);
+    }
+
+    #[test]
+    fn test_enum_negative_zero_is_written_zero() {
+        assert_eq!(number("enum E { A = -0 } 1 / E.A;"), f64::INFINITY);
+    }
+
+    #[test]
+    fn test_for_in_variable_rejects_a_type_annotation() {
+        assert!(eval_ts("var o = {}; for (var k: string in o) {}").is_err());
+        assert_eq!(
+            number("var o = { a: 1 }; var n = 0; for (var k in o) { n++ } n;"),
+            1.0
+        );
+        assert_eq!(number("for (var i: number = 0; i < 2; i++) {} i;"), 2.0);
+    }
+
+    #[test]
+    fn test_use_strict_with_parameter_defaults_is_allowed() {
+        assert_eq!(
+            number(
+                "function f(a = 1) { 'use strict'; return a; } \
+                 var g = (b = 2) => { 'use strict'; return b; }; f() + g();"
+            ),
+            3.0
+        );
+    }
 }

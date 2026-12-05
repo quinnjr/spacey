@@ -10,7 +10,7 @@
 //! rewrite on the lowered body of a namespace, leaving alone the names
 //! that a local declaration, parameter or catch clause shadows.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::Error;
 use crate::ast::*;
@@ -33,7 +33,7 @@ pub(super) struct ExportQualifier<'a, 'i> {
     interrupt: &'a mut InterruptPoll<'i>,
     /// Names to rewrite as other names, rather than as members: each name
     /// and the variable that stands for it.
-    renames: &'a [(String, Identifier)],
+    renames: Option<&'a HashMap<String, Identifier>>,
 }
 
 impl<'a, 'i> ExportQualifier<'a, 'i> {
@@ -48,7 +48,7 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
             scopes: Vec::new(),
             stack_budget,
             interrupt,
-            renames: &[],
+            renames: None,
         }
     }
 
@@ -56,7 +56,7 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
     /// stands for it: the enums a block declares (see
     /// [`ExportQualifier::qualify_block`]).
     pub(super) fn renaming(
-        renames: &'a [(String, Identifier)],
+        renames: &'a HashMap<String, Identifier>,
         stack_budget: usize,
         interrupt: &'a mut InterruptPoll<'i>,
     ) -> Self {
@@ -65,7 +65,7 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
             scopes: Vec::new(),
             stack_budget,
             interrupt,
-            renames,
+            renames: Some(renames),
         }
     }
 
@@ -157,8 +157,8 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
     /// The variable that stands for `name`, unless a local declaration
     /// shadows it.
     fn renamed(&self, name: &str) -> Option<&'a Identifier> {
-        let renames: &'a [(String, Identifier)] = self.renames;
-        let (_, variable) = renames.iter().find(|(renamed, _)| renamed == name)?;
+        let renames: &'a HashMap<String, Identifier> = self.renames?;
+        let variable = renames.get(name)?;
         if self.scopes.iter().any(|scope| scope.contains(name)) {
             return None;
         }
