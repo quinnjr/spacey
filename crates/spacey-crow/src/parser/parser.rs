@@ -164,6 +164,31 @@ struct ParserSnapshot<'a> {
     strict: bool,
 }
 
+/// A parameter list.
+struct Parameters {
+    /// The parameters' names.
+    names: Vec<Identifier>,
+    /// For the parameters with default values, the statements that apply
+    /// them, `if (a === void 0) { a = 1; }`, for the start of the body (see
+    /// [`with_parameter_defaults`]).
+    defaults: Vec<Statement>,
+    /// Whether the last parameter is a rest parameter.
+    rest: bool,
+}
+
+impl Parameters {
+    /// The names and defaults of the parameters of a function with a body.
+    /// Rest parameters would need the engine to gather the remaining
+    /// arguments, so they are refused rather than bound to one; only a
+    /// signature without a body, which is erased, may have one.
+    fn into_parts(self) -> Result<(Vec<Identifier>, Vec<Statement>), Error> {
+        if self.rest {
+            return Err(Error::SyntaxError(REST_PARAMETERS_UNSUPPORTED.into()));
+        }
+        Ok((self.names, self.defaults))
+    }
+}
+
 /// The parameters of a TypeScript arrow function read up to its `=>`.
 struct TypedArrowHead {
     params: Vec<Identifier>,
@@ -209,6 +234,11 @@ pub struct Parser<'a> {
     /// TypeScript: the names each namespace, by dotted path, has exported
     /// so far, which its later declarations see as members.
     namespace_exports: HashMap<String, HashSet<String>>,
+    /// TypeScript: whether this is the first of the two parses of a program
+    /// with namespaces, which only finds their exports.
+    first_pass: bool,
+    /// TypeScript: whether a namespace declaration has been parsed.
+    saw_namespace: bool,
     /// TypeScript: the names each namespace exports in the whole program,
     /// found by a first parse (see [`Parser::parse_program`]).
     known_namespace_exports: HashMap<String, HashSet<String>>,
@@ -238,6 +268,8 @@ impl<'a> Parser<'a> {
             in_conditional_consequent: false,
             namespace_path: Vec::new(),
             namespace_exports: HashMap::new(),
+            first_pass: false,
+            saw_namespace: false,
             known_namespace_exports: HashMap::new(),
             export_parent: None,
         }
@@ -262,6 +294,8 @@ impl<'a> Parser<'a> {
             in_conditional_consequent: false,
             namespace_path: Vec::new(),
             namespace_exports: HashMap::new(),
+            first_pass: false,
+            saw_namespace: false,
             known_namespace_exports: HashMap::new(),
             export_parent: None,
         }
@@ -348,8 +382,11 @@ impl<'a> Parser<'a> {
     pub fn parse_program(&mut self) -> Result<Program, Error> {
         let _scope = StackScope::enter();
         let start = self.is_typescript_mode().then(|| self.snapshot());
-        let program = self.parse_program_once()?;
-        let Some(start) = start.filter(|_| !self.namespace_exports.is_empty()) else {
+        self.first_pass = start.is_some();
+        let program = self.parse_program_once();
+        self.first_pass = false;
+        let program = program?;
+        let Some(start) = start.filter(|_| self.saw_namespace) else {
             return Ok(program);
         };
         self.known_namespace_exports = std::mem::take(&mut self.namespace_exports);
@@ -700,7 +737,7 @@ impl<'a> Parser<'a> {
 
         self.expect(&TokenKind::LeftParen)?;
 
-        let (params, defaults) = self.parse_parameters()?;
+        let parameters = self.parse_parameters()?;
 
         self.expect(&TokenKind::RightParen)?;
 
@@ -712,6 +749,7 @@ impl<'a> Parser<'a> {
             self.consume_semicolon()?;
             return Ok(Statement::Empty);
         }
+        let (params, defaults) = parameters.into_parts()?;
 
         self.expect(&TokenKind::LeftBrace)?;
 
@@ -734,13 +772,11 @@ impl<'a> Parser<'a> {
         Span::new(start, self.previous.span.end)
     }
 
-    /// Parses a parameter list, up to the `)`. Returns the names, and for
-    /// the parameters with default values the statements that apply them,
-    /// `if (a === undefined) { a = 1; }`, for the start of the body (see
-    /// [`with_parameter_defaults`]).
-    fn parse_parameters(&mut self) -> Result<(Vec<Identifier>, Vec<Statement>), Error> {
+    /// Parses a parameter list, up to the `)`: see [`Parameters`].
+    fn parse_parameters(&mut self) -> Result<Parameters, Error> {
         let mut params = Vec::new();
         let mut defaults = Vec::new();
+        let mut rest = false;
 
         if !self.check(&TokenKind::RightParen) {
             loop {
@@ -758,10 +794,11 @@ impl<'a> Parser<'a> {
                 // TypeScript: skip access modifiers in constructor params
                 self.skip_access_modifiers()?;
 
-                // Rest parameters would need the engine to gather the
-                // remaining arguments; refuse them rather than bind only one.
+                // A rest parameter: refused when the function has a body
+                // (see `Parameters::into_parts`).
                 if self.check(&TokenKind::Ellipsis) {
-                    return Err(Error::SyntaxError(REST_PARAMETERS_UNSUPPORTED.into()));
+                    self.advance();
+                    rest = true;
                 }
 
                 let name = self.expect_identifier()?;
@@ -783,7 +820,11 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Ok((params, defaults))
+        Ok(Parameters {
+            names: params,
+            defaults,
+            rest,
+        })
     }
 
     fn parse_function_body(&mut self) -> Result<Vec<Statement>, Error> {
@@ -1322,6 +1363,10 @@ impl<'a> Parser<'a> {
         let mut expr = self.parse_primary()?;
 
         loop {
+            if self.check(&TokenKind::LessThan) && self.skip_call_type_arguments() {
+                // TypeScript: `f<T>(x)`; the call follows.
+                continue;
+            }
             if self.check(&TokenKind::LeftParen) {
                 self.advance();
                 let arguments = self.parse_arguments()?;
@@ -1459,12 +1504,8 @@ impl<'a> Parser<'a> {
             }
             // `in` is allowed again inside brackets and functions.
             TokenKind::Function => self.with_in_allowed(true, Self::parse_function_expression),
-            TokenKind::LeftParen => {
-                let in_consequent = self.in_conditional_consequent;
-                self.with_in_allowed(true, |parser| {
-                    parser.parse_parenthesized_or_arrow(in_consequent)
-                })
-            }
+            TokenKind::LeftParen if self.is_typescript_mode() => self.parse_parenthesized_ts(),
+            TokenKind::LeftParen => self.with_in_allowed(true, Self::parse_parenthesized_or_arrow),
             TokenKind::LeftBracket => self.with_in_allowed(true, Self::parse_array_literal),
             TokenKind::LeftBrace => self.with_in_allowed(true, Self::parse_object_literal),
             TokenKind::New => self.parse_new_expression(),
@@ -1519,7 +1560,7 @@ impl<'a> Parser<'a> {
         self.skip_type_parameters()?;
 
         self.expect(&TokenKind::LeftParen)?;
-        let (params, defaults) = self.parse_parameters()?;
+        let (params, defaults) = self.parse_parameters()?.into_parts()?;
         self.expect(&TokenKind::RightParen)?;
 
         // TypeScript: skip return type annotation
@@ -1543,16 +1584,8 @@ impl<'a> Parser<'a> {
     /// the parenthesised expression is parsed first and, when `=>` follows,
     /// reinterpreted as parameters (an identifier or a comma-separated list
     /// of identifiers).
-    ///
-    /// `in_consequent` is whether the `(` is in the consequent of a
-    /// conditional (see [`Parser::try_typed_arrow_once`]).
-    fn parse_parenthesized_or_arrow(&mut self, in_consequent: bool) -> Result<Expression, Error> {
+    fn parse_parenthesized_or_arrow(&mut self) -> Result<Expression, Error> {
         let start = self.current.span.start;
-        // TypeScript: an arrow function whose parameters or return type are
-        // annotated is not an expression, so try it as one first.
-        if let Some(arrow) = self.try_typed_arrow_once(start, in_consequent)? {
-            return Ok(arrow);
-        }
         self.advance(); // consume '('
 
         // Empty parentheses - must be arrow function
@@ -1569,35 +1602,24 @@ impl<'a> Parser<'a> {
         if !self.check(&TokenKind::Arrow) {
             return Ok(expr);
         }
-        let expressions = match expr {
-            Expression::Sequence(seq) => seq.expressions,
-            other => vec![other],
-        };
-        let mut params = Vec::new();
-        let mut defaults = Vec::new();
-        for expression in expressions {
-            match expression {
-                Expression::Identifier(id) => params.push(id),
-                // `(a = 1) => a`: a parameter with a default value.
-                Expression::Assignment(AssignmentExpression {
-                    operator: AssignmentOperator::Assign,
-                    left,
-                    right,
-                }) if matches!(*left, Expression::Identifier(_)) => {
-                    let Expression::Identifier(id) = *left else {
-                        unreachable!("matched as an identifier");
-                    };
-                    defaults.push(parameter_default(&id, *right));
-                    params.push(id);
-                }
-                _ => {
-                    return Err(Error::SyntaxError(
-                        "Invalid arrow function parameters".into(),
-                    ));
-                }
-            }
-        }
+        let (params, defaults) = arrow_parameters(expr)?;
         self.parse_arrow_function_body(start, params, defaults, false)
+    }
+
+    /// TypeScript: [`Parser::parse_parenthesized_or_arrow`], after trying
+    /// to read an arrow function whose parameters or return type are
+    /// annotated, which is not an expression. Kept apart so that plain
+    /// JavaScript's frames stay small.
+    #[inline(never)]
+    fn parse_parenthesized_ts(&mut self) -> Result<Expression, Error> {
+        let in_consequent = self.in_conditional_consequent;
+        self.with_in_allowed(true, |parser| {
+            let start = parser.current.span.start;
+            if let Some(arrow) = parser.try_typed_arrow_once(start, in_consequent)? {
+                return Ok(arrow);
+            }
+            parser.parse_parenthesized_or_arrow()
+        })
     }
 
     /// TypeScript: tries to read a typed arrow function, `(a: T): U => a`
@@ -1611,6 +1633,7 @@ impl<'a> Parser<'a> {
     /// conditional, an arrow function with a return type must be followed
     /// by the `:` of the conditional, as `tsc` requires: `c ? (a) : b => d`
     /// is `c ? a : (b => d)`.
+    #[inline(never)]
     fn try_typed_arrow_once(
         &mut self,
         start: usize,
@@ -1642,6 +1665,12 @@ impl<'a> Parser<'a> {
             }
             // Another reading would fail the same way, so these stand.
             Err(error) if is_decisive(&error) => return Err(error),
+            // Out of stack: this place may yet be read from shallower, so
+            // it is not marked as failed.
+            Err(Error::SyntaxError(message)) if message == NESTING_TOO_DEEP => {
+                self.restore(snapshot);
+                return Ok(None);
+            }
             Ok(None) | Err(_) => {}
         }
         self.restore(snapshot);
@@ -1655,7 +1684,7 @@ impl<'a> Parser<'a> {
     /// caller restores its snapshot.
     fn try_typed_arrow_head(&mut self) -> Result<Option<TypedArrowHead>, Error> {
         self.expect(&TokenKind::LeftParen)?;
-        let (params, defaults) = self.parse_parameters()?;
+        let (params, defaults) = self.parse_parameters()?.into_parts()?;
         self.expect(&TokenKind::RightParen)?;
         let has_return_type = self.check(&TokenKind::Colon);
         self.skip_return_type()?;
@@ -1669,9 +1698,27 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    /// TypeScript: at a `<` after an expression, skips the type arguments of
+    /// a call, as in `f<T>(x)` or `new C<T>()`, and returns true when they
+    /// are followed by the `(` of the arguments. Otherwise the `<` is the
+    /// less-than operator, and the parser is left where it was.
+    #[inline(never)]
+    fn skip_call_type_arguments(&mut self) -> bool {
+        if !self.is_typescript_mode() {
+            return false;
+        }
+        let snapshot = self.snapshot();
+        if self.skip_type_arguments().is_ok() && self.check(&TokenKind::LeftParen) {
+            return true;
+        }
+        self.restore(snapshot);
+        false
+    }
+
     /// TypeScript: parses an expression that starts with `<`, either a
     /// generic arrow function (`<T,>(x: T) => x`) or a type assertion
     /// (`<number>x`); both erase to the expression after the `>`.
+    #[inline(never)]
     fn parse_angle_bracket_prefix(&mut self) -> Result<Expression, Error> {
         let start = self.current.span.start;
         let in_consequent = self.in_conditional_consequent;
@@ -1788,6 +1835,10 @@ impl<'a> Parser<'a> {
 
         // Allow member access but not function calls
         loop {
+            if self.check(&TokenKind::LessThan) && self.skip_call_type_arguments() {
+                // TypeScript: `new C<T>()`; the arguments follow.
+                break;
+            }
             if self.check(&TokenKind::Dot) {
                 self.advance();
                 let property = self.expect_identifier_name()?;
@@ -1921,7 +1972,7 @@ impl<'a> Parser<'a> {
         start: usize,
     ) -> Result<Expression, Error> {
         self.expect(&TokenKind::LeftParen)?;
-        let (params, defaults) = self.parse_parameters()?;
+        let (params, defaults) = self.parse_parameters()?.into_parts()?;
         self.expect(&TokenKind::RightParen)?;
         match (kind, params.len()) {
             (PropertyKind::Get, 0) | (PropertyKind::Set, 1) => {}
@@ -2094,7 +2145,16 @@ impl<'a> Parser<'a> {
     /// contextual, so where a name is expected it is an ordinary name:
     /// `var type = 1`, `function f(is) {}`.
     fn ts_keyword_as_identifier(&mut self) {
-        if self.is_typescript_mode() && self.current.kind.is_typescript_keyword() {
+        if self.current.kind.is_typescript_keyword() && self.is_typescript_mode() {
+            self.convert_ts_keyword();
+        }
+    }
+
+    /// Kept out of line, as it is rarely needed, so that the frames of the
+    /// recursive descent stay small.
+    #[inline(never)]
+    fn convert_ts_keyword(&mut self) {
+        {
             let name = self
                 .current
                 .kind
@@ -2223,6 +2283,7 @@ impl<'a> Parser<'a> {
 
     /// Skip a type expression (unions, intersections, generics, etc.).
     fn skip_type(&mut self) -> Result<(), Error> {
+        self.guard_stack()?;
         self.skip_union_type()
     }
 
@@ -2248,6 +2309,19 @@ impl<'a> Parser<'a> {
 
     /// Skip a primary type expression.
     fn skip_primary_type(&mut self) -> Result<(), Error> {
+        // A TypeScript keyword that is not a type operator names a type or
+        // a parameter here: `asserts type is T`.
+        if !matches!(
+            self.current.kind,
+            TokenKind::Any
+                | TokenKind::Unknown
+                | TokenKind::Never
+                | TokenKind::Keyof
+                | TokenKind::Readonly
+                | TokenKind::Infer
+        ) {
+            self.ts_keyword_as_identifier();
+        }
         match &self.current.kind {
             TokenKind::Any
             | TokenKind::Unknown
@@ -2427,6 +2501,21 @@ impl<'a> Parser<'a> {
                 if self.check(&TokenKind::Ellipsis) {
                     self.advance();
                 }
+                // A parameter's name may be a keyword, or `this`, when a
+                // `:`, `?`, `,` or `)` follows it.
+                let next = self.scanner.peek_token().kind;
+                let names_parameter = matches!(
+                    next,
+                    TokenKind::Colon
+                        | TokenKind::Question
+                        | TokenKind::Comma
+                        | TokenKind::RightParen
+                );
+                if names_parameter && self.check(&TokenKind::This) {
+                    self.current.kind = TokenKind::Identifier("this".into());
+                } else if names_parameter {
+                    self.ts_keyword_as_identifier();
+                }
                 if let TokenKind::Identifier(_) = &self.current.kind {
                     self.advance();
                     if self.check(&TokenKind::Question) {
@@ -2453,49 +2542,121 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Skip an object type literal: `{ prop: Type; method(): Type }`
+    /// Skip an object type literal or interface body: properties
+    /// (`readonly a?: T`), methods (`m<T>(a: T): U`), call and construct
+    /// signatures (`(a): T`, `new (a): T`), accessors (`get a(): T`) and
+    /// index signatures (`[key: string]: T`). Any name, keywords included,
+    /// may name a member.
     fn skip_object_type(&mut self) -> Result<(), Error> {
         self.expect(&TokenKind::LeftBrace)?;
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
-            if self.check(&TokenKind::LeftBracket) {
-                self.advance();
-                self.expect_identifier()?;
-                self.expect(&TokenKind::Colon)?;
-                self.skip_type()?;
-                self.expect(&TokenKind::RightBracket)?;
-                self.expect(&TokenKind::Colon)?;
-                self.skip_type()?;
-            } else {
-                if self.check(&TokenKind::Readonly) {
-                    self.advance();
-                }
-                match &self.current.kind {
-                    TokenKind::Identifier(_) | TokenKind::String(_) | TokenKind::Number(_) => {
-                        self.advance();
-                    }
-                    _ => break,
-                }
-                if self.check(&TokenKind::Question) {
-                    self.advance();
-                }
-                if self.check(&TokenKind::LessThan) {
-                    self.skip_type_parameters()?;
-                }
-                if self.check(&TokenKind::LeftParen) {
-                    self.skip_parenthesized_type()?;
-                } else if self.check(&TokenKind::Colon) {
-                    self.advance();
-                    self.skip_type()?;
-                }
-            }
+            self.skip_type_member()?;
             if self.check(&TokenKind::Semicolon) || self.check(&TokenKind::Comma) {
                 self.advance();
-            } else if !self.check(&TokenKind::RightBrace) {
-                break;
+            } else if !self.check(&TokenKind::RightBrace) && !self.newline_before() {
+                return Err(Error::SyntaxError(format!(
+                    "Unexpected token in type: {:?}",
+                    self.current.kind
+                )));
             }
         }
         self.expect(&TokenKind::RightBrace)?;
         Ok(())
+    }
+
+    /// Skips one member of an object type (see [`Parser::skip_object_type`]).
+    fn skip_type_member(&mut self) -> Result<(), Error> {
+        // Modifiers, when a member name follows them.
+        while matches!(
+            self.current.kind,
+            TokenKind::Readonly | TokenKind::Plus | TokenKind::Minus
+        ) || matches!(&self.current.kind, TokenKind::Identifier(word) if word == "get" || word == "set")
+        {
+            let next = self.scanner.peek_token().kind;
+            let name_follows = next.identifier_name().is_some()
+                || matches!(
+                    next,
+                    TokenKind::String(_) | TokenKind::Number(_) | TokenKind::LeftBracket
+                )
+                || next == TokenKind::Readonly;
+            if !name_follows {
+                break;
+            }
+            self.advance();
+        }
+        match &self.current.kind {
+            // A call signature: `(a: T): U` or `<T>(a: T): U`.
+            TokenKind::LeftParen | TokenKind::LessThan => {}
+            // A construct signature, unless `new` names a member.
+            TokenKind::New
+                if matches!(
+                    self.scanner.peek_token().kind,
+                    TokenKind::LeftParen | TokenKind::LessThan
+                ) =>
+            {
+                self.advance();
+            }
+            // An index signature `[key: K]: T`, a mapped type `[K in T]:
+            // U`, or a computed name `[Symbol.iterator]`.
+            TokenKind::LeftBracket => {
+                self.advance();
+                self.ts_keyword_as_identifier();
+                let named = matches!(self.current.kind, TokenKind::Identifier(_));
+                let next = self.scanner.peek_token().kind;
+                if named && matches!(next, TokenKind::Colon | TokenKind::In) {
+                    self.advance();
+                    self.advance();
+                    self.skip_type()?;
+                    if self.check(&TokenKind::As) {
+                        self.advance();
+                        self.skip_type()?;
+                    }
+                } else {
+                    self.with_in_allowed(true, Self::parse_assignment)?;
+                }
+                self.expect(&TokenKind::RightBracket)?;
+            }
+            TokenKind::String(_) | TokenKind::Number(_) => self.advance(),
+            kind if kind.identifier_name().is_some() => self.advance(),
+            other => {
+                return Err(Error::SyntaxError(format!(
+                    "Unexpected token in type: {other:?}"
+                )));
+            }
+        }
+        if matches!(
+            self.current.kind,
+            TokenKind::Question | TokenKind::Plus | TokenKind::Minus
+        ) {
+            // `?`, or the `+?`/`-?` of a mapped type.
+            self.advance();
+            if self.check(&TokenKind::Question) {
+                self.advance();
+            }
+        }
+        self.skip_type_parameters()?;
+        if self.check(&TokenKind::LeftParen) {
+            self.skip_signature_parameters()?;
+        }
+        if self.check(&TokenKind::Colon) {
+            self.advance();
+            if self.check(&TokenKind::Asserts) && self.next_is_name_on_same_line() {
+                self.advance();
+            }
+            self.skip_type()?;
+            if self.check(&TokenKind::Is) {
+                self.advance();
+                self.skip_type()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Skips the `( ... )` parameter list of a signature in a type.
+    fn skip_signature_parameters(&mut self) -> Result<(), Error> {
+        self.expect(&TokenKind::LeftParen)?;
+        self.parse_parameters()?;
+        self.expect(&TokenKind::RightParen)
     }
 
     /// Skip a complete type alias declaration: `type Name<T> = Type;`
@@ -2531,6 +2692,12 @@ impl<'a> Parser<'a> {
     /// Skip a declare statement: `declare ...`
     fn skip_declare_statement(&mut self) -> Result<(), Error> {
         self.expect(&TokenKind::Declare)?;
+        self.skip_declaration_rest()
+    }
+
+    /// Skips the rest of an ambient declaration: to the `;` that ends it,
+    /// or past the `{ ... }` of its body.
+    fn skip_declaration_rest(&mut self) -> Result<(), Error> {
         let mut brace_depth = 0;
         loop {
             match &self.current.kind {
@@ -2580,6 +2747,7 @@ impl<'a> Parser<'a> {
     /// parameter has a name source code cannot spell (see
     /// [`namespace_parameter`]), so no local name can shadow it.
     fn parse_namespace_declaration(&mut self) -> Result<Statement, Error> {
+        self.saw_namespace = true;
         let parent = self.export_parent.take();
         let start = self.current.span.start;
         self.advance(); // `namespace` or `module`
@@ -2613,6 +2781,14 @@ impl<'a> Parser<'a> {
         self.namespace_path.truncate(outer_depth);
         let mut body = body?;
         let span = self.span_from(start);
+
+        // A namespace of types alone has no value, and `tsc` emits nothing.
+        if body
+            .iter()
+            .all(|statement| matches!(statement, Statement::Empty))
+        {
+            return Ok(Statement::Empty);
+        }
 
         for depth in (0..names.len()).rev() {
             let name = &names[depth];
@@ -2651,15 +2827,19 @@ impl<'a> Parser<'a> {
     }
 
     /// Skips `declare ...` after an `export` in a namespace body, returning
-    /// the names it exports: those of `declare var a: T, b;` and `declare
-    /// function f(): T;`, which exist at run time on the namespace object.
+    /// the names it exports, which exist at run time on the namespace
+    /// object: those of `declare var a: T, b;`, `declare function f();`,
+    /// `declare namespace D {}`, `declare class C {}` and `declare enum E
+    /// {}` (also `const enum`).
     fn skip_exported_declare(&mut self) -> Result<Vec<String>, Error> {
-        let next = self.scanner.peek_token().kind;
+        self.expect(&TokenKind::Declare)?;
         let mut names = Vec::new();
-        match next {
+        if self.check(&TokenKind::Const) && self.scanner.peek_token().kind == TokenKind::Enum {
+            self.advance(); // `const` of `const enum`
+        }
+        match &self.current.kind {
             TokenKind::Var | TokenKind::Let | TokenKind::Const => {
-                self.advance(); // `declare`
-                self.advance(); // the variable keyword
+                self.advance();
                 loop {
                     names.push(self.expect_identifier()?.name);
                     self.skip_optional_type_annotation()?;
@@ -2669,25 +2849,45 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
                 self.consume_semicolon()?;
+                return Ok(names);
             }
             TokenKind::Function => {
-                self.advance(); // `declare`
-                self.advance(); // `function`
+                self.advance();
                 names.push(self.expect_identifier()?.name);
                 self.skip_type_parameters()?;
                 self.expect(&TokenKind::LeftParen)?;
+                // A signature: a rest parameter is fine here.
                 self.parse_parameters()?;
                 self.expect(&TokenKind::RightParen)?;
                 self.skip_return_type()?;
                 self.consume_semicolon()?;
+                return Ok(names);
             }
-            _ => self.skip_declare_statement()?,
+            TokenKind::Abstract => {
+                self.advance();
+                if self.check(&TokenKind::Class) {
+                    self.advance();
+                    names.push(self.expect_identifier()?.name);
+                }
+            }
+            TokenKind::Namespace | TokenKind::Class | TokenKind::Enum => {
+                self.advance();
+                names.push(self.expect_identifier()?.name);
+            }
+            TokenKind::Identifier(word) if word == "module" && self.next_is_name_on_same_line() => {
+                self.advance();
+                names.push(self.expect_identifier()?.name);
+            }
+            _ => {}
         }
+        self.skip_declaration_rest()?;
         Ok(names)
     }
 
     /// Parses `import X = A.B.C;`, an alias for a namespace member, and
-    /// lowers it to `var X = A.B.C;`. The `import X = require("m")` of
+    /// lowers it to `var X = A.B.C;`, guarded so that an alias of what is
+    /// only a type, which `tsc` would leave out, is `undefined` rather than
+    /// an error (see [`guarded_entity`]). The `import X = require("m")` of
     /// CommonJS modules is not supported, as scripts have no modules.
     fn parse_import_alias(&mut self) -> Result<Statement, Error> {
         let line = self.line_at(self.current.span.start);
@@ -2700,12 +2900,13 @@ impl<'a> Parser<'a> {
                 "import = require() is not supported in scripts".into(),
             ));
         }
-        let mut init = ident(&first);
+        let mut path = vec![first];
         while self.check(&TokenKind::Dot) {
             self.advance();
-            init = member(init, &self.expect_identifier()?);
+            path.push(self.expect_identifier()?);
         }
         self.consume_semicolon()?;
+        let init = guarded_entity(&path);
         Ok(Statement::VariableDeclaration(VariableDeclaration {
             kind: VariableKind::Var,
             declarations: vec![VariableDeclarator {
@@ -2719,32 +2920,63 @@ impl<'a> Parser<'a> {
     /// Parses the `{ ... }` body of the namespace `name`, whose dotted path
     /// is `self.namespace_path`, and exports its members as `tsc` does: an
     /// exported variable lives only on the namespace object (`export var
-    /// x = 1` becomes `name.x = 1`), an exported function is also assigned
-    /// to it at the start of the body, and every reference to an exported
-    /// variable, or to a name exported by another declaration of the same
-    /// namespace, becomes a property access (see [`ExportQualifier`]).
+    /// x = 1` becomes `name.x = 1`), an exported function is assigned to it
+    /// after its declaration, and every reference to an exported variable,
+    /// or to a name exported by another declaration of the same namespace,
+    /// becomes a property access (see [`ExportQualifier`]).
     ///
     /// `name` is the parameter that holds the namespace object. All the
     /// declarations of the namespace are known up front (see
     /// [`Parser::parse_program`]), so a reference to a name that a later
     /// declaration exports is qualified too.
     fn parse_namespace_body(&mut self, name: &Identifier) -> Result<Vec<Statement>, Error> {
+        // The body is a function's: its directive prologue may make it
+        // strict, and that ends with it.
+        let outer_strict = self.strict;
+        let result = self.parse_namespace_body_statements(name);
+        self.strict = outer_strict;
+        let (mut body, exported) = result?;
+
+        if !self.first_pass {
+            let path = self.namespace_path.join(".");
+            let mut exports: Vec<&HashSet<String>> = vec![&exported];
+            exports.extend(self.known_namespace_exports.get(&path));
+            exports.extend(self.namespace_exports.get(&path));
+            ExportQualifier::new(name, &exports).qualify_body(&mut body);
+        }
+        let path = self.namespace_path.join(".");
+        self.namespace_exports
+            .entry(path)
+            .or_default()
+            .extend(exported);
+        Ok(body)
+    }
+
+    /// The statements of a namespace body, lowered, and the names it
+    /// exports.
+    fn parse_namespace_body_statements(
+        &mut self,
+        name: &Identifier,
+    ) -> Result<(Vec<Statement>, HashSet<String>), Error> {
         self.expect(&TokenKind::LeftBrace)?;
-        let mut hoisted = Vec::new();
         let mut body = Vec::new();
         let mut exported = HashSet::new();
+        let mut in_prologue = true;
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
             let is_export = self.check(&TokenKind::Export);
             if is_export {
+                in_prologue = false;
                 self.advance();
                 if self.check(&TokenKind::Declare) {
                     exported.extend(self.skip_exported_declare()?);
                     continue;
                 }
-                let binds_through_parent = matches!(
-                    &self.current.kind,
-                    TokenKind::Namespace | TokenKind::Enum
-                ) || matches!(&self.current.kind, TokenKind::Identifier(word) if word == "module");
+                let binds_through_parent = match &self.current.kind {
+                    TokenKind::Namespace | TokenKind::Enum => true,
+                    TokenKind::Identifier(word) => word == "module",
+                    TokenKind::Const => self.scanner.peek_token().kind == TokenKind::Enum,
+                    _ => false,
+                };
                 if binds_through_parent {
                     self.export_parent = Some(name.clone());
                 }
@@ -2752,6 +2984,19 @@ impl<'a> Parser<'a> {
             let statement = self.parse_statement();
             self.export_parent = None;
             let statement = statement?;
+            if in_prologue {
+                match &statement {
+                    Statement::Expression(ExpressionStatement {
+                        directive: Some(directive),
+                        ..
+                    }) => {
+                        if directive == "use strict" {
+                            self.strict = true;
+                        }
+                    }
+                    _ => in_prologue = false,
+                }
+            }
             if !is_export {
                 body.push(statement);
                 continue;
@@ -2768,12 +3013,12 @@ impl<'a> Parser<'a> {
                 }
                 Statement::FunctionDeclaration(ref function) => {
                     let id = function.id.clone();
-                    hoisted.push(expression_statement(assign(
+                    body.push(statement);
+                    body.push(expression_statement(assign(
                         member(ident(name), &id),
                         ident(&id),
                     )));
                     exported.insert(id.name);
-                    body.push(statement);
                 }
                 other => {
                     // An enum or a nested namespace, already bound to
@@ -2784,26 +3029,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&TokenKind::RightBrace)?;
-        // The exported functions are assigned first, as they are hoisted,
-        // but after the directive prologue, which must stay first.
-        let mut body = insert_after_directives(body, hoisted);
-
-        let path = self.namespace_path.join(".");
-        let mut exports = self
-            .namespace_exports
-            .get(&path)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(known) = self.known_namespace_exports.get(&path) {
-            exports.extend(known.iter().cloned());
-        }
-        exports.extend(exported.iter().cloned());
-        ExportQualifier::new(name, &exports).qualify_body(&mut body);
-        self.namespace_exports
-            .entry(path)
-            .or_default()
-            .extend(exported);
-        Ok(body)
+        Ok((body, exported))
     }
 
     /// Skip access modifiers: `public`, `private`, `protected`, `readonly`
@@ -2846,147 +3072,140 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Parse a TypeScript enum declaration and convert it to JavaScript.
+    /// Parses a TypeScript enum declaration (also `const enum`) and lowers
+    /// it to JavaScript as `tsc` does:
     ///
-    /// Converts:
     /// ```typescript
-    /// enum Color { Red, Green, Blue }
+    /// enum Color { Red, Green = 4, Blue, Name = "n" }
     /// ```
-    /// To equivalent AST for:
+    /// becomes
     /// ```javascript
-    /// var Color = {};
-    /// Color["Red"] = 0; Color[0] = "Red";
-    /// Color["Green"] = 1; Color[1] = "Green";
-    /// Color["Blue"] = 2; Color[2] = "Blue";
+    /// var Color = Color || (Color = {});
+    /// Color[Color["Red"] = 0] = "Red";
+    /// Color[Color["Green"] = 4] = "Green";
+    /// Color[Color["Blue"] = Color["Green"] + 1] = "Blue";
+    /// Color["Name"] = "n";
     /// ```
+    ///
+    /// Declarations of one enum merge, through `N.E` when it is exported
+    /// from the namespace `N`. A member's value may refer to the enum's
+    /// members by name (`B = A * 2`); those references become `Color.A`.
+    /// A member without a value follows the previous one, by one.
     fn parse_enum_declaration(&mut self) -> Result<Statement, Error> {
         let parent = self.export_parent.take();
         self.expect(&TokenKind::Enum)?;
-
-        // Get the enum name
         let enum_name = self.expect_identifier()?;
         self.expect(&TokenKind::LeftBrace)?;
 
-        // Collect enum members
         let mut members: Vec<(String, Option<Expression>)> = Vec::new();
-
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
-            let member_name = self.expect_identifier()?;
-
-            // Check for explicit value
+            let member_name = match &self.current.kind {
+                TokenKind::String(name) => {
+                    let name = name.clone();
+                    self.advance();
+                    name
+                }
+                _ => self.expect_identifier_name()?.name,
+            };
             let value = if self.check(&TokenKind::Equal) {
                 self.advance();
-                Some(self.parse_assignment()?)
+                Some(self.with_in_allowed(true, Self::parse_assignment)?)
             } else {
                 None
             };
-
-            members.push((member_name.name, value));
-
-            if !self.check(&TokenKind::RightBrace) && self.check(&TokenKind::Comma) {
-                self.advance();
+            members.push((member_name, value));
+            if !self.check(&TokenKind::Comma) {
+                break;
             }
+            self.advance();
         }
-
         self.expect(&TokenKind::RightBrace)?;
 
-        // Generate JavaScript AST
         // `var E = E || (E = {});`, or `var E = N.E || (N.E = {});` when
         // exported from the namespace `N`, so declarations of `E` merge.
         let slot = match &parent {
             Some(parent) => member(ident(parent), &enum_name),
             None => ident(&enum_name),
         };
-        let var_decl = Statement::VariableDeclaration(VariableDeclaration {
+        let mut statements = vec![Statement::VariableDeclaration(VariableDeclaration {
             line: 0,
             kind: VariableKind::Var,
             declarations: vec![VariableDeclarator {
                 id: enum_name.clone(),
                 init: Some(logical_or(slot.clone(), assign(slot, empty_object()))),
             }],
-        });
+        })];
 
-        // Generate assignment statements for each member
-        let mut statements = vec![var_decl];
-        let mut current_value: i64 = 0;
-
-        for (name, explicit_value) in members {
-            // Determine the value for this member
-            let value_expr = match explicit_value {
+        let names: HashSet<String> = members.iter().map(|(name, _)| name.clone()).collect();
+        let sets = [&names];
+        let mut qualifier = ExportQualifier::new(&enum_name, &sets);
+        let entry = |name: &str| {
+            Expression::Member(MemberExpression {
+                object: Box::new(ident(&enum_name)),
+                property: MemberProperty::Expression(Box::new(Expression::Literal(
+                    Literal::String(name.to_owned()),
+                ))),
+                computed: true,
+            })
+        };
+        // The previous member: its name, and its value when a number known
+        // here.
+        let mut previous: Option<(String, Option<f64>)> = None;
+        for (name, value) in members {
+            let (value, known) = match value {
                 Some(Expression::Literal(Literal::Number(n))) => {
-                    current_value = n as i64 + 1;
-                    Expression::Literal(Literal::Number(n))
+                    (Expression::Literal(Literal::Number(n)), Some(n))
                 }
-                Some(Expression::Literal(Literal::String(s))) => {
-                    // String enum - no reverse mapping
-                    let assign_stmt = Statement::Expression(ExpressionStatement {
-                        line: 0,
-                        directive: None,
-                        expression: Expression::Assignment(AssignmentExpression {
-                            operator: AssignmentOperator::Assign,
-                            left: Box::new(Expression::Member(MemberExpression {
-                                object: Box::new(Expression::Identifier(enum_name.clone())),
-                                property: MemberProperty::Expression(Box::new(
-                                    Expression::Literal(Literal::String(name.clone())),
-                                )),
-                                computed: true,
-                            })),
-                            right: Box::new(Expression::Literal(Literal::String(s))),
-                        }),
-                    });
-                    statements.push(assign_stmt);
+                Some(Expression::Unary(UnaryExpression {
+                    operator: UnaryOperator::Minus,
+                    argument,
+                })) if matches!(*argument, Expression::Literal(Literal::Number(_))) => {
+                    let Expression::Literal(Literal::Number(n)) = *argument else {
+                        unreachable!("matched as a number");
+                    };
+                    (Expression::Literal(Literal::Number(-n)), Some(-n))
+                }
+                Some(Expression::Literal(Literal::String(text))) => {
+                    // A string member has no reverse mapping.
+                    statements.push(expression_statement(assign(
+                        entry(&name),
+                        Expression::Literal(Literal::String(text)),
+                    )));
+                    previous = Some((name, None));
                     continue;
                 }
-                Some(expr) => {
-                    // For complex expressions, just use them
-                    current_value += 1;
-                    expr
+                Some(mut value) => {
+                    qualifier.qualify_expression(&mut value);
+                    (value, None)
                 }
-                None => {
-                    let val = current_value;
-                    current_value += 1;
-                    Expression::Literal(Literal::Number(val as f64))
-                }
+                None => match &previous {
+                    None => (Expression::Literal(Literal::Number(0.0)), Some(0.0)),
+                    Some((_, Some(n))) => {
+                        (Expression::Literal(Literal::Number(n + 1.0)), Some(n + 1.0))
+                    }
+                    Some((previous, None)) => (
+                        Expression::Binary(BinaryExpression {
+                            operator: BinaryOperator::Add,
+                            left: Box::new(entry(previous)),
+                            right: Box::new(Expression::Literal(Literal::Number(1.0))),
+                        }),
+                        None,
+                    ),
+                },
             };
-
-            // EnumName["MemberName"] = value
-            let forward_assign = Statement::Expression(ExpressionStatement {
-                line: 0,
-                directive: None,
-                expression: Expression::Assignment(AssignmentExpression {
-                    operator: AssignmentOperator::Assign,
-                    left: Box::new(Expression::Member(MemberExpression {
-                        object: Box::new(Expression::Identifier(enum_name.clone())),
-                        property: MemberProperty::Expression(Box::new(Expression::Literal(
-                            Literal::String(name.clone()),
-                        ))),
-                        computed: true,
-                    })),
-                    right: Box::new(value_expr.clone()),
-                }),
+            // `E[E["name"] = value] = "name"`
+            let forward = assign(entry(&name), value);
+            let reverse = Expression::Member(MemberExpression {
+                object: Box::new(ident(&enum_name)),
+                property: MemberProperty::Expression(Box::new(forward)),
+                computed: true,
             });
-            statements.push(forward_assign);
-
-            // EnumName[value] = "MemberName" (reverse mapping for numeric enums)
-            if let Expression::Literal(Literal::Number(_)) = value_expr {
-                let reverse_assign = Statement::Expression(ExpressionStatement {
-                    line: 0,
-                    directive: None,
-                    expression: Expression::Assignment(AssignmentExpression {
-                        operator: AssignmentOperator::Assign,
-                        left: Box::new(Expression::Member(MemberExpression {
-                            object: Box::new(Expression::Identifier(enum_name.clone())),
-                            property: MemberProperty::Expression(Box::new(value_expr)),
-                            computed: true,
-                        })),
-                        right: Box::new(Expression::Literal(Literal::String(name))),
-                    }),
-                });
-                statements.push(reverse_assign);
-            }
+            statements.push(expression_statement(assign(
+                reverse,
+                Expression::Literal(Literal::String(name.clone())),
+            )));
+            previous = Some((name, known));
         }
-
-        // Return a block containing all statements
         Ok(Statement::Block(BlockStatement { body: statements }))
     }
 }
@@ -3008,6 +3227,41 @@ fn exported_names(statement: &Statement) -> Vec<Identifier> {
         },
         _ => Vec::new(),
     }
+}
+
+/// The parameters of an arrow function, from the parenthesised expression
+/// that turned out to be its parameter list: identifiers, each perhaps with
+/// a default value (`(a, b = 1) => a`).
+#[inline(never)]
+fn arrow_parameters(expr: Expression) -> Result<(Vec<Identifier>, Vec<Statement>), Error> {
+    let expressions = match expr {
+        Expression::Sequence(seq) => seq.expressions,
+        other => vec![other],
+    };
+    let mut params = Vec::new();
+    let mut defaults = Vec::new();
+    for expression in expressions {
+        match expression {
+            Expression::Identifier(id) => params.push(id),
+            Expression::Assignment(AssignmentExpression {
+                operator: AssignmentOperator::Assign,
+                left,
+                right,
+            }) if matches!(*left, Expression::Identifier(_)) => {
+                let Expression::Identifier(id) = *left else {
+                    unreachable!("matched as an identifier");
+                };
+                defaults.push(parameter_default(&id, *right));
+                params.push(id);
+            }
+            _ => {
+                return Err(Error::SyntaxError(
+                    "Invalid arrow function parameters".into(),
+                ));
+            }
+        }
+    }
+    Ok((params, defaults))
 }
 
 /// `if (name === void 0) { name = value; }`, which applies a parameter's
@@ -3086,6 +3340,46 @@ fn namespace_parameter(name: &Identifier) -> Identifier {
     Identifier {
         name: format!("{}#namespace", name.name),
     }
+}
+
+/// `A.B.C`, or `undefined` when a part of it is missing: `typeof A !==
+/// "undefined" && A != null && A.B != null ? A.B.C : void 0`.
+fn guarded_entity(path: &[Identifier]) -> Expression {
+    let mut full = ident(&path[0]);
+    let mut conditions = vec![Expression::Binary(BinaryExpression {
+        operator: BinaryOperator::StrictNotEqual,
+        left: Box::new(Expression::Unary(UnaryExpression {
+            operator: UnaryOperator::Typeof,
+            argument: Box::new(ident(&path[0])),
+        })),
+        right: Box::new(Expression::Literal(Literal::String("undefined".into()))),
+    })];
+    for part in &path[1..] {
+        conditions.push(Expression::Binary(BinaryExpression {
+            operator: BinaryOperator::NotEqual,
+            left: Box::new(full.clone()),
+            right: Box::new(Expression::Literal(Literal::Null)),
+        }));
+        full = member(full, part);
+    }
+    let test = conditions
+        .into_iter()
+        .reduce(|left, right| {
+            Expression::Binary(BinaryExpression {
+                operator: BinaryOperator::LogicalAnd,
+                left: Box::new(left),
+                right: Box::new(right),
+            })
+        })
+        .expect("a condition per part");
+    Expression::Conditional(ConditionalExpression {
+        test: Box::new(test),
+        consequent: Box::new(full),
+        alternate: Box::new(Expression::Unary(UnaryExpression {
+            operator: UnaryOperator::Void,
+            argument: Box::new(Expression::Literal(Literal::Number(0.0))),
+        })),
+    })
 }
 
 fn ident(name: &Identifier) -> Expression {
@@ -3763,12 +4057,11 @@ mod tests {
         // The enum should be converted to a block with statements
         match &program.body[0] {
             Statement::Block(block) => {
-                // var Color = {};
-                // Color["Red"] = 0; Color[0] = "Red";
-                // Color["Green"] = 1; Color[1] = "Green";
-                // Color["Blue"] = 2; Color[2] = "Blue";
-                // = 7 statements
-                assert_eq!(block.body.len(), 7);
+                // var Color = Color || (Color = {});
+                // Color[Color["Red"] = 0] = "Red";
+                // Color[Color["Green"] = 1] = "Green";
+                // Color[Color["Blue"] = 2] = "Blue";
+                assert_eq!(block.body.len(), 4);
             }
             _ => panic!("Expected block statement for enum"),
         }

@@ -779,4 +779,126 @@ mod eval_tests {
         );
         assert!(eval_ts(&source).is_ok() == crate::Engine::new().eval(&source).is_ok());
     }
+
+    #[test]
+    fn test_namespace_exported_const_enum() {
+        assert_eq!(
+            number(
+                "namespace N { export const enum E { A = 1 } } \
+                 namespace N { export var v = E.A; } N.E.A + N.v;"
+            ),
+            2.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_export_declare_forms() {
+        assert_eq!(
+            number(
+                "namespace N { export declare const enum C { A } \
+                 export declare namespace D { var v: number; } \
+                 export declare class K {} export declare enum E { X } \
+                 export function f() { return D.v + (typeof K) .length + (typeof E).length; } } \
+                 N.D = { v: 3 }; N.f();"
+            ),
+            21.0
+        );
+    }
+
+    #[test]
+    fn test_rest_parameters_in_erased_signatures() {
+        assert_eq!(
+            number(
+                "function f(...a: number[]): number; function f(): number { return arguments.length; } \
+                 namespace N { export declare function g(...a: any[]): void; } \
+                 interface I { m(...a: any[]): void } f(1, 2, 3);"
+            ),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_import_alias_of_a_type_is_harmless() {
+        assert_eq!(
+            number("declare namespace D { interface X {} } import X = D.X; var v: X = null; 1;"),
+            1.0
+        );
+        assert_eq!(
+            number("var A = { B: null }; import Y = A.B.C; typeof Y === 'undefined' ? 1 : 0;"),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_exported_function_is_assigned_after_its_declaration() {
+        assert_eq!(
+            eval_ts(
+                "namespace N { var g = N.f; export function f() {} export var r = typeof g; } N.r;"
+            )
+            .unwrap(),
+            OwnedValue::String("undefined".into())
+        );
+    }
+
+    #[test]
+    fn test_namespace_of_types_is_erased() {
+        assert_eq!(
+            eval_ts("namespace T { export interface X {} namespace U { type Y = 1; } } typeof T;")
+                .unwrap(),
+            OwnedValue::String("undefined".into())
+        );
+    }
+
+    #[test]
+    fn test_namespace_use_strict_applies_to_octal_literals() {
+        assert!(eval_ts("namespace N { 'use strict'; var s = 07; }").is_err());
+        assert!(eval_ts("namespace N { var s = 07; } namespace M { 'use strict'; } 1;").is_ok());
+    }
+
+    #[test]
+    fn test_merging_many_namespace_declarations_is_fast() {
+        let source: String = (0..3000)
+            .map(|i| format!("namespace N {{ export var v{i} = {i}; }}"))
+            .collect::<String>()
+            + "N.v2999;";
+        let started = std::time::Instant::now();
+        assert_eq!(number(&source), 2999.0);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn test_enum_members_refer_to_each_other() {
+        assert_eq!(
+            number(
+                "namespace N { export var A = 10; export enum E { A = 1, B = A * 2, C } } \
+                 enum F { X = 3, Y = -2, Z } N.E.B * 10 + N.E.C + F.Z * 100 + F[3].length;"
+            ),
+            -76.0
+        );
+    }
+
+    #[test]
+    fn test_interface_members_of_every_kind() {
+        assert_eq!(
+            number(
+                "interface I { m(a: any): void; type: string; readonly [k: string]: any; \
+                 (x: number): string; new (x: number): I; get v(): number; set v(n: number); \
+                 g<T>(this: I, type: T): asserts type is T; f: (type: string, ...r: any[]) => void } \
+                 type M = { readonly [K in keyof I]-?: I[K] }; 1;"
+            ),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_generic_calls_are_erased() {
+        assert_eq!(
+            number(
+                "function f(x) { return x; } function C(v) { this.v = v; } \
+                 var a = 1, b = 2, c = 3; var lt = a < b; \
+                 f<number>(4) + new C<string>(5).v + f<Array<number>>(1) + (lt ? 1 : 0);"
+            ),
+            11.0
+        );
+    }
 }

@@ -17,13 +17,14 @@ use crate::ast::*;
 /// Rewrites references to exported names as members of the namespace.
 pub(super) struct ExportQualifier<'a> {
     namespace: &'a Identifier,
-    exports: &'a HashSet<String>,
+    /// The exported names, as the union of these sets.
+    exports: &'a [&'a HashSet<String>],
     /// The names declared by each enclosing scope, innermost last.
     scopes: Vec<HashSet<String>>,
 }
 
 impl<'a> ExportQualifier<'a> {
-    pub(super) fn new(namespace: &'a Identifier, exports: &'a HashSet<String>) -> Self {
+    pub(super) fn new(namespace: &'a Identifier, exports: &'a [&'a HashSet<String>]) -> Self {
         Self {
             namespace,
             exports,
@@ -34,12 +35,18 @@ impl<'a> ExportQualifier<'a> {
     /// Qualifies the statements of a namespace body, whose own local
     /// declarations shadow the exports.
     pub(super) fn qualify_body(&mut self, body: &mut [Statement]) {
-        if self.exports.is_empty() {
+        if self.exports.iter().all(|set| set.is_empty()) {
             return;
         }
         // The namespace object is the parameter of the body's function.
         let namespace = self.namespace.clone();
         self.function(std::slice::from_ref(&namespace), body);
+    }
+
+    /// Qualifies an expression outside any function, such as the value of
+    /// an enum member, in which a member's name refers to the member.
+    pub(super) fn qualify_expression(&mut self, expression: &mut Expression) {
+        self.expression(expression);
     }
 
     fn function(&mut self, params: &[Identifier], body: &mut [Statement]) {
@@ -60,7 +67,8 @@ impl<'a> ExportQualifier<'a> {
     }
 
     fn is_export(&self, name: &str) -> bool {
-        self.exports.contains(name) && !self.scopes.iter().any(|scope| scope.contains(name))
+        self.exports.iter().any(|set| set.contains(name))
+            && !self.scopes.iter().any(|scope| scope.contains(name))
     }
 
     fn statements(&mut self, statements: &mut [Statement]) {
@@ -386,8 +394,8 @@ mod tests {
     fn qualified(source: &str, exports: &[&str]) -> Vec<Statement> {
         let mut body = Parser::new(source).parse_program().unwrap().body;
         let namespace = Identifier { name: "N".into() };
-        let exports = exports.iter().map(|name| (*name).to_owned()).collect();
-        ExportQualifier::new(&namespace, &exports).qualify_body(&mut body);
+        let exports: HashSet<String> = exports.iter().map(|name| (*name).to_owned()).collect();
+        ExportQualifier::new(&namespace, &[&exports]).qualify_body(&mut body);
         body
     }
 
