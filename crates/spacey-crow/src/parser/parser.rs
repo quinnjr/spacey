@@ -333,6 +333,16 @@ pub struct Parser<'a> {
     /// TypeScript: the names each namespace exports in the whole program,
     /// found by a first parse (see [`Parser::parse_program`]).
     known_namespace_exports: HashMap<String, HashSet<String>>,
+    /// TypeScript: the import aliases namespaces export, by the alias's
+    /// dotted key, `N.X` for `export import X = M.E` in `N`, with what
+    /// they name, as found so far.
+    namespace_aliases: HashMap<String, Vec<String>>,
+    /// TypeScript: [`Parser::namespace_aliases`] as the first pass found
+    /// them.
+    known_namespace_aliases: HashMap<String, Vec<String>>,
+    /// TypeScript: the name and the dotted name of the import alias read
+    /// last.
+    last_import_alias: Option<(String, Vec<String>)>,
     /// TypeScript: the parameter holding the namespace object that the
     /// enum or namespace about to be parsed is exported from, which it
     /// binds through.
@@ -374,6 +384,9 @@ impl<'a> Parser<'a> {
             first_pass: false,
             needs_second_pass: false,
             known_namespace_exports: HashMap::new(),
+            namespace_aliases: HashMap::new(),
+            known_namespace_aliases: HashMap::new(),
+            last_import_alias: None,
             export_parent: None,
         }
     }
@@ -412,6 +425,9 @@ impl<'a> Parser<'a> {
             first_pass: false,
             needs_second_pass: false,
             known_namespace_exports: HashMap::new(),
+            namespace_aliases: HashMap::new(),
+            known_namespace_aliases: HashMap::new(),
+            last_import_alias: None,
             export_parent: None,
         }
     }
@@ -530,6 +546,7 @@ impl<'a> Parser<'a> {
             return Ok(program);
         }
         self.known_namespace_exports = std::mem::take(&mut self.namespace_exports);
+        self.known_namespace_aliases = std::mem::take(&mut self.namespace_aliases);
         self.enum_members.clear();
         self.enum_values.clear();
         self.known_hoisted_names = std::mem::take(&mut self.hoisted_names);
@@ -3829,6 +3846,10 @@ impl<'a> Parser<'a> {
         let path = self.parse_dotted_name()?;
         self.consume_semicolon()?;
         self.note_import_alias(&id, &path);
+        self.last_import_alias = Some((
+            id.name.clone(),
+            path.iter().map(|part| part.name.clone()).collect(),
+        ));
         let init = guarded_entity(&id, &path);
         Ok(Statement::VariableDeclaration(VariableDeclaration {
             kind: VariableKind::Var,
@@ -3968,9 +3989,19 @@ impl<'a> Parser<'a> {
                 TokenKind::Identifier(word) if word == "module" => None,
                 _ => Some(false),
             };
+            let is_import = self.check(&TokenKind::Import);
+            self.last_import_alias = None;
             let statement = self.parse_statement();
             self.export_parent = None;
             let statement = statement?;
+            // `export import X = M.E`: a member of every declaration.
+            if is_export
+                && is_import
+                && let Some((alias, target)) = self.last_import_alias.take()
+            {
+                let key = format!("{}.{alias}", self.namespace_path.join("."));
+                self.namespace_aliases.insert(key, target);
+            }
             // A namespace inside is instantiated if it emits anything.
             if !type_only.unwrap_or(matches!(statement, Statement::Empty)) {
                 instantiated = true;
@@ -4157,9 +4188,12 @@ impl<'a> Parser<'a> {
         let sets = [&names];
         let enum_scopes = &self.enum_scopes;
         let enum_values = &self.enum_values;
-        let exports = [&self.known_namespace_exports, &self.namespace_exports];
+        let namespace_members = NamespaceMembers {
+            exports: [&self.known_namespace_exports, &self.namespace_exports],
+            aliases: [&self.known_namespace_aliases, &self.namespace_aliases],
+        };
         let others = |path: &[&str], member: &str, dotted: bool| {
-            resolve_enum(enum_scopes, enum_values, &exports, path, dotted)
+            resolve_enum(enum_scopes, enum_values, &namespace_members, path, dotted)
                 .and_then(|values| values.get(member).cloned())
         };
         let mut qualifier =
@@ -4360,6 +4394,30 @@ enum Binding {
 /// [`resolve_enum`]).
 type OtherEnums<'a> = dyn Fn(&[&str], &str, bool) -> Option<ConstValue> + 'a;
 
+/// What the namespaces export, as [`resolve_enum`] looks it up: the
+/// names, by namespace key, and the import aliases, by their keys, each
+/// as the first pass found them and as found so far.
+struct NamespaceMembers<'a> {
+    exports: [&'a HashMap<String, HashSet<String>>; 2],
+    aliases: [&'a HashMap<String, Vec<String>>; 2],
+}
+
+/// The enum that `target.rest` names, `target` being what an import alias
+/// stands for, from `scopes`, following at most `hops` more aliases.
+fn follow_alias<'v>(
+    scopes: &[EnumScope],
+    values: &'v HashMap<String, HashMap<String, ConstValue>>,
+    members: &NamespaceMembers<'_>,
+    target: &[String],
+    rest: &[&str],
+    hops: usize,
+) -> Option<&'v HashMap<String, ConstValue>> {
+    let hops = hops.checked_sub(1)?;
+    let mut full: Vec<&str> = target.iter().map(String::as_str).collect();
+    full.extend_from_slice(rest);
+    resolve_enum_through_aliases(scopes, values, members, &full, true, hops)
+}
+
 /// The most import aliases [`resolve_enum`] follows, one to the next.
 const MAX_ALIAS_HOPS: usize = 16;
 
@@ -4393,17 +4451,17 @@ struct EnumScope {
 fn resolve_enum<'v>(
     scopes: &[EnumScope],
     values: &'v HashMap<String, HashMap<String, ConstValue>>,
-    exports: &[&HashMap<String, HashSet<String>>],
+    members: &NamespaceMembers<'_>,
     path: &[&str],
     dotted: bool,
 ) -> Option<&'v HashMap<String, ConstValue>> {
-    resolve_enum_through_aliases(scopes, values, exports, path, dotted, MAX_ALIAS_HOPS)
+    resolve_enum_through_aliases(scopes, values, members, path, dotted, MAX_ALIAS_HOPS)
 }
 
 fn resolve_enum_through_aliases<'v>(
     scopes: &[EnumScope],
     values: &'v HashMap<String, HashMap<String, ConstValue>>,
-    exports: &[&HashMap<String, HashSet<String>>],
+    members: &NamespaceMembers<'_>,
     path: &[&str],
     dotted: bool,
     hops: usize,
@@ -4425,17 +4483,7 @@ fn resolve_enum_through_aliases<'v>(
                 return key.as_ref().and_then(|key| values.get(&with_rest(key)));
             }
             Some(Binding::Alias(target)) => {
-                let hops = hops.checked_sub(1)?;
-                let mut full: Vec<&str> = target.iter().map(String::as_str).collect();
-                full.extend_from_slice(rest);
-                return resolve_enum_through_aliases(
-                    &scopes[..=depth],
-                    values,
-                    exports,
-                    &full,
-                    true,
-                    hops,
-                );
+                return follow_alias(&scopes[..=depth], values, members, target, rest, hops);
             }
             None => {}
         }
@@ -4444,6 +4492,11 @@ fn resolve_enum_through_aliases<'v>(
             if values.contains_key(&key) {
                 return values.get(&with_rest(&key));
             }
+            // An import alias another declaration of the namespace exports.
+            if let Some(target) = members.aliases.iter().find_map(|aliases| aliases.get(&key)) {
+                return follow_alias(&scopes[..=depth], values, members, target, rest, hops);
+            }
+            let exports = &members.exports;
             let hidden = if dotted {
                 // A namespace of that name.
                 exports.iter().any(|exports| exports.contains_key(&key))
@@ -5840,6 +5893,48 @@ mod tests {
             ("1; switch (1) { case 1: 2; }", OwnedValue::Number(2.0)),
             ("1; (function () { 9; })();", OwnedValue::Undefined),
             ("if (0) 1;", OwnedValue::Undefined),
+            ("try { 1; throw 0 } catch (e) {}", OwnedValue::Undefined),
+            (
+                "0; try { 1; throw 0 } catch (e) {}",
+                OwnedValue::Number(0.0),
+            ),
+            (
+                "0; try { while (1) { 1; throw 0 } } catch (e) { var z; }",
+                OwnedValue::Number(0.0),
+            ),
+            (
+                "0; try { 1; throw 0 } catch (e) { 2 }",
+                OwnedValue::Number(2.0),
+            ),
+            (
+                "eval('1; try { 2; throw 0 } catch (e) {}')",
+                OwnedValue::Number(1.0),
+            ),
+            (
+                "l: try { 1 } finally { 2; break l; }",
+                OwnedValue::Number(2.0),
+            ),
+            (
+                "0; l: try { 1 } finally { break l; }",
+                OwnedValue::Number(0.0),
+            ),
+            (
+                "for (var i = 0; i < 2; i++) { try { i } finally { continue; } }",
+                OwnedValue::Undefined,
+            ),
+            ("try { 1 } finally { 2 }", OwnedValue::Number(1.0)),
+            (
+                "m: { l: try { 1 } finally { try { 2 } finally { 3; break m; } } }",
+                OwnedValue::Number(3.0),
+            ),
+            (
+                "l: try { 1 } finally { for (;;) { 4; break; } 5; break l; }",
+                OwnedValue::Number(5.0),
+            ),
+            (
+                "0; try { l: try { 1 } finally { 2; break l; } throw 9 } catch (e) {}",
+                OwnedValue::Number(0.0),
+            ),
         ] {
             assert_eq!(eval(source).unwrap(), expected, "{source:?}");
         }

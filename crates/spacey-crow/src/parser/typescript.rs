@@ -1785,4 +1785,30 @@ mod eval_tests {
             3.0
         );
     }
+
+    #[test]
+    fn test_exported_import_aliases_resolve_across_declarations() {
+        for (source, expected) in [
+            (
+                "enum X { A = 1 } namespace M { export enum E { A = 2 } } \
+                 namespace N { export import X = M.E; } \
+                 namespace N { export enum F { B = X.A } } N.F.B;",
+                2.0,
+            ),
+            (
+                "enum X { A = 1 } namespace M { export enum E { A = 2 } } \
+                 namespace N { export import X = M.E; } \
+                 namespace N.Q { export enum F { B = X.A } } N.Q.F.B;",
+                2.0,
+            ),
+            (
+                "enum X { A = 1 } namespace M { export enum E { A = 's' } } \
+                 namespace N { export enum F { B = X.A } } \
+                 namespace N { export import X = M.E; } N.F.B === 's' && N.F['s'] === undefined ? 1 : 0;",
+                1.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+    }
 }
