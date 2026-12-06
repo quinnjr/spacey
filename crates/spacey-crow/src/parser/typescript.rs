@@ -2750,4 +2750,23 @@ mod eval_tests {
             assert_eq!(number(source), 1.0, "{source}");
         }
     }
+
+    #[test]
+    fn test_type_member_return_types_take_predicates_as_tsc() {
+        for (source, expected) in [
+            ("interface A { m(): asserts this is B; } 1;", 1.0),
+            ("interface A { m(): asserts this; } 2;", 2.0),
+            ("type T = { m(): asserts this }; 3;", 3.0),
+            ("interface A { (): asserts this; } 4;", 4.0),
+            ("declare var o: { m(): asserts this is any }; 5;", 5.0),
+            (
+                "interface A { m(x): x is string; n(): asserts x is number } 6;",
+                6.0,
+            ),
+            ("interface A { m(): number\n  is: string } 7;", 7.0),
+            ("type T = { m(): void\n  is(): void }; 8;", 8.0),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+    }
 }

@@ -3931,14 +3931,9 @@ impl<'a> Parser<'a> {
         }
         if self.check(&TokenKind::Colon) {
             self.advance();
-            if self.check(&TokenKind::Asserts) && self.next_is_name_on_same_line() {
-                self.advance();
-            }
-            self.skip_type()?;
-            if self.check(&TokenKind::Is) {
-                self.advance();
-                self.skip_type()?;
-            }
+            // A type, or a return type's predicate: `asserts this`, or
+            // `x is T` with `is` on the line of `x`.
+            self.skip_type_or_predicate()?;
         }
         Ok(())
     }
