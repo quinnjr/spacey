@@ -3716,7 +3716,7 @@ impl<'a> Parser<'a> {
                             | TokenKind::Protected
                             | TokenKind::Readonly
                     ) && {
-                        let next = self.scanner.peek_token().kind;
+                        let next = next_token(&mut self.scanner.clone()).kind;
                         matches!(
                             next,
                             TokenKind::This | TokenKind::LeftBrace | TokenKind::LeftBracket
@@ -5323,7 +5323,7 @@ fn is_binding_name(kind: &TokenKind) -> bool {
 }
 
 /// The most binding patterns [`skip_binding_pattern`] reads nested.
-const MAX_PATTERN_DEPTH: usize = 64;
+const MAX_PATTERN_DEPTH: usize = 256;
 
 /// Reads, ahead with `scanner`, a binding pattern, `{ a, b: [c] = 1 }` or
 /// `[a, , ...b]`, from `open`, its `{` or `[`, as `tsc`'s lookahead does:
@@ -5398,11 +5398,28 @@ fn skip_binding_element(scanner: &mut Scanner, token: &Token, depth: usize) -> O
 /// Reads ahead past tokens to a `,`, `}`, `]` or `)` outside the brackets
 /// among them: an initializer, whose end it returns; or, `in_brackets`,
 /// the rest of a computed name to its `]`, returning that, and `None` if
-/// a `:` is outside any bracket in it.
+/// it is no expression: a `:` outside any bracket and any `? :` in it, or
+/// two operands with nothing between, as in `[K in keyof T]`.
 fn skip_balanced(scanner: &mut Scanner, in_brackets: bool) -> Option<Token> {
     let mut depth = 0usize;
+    // The `?`s of conditional expressions outside any bracket, each
+    // waiting for its `:`.
+    let mut conditionals = 0usize;
+    let mut after_operand = false;
     loop {
         let token = next_token(scanner);
+        let operand = matches!(
+            token.kind,
+            TokenKind::This | TokenKind::String(_) | TokenKind::Number(_)
+        ) || is_binding_name(&token.kind);
+        if in_brackets && operand && after_operand {
+            return None;
+        }
+        after_operand = operand
+            || matches!(
+                token.kind,
+                TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace
+            );
         match token.kind {
             TokenKind::Eof => return None,
             TokenKind::LeftBrace | TokenKind::LeftBracket | TokenKind::LeftParen => depth += 1,
@@ -5412,7 +5429,10 @@ fn skip_balanced(scanner: &mut Scanner, in_brackets: bool) -> Option<Token> {
                 depth -= 1;
             }
             TokenKind::RightBracket if in_brackets => return Some(token),
-            TokenKind::Colon if in_brackets && depth == 0 => return None,
+            TokenKind::Question if in_brackets && depth == 0 => conditionals += 1,
+            TokenKind::Colon if in_brackets && depth == 0 => {
+                conditionals = conditionals.checked_sub(1)?;
+            }
             TokenKind::Comma
             | TokenKind::RightBrace
             | TokenKind::RightBracket

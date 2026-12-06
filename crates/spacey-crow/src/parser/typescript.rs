@@ -2698,4 +2698,39 @@ mod eval_tests {
         // A type predicate in parentheses is not a type.
         assert!(eval_ts("var c = (x: unknown): (x is string) => true;").is_err());
     }
+
+    #[test]
+    fn test_function_type_lookahead_reads_computed_names_as_expressions() {
+        for (source, expected) in [
+            (
+                "function labels<T>(o: T) { var f = (): ({ [K in keyof T]: string }) => ({} as any); \
+                 return typeof f(); } labels({ a: 1 }) === 'object' ? 1 : 0;",
+                1.0,
+            ),
+            (
+                "var f: ({ [a ? 'b' : 'c']: x }) => number = function () { return 2; }; f({});",
+                2.0,
+            ),
+            (
+                "var f: (private yield: number) => number = function () { return 3; }; f(1);",
+                3.0,
+            ),
+            (
+                "var f: (readonly async: number[]) => number = function () { return 4; }; f([]);",
+                4.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+        let mut pattern = String::from("type T = (");
+        for _ in 0..100 {
+            pattern.push_str("{ a: ");
+        }
+        pattern.push('b');
+        for _ in 0..100 {
+            pattern.push_str(" }");
+        }
+        pattern.push_str(") => void; 5;");
+        assert_eq!(on_big_stack(move || number(&pattern)), 5.0);
+    }
 }
