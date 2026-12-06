@@ -342,6 +342,19 @@ mod tests {
 mod eval_tests {
     use crate::{Engine, Error, OwnedValue};
 
+    /// Asserts that less than `seconds` passed since `started`: a bound on
+    /// the parser's cost, which a run under GC zeal, collecting at every
+    /// allocation of the program run after it, does not measure.
+    fn assert_fast(started: std::time::Instant, seconds: u64) {
+        let took = started.elapsed();
+        if !cfg!(spacey_gc_zeal) {
+            assert!(
+                took < std::time::Duration::from_secs(seconds),
+                "took {took:?}"
+            );
+        }
+    }
+
     fn eval_ts(source: &str) -> Result<OwnedValue, Error> {
         Engine::new().eval_typescript(source)
     }
@@ -521,7 +534,7 @@ mod eval_tests {
         let source = format!("{}1{};", "(a = ".repeat(depth), ")".repeat(depth));
         let started = std::time::Instant::now();
         assert_eq!(number(&source), 1.0);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_fast(started, 5);
     }
 
     #[test]
@@ -865,7 +878,7 @@ mod eval_tests {
             + "N.v2999;";
         let started = std::time::Instant::now();
         assert_eq!(number(&source), 2999.0);
-        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_fast(started, 20);
     }
 
     #[test]
@@ -932,7 +945,7 @@ mod eval_tests {
                 Err(other) => panic!("depth {depth}: {other:?}"),
             }
         }
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_fast(started, 5);
     }
 
     #[test]
@@ -983,7 +996,7 @@ mod eval_tests {
         let source = format!("var a = 1; var r = String({chain}<2); r.length;");
         let started = std::time::Instant::now();
         let ts = eval_ts(&source);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_fast(started, 5);
         assert_eq!(ts, Engine::new().eval(&source), "TS and JS agree");
     }
 
@@ -1160,7 +1173,7 @@ mod eval_tests {
         let path = vec!["A"; 20_000].join(".");
         assert!(eval_ts(&format!("var A = {{}}; import X = {path}; 1;")).is_err());
         assert!(eval_ts(&format!("namespace {path} {{ export var x = 1; }} 1;")).is_err());
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_fast(started, 5);
     }
 
     #[test]
@@ -1193,7 +1206,7 @@ mod eval_tests {
             .collect();
         let started = std::time::Instant::now();
         assert!(eval_ts(&format!("{source}E.A19999;")).is_ok());
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_fast(started, 10);
     }
 
     #[test]
@@ -1336,7 +1349,7 @@ mod eval_tests {
         );
         let started = std::time::Instant::now();
         assert_eq!(number(&source), 50_000.0);
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_fast(started, 10);
     }
 
     #[test]
@@ -1716,10 +1729,6 @@ mod eval_tests {
     }
 
     #[test]
-    #[cfg_attr(
-        spacey_gc_zeal,
-        ignore = "a collection per allocation over 10,000 enum objects outlasts the time limit"
-    )]
     fn test_many_enums_in_one_block_parse_in_linear_time() {
         let mut source = String::from("{ ");
         for i in 0..10_000 {
@@ -1731,7 +1740,7 @@ mod eval_tests {
         source.push_str("} 1");
         let started = std::time::Instant::now();
         assert_eq!(number(&source), 1.0);
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_fast(started, 10);
     }
 
     #[test]
@@ -1890,7 +1899,7 @@ mod eval_tests {
         // However many aliases a name's lookup would take, it follows only
         // so many, and the value is then not constant.
         assert_eq!(number(&source), 1.0);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_fast(started, 5);
     }
 
     #[test]
@@ -2152,7 +2161,7 @@ mod eval_tests {
         }
         let started = std::time::Instant::now();
         let result = eval_ts(&source);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_fast(started, 5);
         assert!(
             matches!(&result, Err(crate::Error::SyntaxError(message)) if message.contains("nesting too deep")),
             "{result:?}"
