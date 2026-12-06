@@ -2769,4 +2769,50 @@ mod eval_tests {
             assert_eq!(number(source), expected, "{source}");
         }
     }
+
+    #[test]
+    fn test_types_end_at_line_breaks_as_tsc() {
+        for (source, expected) in [
+            ("interface A { m(): Foo\n<T>(x: T): T }\n1;", 1.0),
+            ("interface A { m(): this\n(x: number): void }\n2;", 2.0),
+            ("type T = { a: Foo\n<U>(x: U): U }; 3;", 3.0),
+            ("var x: Foo\n<number>4;", 4.0),
+            (
+                "interface L { item(i: number): Element\n<T extends Element>(sel: string): T }\n5;",
+                5.0,
+            ),
+            ("interface A { a: Foo.Bar\n<T>(): void } 7;", 7.0),
+            ("declare var v: Foo\n<T>(x: T) => T\n8;", 8.0),
+            ("interface A { readonly\n a: number } 9;", 9.0),
+            (
+                "interface A { m(): Foo<T>; n(): Foo.Bar<T>; o(): this } 10;",
+                10.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn test_parameters_named_asserts_take_predicates() {
+        for (source, expected) in [
+            (
+                "function f(asserts: any): asserts is string { return typeof asserts === 'string'; } \
+                 f('x') ? 1 : 0;",
+                1.0,
+            ),
+            (
+                "var g = (asserts: unknown): asserts is number => true; g(1) ? 2 : 0;",
+                2.0,
+            ),
+            ("interface I { m(asserts: any): asserts is string } 3;", 3.0),
+            (
+                "function h(asserts: any): asserts asserts is string {} 4;",
+                4.0,
+            ),
+            ("function k(x: any): asserts x {} 5;", 5.0),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+    }
 }

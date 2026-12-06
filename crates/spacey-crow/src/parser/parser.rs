@@ -3201,12 +3201,15 @@ impl<'a> Parser<'a> {
     /// Skips a return type, which may be a type predicate: `x is T`,
     /// `asserts x` or `asserts x is T`.
     fn skip_type_or_predicate(&mut self) -> Result<(), Error> {
-        // `asserts x`, `asserts this`
+        // `asserts x`, `asserts this`; but in `asserts is T`, `asserts`
+        // names the parameter.
         if self.check(&TokenKind::Asserts)
-            && (self.next_is_name_on_same_line()
-                || self
-                    .peek_on_same_line()
-                    .is_some_and(|next| next.kind == TokenKind::This))
+            && self.peek_on_same_line().is_some_and(|next| {
+                next.kind == TokenKind::This
+                    || (next.kind != TokenKind::Is
+                        && (matches!(next.kind, TokenKind::Identifier(_))
+                            || next.kind.is_typescript_keyword()))
+            })
         {
             self.advance();
         }
@@ -3313,13 +3316,16 @@ impl<'a> Parser<'a> {
                     "number" | "string" | "boolean" | "symbol" | "bigint" | "object" | "undefined"
                 );
                 self.advance();
-                if self.check(&TokenKind::LessThan) && !keyword_type {
+                // Type arguments start on the line of the name, as `tsc`
+                // reads them: a `<` on the next line starts something else,
+                // such as a generic call signature.
+                if self.check(&TokenKind::LessThan) && !keyword_type && !self.newline_before() {
                     self.with_conditional_extends(false, Self::skip_type_arguments)?;
                 }
                 while self.check(&TokenKind::Dot) {
                     self.advance();
                     self.expect_identifier()?;
-                    if self.check(&TokenKind::LessThan) {
+                    if self.check(&TokenKind::LessThan) && !self.newline_before() {
                         self.with_conditional_extends(false, Self::skip_type_arguments)?;
                     }
                 }
@@ -3393,11 +3399,9 @@ impl<'a> Parser<'a> {
                 self.skip_type_parameters()?;
                 self.skip_function_type()?;
             }
+            // The `this` type.
             TokenKind::This => {
                 self.advance();
-                if self.check(&TokenKind::LeftParen) {
-                    self.skip_parenthesized_type()?;
-                }
             }
             // A constructor type, `new <T>(x: T) => C`.
             TokenKind::New => {
@@ -3863,7 +3867,10 @@ impl<'a> Parser<'a> {
             TokenKind::Readonly | TokenKind::Plus | TokenKind::Minus
         ) || matches!(&self.current.kind, TokenKind::Identifier(word) if word == "get" || word == "set")
         {
-            let next = self.scanner.peek_token().kind;
+            // A modifier's member name is on its line.
+            let Some(next) = self.peek_on_same_line().map(|token| token.kind) else {
+                break;
+            };
             let name_follows = next.identifier_name().is_some()
                 || matches!(
                     next,
