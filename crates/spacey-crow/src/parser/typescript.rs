@@ -2287,4 +2287,158 @@ mod eval_tests {
         );
         assert!(eval_ts("enum E { [x] = 1 }").is_err());
     }
+
+    #[test]
+    fn test_later_lexical_declarations_hide_outer_consts() {
+        for (source, expected) in [
+            (
+                "const x = 1; function f() { function g() { enum E { A = x } return E.A; } \
+                 const x = 2; return g(); } f();",
+                2.0,
+            ),
+            (
+                "const x = 1; var f = () => { function g() { enum E { A = x } return E.A; } \
+                 let x = 2; return g(); }; f();",
+                2.0,
+            ),
+            (
+                "const x = 1; namespace N { export function g() { enum E { A = x } return E.A; } \
+                 const x = 2; } N.g();",
+                2.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+        // A later `const` of a constant value is folded where it is used
+        // from a function, as `tsc` does.
+        assert_eq!(
+            eval_ts(
+                "function f() { function g() { enum E { A = x } return Object.keys(E).join(); } \
+                 const x = 'b'; return g(); } f();"
+            )
+            .unwrap(),
+            OwnedValue::String("A".into())
+        );
+    }
+
+    #[test]
+    fn test_for_in_variables_hide_outer_consts() {
+        for source in [
+            "function f(o) { const x = 1; var r; for (const x in o) { enum E { A = <any>x } \
+             r = Object.keys(E).join(); } return r; } f({ q: 1 });",
+            "function f(o) { const x = 1; var r; for (let x in o) { enum E { A = <any>x } \
+             r = Object.keys(E).join(); } return r; } f({ q: 1 });",
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String("A,q".into())),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_constant_folding_is_bounded() {
+        // Strings that double, in a function never called.
+        let mut source = String::from("function f() { const c0 = 'xxxxxxxx'; ");
+        for i in 1..=40 {
+            source.push_str(&format!("const c{i} = c{} + c{}; ", i - 1, i - 1));
+        }
+        source.push_str("} 'done';");
+        assert_eq!(eval_ts(&source).unwrap(), OwnedValue::String("done".into()));
+        // Too deep to evaluate: fails as the same `var` does.
+        let sum = vec!["1"; 3000].join("+");
+        for source in [
+            format!("const x = {sum}; x;"),
+            format!("enum E {{ A = {sum} }} E.A;"),
+        ] {
+            let result = on_big_stack(move || eval_ts(&source));
+            assert!(
+                matches!(&result, Ok(OwnedValue::Number(n)) if *n == 3000.0)
+                    || matches!(&result, Err(crate::Error::SyntaxError(_))),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_consts_fold_through_later_blocks_and_aliases() {
+        for (source, expected) in [
+            (
+                "namespace N { export function g() { enum E { A = x } return Object.keys(E).join(); } } \
+                 namespace N { export const x = 'b'; } N.g();",
+                "A",
+            ),
+            (
+                "namespace N { export const p = 'a'; } import q = N.p; enum E { X = q } \
+                 Object.keys(E).join();",
+                "X",
+            ),
+            (
+                "namespace N { export const p = 'a'; } namespace M { export import q = N.p; } \
+                 namespace M { export enum E { X = q } } Object.keys(M.E).join();",
+                "X",
+            ),
+            (
+                "const a = 'o'; namespace N { namespace a { } export enum E { X = a } } \
+                 Object.keys(N.E).join();",
+                "X",
+            ),
+            // A namespace with a value hides the outer `const`.
+            (
+                "const a = 'o'; namespace N { namespace a { var v = 1; } export enum E { X = <any>a } } \
+                 typeof N.E.X;",
+                "object",
+            ),
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String(expected.into())),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ambient_namespace_functions_and_classes_are_members() {
+        for (source, expected) in [
+            (
+                "function f() { return 'global'; } namespace D { export var d = 1; } \
+                 (D as any).f = () => 'member'; declare namespace D { function f(): string } \
+                 namespace D { export var r = f(); } D.r;",
+                "member",
+            ),
+            (
+                "var C = 1; declare namespace D { class C {} } namespace D { export var r = typeof C; } \
+                 D.r;",
+                "undefined",
+            ),
+            (
+                "var C = 1; declare namespace D { abstract class C {} } \
+                 namespace D { export var r = typeof C; } D.r;",
+                "undefined",
+            ),
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String(expected.into())),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_enum_values_with_assertions_are_not_folded() {
+        for (source, expected) in [
+            ("enum E { A = 'a' as any } Object.keys(E).join();", "A,a"),
+            ("enum E { A = <any>'a' } Object.keys(E).join();", "A,a"),
+            ("enum E { A = ('a') } Object.keys(E).join();", "A"),
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String(expected.into())),
+                "{source}"
+            );
+        }
+    }
 }

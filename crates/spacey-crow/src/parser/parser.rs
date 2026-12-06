@@ -1,6 +1,8 @@
 //! The main parser implementation.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::Error;
 use crate::ast::*;
@@ -351,6 +353,18 @@ pub struct Parser<'a> {
     /// TypeScript: the constant values of the `const`s namespaces export,
     /// by key (`N.x`), as found so far (see [`Binding::Const`]).
     namespace_consts: HashMap<String, ConstValue>,
+    /// TypeScript: [`Parser::namespace_consts`] as the first pass found
+    /// them, for a function to use those declared further on.
+    known_namespace_consts: HashMap<String, ConstValue>,
+    /// TypeScript: the `let`, `const` and class names each scope declares
+    /// (see [`EnumScope::lexical`]), with the constant values of the
+    /// `const`s; and as the first pass found them, which a scope declares
+    /// from its start, as one that runs later may use them.
+    lexical_names: HashMap<usize, HashMap<String, Binding>>,
+    known_lexical_names: HashMap<usize, HashMap<String, Binding>>,
+    /// TypeScript: the bytes of string constants left to build (see
+    /// [`ConstLimits`]).
+    constant_string_bytes: Cell<usize>,
     /// TypeScript: how many type assertions (`x as T`, `<T>x`, `x!`) have
     /// been skipped; a `const` whose value has one has no constant value.
     type_assertions: usize,
@@ -412,6 +426,10 @@ impl<'a> Parser<'a> {
             namespace_aliases: HashMap::new(),
             known_namespace_aliases: HashMap::new(),
             namespace_consts: HashMap::new(),
+            known_namespace_consts: HashMap::new(),
+            lexical_names: HashMap::new(),
+            known_lexical_names: HashMap::new(),
+            constant_string_bytes: Cell::new(CONSTANT_STRING_BUDGET),
             type_assertions: 0,
             known_enum_values: HashMap::new(),
             instantiated_namespaces: HashSet::new(),
@@ -459,6 +477,10 @@ impl<'a> Parser<'a> {
             namespace_aliases: HashMap::new(),
             known_namespace_aliases: HashMap::new(),
             namespace_consts: HashMap::new(),
+            known_namespace_consts: HashMap::new(),
+            lexical_names: HashMap::new(),
+            known_lexical_names: HashMap::new(),
+            constant_string_bytes: Cell::new(CONSTANT_STRING_BUDGET),
             type_assertions: 0,
             known_enum_values: HashMap::new(),
             instantiated_namespaces: HashSet::new(),
@@ -587,7 +609,8 @@ impl<'a> Parser<'a> {
         self.known_instantiated_namespaces = std::mem::take(&mut self.instantiated_namespaces);
         self.enum_members.clear();
         self.enum_values.clear();
-        self.namespace_consts.clear();
+        self.known_namespace_consts = std::mem::take(&mut self.namespace_consts);
+        self.known_lexical_names = std::mem::take(&mut self.lexical_names);
         self.known_hoisted_names = std::mem::take(&mut self.hoisted_names);
         self.enter_program_enum_scope();
         self.restore(start);
@@ -1133,7 +1156,7 @@ impl<'a> Parser<'a> {
     fn parse_function_body_ts(&mut self) -> Result<Vec<Statement>, Error> {
         let start = self.current.span.start;
         let outer_scope = self.declaration_scope.replace(start);
-        self.enter_enum_scope(None, Some(start));
+        self.enter_enum_scope(None, Some(start), start);
         let body = self.parse_body();
         self.enum_scopes.pop();
         self.declaration_scope = outer_scope;
@@ -1193,7 +1216,12 @@ impl<'a> Parser<'a> {
     /// `hoisting` is the key of a function, namespace body or the program,
     /// whose `var` and function declarations, those further on included,
     /// it declares too; `None` for a block.
-    fn enter_enum_scope(&mut self, namespace: Option<String>, hoisting: Option<usize>) {
+    fn enter_enum_scope(
+        &mut self,
+        namespace: Option<String>,
+        hoisting: Option<usize>,
+        start: usize,
+    ) {
         let mut names: HashMap<String, Binding> = self
             .pending_parameters
             .drain(..)
@@ -1204,10 +1232,17 @@ impl<'a> Parser<'a> {
                 names.entry(name.clone()).or_insert_with(|| binding.clone());
             }
         }
+        // Its `let`s and `const`s, which hide outer names from its start.
+        if let Some(lexical) = self.known_lexical_names.get(&start) {
+            for (name, binding) in lexical {
+                names.entry(name.clone()).or_insert_with(|| binding.clone());
+            }
+        }
         self.enum_scopes.push(EnumScope {
             names,
             namespace,
             hoisting,
+            lexical: Some(start),
             renamed: HashMap::new(),
         });
     }
@@ -1215,7 +1250,7 @@ impl<'a> Parser<'a> {
     /// TypeScript: starts the scopes of a pass with the program's.
     fn enter_program_enum_scope(&mut self) {
         self.enum_scopes.clear();
-        self.enter_enum_scope(None, Some(usize::MAX));
+        self.enter_enum_scope(None, Some(usize::MAX), usize::MAX);
     }
 
     /// TypeScript: notes the parameters of the function whose body is
@@ -1299,7 +1334,15 @@ impl<'a> Parser<'a> {
             let key = format!("{}.{}", self.namespace_path.join("."), name.name);
             self.namespace_consts.insert(key, value);
         } else if let Some(scope) = self.enum_scopes.last_mut() {
-            scope.names.insert(name.name.clone(), Binding::Const(value));
+            scope
+                .names
+                .insert(name.name.clone(), Binding::Const(value.clone()));
+            if let Some(start) = scope.lexical {
+                self.lexical_names
+                    .entry(start)
+                    .or_default()
+                    .insert(name.name.clone(), Binding::Const(value));
+            }
         }
     }
 
@@ -1312,12 +1355,16 @@ impl<'a> Parser<'a> {
                 &self.enum_scopes,
                 &self.enum_values,
                 &self.enum_members,
-                &self.namespace_consts,
+                [&self.known_namespace_consts, &self.namespace_consts],
                 &members,
                 (path, member, dotted),
             )
         };
-        evaluate_constant(value, &[], &HashMap::new(), &others)
+        let limits = ConstLimits {
+            stack_budget: self.stack_budget,
+            string_bytes: &self.constant_string_bytes,
+        };
+        evaluate_constant(value, &[], &HashMap::new(), &others, &limits)
     }
 
     fn note_declared_name(&mut self, name: &Identifier, hoisted: bool) {
@@ -1332,10 +1379,22 @@ impl<'a> Parser<'a> {
         let Some(scope) = scope else {
             return;
         };
-        scope
-            .names
-            .entry(name.name.clone())
-            .or_insert(Binding::Value);
+        if hoisted {
+            scope
+                .names
+                .entry(name.name.clone())
+                .or_insert(Binding::Value);
+        } else {
+            // A `let` or `const`: its value is noted after (see
+            // `note_constant`).
+            scope.names.insert(name.name.clone(), Binding::Value);
+            if let Some(start) = scope.lexical {
+                self.lexical_names
+                    .entry(start)
+                    .or_default()
+                    .insert(name.name.clone(), Binding::Value);
+            }
+        }
         if hoisted && let Some(key) = scope.hoisting {
             self.hoisted_names
                 .entry(key)
@@ -1444,7 +1503,26 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    #[inline(always)]
     fn parse_for_statement(&mut self) -> Result<Statement, Error> {
+        if self.is_typescript_mode() {
+            return self.parse_for_statement_ts();
+        }
+        self.parse_for_statement_inner()
+    }
+
+    /// TypeScript: [`Parser::parse_for_statement`], whose `let` and
+    /// `const` declarations are in a scope of their own.
+    #[inline(never)]
+    fn parse_for_statement_ts(&mut self) -> Result<Statement, Error> {
+        let start = self.current.span.start;
+        self.enter_enum_scope(None, None, start);
+        let statement = self.parse_for_statement_inner();
+        self.enum_scopes.pop();
+        statement
+    }
+
+    fn parse_for_statement_inner(&mut self) -> Result<Statement, Error> {
         self.advance(); // consume 'for'
         self.expect(&TokenKind::LeftParen)?;
 
@@ -1652,8 +1730,9 @@ impl<'a> Parser<'a> {
     /// (see [`Parser::declaration_scope`]).
     #[inline(never)]
     fn parse_block_statements_ts(&mut self) -> Result<Vec<Statement>, Error> {
-        let outer_scope = self.declaration_scope.replace(self.current.span.start);
-        self.enter_enum_scope(None, None);
+        let start = self.current.span.start;
+        let outer_scope = self.declaration_scope.replace(start);
+        self.enter_enum_scope(None, None, start);
         let body = self.parse_statement_list();
         let scope = self.enum_scopes.pop();
         self.declaration_scope = outer_scope;
@@ -2257,7 +2336,8 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_arrow_expression_body_ts(&mut self) -> Result<Expression, Error> {
         // A body of its own, in which nothing is hoisted.
-        self.enter_enum_scope(None, Some(self.current.span.start));
+        let start = self.current.span.start;
+        self.enter_enum_scope(None, Some(start), start);
         let body = self.parse_assignment();
         self.enum_scopes.pop();
         body
@@ -4242,6 +4322,21 @@ impl<'a> Parser<'a> {
                         .or_default()
                         .insert(inner);
                 }
+                // Its functions and classes are its members.
+                TokenKind::Function | TokenKind::Class | TokenKind::Abstract => {
+                    let mut scanner = self.scanner.clone();
+                    let mut next = next_token(&mut scanner);
+                    if self.check(&TokenKind::Abstract) && next.kind == TokenKind::Class {
+                        next = next_token(&mut scanner);
+                    }
+                    let member = next.kind.identifier_name().map(str::to_owned);
+                    self.namespace_exports
+                        .entry(path.clone())
+                        .or_default()
+                        .extend(member);
+                    instantiated = true;
+                    self.skip_ambient_statement()?;
+                }
                 // Its variables are its members.
                 TokenKind::Var | TokenKind::Let | TokenKind::Const => {
                     let variables = self.skip_declared_variables(true)?;
@@ -4359,7 +4454,11 @@ impl<'a> Parser<'a> {
                 ..EnumScope::default()
             });
         }
-        self.enter_enum_scope(Some(self.namespace_path.join(".")), Some(body_start));
+        self.enter_enum_scope(
+            Some(self.namespace_path.join(".")),
+            Some(body_start),
+            body_start,
+        );
         let result = self.parse_namespace_body_statements(name);
         self.enum_scopes
             .truncate(self.enum_scopes.len() - 1 - outer.len());
@@ -4600,6 +4699,9 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LeftBrace)?;
 
         let mut members: Vec<(String, Option<Expression>)> = Vec::new();
+        // Whether each member's value has a type assertion, `"a" as any`,
+        // which `tsc` does not evaluate.
+        let mut asserted_members: Vec<bool> = Vec::new();
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
             let member_name = match &self.current.kind {
                 TokenKind::String(name) => {
@@ -4622,12 +4724,14 @@ impl<'a> Parser<'a> {
                 }
                 _ => self.expect_identifier_name()?.name,
             };
+            let assertions = self.type_assertions;
             let value = if self.check(&TokenKind::Equal) {
                 self.advance();
                 Some(self.with_in_allowed(true, Self::parse_assignment)?)
             } else {
                 None
             };
+            asserted_members.push(assertions != self.type_assertions);
             members.push((member_name, value));
             if !self.check(&TokenKind::Comma) {
                 break;
@@ -4689,7 +4793,11 @@ impl<'a> Parser<'a> {
                 &self.instantiated_namespaces,
             ],
         };
-        let namespace_consts = &self.namespace_consts;
+        let namespace_consts = [&self.known_namespace_consts, &self.namespace_consts];
+        let limits = ConstLimits {
+            stack_budget: self.stack_budget,
+            string_bytes: &self.constant_string_bytes,
+        };
         let others = |path: &[&str], member: &str, dotted: bool| {
             other_constant(
                 enum_scopes,
@@ -4718,12 +4826,17 @@ impl<'a> Parser<'a> {
         // Whether the previous member is a string constant, after which a
         // member needs a value of its own.
         let mut previous_string = false;
-        for (name, value) in members {
+        for ((name, value), asserted) in members.into_iter().zip(asserted_members) {
             let (value, constant) = match value {
                 Some(mut value) => {
                     qualifier.qualify_expression(&mut value)?;
                     let own = [object.name.as_str(), enum_name.name.as_str()];
-                    match evaluate_constant(&value, &own, &values, &others) {
+                    let folded = if asserted {
+                        None
+                    } else {
+                        evaluate_constant(&value, &own, &values, &others, &limits)
+                    };
+                    match folded {
                         // `tsc` writes a constant's value in place.
                         Some(constant) => (constant.expression(), Some(constant)),
                         None => (value, None),
@@ -4864,7 +4977,8 @@ fn declaration_key_in(path: &[String], scope: Option<usize>, name: &str, exporte
 #[derive(Debug, Clone, PartialEq)]
 enum ConstValue {
     Number(f64),
-    String(String),
+    /// Shared, so that a value is not copied each time it is used.
+    String(Arc<str>),
 }
 
 impl ConstValue {
@@ -4879,7 +4993,7 @@ impl ConstValue {
                 })
             }
             ConstValue::Number(n) => Expression::Literal(Literal::Number(*n)),
-            ConstValue::String(text) => Expression::Literal(Literal::String(text.clone())),
+            ConstValue::String(text) => Expression::Literal(Literal::String(text.to_string())),
         }
     }
 }
@@ -5054,6 +5168,9 @@ struct EnumScope {
     /// and function declarations go to, its key in
     /// [`Parser::hoisted_names`]; `None` for a block.
     hoisting: Option<usize>,
+    /// The scope's key in [`Parser::lexical_names`]: the offset at which
+    /// it starts; `None` for the outer names of a namespace.
+    lexical: Option<usize>,
     /// For a block, the enums declared in it, each with the variable that
     /// holds it in place of its name (see [`block_enum_variable`]).
     renamed: HashMap<String, Identifier>,
@@ -5074,19 +5191,21 @@ struct EnumScope {
 /// namespace exports, or of the name `member` alone when `path` is empty;
 /// `dotted` as for [`resolve_entity`]. A member of an enum not declared
 /// yet in this pass, as in a function that runs after it is, has the
-/// value the first pass found.
+/// value the first pass found; so has a `const` (`consts`: as the first
+/// pass found them, and as found so far).
 fn other_constant(
     scopes: &[EnumScope],
     values: &HashMap<String, HashMap<String, ConstValue>>,
     enum_members: &HashMap<String, HashSet<String>>,
-    consts: &HashMap<String, ConstValue>,
+    consts: [&HashMap<String, ConstValue>; 2],
     members: &NamespaceMembers<'_>,
     (path, member, dotted): (&[&str], &str, bool),
 ) -> Option<ConstValue> {
+    let mut hops = MAX_ALIAS_HOPS;
     if path.is_empty() {
-        return resolve_const(scopes, consts, members, member);
+        return resolve_const(scopes, values, consts, members, member, &mut hops);
     }
-    let key = resolve_entity(scopes, values, members, path, dotted)?;
+    let key = resolve_entity_through_aliases(scopes, values, members, path, dotted, &mut hops)?;
     let declared = enum_members
         .get(&key)
         .is_some_and(|names| names.contains(member));
@@ -5096,29 +5215,74 @@ fn other_constant(
     }
     // `N.x`, a `const` the namespace `N` exports.
     if dotted && !values.contains_key(&key) && !members.enums.contains_key(&key) {
-        return consts.get(&format!("{key}.{member}")).cloned();
+        return namespace_const(consts, &key, member);
     }
     None
 }
 
+/// The constant value of `member`, a `const` the namespace `key` exports.
+fn namespace_const(
+    consts: [&HashMap<String, ConstValue>; 2],
+    key: &str,
+    member: &str,
+) -> Option<ConstValue> {
+    let [known, current] = consts;
+    let key = format!("{key}.{member}");
+    current.get(&key).or_else(|| known.get(&key)).cloned()
+}
+
 /// The constant value of the name `name`, a `const` declared in a scope
-/// around, or exported by a namespace the scopes are in.
+/// around, or exported by a namespace the scopes are in, or one an import
+/// alias names (`import q = N.p`); following at most `hops` aliases.
 fn resolve_const(
     scopes: &[EnumScope],
-    consts: &HashMap<String, ConstValue>,
+    values: &HashMap<String, HashMap<String, ConstValue>>,
+    consts: [&HashMap<String, ConstValue>; 2],
     members: &NamespaceMembers<'_>,
     name: &str,
+    hops: &mut usize,
 ) -> Option<ConstValue> {
-    for scope in scopes.iter().rev() {
+    for (depth, scope) in scopes.iter().enumerate().rev() {
         match scope.names.get(name) {
             Some(Binding::Const(value)) => return Some(value.clone()),
+            // A namespace of types alone is no value.
+            Some(Binding::Entity(Some(key))) if members.is_types_only(key, values) => {}
+            Some(Binding::Alias(target)) => {
+                let (member, path) = target.split_last()?;
+                if path.is_empty() {
+                    return None;
+                }
+                *hops = hops.checked_sub(1)?;
+                let path: Vec<&str> = path.iter().map(String::as_str).collect();
+                let key = resolve_entity_through_aliases(
+                    &scopes[..=depth],
+                    values,
+                    members,
+                    &path,
+                    true,
+                    hops,
+                )?;
+                return namespace_const(consts, &key, member);
+            }
             Some(_) => return None,
             None => {}
         }
         if let Some(namespace) = &scope.namespace {
-            let key = format!("{namespace}.{name}");
-            if let Some(value) = consts.get(&key) {
-                return Some(value.clone());
+            if let Some(value) = namespace_const(consts, namespace, name) {
+                return Some(value);
+            }
+            // `export import q = N.p` in another declaration.
+            if let Some(target) = members.alias(&format!("{namespace}.{name}")) {
+                let (member, path) = target.path.split_last()?;
+                if path.is_empty() {
+                    return None;
+                }
+                let target = AliasTarget {
+                    path: path.to_vec(),
+                    steps: target.steps.clone(),
+                };
+                let key = resolve_alias_target(&target, values, members, &[], hops)?;
+                return namespace_const(consts, &key, member);
             }
             let exported = members.exports.iter().any(|exports| {
                 exports
@@ -5218,11 +5382,20 @@ fn evaluate_constant(
     own: &[&str],
     values: &HashMap<String, ConstValue>,
     others: &OtherEnums<'_>,
+    limits: &ConstLimits<'_>,
 ) -> Option<ConstValue> {
-    let evaluate = |expression: &Expression| evaluate_constant(expression, own, values, others);
+    // Too deep to evaluate here: not a constant, and the code that is
+    // left reports the depth.
+    if stack_budget::exceeds(limits.stack_budget) {
+        return None;
+    }
+    let evaluate =
+        |expression: &Expression| evaluate_constant(expression, own, values, others, limits);
     match value {
         Expression::Literal(Literal::Number(n)) => Some(ConstValue::Number(*n)),
-        Expression::Literal(Literal::String(text)) => Some(ConstValue::String(text.clone())),
+        Expression::Literal(Literal::String(text)) => {
+            Some(ConstValue::String(text.as_str().into()))
+        }
         Expression::Unary(UnaryExpression { operator, argument }) => {
             let ConstValue::Number(n) = evaluate(argument)? else {
                 return None;
@@ -5241,11 +5414,9 @@ fn evaluate_constant(
         }) => {
             let (left, right) = (evaluate(left)?, evaluate(right)?);
             match (operator, left, right) {
-                (BinaryOperator::Add, ConstValue::String(a), b) => {
-                    Some(ConstValue::String(a + &b.to_text()))
-                }
-                (BinaryOperator::Add, a, ConstValue::String(b)) => {
-                    Some(ConstValue::String(a.to_text() + &b))
+                (BinaryOperator::Add, a @ ConstValue::String(_), b)
+                | (BinaryOperator::Add, a, b @ ConstValue::String(_)) => {
+                    limits.concatenate(&a.to_text(), &b.to_text())
                 }
                 (operator, ConstValue::Number(a), ConstValue::Number(b)) => {
                     numeric_operation(operator, a, b).map(ConstValue::Number)
@@ -5268,12 +5439,40 @@ fn evaluate_constant(
     }
 }
 
+/// The longest string constant folded, in bytes.
+const MAX_CONSTANT_STRING: usize = 1 << 20;
+
+/// The bytes of string constants a parse may build, in all.
+const CONSTANT_STRING_BUDGET: usize = 16 << 20;
+
+/// What evaluating constants may use: the parser's stack budget, and the
+/// bytes left of [`CONSTANT_STRING_BUDGET`]; past either, a value is not
+/// folded, as source code that builds strings without bound, or nests
+/// too deep, would otherwise exhaust memory or the stack.
+struct ConstLimits<'a> {
+    stack_budget: usize,
+    string_bytes: &'a Cell<usize>,
+}
+
+impl ConstLimits<'_> {
+    /// `a + b`, within the limits.
+    fn concatenate(&self, a: &str, b: &str) -> Option<ConstValue> {
+        let length = a.len() + b.len();
+        let left = self.string_bytes.get();
+        if length > MAX_CONSTANT_STRING || length > left {
+            return None;
+        }
+        self.string_bytes.set(left - length);
+        Some(ConstValue::String(format!("{a}{b}").into()))
+    }
+}
+
 impl ConstValue {
     /// The value as a string, as JavaScript's `+` makes it.
     fn to_text(&self) -> String {
         match self {
             ConstValue::Number(n) => crate::machine::convert::number_to_string(*n),
-            ConstValue::String(text) => text.clone(),
+            ConstValue::String(text) => text.to_string(),
         }
     }
 }
