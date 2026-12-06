@@ -740,7 +740,13 @@ impl<'i> Compiler<'i> {
         let _scope = StackScope::enter();
         self.state.strict = has_use_strict(&program.body)
             || self.eval_scope.as_ref().is_some_and(|scope| scope.strict);
-        if arrow_scan::body_arrow_uses(&program.body).this {
+        // Eval code called in an arrow function has the `this` of the code
+        // around the arrow, as the arrow has.
+        self.state.is_arrow = self
+            .eval_scope
+            .as_ref()
+            .is_some_and(|scope| scope.lexical_this);
+        if !self.state.is_arrow && arrow_scan::body_arrow_uses(&program.body).this {
             self.declare_lexical_this()?;
         }
         self.hoist_declarations(&program.body)?;
@@ -2313,6 +2319,7 @@ impl<'i> Compiler<'i> {
             withs: with_count(withs),
             var_object: var_object.map(with_count),
             strict: self.state.strict,
+            lexical_this: self.state.is_arrow,
         })
     }
 

@@ -161,6 +161,13 @@ fn expression(expr: &Expression, in_arrow: bool, uses: &mut ArrowUses) {
             expression(&a.right, in_arrow, uses);
         }
         Expression::Call(c) => {
+            // Eval code called in an arrow may use either.
+            if in_arrow
+                && matches!(c.callee.as_ref(), Expression::Identifier(id) if id.name == "eval")
+            {
+                uses.this = true;
+                uses.arguments = true;
+            }
             expression(&c.callee, in_arrow, uses);
             for argument in &c.arguments {
                 expression(argument, in_arrow, uses);
@@ -218,6 +225,13 @@ mod tests {
             }
         );
         assert!(uses("if (x) { for (;;) { h(() => { return this.y; }); } }").this);
+        assert_eq!(
+            uses("var e = () => eval(s);"),
+            ArrowUses {
+                this: true,
+                arguments: true
+            }
+        );
     }
 
     #[test]

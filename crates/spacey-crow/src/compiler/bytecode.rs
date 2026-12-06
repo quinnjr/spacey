@@ -106,6 +106,7 @@ pub enum Constant {
 ///     withs: 0,
 ///     var_object: None,
 ///     strict: false,
+///     lexical_this: false,
 /// };
 /// assert_eq!(scope.binding("x").map(|b| b.capture.index), Some(0));
 /// assert!(scope.binding("y").is_none());
@@ -128,6 +129,10 @@ pub struct EvalScope {
     /// Whether the call site is strict code, which makes the eval code
     /// strict (ES5 10.1.1).
     pub strict: bool,
+    /// Whether the call site is in an arrow function, whose `this` the eval
+    /// code takes from the code around it, as the arrow does: through the
+    /// binding `#this` among [`EvalScope::bindings`].
+    pub lexical_this: bool,
 }
 
 impl EvalScope {

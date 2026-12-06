@@ -2874,6 +2874,33 @@ mod eval_tests {
                 true,
             ),
             ("var a = () => typeof arguments; a() === 'undefined';", true),
+            (
+                "var o = {}; function f() { var a = () => eval('this'); return a.call(1); } \
+                 f.call(o) === o;",
+                true,
+            ),
+            (
+                "var o = {}; (function () { return () => eval('this'); }).call(o)() === o;",
+                true,
+            ),
+            (
+                "var o = {}; function f() { var a = () => eval('() => this'); return a.call(1).call(2); } \
+                 f.call(o) === o;",
+                true,
+            ),
+            (
+                "function f() { return (() => eval('arguments.length'))(); } f(1, 2, 3) === 3;",
+                true,
+            ),
+            (
+                "var o = {}; function f() { return (() => eval('eval(\"this\")'))(); } f.call(o) === o;",
+                true,
+            ),
+            (
+                "var o = {}; function f() { return eval('(() => this)').call(1); } f.call(o) === o;",
+                true,
+            ),
+            ("var e = () => eval('this'); e.call(1) === this;", true),
         ] {
             assert_eq!(
                 eval_ts(source).map_err(|e| format!("{e:?}")),
