@@ -2441,4 +2441,74 @@ mod eval_tests {
             );
         }
     }
+
+    #[test]
+    fn test_statements_at_the_start_of_a_block_keep_their_own_scopes() {
+        for source in [
+            "const c = 'x'; function f() { for (const c = 'y'; ;) { break; } enum E { A = c } \
+             return E; } f().A;",
+            "const c = 'x'; function f() { for (let c = 0; c < 1; c++) {} enum E { A = c } \
+             return E; } f().A;",
+            "const c = 'x'; var g = () => { for (const c = 'y'; ;) { break; } enum E { A = c } \
+             return E; }; g().A;",
+            "const c = 'x'; function f() { switch (1) { case 1: let c = 0; } enum E { A = c } \
+             return E; } f().A;",
+            "const c = 'x'; function f() { switch (1) { case 1: const c = 'y'; } enum E { A = c } \
+             return E; } f().A;",
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String("x".into())),
+                "{source}"
+            );
+        }
+        // An enum declared in a case is the switch's own.
+        assert_eq!(
+            eval_ts(
+                "function f(n) { switch (n) { case 1: enum E { A = 'a' } return E.A; } \
+                 return typeof E; } f(1) + f(2);"
+            )
+            .unwrap(),
+            OwnedValue::String("aundefined".into())
+        );
+    }
+
+    #[test]
+    fn test_later_namespace_consts_fold_only_in_functions() {
+        for (source, expected) in [
+            (
+                "namespace N { export enum E { A = N.c } } namespace N { export const c = 1; } \
+                 typeof N.E.A + ':' + N.E.A;",
+                "undefined:undefined",
+            ),
+            (
+                "namespace N { export var z = 0; } namespace M { import q = N.p; export enum E { A = q } } \
+                 namespace N { export const p = 1; } String(M.E.A);",
+                "undefined",
+            ),
+            (
+                "namespace N { export function g() { enum E { A = N.c } return Object.keys(E).join(); } } \
+                 namespace N { export const c = 's'; } N.g();",
+                "A",
+            ),
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String(expected.into())),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_both_passes_have_the_whole_string_budget() {
+        // Twelve folds of 1 MiB, over half the budget, then an enum, which
+        // takes a second pass.
+        let mut source = format!("const a = '{}';", "x".repeat(512 * 1024));
+        for i in 0..12 {
+            source.push_str(&format!("const b{i} = a + a; "));
+        }
+        source.push_str("enum E { A = b11 } Object.keys(E).length;");
+        assert_eq!(number(&source), 1.0);
+    }
 }

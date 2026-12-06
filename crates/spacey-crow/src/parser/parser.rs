@@ -360,8 +360,8 @@ pub struct Parser<'a> {
     /// (see [`EnumScope::lexical`]), with the constant values of the
     /// `const`s; and as the first pass found them, which a scope declares
     /// from its start, as one that runs later may use them.
-    lexical_names: HashMap<usize, HashMap<String, Binding>>,
-    known_lexical_names: HashMap<usize, HashMap<String, Binding>>,
+    lexical_names: HashMap<ScopeKey, HashMap<String, Binding>>,
+    known_lexical_names: HashMap<ScopeKey, HashMap<String, Binding>>,
     /// TypeScript: the bytes of string constants left to build (see
     /// [`ConstLimits`]).
     constant_string_bytes: Cell<usize>,
@@ -610,6 +610,7 @@ impl<'a> Parser<'a> {
         self.enum_members.clear();
         self.enum_values.clear();
         self.known_namespace_consts = std::mem::take(&mut self.namespace_consts);
+        self.constant_string_bytes.set(CONSTANT_STRING_BUDGET);
         self.known_lexical_names = std::mem::take(&mut self.lexical_names);
         self.known_hoisted_names = std::mem::take(&mut self.hoisted_names);
         self.enter_program_enum_scope();
@@ -1156,7 +1157,7 @@ impl<'a> Parser<'a> {
     fn parse_function_body_ts(&mut self) -> Result<Vec<Statement>, Error> {
         let start = self.current.span.start;
         let outer_scope = self.declaration_scope.replace(start);
-        self.enter_enum_scope(None, Some(start), start);
+        self.enter_enum_scope(None, Some(start), (start, ScopeKind::Body));
         let body = self.parse_body();
         self.enum_scopes.pop();
         self.declaration_scope = outer_scope;
@@ -1220,7 +1221,7 @@ impl<'a> Parser<'a> {
         &mut self,
         namespace: Option<String>,
         hoisting: Option<usize>,
-        start: usize,
+        start: ScopeKey,
     ) {
         let mut names: HashMap<String, Binding> = self
             .pending_parameters
@@ -1250,7 +1251,7 @@ impl<'a> Parser<'a> {
     /// TypeScript: starts the scopes of a pass with the program's.
     fn enter_program_enum_scope(&mut self) {
         self.enum_scopes.clear();
-        self.enter_enum_scope(None, Some(usize::MAX), usize::MAX);
+        self.enter_enum_scope(None, Some(usize::MAX), (usize::MAX, ScopeKind::Body));
     }
 
     /// TypeScript: notes the parameters of the function whose body is
@@ -1346,16 +1347,34 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// TypeScript: whether the code being parsed is in a function, which
+    /// runs later than the declarations after it are made, so that it may
+    /// use the `const`s of namespace declarations further on.
+    fn in_deferred_code(&self) -> bool {
+        self.enum_scopes.iter().any(|scope| {
+            scope.namespace.is_none()
+                && scope
+                    .hoisting
+                    .is_some_and(|hoisting| hoisting != usize::MAX)
+        })
+    }
+
     /// TypeScript: the constant value of an expression outside an enum, as
     /// `tsc` evaluates it (see [`evaluate_constant`]).
     fn constant_value(&self, value: &Expression) -> Option<ConstValue> {
         let members = self.namespace_members();
+        let none = HashMap::new();
+        let known_consts = if self.in_deferred_code() {
+            &self.known_namespace_consts
+        } else {
+            &none
+        };
         let others = |path: &[&str], member: &str, dotted: bool| {
             other_constant(
                 &self.enum_scopes,
                 &self.enum_values,
                 &self.enum_members,
-                [&self.known_namespace_consts, &self.namespace_consts],
+                [known_consts, &self.namespace_consts],
                 &members,
                 (path, member, dotted),
             )
@@ -1425,7 +1444,36 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    #[inline(always)]
     fn parse_switch_statement(&mut self) -> Result<Statement, Error> {
+        if self.is_typescript_mode() {
+            return self.parse_switch_statement_ts();
+        }
+        self.parse_switch_statement_inner()
+    }
+
+    /// TypeScript: [`Parser::parse_switch_statement`], whose cases are a
+    /// block: their `let`, `const` and enum declarations its own.
+    #[inline(never)]
+    fn parse_switch_statement_ts(&mut self) -> Result<Statement, Error> {
+        let start = self.current.span.start;
+        self.enter_enum_scope(None, None, (start, ScopeKind::Switch));
+        let statement = self.parse_switch_statement_inner();
+        let scope = self.enum_scopes.pop();
+        let statement = statement?;
+        let mut body = [statement];
+        // The enums declared in the cases (see `block_enum_variable`).
+        if let Some(scope) = scope
+            && !scope.renamed.is_empty()
+        {
+            ExportQualifier::renaming(&scope.renamed, self.stack_budget, &mut self.interrupt)
+                .qualify_block(&mut body)?;
+        }
+        let [statement] = body;
+        Ok(statement)
+    }
+
+    fn parse_switch_statement_inner(&mut self) -> Result<Statement, Error> {
         self.advance(); // consume 'switch'
         self.expect(&TokenKind::LeftParen)?;
         let discriminant = self.parse_expression()?;
@@ -1516,7 +1564,7 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_for_statement_ts(&mut self) -> Result<Statement, Error> {
         let start = self.current.span.start;
-        self.enter_enum_scope(None, None, start);
+        self.enter_enum_scope(None, None, (start, ScopeKind::For));
         let statement = self.parse_for_statement_inner();
         self.enum_scopes.pop();
         statement
@@ -1732,7 +1780,7 @@ impl<'a> Parser<'a> {
     fn parse_block_statements_ts(&mut self) -> Result<Vec<Statement>, Error> {
         let start = self.current.span.start;
         let outer_scope = self.declaration_scope.replace(start);
-        self.enter_enum_scope(None, None, start);
+        self.enter_enum_scope(None, None, (start, ScopeKind::Block));
         let body = self.parse_statement_list();
         let scope = self.enum_scopes.pop();
         self.declaration_scope = outer_scope;
@@ -2337,7 +2385,7 @@ impl<'a> Parser<'a> {
     fn parse_arrow_expression_body_ts(&mut self) -> Result<Expression, Error> {
         // A body of its own, in which nothing is hoisted.
         let start = self.current.span.start;
-        self.enter_enum_scope(None, Some(start), start);
+        self.enter_enum_scope(None, Some(start), (start, ScopeKind::Body));
         let body = self.parse_assignment();
         self.enum_scopes.pop();
         body
@@ -4457,7 +4505,7 @@ impl<'a> Parser<'a> {
         self.enter_enum_scope(
             Some(self.namespace_path.join(".")),
             Some(body_start),
-            body_start,
+            (body_start, ScopeKind::Body),
         );
         let result = self.parse_namespace_body_statements(name);
         self.enum_scopes
@@ -4793,7 +4841,13 @@ impl<'a> Parser<'a> {
                 &self.instantiated_namespaces,
             ],
         };
-        let namespace_consts = [&self.known_namespace_consts, &self.namespace_consts];
+        let none = HashMap::new();
+        let known_consts = if self.in_deferred_code() {
+            &self.known_namespace_consts
+        } else {
+            &none
+        };
+        let namespace_consts = [known_consts, &self.namespace_consts];
         let limits = ConstLimits {
             stack_budget: self.stack_budget,
             string_bytes: &self.constant_string_bytes,
@@ -5168,12 +5222,28 @@ struct EnumScope {
     /// and function declarations go to, its key in
     /// [`Parser::hoisted_names`]; `None` for a block.
     hoisting: Option<usize>,
-    /// The scope's key in [`Parser::lexical_names`]: the offset at which
-    /// it starts; `None` for the outer names of a namespace.
-    lexical: Option<usize>,
+    /// The scope's key in [`Parser::lexical_names`]; `None` for the outer
+    /// names of a namespace.
+    lexical: Option<ScopeKey>,
     /// For a block, the enums declared in it, each with the variable that
     /// holds it in place of its name (see [`block_enum_variable`]).
     renamed: HashMap<String, Identifier>,
+}
+
+/// The key of a scope in [`Parser::lexical_names`]: the offset at which it
+/// starts, and its kind, as a `for` statement or `switch` may start where
+/// the block or body around it does.
+type ScopeKey = (usize, ScopeKind);
+
+/// The kind of a scope (see [`ScopeKey`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ScopeKind {
+    /// A function or namespace body, an arrow function's expression body,
+    /// or the program.
+    Body,
+    Block,
+    For,
+    Switch,
 }
 
 /// The key of the enum or namespace that the dotted name `path` refers to
@@ -5415,9 +5485,7 @@ fn evaluate_constant(
             let (left, right) = (evaluate(left)?, evaluate(right)?);
             match (operator, left, right) {
                 (BinaryOperator::Add, a @ ConstValue::String(_), b)
-                | (BinaryOperator::Add, a, b @ ConstValue::String(_)) => {
-                    limits.concatenate(&a.to_text(), &b.to_text())
-                }
+                | (BinaryOperator::Add, a, b @ ConstValue::String(_)) => limits.concatenate(&a, &b),
                 (operator, ConstValue::Number(a), ConstValue::Number(b)) => {
                     numeric_operation(operator, a, b).map(ConstValue::Number)
                 }
@@ -5455,19 +5523,29 @@ struct ConstLimits<'a> {
 }
 
 impl ConstLimits<'_> {
-    /// `a + b`, within the limits.
-    fn concatenate(&self, a: &str, b: &str) -> Option<ConstValue> {
-        let length = a.len() + b.len();
+    /// `a + b`, within the limits, measured before anything is copied.
+    fn concatenate(&self, a: &ConstValue, b: &ConstValue) -> Option<ConstValue> {
+        let length = a.text_length() + b.text_length();
         let left = self.string_bytes.get();
         if length > MAX_CONSTANT_STRING || length > left {
             return None;
         }
         self.string_bytes.set(left - length);
-        Some(ConstValue::String(format!("{a}{b}").into()))
+        Some(ConstValue::String(
+            format!("{}{}", a.to_text(), b.to_text()).into(),
+        ))
     }
 }
 
 impl ConstValue {
+    /// The length of [`ConstValue::to_text`], in bytes.
+    fn text_length(&self) -> usize {
+        match self {
+            ConstValue::Number(_) => self.to_text().len(),
+            ConstValue::String(text) => text.len(),
+        }
+    }
+
     /// The value as a string, as JavaScript's `+` makes it.
     fn to_text(&self) -> String {
         match self {
