@@ -3703,6 +3703,7 @@ impl<'a> Parser<'a> {
 
     /// Skip a parenthesized type or function type.
     fn skip_parenthesized_type(&mut self) -> Result<(), Error> {
+        let function_type = self.starts_function_type();
         self.expect(&TokenKind::LeftParen)?;
         if !self.check(&TokenKind::RightParen) {
             loop {
@@ -3739,8 +3740,12 @@ impl<'a> Parser<'a> {
                         self.advance();
                         self.skip_type()?;
                     }
-                } else {
+                } else if function_type {
                     self.skip_type()?;
+                } else {
+                    // A parenthesized type, which may be a type predicate,
+                    // `(x is string)`, as a return type.
+                    self.skip_type_or_predicate()?;
                 }
                 if !self.check(&TokenKind::Comma) {
                     break;
@@ -3749,11 +3754,61 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&TokenKind::RightParen)?;
-        if self.check(&TokenKind::Arrow) {
+        // A `=>` after a parenthesized type, as in an arrow function's
+        // `(): (A | B) => body`, is not the type's.
+        if function_type && self.check(&TokenKind::Arrow) {
             self.advance();
             self.skip_type_or_predicate()?;
         }
         Ok(())
+    }
+
+    /// Whether the `(` here starts a function type's parameters rather
+    /// than a parenthesized type, as `tsc` decides: it does when `)` or
+    /// `...` follows it, or a parameter's name or pattern followed by
+    /// `:`, `,`, `?` or `=`, or by `)` and `=>`.
+    fn starts_function_type(&self) -> bool {
+        let mut scanner = self.scanner.clone();
+        let mut token = next_token(&mut scanner);
+        if matches!(token.kind, TokenKind::RightParen | TokenKind::Ellipsis) {
+            return true;
+        }
+        while matches!(
+            token.kind,
+            TokenKind::Public | TokenKind::Private | TokenKind::Protected | TokenKind::Readonly
+        ) {
+            token = next_token(&mut scanner);
+        }
+        match token.kind {
+            TokenKind::LeftBrace | TokenKind::LeftBracket => {
+                // A pattern: to the bracket that closes it.
+                let mut depth = 0usize;
+                loop {
+                    match token.kind {
+                        TokenKind::LeftBrace | TokenKind::LeftBracket | TokenKind::LeftParen => {
+                            depth += 1;
+                        }
+                        TokenKind::RightBrace | TokenKind::RightBracket | TokenKind::RightParen => {
+                            depth -= 1;
+                        }
+                        TokenKind::Eof => return false,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    token = next_token(&mut scanner);
+                }
+            }
+            TokenKind::This => {}
+            ref kind if kind.identifier_name().is_some() => {}
+            _ => return false,
+        }
+        match next_token(&mut scanner).kind {
+            TokenKind::Colon | TokenKind::Comma | TokenKind::Question | TokenKind::Equal => true,
+            TokenKind::RightParen => next_token(&mut scanner).kind == TokenKind::Arrow,
+            _ => false,
+        }
     }
 
     /// Skip an object type literal or interface body: properties
@@ -5296,8 +5351,9 @@ fn other_constant(
     if let Some(value) = enum_values.get(&key).and_then(|values| values.get(member)) {
         return Some(value.clone());
     }
-    // `N.x`, a `const` the namespace `N` exports.
-    if dotted && !values.contains_key(&key) && !members.enums.contains_key(&key) {
+    // `N.x`, a `const` the namespace `N` exports, which may merge with an
+    // enum of the same name.
+    if dotted {
         return namespace_const(consts, &key, member);
     }
     None

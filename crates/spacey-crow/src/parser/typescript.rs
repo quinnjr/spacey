@@ -2562,4 +2562,58 @@ mod eval_tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn test_arrow_functions_with_parenthesized_return_types() {
+        for (source, expected) in [
+            ("var c = (): (string | number) => 1; c();", 1.0),
+            ("var c = (): (number[]) => [1]; c()[0];", 1.0),
+            ("var c = (): ('a' | 'b') => 'a'; c().length;", 1.0),
+            (
+                "var c = (x: number): (() => number) => () => x; c(2)();",
+                2.0,
+            ),
+            (
+                "var c = (x: unknown): (x is string) => true; c(1) ? 1 : 0;",
+                1.0,
+            ),
+            ("var c = <T,>(x: T): (T | null) => x; c(3);", 3.0),
+            ("var c = (): (readonly number[]) => [4]; c()[0];", 4.0),
+            // Function types in parentheses still take their `=>`.
+            (
+                "var c = (): ((a: number) => number) => (a) => a; c()(5);",
+                5.0,
+            ),
+            ("var f: (x: number) => number = (x) => x; f(6);", 6.0),
+            (
+                "var f: ({ a }: { a: number }) => number = (o) => o.a; f({ a: 7 });",
+                7.0,
+            ),
+            ("var f: () => number = () => 8; f();", 8.0),
+            (
+                "var f: (...a: number[]) => number = function () { return 9; }; f();",
+                9.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn test_consts_of_namespaces_merged_with_enums_fold() {
+        for source in [
+            "enum F { X = 1 } namespace F { export const y = 't'; } enum E { A = F.y } \
+             Object.keys(E).join();",
+            "namespace Q { export enum F { X = 1 } export namespace F { export const y = 't'; } } \
+             enum E { A = Q.F.y } Object.keys(E).join();",
+            "enum F { X = 1 } namespace F { export const y = 't'; } \
+             function f() { enum E { A = F.y } return Object.keys(E).join(); } f();",
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String("A".into())),
+                "{source}"
+            );
+        }
+    }
 }
