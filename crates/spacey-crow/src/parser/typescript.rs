@@ -1888,4 +1888,133 @@ mod eval_tests {
             OwnedValue::String("t,".into())
         );
     }
+
+    #[test]
+    fn test_function_enums_fold_enums_declared_further_on() {
+        for (source, expected) in [
+            (
+                "function f() { enum F { X = E.S } return F; } enum E { S = 's' } \
+                 var r = f(); [r.X, r['s']] + '';",
+                "s,",
+            ),
+            (
+                "namespace M { export function f() { enum F { X = N.E.A } return F; } \
+                 namespace N { export enum E { A = 'a' } } } var q = M.f(); [q.X, q['a']] + '';",
+                "a,",
+            ),
+            (
+                "function g() { enum F { X = E.N + 1 } return F.X; } enum E { N = 4 } String(g());",
+                "5",
+            ),
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String(expected.into())),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_types_only_namespaces_do_not_hide_enums_as_values() {
+        for (source, expected) in [
+            (
+                "enum E { S = 's' } namespace M { export enum G { X = E['S'] } \
+                 namespace E { export type T = 1 } } [M.G.X, M.G['s']] + '';",
+                "s,",
+            ),
+            (
+                "enum E { S = 's' } namespace M { namespace E { export type T = 1 } \
+                 export enum G { X = E['S'] } } [M.G.X, M.G['s']] + '';",
+                "s,",
+            ),
+            (
+                "enum E { S = 's' } namespace M { namespace E { export var S = 't' } \
+                 export enum G { X = E['S'] } } [M.G.X, M.G['t']] + '';",
+                "t,X",
+            ),
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String(expected.into())),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_declared_values_hide_enums_as_values() {
+        for (source, expected) in [
+            (
+                "var E = { S: 's' }; enum E2 { S = 's' } \
+                 namespace M { declare var E2: any; export enum G { X = E2['S'] } } \
+                 [M.G.X, M.G['s']] + '';",
+                // Not folded: `E2` is the declared variable, which at run
+                // time is the global one.
+                "s,X",
+            ),
+            (
+                "enum E { S = 's' } namespace M { export enum G { X = E['S'] } \
+                 declare function E(): void; } [M.G.X, M.G['s']] + '';",
+                "s,X",
+            ),
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String(expected.into())),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ambient_namespace_enums_fold_into_other_enums() {
+        for (source, expected) in [
+            (
+                "declare namespace D { export const enum E { A = 1, B = A << 3 } } \
+                 enum F { X = D.E.B } String(F.X);",
+                "8",
+            ),
+            (
+                "declare namespace D { enum E { A = 'a' } } enum F { X = D.E.A } \
+                 [F.X, F['a']] + '';",
+                "a,",
+            ),
+            (
+                "declare namespace D.Q { export enum E { A = 2 } } enum F { X = D.Q.E.A } String(F.X);",
+                "2",
+            ),
+            (
+                "declare module D { export var v: number\n export enum E { A = 3 } \
+                 export class C { m(): void; } interface I { x: { y: number } } \
+                 namespace Inner { enum K { Z = 4 } } } \
+                 enum F { X = D.E.A, Y = D.Inner.K.Z } String(F.X + F.Y);",
+                "7",
+            ),
+            ("declare namespace T { type X = 1 } typeof T;", "undefined"),
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String(expected.into())),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_deeply_nested_ambient_namespaces_fail_cleanly() {
+        let mut source = String::from("declare namespace D ");
+        for _ in 0..50_000 {
+            source.push_str("{ namespace N ");
+        }
+        source.push_str("{ ");
+        for _ in 0..50_001 {
+            source.push('}');
+        }
+        let result = on_big_stack(move || eval_ts(&source));
+        assert!(
+            matches!(&result, Err(crate::Error::SyntaxError(message)) if message.contains("nesting too deep")),
+            "{result:?}"
+        );
+    }
 }

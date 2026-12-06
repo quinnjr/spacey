@@ -304,7 +304,7 @@ pub struct Parser<'a> {
     enum_values: HashMap<String, HashMap<String, ConstValue>>,
     /// TypeScript: the scopes being parsed, innermost last, with the enums
     /// and other names each declares, to resolve an enum's name in another
-    /// enum's member values (see [`resolve_enum`]).
+    /// enum's member values (see [`resolve_entity`]).
     enum_scopes: Vec<EnumScope>,
     /// TypeScript: the parameters of the function whose body is parsed
     /// next, which its scope declares.
@@ -340,9 +340,16 @@ pub struct Parser<'a> {
     /// TypeScript: [`Parser::namespace_aliases`] as the first pass found
     /// them.
     known_namespace_aliases: HashMap<String, AliasTarget>,
-    /// TypeScript: the keys of the enums the first pass found, so that an
-    /// enum declared further on in a namespace is known to be one.
-    known_enum_keys: HashSet<String>,
+    /// TypeScript: the enums the first pass found, with their members'
+    /// values, so that an enum declared further on is known to be one, and
+    /// a function can use its values before its declaration runs.
+    known_enum_values: HashMap<String, HashMap<String, ConstValue>>,
+    /// TypeScript: the keys of the namespaces that emit code, which have a
+    /// value, as found so far.
+    instantiated_namespaces: HashSet<String>,
+    /// TypeScript: [`Parser::instantiated_namespaces`] as the first pass
+    /// found them.
+    known_instantiated_namespaces: HashSet<String>,
     /// TypeScript: the name and the dotted name of the import alias read
     /// last.
     last_import_alias: Option<(String, Vec<String>)>,
@@ -389,7 +396,9 @@ impl<'a> Parser<'a> {
             known_namespace_exports: HashMap::new(),
             namespace_aliases: HashMap::new(),
             known_namespace_aliases: HashMap::new(),
-            known_enum_keys: HashSet::new(),
+            known_enum_values: HashMap::new(),
+            instantiated_namespaces: HashSet::new(),
+            known_instantiated_namespaces: HashSet::new(),
             last_import_alias: None,
             export_parent: None,
         }
@@ -431,7 +440,9 @@ impl<'a> Parser<'a> {
             known_namespace_exports: HashMap::new(),
             namespace_aliases: HashMap::new(),
             known_namespace_aliases: HashMap::new(),
-            known_enum_keys: HashSet::new(),
+            known_enum_values: HashMap::new(),
+            instantiated_namespaces: HashSet::new(),
+            known_instantiated_namespaces: HashSet::new(),
             last_import_alias: None,
             export_parent: None,
         }
@@ -552,7 +563,8 @@ impl<'a> Parser<'a> {
         }
         self.known_namespace_exports = std::mem::take(&mut self.namespace_exports);
         self.known_namespace_aliases = std::mem::take(&mut self.namespace_aliases);
-        self.known_enum_keys = self.enum_values.keys().cloned().collect();
+        self.known_enum_values = self.enum_values.clone();
+        self.known_instantiated_namespaces = std::mem::take(&mut self.instantiated_namespaces);
         self.enum_members.clear();
         self.enum_values.clear();
         self.known_hoisted_names = std::mem::take(&mut self.hoisted_names);
@@ -1133,16 +1145,20 @@ impl<'a> Parser<'a> {
         AliasTarget { path, steps }
     }
 
-    /// TypeScript: what the namespaces export, for [`resolve_enum`].
+    /// TypeScript: what the namespaces export, for [`resolve_entity`].
     fn namespace_members(&self) -> NamespaceMembers<'_> {
         NamespaceMembers {
             exports: [&self.known_namespace_exports, &self.namespace_exports],
             aliases: [&self.known_namespace_aliases, &self.namespace_aliases],
-            enums: &self.known_enum_keys,
+            enums: &self.known_enum_values,
+            instantiated: [
+                &self.known_instantiated_namespaces,
+                &self.instantiated_namespaces,
+            ],
         }
     }
 
-    /// TypeScript: enters a scope for [`resolve_enum`], which declares the
+    /// TypeScript: enters a scope for [`resolve_entity`], which declares the
     /// pending parameters; inside the namespace whose key is `namespace`.
     /// `hoisting` is the key of a function, namespace body or the program,
     /// whose `var` and function declarations, those further on included,
@@ -3630,7 +3646,12 @@ impl<'a> Parser<'a> {
 
     /// Skip a declare statement: `declare ...`
     fn skip_declare_statement(&mut self) -> Result<(), Error> {
-        self.skip_exported_declare().map(drop)
+        // What it declares exists at run time, and hides an enum of the
+        // same name in a value lookup, `E["A"]`.
+        for name in self.skip_declare(false)? {
+            self.note_declared_name(&Identifier { name }, true);
+        }
+        Ok(())
     }
 
     /// Skips the rest of an ambient declaration: to the `;` that ends it,
@@ -3729,6 +3750,9 @@ impl<'a> Parser<'a> {
         self.namespace_path.truncate(outer_depth);
         let (mut body, instantiated) = body?;
         let span = self.span_from(start);
+        if instantiated {
+            self.instantiated_namespaces.extend(keys.iter().cloned());
+        }
 
         // A namespace of types alone has no value, and `tsc` emits nothing.
         if !instantiated {
@@ -3797,6 +3821,12 @@ impl<'a> Parser<'a> {
     /// `declare namespace D {}`, `declare class C {}` and `declare enum E
     /// {}` (also `const enum`).
     fn skip_exported_declare(&mut self) -> Result<Vec<String>, Error> {
+        self.skip_declare(true)
+    }
+
+    /// Skips `declare ...`, exported from a namespace or not, returning the
+    /// names it declares (see [`Parser::skip_exported_declare`]).
+    fn skip_declare(&mut self, exported: bool) -> Result<Vec<String>, Error> {
         self.expect(&TokenKind::Declare)?;
         let mut names = Vec::new();
         if self.check(&TokenKind::Const) && self.scanner.peek_token().kind == TokenKind::Enum {
@@ -3864,11 +3894,19 @@ impl<'a> Parser<'a> {
                 names.extend(name);
                 return Ok(names);
             }
-            TokenKind::Namespace | TokenKind::Class => {
+            // `declare namespace D { ... }`: no code, but its enums' values
+            // may be used in other enums'.
+            TokenKind::Namespace => {
                 self.advance();
-                names.push(self.expect_identifier()?.name);
+                names.push(self.parse_ambient_namespace(exported)?);
+                return Ok(names);
             }
             TokenKind::Identifier(word) if word == "module" && self.next_is_name_on_same_line() => {
+                self.advance();
+                names.push(self.parse_ambient_namespace(exported)?);
+                return Ok(names);
+            }
+            TokenKind::Class => {
                 self.advance();
                 names.push(self.expect_identifier()?.name);
             }
@@ -3876,6 +3914,170 @@ impl<'a> Parser<'a> {
         }
         self.skip_declaration_rest()?;
         Ok(names)
+    }
+
+    /// TypeScript: reads `A.B { ... }` after `declare namespace`, an
+    /// ambient namespace, which emits nothing: its enums are recorded for
+    /// other enums' values to use, as members of the namespace (in an
+    /// ambient context every member is exported), and the rest is skipped.
+    /// Returns the namespace's first name.
+    fn parse_ambient_namespace(&mut self, exported: bool) -> Result<String, Error> {
+        let names = self.parse_dotted_name()?;
+        let key = self.declaration_key(&names[0], exported);
+        self.note_namespace_name(&names[0], key);
+        if !self.check(&TokenKind::LeftBrace) {
+            self.skip_declaration_rest()?;
+            return Ok(names[0].name.clone());
+        }
+        let outer_depth = self.namespace_path.len();
+        let outer_scopes = self.enum_scopes.len();
+        let first = self.declaration_segment(&names[0], exported);
+        self.namespace_path.push(first);
+        let body_start = self.current.span.start;
+        for (depth, name) in names.iter().enumerate() {
+            if depth > 0 {
+                let outer = self.namespace_path.join(".");
+                self.namespace_exports
+                    .entry(outer)
+                    .or_default()
+                    .insert(name.name.clone());
+                self.namespace_path.push(name.name.clone());
+            }
+            self.enum_scopes.push(EnumScope {
+                namespace: Some(self.namespace_path.join(".")),
+                hoisting: Some(body_start),
+                ..EnumScope::default()
+            });
+        }
+        let innermost = names.last().expect("a namespace has a name").clone();
+        let result = self.parse_ambient_namespace_body(&innermost);
+        self.enum_scopes.truncate(outer_scopes);
+        let instantiated = result?;
+        if instantiated {
+            for depth in outer_depth..self.namespace_path.len() {
+                let key = self.namespace_path[..=depth].join(".");
+                self.instantiated_namespaces.insert(key);
+            }
+        }
+        self.namespace_path.truncate(outer_depth);
+        Ok(names[0].name.clone())
+    }
+
+    /// The `{ ... }` of an ambient namespace named `name` (see
+    /// [`Parser::parse_ambient_namespace`]); whether it declares a value.
+    fn parse_ambient_namespace_body(&mut self, name: &Identifier) -> Result<bool, Error> {
+        self.guard_stack()?;
+        self.expect(&TokenKind::LeftBrace)?;
+        let path = self.namespace_path.join(".");
+        let mut instantiated = false;
+        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
+            self.interrupt.poll()?;
+            if self.check(&TokenKind::Export) {
+                self.advance();
+            }
+            if self.check(&TokenKind::Declare) {
+                self.advance();
+            }
+            if self.check(&TokenKind::Const) && self.scanner.peek_token().kind == TokenKind::Enum {
+                self.advance();
+            }
+            match &self.current.kind {
+                TokenKind::Enum => {
+                    let mut scanner = self.scanner.clone();
+                    let enum_name = next_token(&mut scanner)
+                        .kind
+                        .identifier_name()
+                        .map(str::to_owned);
+                    self.export_parent = Some(name.clone());
+                    self.ambient_enum = true;
+                    let result = self.parse_enum_declaration();
+                    self.ambient_enum = false;
+                    self.export_parent = None;
+                    result?;
+                    self.namespace_exports
+                        .entry(path.clone())
+                        .or_default()
+                        .extend(enum_name);
+                    instantiated = true;
+                }
+                TokenKind::Namespace => {
+                    self.advance();
+                    let inner = self.parse_ambient_namespace(true)?;
+                    self.namespace_exports
+                        .entry(path.clone())
+                        .or_default()
+                        .insert(inner);
+                }
+                TokenKind::Identifier(word)
+                    if word == "module" && self.next_is_name_on_same_line() =>
+                {
+                    self.advance();
+                    let inner = self.parse_ambient_namespace(true)?;
+                    self.namespace_exports
+                        .entry(path.clone())
+                        .or_default()
+                        .insert(inner);
+                }
+                TokenKind::Interface | TokenKind::Type | TokenKind::Import => {
+                    self.skip_ambient_statement()?;
+                }
+                _ => {
+                    instantiated = true;
+                    self.skip_ambient_statement()?;
+                }
+            }
+        }
+        self.expect(&TokenKind::RightBrace)?;
+        Ok(instantiated)
+    }
+
+    /// Skips a statement of an ambient namespace body, one that declares
+    /// nothing [`Parser::parse_ambient_namespace_body`] records: to the
+    /// `;` that ends it, past the `{ ... }` of a body it has, or to the
+    /// next line that starts a declaration, which it may end at without a
+    /// `;`.
+    fn skip_ambient_statement(&mut self) -> Result<(), Error> {
+        let mut depth = 0usize;
+        let mut first = true;
+        loop {
+            if !first
+                && depth == 0
+                && self.newline_before()
+                && self.current.kind.starts_ambient_declaration()
+            {
+                return Ok(());
+            }
+            first = false;
+            match &self.current.kind {
+                TokenKind::Eof => return Ok(()),
+                TokenKind::Semicolon if depth == 0 => {
+                    self.advance();
+                    return Ok(());
+                }
+                TokenKind::RightBrace if depth == 0 => return Ok(()),
+                TokenKind::LeftBrace | TokenKind::LeftParen | TokenKind::LeftBracket => {
+                    depth += 1;
+                    self.advance();
+                }
+                TokenKind::RightBrace => {
+                    depth -= 1;
+                    self.advance();
+                    // The end of a body, `class C { ... }`, ends the
+                    // statement; a `;` after it is its own.
+                    if depth == 0 {
+                        if self.check(&TokenKind::Semicolon) {
+                            self.advance();
+                        }
+                        return Ok(());
+                    }
+                }
+                TokenKind::RightParen | TokenKind::RightBracket => {
+                    depth = depth.saturating_sub(1);
+                    self.advance();
+                }
+                _ => self.advance(),
+            }
+        }
     }
 
     /// Parses `import X = A.B.C;`, an alias for a namespace member, and
@@ -4242,14 +4444,29 @@ impl<'a> Parser<'a> {
         let sets = [&names];
         let enum_scopes = &self.enum_scopes;
         let enum_values = &self.enum_values;
+        let enum_members = &self.enum_members;
         let namespace_members = NamespaceMembers {
             exports: [&self.known_namespace_exports, &self.namespace_exports],
             aliases: [&self.known_namespace_aliases, &self.namespace_aliases],
-            enums: &self.known_enum_keys,
+            enums: &self.known_enum_values,
+            instantiated: [
+                &self.known_instantiated_namespaces,
+                &self.instantiated_namespaces,
+            ],
         };
         let others = |path: &[&str], member: &str, dotted: bool| {
-            resolve_enum(enum_scopes, enum_values, &namespace_members, path, dotted)
-                .and_then(|values| values.get(member).cloned())
+            let key = resolve_entity(enum_scopes, enum_values, &namespace_members, path, dotted)?;
+            // A member not declared yet in this pass, as in a function that
+            // runs after it is, has the value the first pass found.
+            let declared = enum_members
+                .get(&key)
+                .is_some_and(|names| names.contains(member));
+            let values = if declared {
+                enum_values
+            } else {
+                namespace_members.enums
+            };
+            values.get(&key)?.get(member).cloned()
         };
         let mut qualifier =
             ExportQualifier::new(&object, &sets, self.stack_budget, &mut self.interrupt);
@@ -4433,7 +4650,7 @@ impl ConstValue {
     }
 }
 
-/// What a name declares, for [`resolve_enum`].
+/// What a name declares, for [`resolve_entity`].
 #[derive(Debug, Clone, PartialEq)]
 enum Binding {
     /// A parameter, variable or function: a value only.
@@ -4446,10 +4663,10 @@ enum Binding {
 
 /// The value of a member of another enum: by the enum's dotted name, the
 /// member, and whether the member is named with a dot (see
-/// [`resolve_enum`]).
+/// [`resolve_entity`]).
 type OtherEnums<'a> = dyn Fn(&[&str], &str, bool) -> Option<ConstValue> + 'a;
 
-/// What the namespaces export, as [`resolve_enum`] looks it up: the
+/// What the namespaces export, as [`resolve_entity`] looks it up: the
 /// names, by namespace key, and the import aliases, by their keys, each
 /// with the key of what it names, found where it is declared; each as the
 /// first pass found them and as found so far; and the keys of the enums
@@ -4457,12 +4674,27 @@ type OtherEnums<'a> = dyn Fn(&[&str], &str, bool) -> Option<ConstValue> + 'a;
 struct NamespaceMembers<'a> {
     exports: [&'a HashMap<String, HashSet<String>>; 2],
     aliases: [&'a HashMap<String, AliasTarget>; 2],
-    enums: &'a HashSet<String>,
+    enums: &'a HashMap<String, HashMap<String, ConstValue>>,
+    /// The keys of the namespaces that emit code, as the first pass found
+    /// them and as found so far.
+    instantiated: [&'a HashSet<String>; 2],
 }
 
 impl NamespaceMembers<'_> {
     /// The import alias `key` (`N.X`) names, as found so far, or else as
     /// the first pass found it.
+    /// Whether `key` is that of a namespace with no value, of types alone,
+    /// which a name looked up as a value, as `E` in `E["A"]`, passes over.
+    fn is_types_only(
+        &self,
+        key: &str,
+        values: &HashMap<String, HashMap<String, ConstValue>>,
+    ) -> bool {
+        !values.contains_key(key)
+            && !self.enums.contains_key(key)
+            && !self.instantiated.iter().any(|keys| keys.contains(key))
+    }
+
     fn alias(&self, key: &str) -> Option<&AliasTarget> {
         let [known, current] = self.aliases;
         current.get(key).or_else(|| known.get(key))
@@ -4502,7 +4734,7 @@ fn extend_key(
     for (index, part) in rest.iter().enumerate() {
         key.push('.');
         key.push_str(part);
-        if values.contains_key(&key) || members.enums.contains(&key) {
+        if values.contains_key(&key) || members.enums.contains_key(&key) {
             continue;
         }
         if let Some(alias) = members.alias(&key) {
@@ -4532,7 +4764,7 @@ fn resolve_alias_target(
             }
             AliasStep::Namespace(namespace) => {
                 let key = format!("{namespace}.{first}");
-                if values.contains_key(&key) || members.enums.contains(&key) {
+                if values.contains_key(&key) || members.enums.contains_key(&key) {
                     base = Some(key);
                     break;
                 }
@@ -4565,11 +4797,11 @@ fn resolve_alias_target(
     )
 }
 
-/// The most import aliases [`resolve_enum`] follows in all to resolve one
+/// The most import aliases [`resolve_entity`] follows in all to resolve one
 /// name, so that it takes linear time however aliases name one another.
 const MAX_ALIAS_HOPS: usize = 64;
 
-/// A scope, for [`resolve_enum`]: the names it declares; and, for a
+/// A scope, for [`resolve_entity`]: the names it declares; and, for a
 /// namespace body, the namespace's key, under which its exported enums
 /// are found.
 #[derive(Default)]
@@ -4585,8 +4817,8 @@ struct EnumScope {
     renamed: HashMap<String, Identifier>,
 }
 
-/// The member values of the enum that the dotted name `path` refers to
-/// from the innermost of `scopes`, if it is a known enum, as `tsc` 5
+/// The key of the enum or namespace that the dotted name `path` refers to
+/// from the innermost of `scopes`, if it is one, as `tsc` 5
 /// resolves it in an enum member's value. In `E.A` (`dotted`), `E` names
 /// a namespace or an enum, and a parameter or variable `E` does not hide
 /// an outer enum; in `E["A"]` it names a value, and any declaration of
@@ -4596,19 +4828,6 @@ struct EnumScope {
 /// namespace (`members`) is a member of it: a namespace or an enum, in
 /// `E.A`, or any value, in `E["A"]`, hides an outer enum, and an import
 /// alias stands for what it names.
-fn resolve_enum<'v>(
-    scopes: &[EnumScope],
-    values: &'v HashMap<String, HashMap<String, ConstValue>>,
-    members: &NamespaceMembers<'_>,
-    path: &[&str],
-    dotted: bool,
-) -> Option<&'v HashMap<String, ConstValue>> {
-    values.get(&resolve_entity(scopes, values, members, path, dotted)?)
-}
-
-/// The key of the enum or namespace that the dotted name `path` refers to
-/// from the innermost of `scopes`, as [`resolve_enum`] finds it; `None`
-/// when it is not one, or not known.
 fn resolve_entity(
     scopes: &[EnumScope],
     values: &HashMap<String, HashMap<String, ConstValue>>,
@@ -4633,6 +4852,7 @@ fn resolve_entity_through_aliases(
         match scope.names.get(*first) {
             Some(Binding::Value) if dotted => {}
             Some(Binding::Value) => return None,
+            Some(Binding::Entity(Some(key))) if !dotted && members.is_types_only(key, values) => {}
             Some(Binding::Entity(key)) => {
                 return extend_key(key.clone()?, rest, values, members, hops);
             }
@@ -4654,7 +4874,7 @@ fn resolve_entity_through_aliases(
         }
         if let Some(namespace) = &scope.namespace {
             let key = format!("{namespace}.{first}");
-            if values.contains_key(&key) || members.enums.contains(&key) {
+            if values.contains_key(&key) || members.enums.contains_key(&key) {
                 return extend_key(key, rest, values, members, hops);
             }
             // An import alias another declaration of the namespace exports:
@@ -4671,7 +4891,8 @@ fn resolve_entity_through_aliases(
                     exports
                         .get(namespace)
                         .is_some_and(|names| names.contains(*first))
-                })
+                }) && !(exports.iter().any(|exports| exports.contains_key(&key))
+                    && members.is_types_only(&key, values))
             };
             if hidden {
                 return extend_key(key, rest, values, members, hops);

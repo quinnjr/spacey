@@ -447,6 +447,29 @@ impl TokenKind {
         )
     }
 
+    /// Whether a declaration of an ambient namespace body may start with
+    /// this token, which ends a statement before it on an earlier line.
+    #[must_use]
+    pub fn starts_ambient_declaration(&self) -> bool {
+        match self {
+            TokenKind::Export
+            | TokenKind::Declare
+            | TokenKind::Enum
+            | TokenKind::Namespace
+            | TokenKind::Function
+            | TokenKind::Var
+            | TokenKind::Let
+            | TokenKind::Const
+            | TokenKind::Class
+            | TokenKind::Interface
+            | TokenKind::Type
+            | TokenKind::Import
+            | TokenKind::Abstract => true,
+            TokenKind::Identifier(word) => word == "module",
+            _ => false,
+        }
+    }
+
     /// Returns true if this token starts a prefix operation: `++`, `--`,
     /// `!`, `-`, `+`, `typeof`, `void`, `delete` or `~`.
     pub fn is_prefix_operator(&self) -> bool {
