@@ -795,11 +795,13 @@ mod eval_tests {
     fn test_namespace_export_declare_forms() {
         assert_eq!(
             number(
-                "namespace N { export declare const enum C { A } \
+                // As `tsc`, the block refers to what it declares by its
+                // bare name: here the global `D`, and `K` and `E` undeclared.
+                "var D = { v: 3 }; namespace N { export declare const enum C { A } \
                  export declare namespace D { var v: number; } \
                  export declare class K {} export declare enum E { X } \
                  export function f() { return D.v + (typeof K) .length + (typeof E).length; } } \
-                 N.D = { v: 3 }; N.f();"
+                 N.f();"
             ),
             21.0
         );
@@ -2155,5 +2157,134 @@ mod eval_tests {
             .unwrap(),
             OwnedValue::String("undefined".into())
         );
+    }
+
+    #[test]
+    fn test_enum_members_fold_constant_consts() {
+        for (source, expected) in [
+            (
+                "const PREFIX = 'app/'; enum Action { Load = PREFIX + 'load', Save = PREFIX + 'save' } \
+                 Object.keys(Action).join();",
+                "Load,Save",
+            ),
+            (
+                "const s = 'q'; enum E { A = s } Object.keys(E).join();",
+                "A",
+            ),
+            (
+                "const s = 'q'; enum E { A = s } enum F { B = E.A + 'x' } Object.keys(F).join();",
+                "B",
+            ),
+            (
+                "namespace N { export const p = 'z'; } enum E { A = N.p } Object.keys(E).join();",
+                "A",
+            ),
+            (
+                "namespace N { export const p = 'z'; export enum E { A = p } } \
+                 Object.keys(N.E).join();",
+                "A",
+            ),
+            (
+                "namespace N { export const p = 'z'; } namespace N { export enum E { A = p } } \
+                 Object.keys(N.E).join();",
+                "A",
+            ),
+            ("declare const s = 'q'; enum E { A = s } E.A;", "q"),
+            (
+                "declare namespace D { const p = 'w'; } enum E { A = D.p } [E.A, Object.keys(E)].join();",
+                "w,A",
+            ),
+            // Not constants, as `tsc` finds them.
+            (
+                "const s: string = 'q'; enum E { A = s } Object.keys(E).join();",
+                "A,q",
+            ),
+            (
+                "const s = 'q' as string; enum E { A = s } Object.keys(E).join();",
+                "A,q",
+            ),
+            (
+                "const s = <const>'q'; enum E { A = s } Object.keys(E).join();",
+                "A,q",
+            ),
+            (
+                "let s = 'q'; enum E { A = s } Object.keys(E).join();",
+                "A,q",
+            ),
+            (
+                "const s = 'q'; function f() { var s = 'r'; enum E { A = s } \
+                 return Object.keys(E).join(); } f();",
+                "A,r",
+            ),
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String(expected.into())),
+                "{source}"
+            );
+        }
+        assert_eq!(number("declare const n = 4; enum E { A = n, B } E.B;"), 5.0);
+        assert_eq!(
+            number("const n = 2 * 3; enum E { A = n << 1, B } E.B;"),
+            13.0
+        );
+    }
+
+    #[test]
+    fn test_namespace_blocks_leave_their_declared_names_bare() {
+        for (source, expected) in [
+            (
+                "var g = function () { return 9; }; namespace A { export declare function g(): number; \
+                 export function h() { return g(); } } A.h();",
+                9.0,
+            ),
+            (
+                "var E = { X: 42 }; namespace A { export declare enum E { X = 1 } \
+                 export const v = E.X; } A.v;",
+                42.0,
+            ),
+            (
+                "var K = 8; namespace A { export declare class K {} export const k = K; } A.k;",
+                8.0,
+            ),
+            (
+                "var D = 5; namespace A { export declare namespace D { var x: number } \
+                 export const d = D; } A.d;",
+                5.0,
+            ),
+            // Another block of the namespace refers to the export.
+            (
+                "var g = function () { return 9; }; namespace A { export declare function g(): number; } \
+                 namespace A { export function h() { return typeof g; } } (A as any).g = 1; \
+                 A.h() === 'number' ? 1 : 0;",
+                1.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn test_import_types_are_erased() {
+        for source in [
+            "let x: import('./m').T = 3; x;",
+            "let x: import('./m').N.T<number> = 3; x;",
+            "type W = typeof import('x'); 3;",
+            "let x: typeof import('x').y = 3; x;",
+            "let x: import('m', { with: { 'resolution-mode': 'import' } }).T = 3; x;",
+            "declare class C { m(): import('m').T } 3;",
+        ] {
+            assert_eq!(number(source), 3.0, "{source}");
+        }
+        assert!(eval_ts("let x: import(y).T = 3;").is_err());
+    }
+
+    #[test]
+    fn test_enum_members_may_have_string_names_in_brackets() {
+        assert_eq!(
+            eval_ts("enum E { ['A'] = 1, [\"B\"] } [E.A, E.B, E[2]].join();").unwrap(),
+            OwnedValue::String("1,2,B".into())
+        );
+        assert!(eval_ts("enum E { [x] = 1 }").is_err());
     }
 }

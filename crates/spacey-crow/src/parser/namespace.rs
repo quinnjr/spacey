@@ -97,7 +97,23 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
     /// # Errors
     ///
     /// A `SyntaxError` when the body nests deeper than the stack budget.
+    #[cfg(test)]
     pub(super) fn qualify_body(&mut self, body: &mut [Statement]) -> Result<(), Error> {
+        self.qualify_body_with_locals(body, &HashSet::new())
+    }
+
+    /// [`ExportQualifier::qualify_body`], with `locals` shadowing the
+    /// exports in this body as its declarations do: the names an `export
+    /// declare` declares other than variables, which `tsc` leaves bare.
+    ///
+    /// # Errors
+    ///
+    /// A `SyntaxError` when the body nests deeper than the stack budget.
+    pub(super) fn qualify_body_with_locals(
+        &mut self,
+        body: &mut [Statement],
+        locals: &HashSet<String>,
+    ) -> Result<(), Error> {
         if self
             .layers
             .iter()
@@ -107,7 +123,11 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
         }
         // The namespace object is the parameter of the body's function.
         let namespace = self.layers[0].0.clone();
-        self.function(std::slice::from_ref(&namespace), body)
+        let mut scope: HashSet<String> = locals.clone();
+        scope.insert(namespace.name.clone());
+        hoisted_names(body, &mut scope);
+        lexical_names(body, &mut scope);
+        self.scoped(scope, |this| this.statements(body))
     }
 
     /// Qualifies an expression outside any function, such as the value of

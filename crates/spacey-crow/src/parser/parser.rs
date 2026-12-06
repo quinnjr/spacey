@@ -348,6 +348,12 @@ pub struct Parser<'a> {
     /// TypeScript: [`Parser::namespace_aliases`] as the first pass found
     /// them.
     known_namespace_aliases: HashMap<String, AliasTarget>,
+    /// TypeScript: the constant values of the `const`s namespaces export,
+    /// by key (`N.x`), as found so far (see [`Binding::Const`]).
+    namespace_consts: HashMap<String, ConstValue>,
+    /// TypeScript: how many type assertions (`x as T`, `<T>x`, `x!`) have
+    /// been skipped; a `const` whose value has one has no constant value.
+    type_assertions: usize,
     /// TypeScript: the enums the first pass found, with their members'
     /// values, so that an enum declared further on is known to be one, and
     /// a function can use its values before its declaration runs.
@@ -405,6 +411,8 @@ impl<'a> Parser<'a> {
             known_namespace_exports: HashMap::new(),
             namespace_aliases: HashMap::new(),
             known_namespace_aliases: HashMap::new(),
+            namespace_consts: HashMap::new(),
+            type_assertions: 0,
             known_enum_values: HashMap::new(),
             instantiated_namespaces: HashSet::new(),
             known_instantiated_namespaces: HashSet::new(),
@@ -450,6 +458,8 @@ impl<'a> Parser<'a> {
             known_namespace_exports: HashMap::new(),
             namespace_aliases: HashMap::new(),
             known_namespace_aliases: HashMap::new(),
+            namespace_consts: HashMap::new(),
+            type_assertions: 0,
             known_enum_values: HashMap::new(),
             instantiated_namespaces: HashSet::new(),
             known_instantiated_namespaces: HashSet::new(),
@@ -577,6 +587,7 @@ impl<'a> Parser<'a> {
         self.known_instantiated_namespaces = std::mem::take(&mut self.instantiated_namespaces);
         self.enum_members.clear();
         self.enum_values.clear();
+        self.namespace_consts.clear();
         self.known_hoisted_names = std::mem::take(&mut self.hoisted_names);
         self.enter_program_enum_scope();
         self.restore(start);
@@ -863,14 +874,23 @@ impl<'a> Parser<'a> {
 
             // TypeScript: Skip type annotation (e.g., let x: number)
             self.skip_definite_assignment();
+            let typed = self.check(&TokenKind::Colon);
             self.skip_type_annotation()?;
 
+            let assertions = self.type_assertions;
             let init = if self.check(&TokenKind::Equal) {
                 self.advance();
                 Some(self.parse_assignment()?)
             } else {
                 None
             };
+            if kind == VariableKind::Const
+                && !typed
+                && assertions == self.type_assertions
+                && let Some(init) = &init
+            {
+                self.note_constant(&id, init, false);
+            }
 
             declarations.push(VariableDeclarator { id, init });
 
@@ -1130,7 +1150,7 @@ impl<'a> Parser<'a> {
         let mut steps = Vec::new();
         for (depth, scope) in self.enum_scopes.iter().enumerate().rev() {
             match scope.names.get(&path[0]) {
-                Some(Binding::Value) | None => {}
+                Some(Binding::Value | Binding::Const(_)) | None => {}
                 Some(Binding::Entity(key)) => {
                     steps.push(AliasStep::Found(key.clone()));
                     break;
@@ -1265,6 +1285,41 @@ impl<'a> Parser<'a> {
     /// an enum of the same name in an enclosing scope. A `var` or function
     /// declaration (`hoisted`) declares it in the enclosing function,
     /// namespace body or program, from its start.
+    /// TypeScript: notes `const name = init`, without a type, when `init`
+    /// has a constant value, as `tsc` finds it: in the scope it is
+    /// declared in, or as what the namespace being parsed exports.
+    fn note_constant(&mut self, name: &Identifier, init: &Expression, exported: bool) {
+        if !self.is_typescript_mode() {
+            return;
+        }
+        let Some(value) = self.constant_value(init) else {
+            return;
+        };
+        if exported {
+            let key = format!("{}.{}", self.namespace_path.join("."), name.name);
+            self.namespace_consts.insert(key, value);
+        } else if let Some(scope) = self.enum_scopes.last_mut() {
+            scope.names.insert(name.name.clone(), Binding::Const(value));
+        }
+    }
+
+    /// TypeScript: the constant value of an expression outside an enum, as
+    /// `tsc` evaluates it (see [`evaluate_constant`]).
+    fn constant_value(&self, value: &Expression) -> Option<ConstValue> {
+        let members = self.namespace_members();
+        let others = |path: &[&str], member: &str, dotted: bool| {
+            other_constant(
+                &self.enum_scopes,
+                &self.enum_values,
+                &self.enum_members,
+                &self.namespace_consts,
+                &members,
+                (path, member, dotted),
+            )
+        };
+        evaluate_constant(value, &[], &HashMap::new(), &others)
+    }
+
     fn note_declared_name(&mut self, name: &Identifier, hoisted: bool) {
         let scope = if hoisted {
             self.enum_scopes
@@ -1647,14 +1702,23 @@ impl<'a> Parser<'a> {
 
             // TypeScript: Skip type annotation
             self.skip_definite_assignment();
+            let typed = self.check(&TokenKind::Colon);
             self.skip_type_annotation()?;
 
+            let assertions = self.type_assertions;
             let init = if self.check(&TokenKind::Equal) {
                 self.advance();
                 Some(self.parse_assignment()?)
             } else {
                 None
             };
+            if kind == VariableKind::Const
+                && !typed
+                && assertions == self.type_assertions
+                && let Some(init) = &init
+            {
+                self.note_constant(&id, init, false);
+            }
 
             declarations.push(VariableDeclarator { id, init });
 
@@ -1955,9 +2019,11 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Bang if !self.newline_before() => {
                 self.advance();
+                self.type_assertions += 1;
                 Ok(TypescriptPostfix::Skipped)
             }
             TokenKind::As | TokenKind::Satisfies if !self.newline_before() => {
+                self.type_assertions += 1;
                 // `x as Type`, `x satisfies Type`, `x as const`: only another
                 // assertion may follow, and a `(` or `[` after it calls or
                 // indexes nothing.
@@ -2434,6 +2500,7 @@ impl<'a> Parser<'a> {
             return Ok(arrow);
         }
         self.advance(); // consume '<'
+        self.type_assertions += 1;
         if self.check(&TokenKind::Const) {
             // `<const>x`
             self.advance();
@@ -3116,10 +3183,16 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            TokenKind::Import => self.skip_import_type()?,
             TokenKind::Typeof => {
                 self.advance();
                 if self.check(&TokenKind::This) {
                     self.advance();
+                } else if self.check(&TokenKind::Import) {
+                    // `typeof import("m")`, the module's type.
+                    self.skip_import_type()?;
+                    self.skip_type_postfix()?;
+                    return Ok(());
                 } else {
                     self.expect_identifier()?;
                 }
@@ -3287,6 +3360,38 @@ impl<'a> Parser<'a> {
             return Err(Error::SyntaxError("Expected '(' in a function type".into()));
         }
         self.skip_parenthesized_type()
+    }
+
+    /// Skips an import type, `import("m").T<U>`, whose module may have
+    /// attributes, `import("m", { with: { ... } })`.
+    fn skip_import_type(&mut self) -> Result<(), Error> {
+        self.expect(&TokenKind::Import)?;
+        self.expect(&TokenKind::LeftParen)?;
+        if !matches!(self.current.kind, TokenKind::String(_)) {
+            return Err(Error::SyntaxError(format!(
+                "Expected a module name in an import type, found {:?}",
+                self.current.kind
+            )));
+        }
+        self.advance();
+        if self.check(&TokenKind::Comma) {
+            self.advance();
+            if !self.check(&TokenKind::RightParen) {
+                self.skip_object_type()?;
+                if self.check(&TokenKind::Comma) {
+                    self.advance();
+                }
+            }
+        }
+        self.expect(&TokenKind::RightParen)?;
+        while self.check(&TokenKind::Dot) {
+            self.advance();
+            self.expect_identifier_name()?;
+        }
+        if self.check(&TokenKind::LessThan) && !self.newline_before() {
+            self.with_conditional_extends(false, Self::skip_type_arguments)?;
+        }
+        Ok(())
     }
 
     /// Skips a template literal type, `` `a${string}-${T}` ``, from its
@@ -3904,6 +4009,37 @@ impl<'a> Parser<'a> {
         self.skip_declare(true)
     }
 
+    /// Skips `var`, `let` or `const` declarations in an ambient context,
+    /// returning their names: a `const` without a type whose value is a
+    /// constant one, `declare const x = 1`, is noted, as what the namespace
+    /// being parsed exports when `exported`.
+    fn skip_declared_variables(&mut self, exported: bool) -> Result<Vec<String>, Error> {
+        let is_const = self.check(&TokenKind::Const);
+        self.advance();
+        let mut names = Vec::new();
+        loop {
+            let id = self.expect_identifier()?;
+            let typed = self.check(&TokenKind::Colon);
+            self.skip_optional_type_annotation()?;
+            // `declare const x = 1;`: a constant's literal value.
+            if self.check(&TokenKind::Equal) {
+                self.advance();
+                let assertions = self.type_assertions;
+                let init = self.parse_assignment()?;
+                if is_const && !typed && assertions == self.type_assertions {
+                    self.note_constant(&id, &init, exported);
+                }
+            }
+            names.push(id.name);
+            if !self.check(&TokenKind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.consume_semicolon()?;
+        Ok(names)
+    }
+
     /// Skips `declare ...`, exported from a namespace or not, returning the
     /// names it declares (see [`Parser::skip_exported_declare`]).
     fn skip_declare(&mut self, exported: bool) -> Result<Vec<String>, Error> {
@@ -3916,21 +4052,7 @@ impl<'a> Parser<'a> {
         }
         match &self.current.kind {
             TokenKind::Var | TokenKind::Let | TokenKind::Const => {
-                self.advance();
-                loop {
-                    names.push(self.expect_identifier()?.name);
-                    self.skip_optional_type_annotation()?;
-                    // `declare const x = 1;`: a constant's literal value.
-                    if self.check(&TokenKind::Equal) {
-                        self.advance();
-                        self.parse_assignment()?;
-                    }
-                    if !self.check(&TokenKind::Comma) {
-                        break;
-                    }
-                    self.advance();
-                }
-                self.consume_semicolon()?;
+                names.extend(self.skip_declared_variables(exported)?);
                 return Ok(names);
             }
             // Types have no value to export.
@@ -4120,6 +4242,15 @@ impl<'a> Parser<'a> {
                         .or_default()
                         .insert(inner);
                 }
+                // Its variables are its members.
+                TokenKind::Var | TokenKind::Let | TokenKind::Const => {
+                    let variables = self.skip_declared_variables(true)?;
+                    self.namespace_exports
+                        .entry(path.clone())
+                        .or_default()
+                        .extend(variables);
+                    instantiated = true;
+                }
                 // An alias it exports, `export import X = A`, is a value.
                 TokenKind::Interface | TokenKind::Type | TokenKind::Import => {
                     instantiated |= is_export && self.check(&TokenKind::Import);
@@ -4233,7 +4364,7 @@ impl<'a> Parser<'a> {
         self.enum_scopes
             .truncate(self.enum_scopes.len() - 1 - outer.len());
         self.strict = outer_strict;
-        let (mut body, exported, instantiated) = result?;
+        let (mut body, exported, declared, instantiated) = result?;
 
         if !self.first_pass {
             let path = self.namespace_path.join(".");
@@ -4255,27 +4386,29 @@ impl<'a> Parser<'a> {
             for ((parameter, _), exports) in outer.iter().zip(&outer_exports) {
                 qualifier.add_outer(parameter, exports);
             }
-            qualifier.qualify_body(&mut body)?;
+            qualifier.qualify_body_with_locals(&mut body, &declared)?;
         }
         let path = self.namespace_path.join(".");
         self.namespace_exports
             .entry(path)
             .or_default()
-            .extend(exported);
+            .extend(exported.into_iter().chain(declared));
         Ok((body, instantiated))
     }
 
     /// The statements of a namespace body, lowered, the names it exports,
-    /// and whether it is instantiated, as `tsc` decides: whether any
+    /// those of them it declares with `export declare` other than
+    /// variables, and whether it is instantiated, as `tsc` decides: whether any
     /// statement is other than an interface, a type alias, an `import`
     /// alias it does not export, or a namespace that is not instantiated.
     fn parse_namespace_body_statements(
         &mut self,
         name: &Identifier,
-    ) -> Result<(Vec<Statement>, HashSet<String>, bool), Error> {
+    ) -> Result<NamespaceBody, Error> {
         self.expect(&TokenKind::LeftBrace)?;
         let mut body = Vec::new();
         let mut exported = HashSet::new();
+        let mut declared = HashSet::new();
         let mut instantiated = false;
         let mut in_prologue = true;
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
@@ -4284,7 +4417,18 @@ impl<'a> Parser<'a> {
                 in_prologue = false;
                 self.advance();
                 if self.check(&TokenKind::Declare) && !self.declares_const_enum() {
-                    exported.extend(self.skip_exported_declare()?);
+                    // Like `tsc`, this block refers to what it declares,
+                    // other than a variable, by its bare name.
+                    let variable = matches!(
+                        self.scanner.peek_token().kind,
+                        TokenKind::Var | TokenKind::Let | TokenKind::Const
+                    );
+                    let names = self.skip_exported_declare()?;
+                    if variable {
+                        exported.extend(names);
+                    } else {
+                        declared.extend(names);
+                    }
                     instantiated = true;
                     continue;
                 }
@@ -4345,6 +4489,20 @@ impl<'a> Parser<'a> {
             match statement {
                 Statement::VariableDeclaration(declaration) => {
                     for declarator in declaration.declarations {
+                        // An exported `const` of a constant value.
+                        let constant = match self
+                            .enum_scopes
+                            .last()
+                            .and_then(|scope| scope.names.get(&declarator.id.name))
+                        {
+                            Some(Binding::Const(value)) => Some(value.clone()),
+                            _ => None,
+                        };
+                        if let Some(value) = constant {
+                            let key =
+                                format!("{}.{}", self.namespace_path.join("."), declarator.id.name);
+                            self.namespace_consts.insert(key, value);
+                        }
                         if let Some(init) = declarator.init {
                             let property = member(ident(name), &declarator.id);
                             body.push(expression_statement(assign(property, init)));
@@ -4370,7 +4528,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&TokenKind::RightBrace)?;
-        Ok((body, exported, instantiated))
+        Ok((body, exported, declared, instantiated))
     }
 
     /// Skip access modifiers: `public`, `private`, `protected`, `readonly`
@@ -4449,6 +4607,19 @@ impl<'a> Parser<'a> {
                     self.advance();
                     name
                 }
+                // `['A']`: a string literal in brackets.
+                TokenKind::LeftBracket => {
+                    self.advance();
+                    let TokenKind::String(name) = &self.current.kind else {
+                        return Err(Error::SyntaxError(
+                            "An enum member's computed name must be a string literal".into(),
+                        ));
+                    };
+                    let name = name.clone();
+                    self.advance();
+                    self.expect(&TokenKind::RightBracket)?;
+                    name
+                }
                 _ => self.expect_identifier_name()?.name,
             };
             let value = if self.check(&TokenKind::Equal) {
@@ -4518,19 +4689,16 @@ impl<'a> Parser<'a> {
                 &self.instantiated_namespaces,
             ],
         };
+        let namespace_consts = &self.namespace_consts;
         let others = |path: &[&str], member: &str, dotted: bool| {
-            let key = resolve_entity(enum_scopes, enum_values, &namespace_members, path, dotted)?;
-            // A member not declared yet in this pass, as in a function that
-            // runs after it is, has the value the first pass found.
-            let declared = enum_members
-                .get(&key)
-                .is_some_and(|names| names.contains(member));
-            let values = if declared {
-                enum_values
-            } else {
-                namespace_members.enums
-            };
-            values.get(&key)?.get(member).cloned()
+            other_constant(
+                enum_scopes,
+                enum_values,
+                enum_members,
+                namespace_consts,
+                &namespace_members,
+                (path, member, dotted),
+            )
         };
         let mut qualifier =
             ExportQualifier::new(&object, &sets, self.stack_budget, &mut self.interrupt);
@@ -4721,11 +4889,19 @@ impl ConstValue {
 enum Binding {
     /// A parameter, variable or function: a value only.
     Value,
+    /// A `const` without a type, whose value is a constant one: a value,
+    /// which an enum member's value may use as `tsc` does.
+    Const(ConstValue),
     /// An enum or a namespace, by its key; `None` before its declaration.
     Entity(Option<String>),
     /// `import name = A.B`: what the dotted name stands for.
     Alias(Vec<String>),
 }
+
+/// A namespace body's statements, lowered; the names it exports; those of
+/// them it declares with `export declare` other than variables; and
+/// whether it is instantiated.
+type NamespaceBody = (Vec<Statement>, HashSet<String>, HashSet<String>, bool);
 
 /// The value of a member of another enum: by the enum's dotted name, the
 /// member, and whether the member is named with a dot (see
@@ -4894,6 +5070,69 @@ struct EnumScope {
 /// namespace (`members`) is a member of it: a namespace or an enum, in
 /// `E.A`, or any value, in `E["A"]`, hides an outer enum, and an import
 /// alias stands for what it names.
+/// The value of `path.member`, a member of another enum or a `const` a
+/// namespace exports, or of the name `member` alone when `path` is empty;
+/// `dotted` as for [`resolve_entity`]. A member of an enum not declared
+/// yet in this pass, as in a function that runs after it is, has the
+/// value the first pass found.
+fn other_constant(
+    scopes: &[EnumScope],
+    values: &HashMap<String, HashMap<String, ConstValue>>,
+    enum_members: &HashMap<String, HashSet<String>>,
+    consts: &HashMap<String, ConstValue>,
+    members: &NamespaceMembers<'_>,
+    (path, member, dotted): (&[&str], &str, bool),
+) -> Option<ConstValue> {
+    if path.is_empty() {
+        return resolve_const(scopes, consts, members, member);
+    }
+    let key = resolve_entity(scopes, values, members, path, dotted)?;
+    let declared = enum_members
+        .get(&key)
+        .is_some_and(|names| names.contains(member));
+    let enum_values = if declared { values } else { members.enums };
+    if let Some(value) = enum_values.get(&key).and_then(|values| values.get(member)) {
+        return Some(value.clone());
+    }
+    // `N.x`, a `const` the namespace `N` exports.
+    if dotted && !values.contains_key(&key) && !members.enums.contains_key(&key) {
+        return consts.get(&format!("{key}.{member}")).cloned();
+    }
+    None
+}
+
+/// The constant value of the name `name`, a `const` declared in a scope
+/// around, or exported by a namespace the scopes are in.
+fn resolve_const(
+    scopes: &[EnumScope],
+    consts: &HashMap<String, ConstValue>,
+    members: &NamespaceMembers<'_>,
+    name: &str,
+) -> Option<ConstValue> {
+    for scope in scopes.iter().rev() {
+        match scope.names.get(name) {
+            Some(Binding::Const(value)) => return Some(value.clone()),
+            Some(_) => return None,
+            None => {}
+        }
+        if let Some(namespace) = &scope.namespace {
+            let key = format!("{namespace}.{name}");
+            if let Some(value) = consts.get(&key) {
+                return Some(value.clone());
+            }
+            let exported = members.exports.iter().any(|exports| {
+                exports
+                    .get(namespace)
+                    .is_some_and(|names| names.contains(name))
+            });
+            if exported {
+                return None;
+            }
+        }
+    }
+    None
+}
+
 fn resolve_entity(
     scopes: &[EnumScope],
     values: &HashMap<String, HashMap<String, ConstValue>>,
@@ -4916,8 +5155,8 @@ fn resolve_entity_through_aliases(
     let (first, rest) = path.split_first()?;
     for (depth, scope) in scopes.iter().enumerate().rev() {
         match scope.names.get(*first) {
-            Some(Binding::Value) if dotted => {}
-            Some(Binding::Value) => return None,
+            Some(Binding::Value | Binding::Const(_)) if dotted => {}
+            Some(Binding::Value | Binding::Const(_)) => return None,
             Some(Binding::Entity(Some(key))) if !dotted && members.is_types_only(key, values) => {}
             Some(Binding::Entity(key)) => {
                 return extend_key(key.clone()?, rest, values, members, hops);
@@ -5023,6 +5262,8 @@ fn evaluate_constant(
             }
             others(&path, member, dotted)
         }
+        // A `const` of a constant value.
+        Expression::Identifier(id) => others(&[], &id.name, false),
         _ => None,
     }
 }
