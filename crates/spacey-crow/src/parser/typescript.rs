@@ -2950,6 +2950,10 @@ mod eval_tests {
                 "number",
             ),
             (
+                "function f(a) { for (arguments in { p: 1 }); return arguments; } f(1);",
+                "p",
+            ),
+            (
                 "function f(a) { var g = () => { arguments = 'x'; }; g(); return arguments; } f(1);",
                 "x",
             ),

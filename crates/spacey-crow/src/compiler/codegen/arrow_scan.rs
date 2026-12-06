@@ -126,7 +126,11 @@ fn statement(stmt: &Statement, in_arrow: bool, uses: &mut ArrowUses) {
 fn for_left(left: &ForInLeft, in_arrow: bool, uses: &mut ArrowUses) {
     match left {
         ForInLeft::Declaration(decl) => declaration(decl, in_arrow, uses),
-        ForInLeft::Expression(e) => expression(e, in_arrow, uses),
+        ForInLeft::Expression(e) => {
+            // `for (arguments in o)` assigns it (ES5 12.6.4).
+            uses.assigns_arguments |= is_arguments(e);
+            expression(e, in_arrow, uses);
+        }
     }
 }
 
@@ -255,6 +259,7 @@ mod tests {
             "arguments++;",
             "if (x) { --arguments; }",
             "f(() => arguments += 1);",
+            "for (arguments in o);",
         ] {
             assert!(uses(src).assigns_arguments, "{src}");
         }
