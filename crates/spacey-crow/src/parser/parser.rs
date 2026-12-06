@@ -135,6 +135,10 @@ fn next_token(scanner: &mut Scanner<'_>) -> Token {
 /// The message of the error for a rest parameter.
 const REST_PARAMETERS_UNSUPPORTED: &str = "Rest parameters are not supported";
 
+/// The most brackets that may nest in a declaration that is skipped (see
+/// [`Parser::skip_declaration_tokens`]).
+const MAX_SKIPPED_NESTING: usize = 1024;
+
 /// The most type argument lists that may nest, `A<B<C>>`: deeper, `<` is
 /// read as less-than.
 const MAX_TYPE_ARGUMENT_DEPTH: usize = 64;
@@ -3674,7 +3678,9 @@ impl<'a> Parser<'a> {
     /// that starts a declaration ends it too, as one without a `;` does in
     /// an ambient namespace body.
     fn skip_declaration_tokens(&mut self, at_new_line: bool) -> Result<(), Error> {
+        // The brackets open, innermost last, and how many of them are `{`.
         let mut open: Vec<TokenKind> = Vec::new();
+        let mut braces = 0usize;
         let mut first = true;
         loop {
             self.interrupt.poll()?;
@@ -3682,6 +3688,7 @@ impl<'a> Parser<'a> {
                 && !first
                 && open.is_empty()
                 && self.newline_before()
+                && !self.previous.kind.continues_type()
                 && self.current.kind.starts_ambient_declaration()
             {
                 return Ok(());
@@ -3693,47 +3700,60 @@ impl<'a> Parser<'a> {
                     self.advance();
                     return Ok(());
                 }
-                TokenKind::RightBrace if !open.contains(&TokenKind::LeftBrace) => {
-                    return Ok(());
-                }
+                TokenKind::RightBrace if braces == 0 => return Ok(()),
                 TokenKind::Template(_) => self.skip_template_literal_type()?,
                 TokenKind::LeftBrace
                 | TokenKind::LeftParen
                 | TokenKind::LeftBracket
                 | TokenKind::LessThan => {
+                    if open.len() == MAX_SKIPPED_NESTING {
+                        return Err(Error::SyntaxError(NESTING_TOO_DEEP.into()));
+                    }
+                    if self.check(&TokenKind::LeftBrace) {
+                        braces += 1;
+                    }
                     open.push(self.current.kind.clone());
                     self.advance();
                 }
-                TokenKind::RightBrace => {
-                    while let Some(opener) = open.pop() {
-                        if opener == TokenKind::LeftBrace {
-                            break;
-                        }
-                    }
-                    self.advance();
-                    // The end of a body, `class C { ... }`, ends it.
-                    if open.is_empty() {
-                        if self.check(&TokenKind::Semicolon) {
-                            self.advance();
-                        }
-                        return Ok(());
-                    }
-                }
-                TokenKind::RightParen | TokenKind::RightBracket => {
-                    let opener = if self.check(&TokenKind::RightParen) {
-                        TokenKind::LeftParen
-                    } else {
-                        TokenKind::LeftBracket
+                TokenKind::RightBrace | TokenKind::RightParen | TokenKind::RightBracket => {
+                    let opener = match self.current.kind {
+                        TokenKind::RightBrace => TokenKind::LeftBrace,
+                        TokenKind::RightParen => TokenKind::LeftParen,
+                        _ => TokenKind::LeftBracket,
                     };
-                    if let Some(at) = open.iter().rposition(|kind| *kind == opener) {
-                        open.truncate(at);
+                    // A `<` left open was a less-than, not a bracket.
+                    while open.last() == Some(&TokenKind::LessThan) {
+                        open.pop();
+                    }
+                    if open.pop().as_ref() != Some(&opener) {
+                        return Err(Error::SyntaxError(format!(
+                            "Unexpected {:?} in a declaration",
+                            self.current.kind
+                        )));
                     }
                     self.advance();
+                    if opener == TokenKind::LeftBrace {
+                        braces -= 1;
+                        // The end of a body, `class C { ... }`, ends it.
+                        if open.is_empty() {
+                            if self.check(&TokenKind::Semicolon) {
+                                self.advance();
+                            }
+                            return Ok(());
+                        }
+                    }
                 }
-                TokenKind::GreaterThan | TokenKind::RightShift | TokenKind::UnsignedRightShift => {
+                // `>`, and the tokens that start with it in a type, as in
+                // `A<B<C>>` or `<T extends A<B>= C>`.
+                TokenKind::GreaterThan
+                | TokenKind::GreaterThanEqual
+                | TokenKind::RightShift
+                | TokenKind::RightShiftEqual
+                | TokenKind::UnsignedRightShift
+                | TokenKind::UnsignedRightShiftEqual => {
                     let closes = match self.current.kind {
-                        TokenKind::GreaterThan => 1,
-                        TokenKind::RightShift => 2,
+                        TokenKind::GreaterThan | TokenKind::GreaterThanEqual => 1,
+                        TokenKind::RightShift | TokenKind::RightShiftEqual => 2,
                         _ => 3,
                     };
                     for _ in 0..closes {
@@ -3972,6 +3992,19 @@ impl<'a> Parser<'a> {
             TokenKind::Class => {
                 self.advance();
                 names.push(self.expect_identifier()?.name);
+            }
+            // `declare module "m" { ... }`, or `declare module "m"` alone,
+            // which may end without a `;`.
+            TokenKind::Identifier(word)
+                if word == "module"
+                    && matches!(self.scanner.peek_token().kind, TokenKind::String(_)) =>
+            {
+                self.advance();
+                self.advance();
+                if !self.check(&TokenKind::LeftBrace) {
+                    self.consume_semicolon()?;
+                    return Ok(names);
+                }
             }
             _ => {}
         }

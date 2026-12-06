@@ -447,6 +447,25 @@ impl TokenKind {
         )
     }
 
+    /// Whether a type goes on after this token, as after `=` or `|`, so
+    /// that a new line after it does not end a declaration.
+    #[must_use]
+    pub fn continues_type(&self) -> bool {
+        matches!(
+            self,
+            TokenKind::Equal
+                | TokenKind::Pipe
+                | TokenKind::Ampersand
+                | TokenKind::Colon
+                | TokenKind::Comma
+                | TokenKind::Arrow
+                | TokenKind::Question
+                | TokenKind::Extends
+                | TokenKind::Dot
+                | TokenKind::Keyof
+        )
+    }
+
     /// Whether a declaration of an ambient namespace body may start with
     /// this token, which ends a statement before it on an earlier line.
     #[must_use]

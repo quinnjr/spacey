@@ -2078,4 +2078,82 @@ mod eval_tests {
             );
         }
     }
+
+    #[test]
+    fn test_skipped_declarations_close_angles_on_greater_than_tokens() {
+        for (source, expected) in [
+            (
+                "declare class C<T extends Array<number>= number[]> { m(): void }\nvar z = 3; z;",
+                3.0,
+            ),
+            (
+                "declare namespace N {\n  type T<X extends A<B>= C> = X\n  enum E { A = 5 }\n}\n\
+                 enum F { B = N.E.A }\nF.B;",
+                5.0,
+            ),
+            (
+                "declare namespace N { export function f<T extends Array<A<number>>= B>(): void\n \
+                 enum E { A = 6 } } enum F { B = N.E.A } F.B;",
+                6.0,
+            ),
+            (
+                "declare namespace N { type T<X extends A<B<C>>>= D> = X\n enum E { A = 7 } } \
+                 enum F { B = N.E.A } F.B;",
+                7.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+        assert_eq!(
+            eval_ts(
+                "enum E { A = 1 } (E as any).A = 5; namespace M { declare namespace E { \
+                 export type T<X extends A<B>= C> = X\n let x: number } \
+                 export enum F { B = E['A'] } } String(M.F.B);"
+            )
+            .unwrap(),
+            OwnedValue::String("5".into())
+        );
+    }
+
+    #[test]
+    fn test_declare_module_without_a_body_ends_at_the_line() {
+        assert_eq!(number("declare module \"foo\"\nvar x = 1;\nx;"), 1.0);
+        assert_eq!(number("declare module \"foo\";\nvar y = 2;\ny;"), 2.0);
+        assert_eq!(
+            number("declare module \"foo\" { export var a: number; }\n3;"),
+            3.0
+        );
+    }
+
+    #[test]
+    fn test_skipped_declarations_are_bounded_and_balanced() {
+        let mut source = String::from("declare class C ");
+        for _ in 0..50_000 {
+            source.push('(');
+        }
+        for _ in 0..50_000 {
+            source.push_str("{}");
+        }
+        let started = std::time::Instant::now();
+        let result = eval_ts(&source);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(
+            matches!(&result, Err(crate::Error::SyntaxError(message)) if message.contains("nesting too deep")),
+            "{result:?}"
+        );
+        assert!(eval_ts("declare class C [[[ ))) 1;").is_err());
+        assert!(eval_ts("declare class C { m(): void ] } 1;").is_err());
+    }
+
+    #[test]
+    fn test_ambient_types_continue_past_new_lines() {
+        assert_eq!(
+            eval_ts(
+                "enum E { A = 's' } namespace X { declare namespace E { type C =\n  abstract new () => object } \
+                 enum F { B = E['A'] } export var r = F['s']; } String(X.r);"
+            )
+            .unwrap(),
+            OwnedValue::String("undefined".into())
+        );
+    }
 }
