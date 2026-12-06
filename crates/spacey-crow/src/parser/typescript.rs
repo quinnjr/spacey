@@ -2909,4 +2909,45 @@ mod eval_tests {
             );
         }
     }
+
+    #[test]
+    fn test_var_arguments_keeps_the_arguments_object() {
+        for (source, expected) in [
+            (
+                "function f() { var arguments; return typeof arguments; } f();",
+                "object",
+            ),
+            (
+                "function f(a) { var arguments; return String(arguments[0]); } f('x');",
+                "x",
+            ),
+            (
+                "function f() { var arguments = 3; return typeof arguments; } f();",
+                "number",
+            ),
+            (
+                "function f(arguments) { var arguments; return String(arguments); } f(7);",
+                "7",
+            ),
+            (
+                "function f() { var arguments; function arguments() {} return typeof arguments; } f();",
+                "function",
+            ),
+            (
+                "var g = () => { var arguments; return typeof arguments; }; g();",
+                "undefined",
+            ),
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String(expected.into())),
+                "{source}"
+            );
+            assert_eq!(
+                Engine::new().eval(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String(expected.into())),
+                "{source}"
+            );
+        }
+    }
 }

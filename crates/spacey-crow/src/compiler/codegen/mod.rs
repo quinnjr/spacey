@@ -596,6 +596,24 @@ impl<'i> Compiler<'i> {
             // Names already declared in the body's scope (parameters, earlier
             // hoisted names) are reused; anything else, including the name
             // of a named function expression, gets a new slot.
+            //
+            // `var arguments` declares the name the function already binds
+            // to its arguments object, which keeps that value until it is
+            // assigned (ES5 10.5 steps 7 and 8); an arrow function binds no
+            // arguments object, so its `var` is a new variable.
+            if self.state.is_function
+                && !self.state.is_arrow
+                && var_names.iter().any(|name| name == "arguments")
+                && !self.scope.declared_here("arguments")
+            {
+                let slot = self.scope.declare("arguments".to_owned(), true)?;
+                self.scope.mark_initialized(slot);
+                self.emit_static_load(Binding::Arguments, "arguments");
+                self.emit(Instruction::with_operand(
+                    OpCode::StoreLocal,
+                    Operand::Local(slot as u16),
+                ));
+            }
             for name in &var_names {
                 if !self.scope.declared_here(name) {
                     let slot = self.scope.declare(name.clone(), true)?;
