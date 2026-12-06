@@ -3770,6 +3770,10 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 self.advance();
+                // A trailing comma after a function type's parameters.
+                if function_type && self.check(&TokenKind::RightParen) {
+                    break;
+                }
             }
         }
         self.expect(&TokenKind::RightParen)?;
@@ -5408,10 +5412,13 @@ fn skip_balanced(scanner: &mut Scanner, in_brackets: bool) -> Option<Token> {
     let mut after_operand = false;
     loop {
         let token = next_token(scanner);
-        let operand = matches!(
-            token.kind,
-            TokenKind::This | TokenKind::String(_) | TokenKind::Number(_)
-        ) || is_binding_name(&token.kind);
+        // `as` and `satisfies` after an operand are operators.
+        let assertion = after_operand && matches!(token.kind, TokenKind::As | TokenKind::Satisfies);
+        let operand = !assertion
+            && (matches!(
+                token.kind,
+                TokenKind::This | TokenKind::String(_) | TokenKind::Number(_)
+            ) || is_binding_name(&token.kind));
         if in_brackets && operand && after_operand {
             return None;
         }

@@ -2733,4 +2733,21 @@ mod eval_tests {
         pattern.push_str(") => void; 5;");
         assert_eq!(on_big_stack(move || number(&pattern)), 5.0);
     }
+
+    #[test]
+    fn test_function_types_take_trailing_commas() {
+        for source in [
+            "let t: (x: number,) => void; 1;",
+            "type F = new (x: number, y: string,) => void; 1;",
+            "type G = <T>(x: T,) => T; 1;",
+            "let a: Array<(a: number, b: number,) => number> = []; a.length + 1;",
+            "type H = (a,) => void; 1;",
+            "type I = ([a],) => void; 1;",
+            "declare var a: any; type J = ({ [a as any]: { b } }: any) => void; 1;",
+            "declare var a: any; type K = ({ [a satisfies any]: b }: any) => void; 1;",
+            "type L = ({ [x as const]: b }: any) => void; 1;",
+        ] {
+            assert_eq!(number(source), 1.0, "{source}");
+        }
+    }
 }
