@@ -33,6 +33,7 @@
 //! (including in an enclosing function) is additionally guarded by
 //! `WithBase`, which searches only those `with` objects.
 
+mod arrow_scan;
 mod eval_scan;
 mod scope;
 
@@ -121,6 +122,9 @@ struct FunctionState {
     uses_arguments: bool,
     /// Whether this is function code (as opposed to script code)
     is_function: bool,
+    /// Whether this is an arrow function's code, whose `this` and
+    /// `arguments` are those of the code around it (see [`LEXICAL_THIS`]).
+    is_arrow: bool,
     /// The line table (see [`FunctionTemplate::lines`])
     lines: Vec<(u32, u32)>,
     /// Whether expression statements store their value as the completion
@@ -192,6 +196,10 @@ enum Modify<'a> {
     /// `ToNumber(old)`.
     Postfix(OpCode),
 }
+
+/// The local in which a function or script keeps its `this` for the arrow
+/// functions in it, which capture it: a name no source code can spell.
+const LEXICAL_THIS: &str = "#this";
 
 /// How a function literal appears in the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -732,6 +740,9 @@ impl<'i> Compiler<'i> {
         let _scope = StackScope::enter();
         self.state.strict = has_use_strict(&program.body)
             || self.eval_scope.as_ref().is_some_and(|scope| scope.strict);
+        if arrow_scan::body_arrow_uses(&program.body).this {
+            self.declare_lexical_this()?;
+        }
         self.hoist_declarations(&program.body)?;
 
         // The completion value (ES5 14): the value of the last expression
@@ -815,6 +826,7 @@ impl<'i> Compiler<'i> {
             state: std::mem::take(&mut self.state),
         });
         self.state.is_function = true;
+        self.state.is_arrow = kind == FunctionKind::Arrow;
         self.state.strict = strict;
 
         let result = self.compile_function_body(name, params, body, kind);
@@ -875,9 +887,23 @@ impl<'i> Compiler<'i> {
             let slot = self.scope.declare_param(param.name.clone())?;
             self.scope.mark_initialized(slot);
         }
-        if calls_eval && kind != FunctionKind::Arrow && self.scope.resolve("arguments").is_none() {
-            // Eval code reaches the arguments object through a local, which
-            // it captures like the function's other variables.
+        // The arrow functions in the body use its `this` and `arguments`.
+        let arrow_uses = match body {
+            FunctionBody::Statements(statements) if kind != FunctionKind::Arrow => {
+                arrow_scan::body_arrow_uses(statements)
+            }
+            _ => arrow_scan::ArrowUses::default(),
+        };
+        if arrow_uses.this {
+            self.declare_lexical_this()?;
+        }
+        if (calls_eval || arrow_uses.arguments)
+            && kind != FunctionKind::Arrow
+            && self.scope.resolve("arguments").is_none()
+        {
+            // Eval code and arrow functions reach the arguments object
+            // through a local, which they capture like the function's other
+            // variables.
             let slot = self.scope.declare("arguments".to_owned(), true)?;
             self.scope.mark_initialized(slot);
             self.emit_static_load(Binding::Arguments, "arguments");
@@ -918,6 +944,18 @@ impl<'i> Compiler<'i> {
                 self.emit(Instruction::simple(OpCode::Return));
             }
         }
+        Ok(())
+    }
+
+    /// Declares [`LEXICAL_THIS`] here, holding this code's `this`.
+    fn declare_lexical_this(&mut self) -> Result<(), Error> {
+        let slot = self.scope.declare(LEXICAL_THIS.to_owned(), false)?;
+        self.scope.mark_initialized(slot);
+        self.emit(Instruction::simple(OpCode::LoadThis));
+        self.emit(Instruction::with_operand(
+            OpCode::StoreLocal,
+            Operand::Local(slot as u16),
+        ));
         Ok(())
     }
 
@@ -991,7 +1029,7 @@ impl<'i> Compiler<'i> {
             let withs = own_withs - local.with_depth;
             return Ok((Binding::Local(local.slot as u16), with_count(withs)));
         }
-        if self.state.is_function && name == "arguments" {
+        if self.state.is_function && !self.state.is_arrow && name == "arguments" {
             // `arguments` is bound by the function itself.
             return Ok((Binding::Arguments, with_count(own_withs)));
         }
@@ -1939,6 +1977,17 @@ impl<'i> Compiler<'i> {
             Expression::Assignment(assign) => self.compile_assignment(assign),
             Expression::Call(call) => self.compile_call(call),
             Expression::Member(member) => self.compile_member(member),
+            // An arrow function's `this` is that of the code around it.
+            Expression::This if self.state.is_arrow => {
+                let (binding, _) = self.resolve(LEXICAL_THIS)?;
+                match binding {
+                    Binding::Global => {
+                        self.emit(Instruction::simple(OpCode::LoadThis));
+                    }
+                    binding => self.emit_static_load(binding, LEXICAL_THIS),
+                }
+                Ok(())
+            }
             Expression::This => {
                 self.emit(Instruction::simple(OpCode::LoadThis));
                 Ok(())

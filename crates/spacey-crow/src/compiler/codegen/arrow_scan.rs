@@ -1,0 +1,236 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Finds what the arrow functions of a body take from it. An arrow
+//! function has no `this` or `arguments` of its own (ES2015 14.2.16): it
+//! uses those of the function or script around it, which keeps them in
+//! locals that the arrows capture (see `Compiler::compile_function_body`).
+
+use crate::ast::{
+    ArrowBody, Expression, ForInLeft, ForInit, MemberProperty, PropertyKey, Statement,
+    VariableDeclaration,
+};
+
+/// What the arrow functions of a body, outside its nested functions, use
+/// of the code around them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ArrowUses {
+    /// `this`.
+    pub(super) this: bool,
+    /// The name `arguments`.
+    pub(super) arguments: bool,
+}
+
+/// What the arrow functions in `body`, outside its nested functions, use.
+pub(super) fn body_arrow_uses(body: &[Statement]) -> ArrowUses {
+    let mut uses = ArrowUses::default();
+    statements(body, false, &mut uses);
+    uses
+}
+
+fn statements(body: &[Statement], in_arrow: bool, uses: &mut ArrowUses) {
+    for stmt in body {
+        statement(stmt, in_arrow, uses);
+    }
+}
+
+fn declaration(decl: &VariableDeclaration, in_arrow: bool, uses: &mut ArrowUses) {
+    for declarator in &decl.declarations {
+        optional(declarator.init.as_ref(), in_arrow, uses);
+    }
+}
+
+fn optional(expr: Option<&Expression>, in_arrow: bool, uses: &mut ArrowUses) {
+    if let Some(expr) = expr {
+        expression(expr, in_arrow, uses);
+    }
+}
+
+fn statement(stmt: &Statement, in_arrow: bool, uses: &mut ArrowUses) {
+    match stmt {
+        Statement::VariableDeclaration(decl) => declaration(decl, in_arrow, uses),
+        Statement::FunctionDeclaration(_)
+        | Statement::Break
+        | Statement::BreakLabel(_)
+        | Statement::Continue
+        | Statement::ContinueLabel(_)
+        | Statement::Debugger
+        | Statement::Empty => {}
+        Statement::Expression(e) => expression(&e.expression, in_arrow, uses),
+        Statement::Block(block) => statements(&block.body, in_arrow, uses),
+        Statement::If(s) => {
+            expression(&s.test, in_arrow, uses);
+            statement(&s.consequent, in_arrow, uses);
+            if let Some(alternate) = &s.alternate {
+                statement(alternate, in_arrow, uses);
+            }
+        }
+        Statement::Switch(s) => {
+            expression(&s.discriminant, in_arrow, uses);
+            for case in &s.cases {
+                optional(case.test.as_ref(), in_arrow, uses);
+                statements(&case.consequent, in_arrow, uses);
+            }
+        }
+        Statement::While(s) => {
+            expression(&s.test, in_arrow, uses);
+            statement(&s.body, in_arrow, uses);
+        }
+        Statement::DoWhile(s) => {
+            statement(&s.body, in_arrow, uses);
+            expression(&s.test, in_arrow, uses);
+        }
+        Statement::For(s) => {
+            match &s.init {
+                Some(ForInit::Declaration(decl)) => declaration(decl, in_arrow, uses),
+                Some(ForInit::Expression(e)) => expression(e, in_arrow, uses),
+                None => {}
+            }
+            optional(s.test.as_ref(), in_arrow, uses);
+            optional(s.update.as_ref(), in_arrow, uses);
+            statement(&s.body, in_arrow, uses);
+        }
+        Statement::ForIn(s) => {
+            for_left(&s.left, in_arrow, uses);
+            expression(&s.right, in_arrow, uses);
+            statement(&s.body, in_arrow, uses);
+        }
+        Statement::ForOf(s) => {
+            for_left(&s.left, in_arrow, uses);
+            expression(&s.right, in_arrow, uses);
+            statement(&s.body, in_arrow, uses);
+        }
+        Statement::Return(s) => optional(s.argument.as_ref(), in_arrow, uses),
+        Statement::Throw(s) => expression(&s.argument, in_arrow, uses),
+        Statement::Try(s) => {
+            statements(&s.block.body, in_arrow, uses);
+            if let Some(handler) = &s.handler {
+                statements(&handler.body.body, in_arrow, uses);
+            }
+            if let Some(finalizer) = &s.finalizer {
+                statements(&finalizer.body, in_arrow, uses);
+            }
+        }
+        Statement::With(s) => {
+            expression(&s.object, in_arrow, uses);
+            statement(&s.body, in_arrow, uses);
+        }
+        Statement::Labeled(s) => statement(&s.body, in_arrow, uses),
+    }
+}
+
+fn for_left(left: &ForInLeft, in_arrow: bool, uses: &mut ArrowUses) {
+    match left {
+        ForInLeft::Declaration(decl) => declaration(decl, in_arrow, uses),
+        ForInLeft::Expression(e) => expression(e, in_arrow, uses),
+    }
+}
+
+fn expression(expr: &Expression, in_arrow: bool, uses: &mut ArrowUses) {
+    match expr {
+        Expression::Literal(_) | Expression::Function(_) => {}
+        Expression::This => uses.this |= in_arrow,
+        Expression::Identifier(id) => uses.arguments |= in_arrow && id.name == "arguments",
+        // An arrow's body, and those of the arrows in it, use the code
+        // around them.
+        Expression::Arrow(arrow) => match &arrow.body {
+            ArrowBody::Expression(body) => expression(body, true, uses),
+            ArrowBody::Block(body) => statements(body, true, uses),
+        },
+        Expression::Array(a) => {
+            for element in &a.elements {
+                optional(element.as_ref(), in_arrow, uses);
+            }
+        }
+        Expression::Object(o) => {
+            for property in &o.properties {
+                if let PropertyKey::Computed(key) = &property.key {
+                    expression(key, in_arrow, uses);
+                }
+                expression(&property.value, in_arrow, uses);
+            }
+        }
+        Expression::Binary(b) => {
+            expression(&b.left, in_arrow, uses);
+            expression(&b.right, in_arrow, uses);
+        }
+        Expression::Unary(u) => expression(&u.argument, in_arrow, uses),
+        Expression::Assignment(a) => {
+            expression(&a.left, in_arrow, uses);
+            expression(&a.right, in_arrow, uses);
+        }
+        Expression::Call(c) => {
+            expression(&c.callee, in_arrow, uses);
+            for argument in &c.arguments {
+                expression(argument, in_arrow, uses);
+            }
+        }
+        Expression::Member(m) => {
+            expression(&m.object, in_arrow, uses);
+            if let MemberProperty::Expression(property) = &m.property {
+                expression(property, in_arrow, uses);
+            }
+        }
+        Expression::Conditional(c) => {
+            expression(&c.test, in_arrow, uses);
+            expression(&c.consequent, in_arrow, uses);
+            expression(&c.alternate, in_arrow, uses);
+        }
+        Expression::New(n) => {
+            expression(&n.callee, in_arrow, uses);
+            for argument in &n.arguments {
+                expression(argument, in_arrow, uses);
+            }
+        }
+        Expression::Update(u) => expression(&u.argument, in_arrow, uses),
+        Expression::Sequence(s) => {
+            for expression_ in &s.expressions {
+                expression(expression_, in_arrow, uses);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::Parser;
+
+    fn uses(src: &str) -> ArrowUses {
+        body_arrow_uses(&Parser::new(src).parse_program().unwrap().body)
+    }
+
+    #[test]
+    fn test_body_arrow_uses_finds_this_and_arguments_in_arrows() {
+        assert_eq!(
+            uses("var f = () => this;"),
+            ArrowUses {
+                this: true,
+                arguments: false
+            }
+        );
+        assert_eq!(
+            uses("g(() => () => [arguments, { a: this }]);"),
+            ArrowUses {
+                this: true,
+                arguments: true
+            }
+        );
+        assert!(uses("if (x) { for (;;) { h(() => { return this.y; }); } }").this);
+    }
+
+    #[test]
+    fn test_body_arrow_uses_ignores_other_code() {
+        for src in [
+            "",
+            "this; arguments;",
+            "var f = function () { return () => this; };",
+            "function g() { return () => arguments; }",
+            "var h = () => function () { return this; };",
+            "var o = { get a() { return this; } };",
+        ] {
+            assert_eq!(uses(src), ArrowUses::default(), "{src}");
+        }
+    }
+}

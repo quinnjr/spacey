@@ -2840,4 +2840,46 @@ mod eval_tests {
             1.0
         );
     }
+
+    #[test]
+    fn test_arrow_functions_use_this_and_arguments_of_the_code_around() {
+        for (source, expected) in [
+            (
+                "var inner = function () { return () => this; }; var o = { w: 1 }; \
+                 inner.call(o)() === o;",
+                true,
+            ),
+            (
+                "var o = { n: 2, f: function () { return [1, 2].map((x: number) => x * this.n); } }; \
+                 o.f().join() === '2,4';",
+                true,
+            ),
+            (
+                "function f() { return (() => () => arguments.length)()(); } f(1, 2, 3) === 3;",
+                true,
+            ),
+            (
+                "function g() { var h = (a, b) => arguments[0]; return h(9, 9); } g('x') === 'x';",
+                true,
+            ),
+            ("var t = () => this; t.call({}) === this;", true),
+            (
+                "var o = { f: function () { var self = this; return (() => { with ({}) { return this; } })() \
+                 === self; } }; o.f();",
+                true,
+            ),
+            (
+                "function k() { return () => { var g = function () { return this; }; return g.call(1) == 1; }; } \
+                 k()();",
+                true,
+            ),
+            ("var a = () => typeof arguments; a() === 'undefined';", true),
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::Boolean(expected)),
+                "{source}"
+            );
+        }
+    }
 }
