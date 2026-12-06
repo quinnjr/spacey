@@ -2017,4 +2017,65 @@ mod eval_tests {
             "{result:?}"
         );
     }
+
+    #[test]
+    fn test_declarations_skip_template_literal_and_generic_types() {
+        for source in [
+            "declare namespace D { type S = `a${string}` } 1;",
+            "declare namespace D { function f(x: `a${string}`): void } 1;",
+            "declare class C { x: `a${string}` } 1;",
+            "declare abstract class C { x: `a${string}` } 1;",
+            "namespace N { export declare class C { x: `a${string}` } } 1;",
+            "declare module 'm' { type S = `a${string}` } 1;",
+            "declare global { type S = `a${string}` } 1;",
+            "declare class C<T extends { a: number }> { m(): void } 1;",
+            "declare class C<T extends A<{ a: number }>> extends B<T> { m(): Map<string, Set<T>>; } 1;",
+            "declare namespace D { class C<T extends { a: number }> { m(): void } export enum E { A = 1 } } 1;",
+        ] {
+            assert_eq!(number(source), 1.0, "{source}");
+        }
+    }
+
+    #[test]
+    fn test_ambient_const_enums_number_their_members() {
+        for (source, expected) in [
+            (
+                "declare namespace N { export const enum D { A, B } } enum E { X = N.D.B } E.X;",
+                1.0,
+            ),
+            (
+                "declare module N { const enum D { A = 4, B } } enum E { X = N.D.B } E.X;",
+                5.0,
+            ),
+            (
+                "namespace M { export declare namespace Q { const enum D { A, B } } } \
+                 enum E { X = M.Q.D.B } E.X;",
+                1.0,
+            ),
+            (
+                "declare const enum D { A = 2, B } enum E { X = D.B } E.X;",
+                3.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn test_ambient_namespaces_with_nested_values_hide_enums_as_values() {
+        for source in [
+            "enum E { A = 's' } namespace X { declare namespace E { namespace I { var v: number } } \
+             enum F { B = E['A'] } export var r = F['s']; } String(X.r);",
+            "enum E { A = 's' } namespace X { declare namespace E { namespace I { enum Q { Z } } } \
+             enum F { B = E['A'] } export var r = F['s']; } String(X.r);",
+            "enum E { A = 's' } namespace X { declare namespace E { export import Y = Math; } \
+             enum F { B = E['A'] } export var r = F['s']; } String(X.r);",
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String("B".into())),
+                "{source}"
+            );
+        }
+    }
 }

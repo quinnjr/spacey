@@ -319,6 +319,10 @@ pub struct Parser<'a> {
     /// TypeScript: whether the enum being parsed is ambient, `declare enum`,
     /// whose members' values are known but which emits nothing.
     ambient_enum: bool,
+    /// TypeScript: whether the ambient enum being parsed is a `const enum`,
+    /// whose members without a value are numbered as usual; those of any
+    /// other ambient enum have values that are not known.
+    ambient_const_enum: bool,
     /// TypeScript: how many type argument lists are being read, one inside
     /// another.
     type_argument_depth: usize,
@@ -389,6 +393,7 @@ impl<'a> Parser<'a> {
             hoisted_names: HashMap::new(),
             known_hoisted_names: HashMap::new(),
             ambient_enum: false,
+            ambient_const_enum: false,
             failed_type_arguments: HashSet::new(),
             type_argument_depth: 0,
             first_pass: false,
@@ -433,6 +438,7 @@ impl<'a> Parser<'a> {
             hoisted_names: HashMap::new(),
             known_hoisted_names: HashMap::new(),
             ambient_enum: false,
+            ambient_const_enum: false,
             failed_type_arguments: HashSet::new(),
             type_argument_depth: 0,
             first_pass: false,
@@ -3657,36 +3663,90 @@ impl<'a> Parser<'a> {
     /// Skips the rest of an ambient declaration: to the `;` that ends it,
     /// or past the `{ ... }` of its body.
     fn skip_declaration_rest(&mut self) -> Result<(), Error> {
-        let mut brace_depth = 0;
+        self.skip_declaration_tokens(false)
+    }
+
+    /// Skips the tokens of a declaration that is not read: to the `;` that
+    /// ends it, or past the `{ ... }` of its body (and a `;` after it); not
+    /// past a `}` it did not open. Brackets nest, `<` and `>` among them,
+    /// so a body is told from an object type in `<T extends { a: 1 }>`; a
+    /// template literal type is one token. With `at_new_line`, a new line
+    /// that starts a declaration ends it too, as one without a `;` does in
+    /// an ambient namespace body.
+    fn skip_declaration_tokens(&mut self, at_new_line: bool) -> Result<(), Error> {
+        let mut open: Vec<TokenKind> = Vec::new();
+        let mut first = true;
         loop {
+            self.interrupt.poll()?;
+            if at_new_line
+                && !first
+                && open.is_empty()
+                && self.newline_before()
+                && self.current.kind.starts_ambient_declaration()
+            {
+                return Ok(());
+            }
+            first = false;
             match &self.current.kind {
-                TokenKind::LeftBrace => {
-                    brace_depth += 1;
+                TokenKind::Eof => return Ok(()),
+                TokenKind::Semicolon if open.is_empty() => {
+                    self.advance();
+                    return Ok(());
+                }
+                TokenKind::RightBrace if !open.contains(&TokenKind::LeftBrace) => {
+                    return Ok(());
+                }
+                TokenKind::Template(_) => self.skip_template_literal_type()?,
+                TokenKind::LeftBrace
+                | TokenKind::LeftParen
+                | TokenKind::LeftBracket
+                | TokenKind::LessThan => {
+                    open.push(self.current.kind.clone());
                     self.advance();
                 }
                 TokenKind::RightBrace => {
-                    if brace_depth == 0 {
-                        break;
+                    while let Some(opener) = open.pop() {
+                        if opener == TokenKind::LeftBrace {
+                            break;
+                        }
                     }
-                    brace_depth -= 1;
                     self.advance();
-                    if brace_depth == 0 {
-                        break;
+                    // The end of a body, `class C { ... }`, ends it.
+                    if open.is_empty() {
+                        if self.check(&TokenKind::Semicolon) {
+                            self.advance();
+                        }
+                        return Ok(());
                     }
                 }
-                TokenKind::Semicolon if brace_depth == 0 => {
+                TokenKind::RightParen | TokenKind::RightBracket => {
+                    let opener = if self.check(&TokenKind::RightParen) {
+                        TokenKind::LeftParen
+                    } else {
+                        TokenKind::LeftBracket
+                    };
+                    if let Some(at) = open.iter().rposition(|kind| *kind == opener) {
+                        open.truncate(at);
+                    }
                     self.advance();
-                    break;
                 }
-                TokenKind::Eof => break,
-                _ => {
+                TokenKind::GreaterThan | TokenKind::RightShift | TokenKind::UnsignedRightShift => {
+                    let closes = match self.current.kind {
+                        TokenKind::GreaterThan => 1,
+                        TokenKind::RightShift => 2,
+                        _ => 3,
+                    };
+                    for _ in 0..closes {
+                        if open.last() == Some(&TokenKind::LessThan) {
+                            open.pop();
+                        }
+                    }
                     self.advance();
                 }
+                _ => self.advance(),
             }
         }
-        Ok(())
     }
-
     /// Parses `namespace A.B { ... }` (or `module A.B { ... }`) and lowers
     /// it to JavaScript as `tsc` does, so its code runs and its exports land
     /// on a shared object:
@@ -3829,7 +3889,9 @@ impl<'a> Parser<'a> {
     fn skip_declare(&mut self, exported: bool) -> Result<Vec<String>, Error> {
         self.expect(&TokenKind::Declare)?;
         let mut names = Vec::new();
-        if self.check(&TokenKind::Const) && self.scanner.peek_token().kind == TokenKind::Enum {
+        let is_const =
+            self.check(&TokenKind::Const) && self.scanner.peek_token().kind == TokenKind::Enum;
+        if is_const {
             self.advance(); // `const` of `const enum`
         }
         match &self.current.kind {
@@ -3888,6 +3950,7 @@ impl<'a> Parser<'a> {
                     .identifier_name()
                     .map(str::to_owned);
                 self.ambient_enum = true;
+                self.ambient_const_enum = is_const;
                 let result = self.parse_enum_declaration();
                 self.ambient_enum = false;
                 result?;
@@ -3898,12 +3961,12 @@ impl<'a> Parser<'a> {
             // may be used in other enums'.
             TokenKind::Namespace => {
                 self.advance();
-                names.push(self.parse_ambient_namespace(exported)?);
+                names.push(self.parse_ambient_namespace(exported)?.0);
                 return Ok(names);
             }
             TokenKind::Identifier(word) if word == "module" && self.next_is_name_on_same_line() => {
                 self.advance();
-                names.push(self.parse_ambient_namespace(exported)?);
+                names.push(self.parse_ambient_namespace(exported)?.0);
                 return Ok(names);
             }
             TokenKind::Class => {
@@ -3920,14 +3983,14 @@ impl<'a> Parser<'a> {
     /// ambient namespace, which emits nothing: its enums are recorded for
     /// other enums' values to use, as members of the namespace (in an
     /// ambient context every member is exported), and the rest is skipped.
-    /// Returns the namespace's first name.
-    fn parse_ambient_namespace(&mut self, exported: bool) -> Result<String, Error> {
+    /// Returns the namespace's first name, and whether it declares a value.
+    fn parse_ambient_namespace(&mut self, exported: bool) -> Result<(String, bool), Error> {
         let names = self.parse_dotted_name()?;
         let key = self.declaration_key(&names[0], exported);
         self.note_namespace_name(&names[0], key);
         if !self.check(&TokenKind::LeftBrace) {
             self.skip_declaration_rest()?;
-            return Ok(names[0].name.clone());
+            return Ok((names[0].name.clone(), false));
         }
         let outer_depth = self.namespace_path.len();
         let outer_scopes = self.enum_scopes.len();
@@ -3960,7 +4023,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.namespace_path.truncate(outer_depth);
-        Ok(names[0].name.clone())
+        Ok((names[0].name.clone(), instantiated))
     }
 
     /// The `{ ... }` of an ambient namespace named `name` (see
@@ -3972,13 +4035,16 @@ impl<'a> Parser<'a> {
         let mut instantiated = false;
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
             self.interrupt.poll()?;
-            if self.check(&TokenKind::Export) {
+            let is_export = self.check(&TokenKind::Export);
+            if is_export {
                 self.advance();
             }
             if self.check(&TokenKind::Declare) {
                 self.advance();
             }
-            if self.check(&TokenKind::Const) && self.scanner.peek_token().kind == TokenKind::Enum {
+            let is_const =
+                self.check(&TokenKind::Const) && self.scanner.peek_token().kind == TokenKind::Enum;
+            if is_const {
                 self.advance();
             }
             match &self.current.kind {
@@ -3990,6 +4056,7 @@ impl<'a> Parser<'a> {
                         .map(str::to_owned);
                     self.export_parent = Some(name.clone());
                     self.ambient_enum = true;
+                    self.ambient_const_enum = is_const;
                     let result = self.parse_enum_declaration();
                     self.ambient_enum = false;
                     self.export_parent = None;
@@ -4002,7 +4069,8 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Namespace => {
                     self.advance();
-                    let inner = self.parse_ambient_namespace(true)?;
+                    let (inner, has_value) = self.parse_ambient_namespace(true)?;
+                    instantiated |= has_value;
                     self.namespace_exports
                         .entry(path.clone())
                         .or_default()
@@ -4012,13 +4080,16 @@ impl<'a> Parser<'a> {
                     if word == "module" && self.next_is_name_on_same_line() =>
                 {
                     self.advance();
-                    let inner = self.parse_ambient_namespace(true)?;
+                    let (inner, has_value) = self.parse_ambient_namespace(true)?;
+                    instantiated |= has_value;
                     self.namespace_exports
                         .entry(path.clone())
                         .or_default()
                         .insert(inner);
                 }
+                // An alias it exports, `export import X = A`, is a value.
                 TokenKind::Interface | TokenKind::Type | TokenKind::Import => {
+                    instantiated |= is_export && self.check(&TokenKind::Import);
                     self.skip_ambient_statement()?;
                 }
                 _ => {
@@ -4037,49 +4108,8 @@ impl<'a> Parser<'a> {
     /// next line that starts a declaration, which it may end at without a
     /// `;`.
     fn skip_ambient_statement(&mut self) -> Result<(), Error> {
-        let mut depth = 0usize;
-        let mut first = true;
-        loop {
-            if !first
-                && depth == 0
-                && self.newline_before()
-                && self.current.kind.starts_ambient_declaration()
-            {
-                return Ok(());
-            }
-            first = false;
-            match &self.current.kind {
-                TokenKind::Eof => return Ok(()),
-                TokenKind::Semicolon if depth == 0 => {
-                    self.advance();
-                    return Ok(());
-                }
-                TokenKind::RightBrace if depth == 0 => return Ok(()),
-                TokenKind::LeftBrace | TokenKind::LeftParen | TokenKind::LeftBracket => {
-                    depth += 1;
-                    self.advance();
-                }
-                TokenKind::RightBrace => {
-                    depth -= 1;
-                    self.advance();
-                    // The end of a body, `class C { ... }`, ends the
-                    // statement; a `;` after it is its own.
-                    if depth == 0 {
-                        if self.check(&TokenKind::Semicolon) {
-                            self.advance();
-                        }
-                        return Ok(());
-                    }
-                }
-                TokenKind::RightParen | TokenKind::RightBracket => {
-                    depth = depth.saturating_sub(1);
-                    self.advance();
-                }
-                _ => self.advance(),
-            }
-        }
+        self.skip_declaration_tokens(true)
     }
-
     /// Parses `import X = A.B.C;`, an alias for a namespace member, and
     /// lowers it to `var X = A.B.C;`, guarded so that an alias of what is
     /// only a type, which `tsc` would leave out, is `undefined` rather than
@@ -4371,6 +4401,7 @@ impl<'a> Parser<'a> {
     /// A member without a value follows the previous one, by one.
     fn parse_enum_declaration(&mut self) -> Result<Statement, Error> {
         let ambient = std::mem::take(&mut self.ambient_enum);
+        let ambient_const = std::mem::take(&mut self.ambient_const_enum);
         let parent = self.export_parent.take();
         let start = self.current.span.start;
         self.expect(&TokenKind::Enum)?;
@@ -4499,7 +4530,9 @@ impl<'a> Parser<'a> {
                 }
                 // In an ambient enum, a member without a value has one
                 // that is not known.
-                None if ambient => (Expression::Literal(Literal::Number(0.0)), None),
+                None if ambient && !ambient_const => {
+                    (Expression::Literal(Literal::Number(0.0)), None)
+                }
                 None if previous_string => {
                     return Err(Error::SyntaxError(format!(
                         "Enum member '{name}' must have an initializer: the member before it is a string"
