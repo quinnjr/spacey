@@ -2511,4 +2511,55 @@ mod eval_tests {
         source.push_str("enum E { A = b11 } Object.keys(E).length;");
         assert_eq!(number(&source), 1.0);
     }
+
+    #[test]
+    fn test_switch_discriminants_are_outside_the_cases_scope() {
+        assert_eq!(
+            eval_ts(
+                "enum E { A = 1 } var r = []; switch (E.A) { case 1: enum E { A = 5 } r.push(E.A); } \
+                 r.join(',');"
+            )
+            .unwrap(),
+            OwnedValue::String("5".into())
+        );
+        assert_eq!(
+            eval_ts(
+                "const k = 1; function f() { switch ((() => { enum E { A = k } return E.A; })()) { \
+                 case 1: const k = 5; return 'one'; default: return 'other'; } } f();"
+            )
+            .unwrap(),
+            OwnedValue::String("one".into())
+        );
+    }
+
+    #[test]
+    fn test_switch_case_enums_are_their_own() {
+        for (source, expected) in [
+            (
+                "var r = []; switch (1) { case 1: enum E { A = 3 } r.push(E.A); } \
+                 switch (1) { case 1: enum E { B = 9 } r.push(E.A, E.B); } \
+                 { enum F { A = 1 } switch (1) { case 1: enum F { B = 2 } r.push(F.A, F.B); } \
+                 r.push(F.B); } r.join(',');",
+                "3,,9,,2,",
+            ),
+            (
+                "var r = []; switch (0) { case 0: enum E { A = 1 } switch (0) { case 0: enum E { A = 7 } } \
+                 r.push(E.A); } r.join(',');",
+                "1",
+            ),
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String(expected.into())),
+                "{source}"
+            );
+        }
+        // `A` is not the first switch's enum's: unfolded, and not defined.
+        assert!(
+            eval_ts(
+                "switch (1) { case 1: enum E { A = 3 } } switch (1) { case 1: enum E { B = A } } 1;"
+            )
+            .is_err()
+        );
+    }
 }

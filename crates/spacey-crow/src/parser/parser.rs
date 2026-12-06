@@ -1444,42 +1444,62 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    #[inline(always)]
     fn parse_switch_statement(&mut self) -> Result<Statement, Error> {
-        if self.is_typescript_mode() {
-            return self.parse_switch_statement_ts();
-        }
-        self.parse_switch_statement_inner()
-    }
-
-    /// TypeScript: [`Parser::parse_switch_statement`], whose cases are a
-    /// block: their `let`, `const` and enum declarations its own.
-    #[inline(never)]
-    fn parse_switch_statement_ts(&mut self) -> Result<Statement, Error> {
-        let start = self.current.span.start;
-        self.enter_enum_scope(None, None, (start, ScopeKind::Switch));
-        let statement = self.parse_switch_statement_inner();
-        let scope = self.enum_scopes.pop();
-        let statement = statement?;
-        let mut body = [statement];
-        // The enums declared in the cases (see `block_enum_variable`).
-        if let Some(scope) = scope
-            && !scope.renamed.is_empty()
-        {
-            ExportQualifier::renaming(&scope.renamed, self.stack_budget, &mut self.interrupt)
-                .qualify_block(&mut body)?;
-        }
-        let [statement] = body;
-        Ok(statement)
-    }
-
-    fn parse_switch_statement_inner(&mut self) -> Result<Statement, Error> {
         self.advance(); // consume 'switch'
         self.expect(&TokenKind::LeftParen)?;
         let discriminant = self.parse_expression()?;
         self.expect(&TokenKind::RightParen)?;
         self.expect(&TokenKind::LeftBrace)?;
 
+        let cases = if self.is_typescript_mode() {
+            self.parse_switch_cases_ts()?
+        } else {
+            self.parse_switch_cases()?
+        };
+
+        self.expect(&TokenKind::RightBrace)?;
+
+        Ok(Statement::Switch(SwitchStatement {
+            line: 0,
+            discriminant,
+            cases,
+        }))
+    }
+
+    /// TypeScript: [`Parser::parse_switch_cases`], which are a block (a
+    /// declaration scope, see [`Parser::declaration_scope`]): their `let`,
+    /// `const` and enum declarations its own, not the discriminant's.
+    #[inline(never)]
+    fn parse_switch_cases_ts(&mut self) -> Result<Vec<SwitchCase>, Error> {
+        let start = self.current.span.start;
+        let outer_scope = self.declaration_scope.replace(start);
+        self.enter_enum_scope(None, None, (start, ScopeKind::Switch));
+        let cases = self.parse_switch_cases();
+        let scope = self.enum_scopes.pop();
+        self.declaration_scope = outer_scope;
+        let cases = cases?;
+        let Some(scope) = scope.filter(|scope| !scope.renamed.is_empty()) else {
+            return Ok(cases);
+        };
+        // The enums declared in the cases (see `block_enum_variable`),
+        // renamed in the cases alone, which the qualifier scopes as one
+        // block.
+        let mut body = [Statement::Switch(SwitchStatement {
+            line: 0,
+            discriminant: Expression::Literal(Literal::Undefined),
+            cases,
+        })];
+        ExportQualifier::renaming(&scope.renamed, self.stack_budget, &mut self.interrupt)
+            .qualify_block(&mut body)?;
+        let [Statement::Switch(switch)] = body else {
+            unreachable!("the body is the switch statement built above");
+        };
+        Ok(switch.cases)
+    }
+
+    /// The case clauses of a switch statement, after its `{`.
+    #[inline(always)]
+    fn parse_switch_cases(&mut self) -> Result<Vec<SwitchCase>, Error> {
         let mut cases = Vec::new();
 
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
@@ -1507,14 +1527,7 @@ impl<'a> Parser<'a> {
 
             cases.push(SwitchCase { test, consequent });
         }
-
-        self.expect(&TokenKind::RightBrace)?;
-
-        Ok(Statement::Switch(SwitchStatement {
-            line: 0,
-            discriminant,
-            cases,
-        }))
+        Ok(cases)
     }
 
     fn parse_while_statement(&mut self) -> Result<Statement, Error> {
