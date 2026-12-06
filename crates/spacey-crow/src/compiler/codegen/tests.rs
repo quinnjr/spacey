@@ -634,8 +634,10 @@ fn test_arguments_at_top_level_is_global() {
 }
 
 #[test]
-fn test_assignment_to_undeclared_arguments_is_rejected() {
-    assert!(compile_source("function f(){ arguments = 1; }").is_err());
+fn test_assignment_to_arguments_stores_to_a_local() {
+    // Non-strict code may assign `arguments` (ES5 10.5): a local holds it.
+    assert!(compile_source("function f(){ arguments = 1; }").is_ok());
+    assert!(compile_source("'use strict'; function f(){ arguments = 1; }").is_err());
 }
 
 #[test]

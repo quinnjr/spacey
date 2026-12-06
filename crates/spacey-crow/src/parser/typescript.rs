@@ -2937,6 +2937,22 @@ mod eval_tests {
                 "var g = () => { var arguments; return typeof arguments; }; g();",
                 "undefined",
             ),
+            (
+                "var f = function arguments() { return typeof arguments; }; f();",
+                "object",
+            ),
+            (
+                "function f(a) { arguments = 3; return typeof arguments; } f(1);",
+                "number",
+            ),
+            (
+                "function f(a) { arguments++; return typeof arguments; } f(1);",
+                "number",
+            ),
+            (
+                "function f(a) { var g = () => { arguments = 'x'; }; g(); return arguments; } f(1);",
+                "x",
+            ),
         ] {
             assert_eq!(
                 eval_ts(source).map_err(|e| format!("{e:?}")),

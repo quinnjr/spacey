@@ -606,13 +606,7 @@ impl<'i> Compiler<'i> {
                 && var_names.iter().any(|name| name == "arguments")
                 && !self.scope.declared_here("arguments")
             {
-                let slot = self.scope.declare("arguments".to_owned(), true)?;
-                self.scope.mark_initialized(slot);
-                self.emit_static_load(Binding::Arguments, "arguments");
-                self.emit(Instruction::with_operand(
-                    OpCode::StoreLocal,
-                    Operand::Local(slot as u16),
-                ));
+                self.declare_arguments_local()?;
             }
             for name in &var_names {
                 if !self.scope.declared_here(name) {
@@ -921,27 +915,24 @@ impl<'i> Compiler<'i> {
         if arrow_uses.this {
             self.declare_lexical_this()?;
         }
-        if (calls_eval || arrow_uses.arguments)
+        if (calls_eval || arrow_uses.arguments || arrow_uses.assigns_arguments)
             && kind != FunctionKind::Arrow
             && self.scope.resolve("arguments").is_none()
         {
             // Eval code and arrow functions reach the arguments object
             // through a local, which they capture like the function's other
-            // variables.
-            let slot = self.scope.declare("arguments".to_owned(), true)?;
-            self.scope.mark_initialized(slot);
-            self.emit_static_load(Binding::Arguments, "arguments");
-            self.emit(Instruction::with_operand(
-                OpCode::StoreLocal,
-                Operand::Local(slot as u16),
-            ));
+            // variables; an assignment to `arguments` stores to it.
+            self.declare_arguments_local()?;
         }
 
         // A named function expression can refer to itself by name. The
         // binding sits outside the body's scope, so a parameter, `var` or
         // function declaration of the same name shadows it (ES3 13).
+        // A function's own `arguments` hides a name `arguments` of its own
+        // (ES5 10.5 step 7 comes after the name's binding, outside).
         if kind == FunctionKind::Expression
             && let Some(name) = name
+            && name != "arguments"
             && self.scope.resolve(name).is_none()
         {
             let slot = self.scope.declare_outer(name.to_string(), false)?;
@@ -968,6 +959,19 @@ impl<'i> Compiler<'i> {
                 self.emit(Instruction::simple(OpCode::Return));
             }
         }
+        Ok(())
+    }
+
+    /// Declares a local `arguments` here, holding the function's arguments
+    /// object, for code that reaches or assigns it by name.
+    fn declare_arguments_local(&mut self) -> Result<(), Error> {
+        let slot = self.scope.declare("arguments".to_owned(), true)?;
+        self.scope.mark_initialized(slot);
+        self.emit_static_load(Binding::Arguments, "arguments");
+        self.emit(Instruction::with_operand(
+            OpCode::StoreLocal,
+            Operand::Local(slot as u16),
+        ));
         Ok(())
     }
 

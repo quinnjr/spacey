@@ -20,6 +20,9 @@ pub(super) struct ArrowUses {
     pub(super) this: bool,
     /// The name `arguments`.
     pub(super) arguments: bool,
+    /// An assignment to the name `arguments`, in the arrows or the body
+    /// itself, outside its nested functions.
+    pub(super) assigns_arguments: bool,
 }
 
 /// What the arrow functions in `body`, outside its nested functions, use.
@@ -157,6 +160,7 @@ fn expression(expr: &Expression, in_arrow: bool, uses: &mut ArrowUses) {
         }
         Expression::Unary(u) => expression(&u.argument, in_arrow, uses),
         Expression::Assignment(a) => {
+            uses.assigns_arguments |= is_arguments(&a.left);
             expression(&a.left, in_arrow, uses);
             expression(&a.right, in_arrow, uses);
         }
@@ -190,13 +194,21 @@ fn expression(expr: &Expression, in_arrow: bool, uses: &mut ArrowUses) {
                 expression(argument, in_arrow, uses);
             }
         }
-        Expression::Update(u) => expression(&u.argument, in_arrow, uses),
+        Expression::Update(u) => {
+            uses.assigns_arguments |= is_arguments(&u.argument);
+            expression(&u.argument, in_arrow, uses);
+        }
         Expression::Sequence(s) => {
             for expression_ in &s.expressions {
                 expression(expression_, in_arrow, uses);
             }
         }
     }
+}
+
+/// Whether `expr` is the name `arguments`.
+fn is_arguments(expr: &Expression) -> bool {
+    matches!(expr, Expression::Identifier(id) if id.name == "arguments")
 }
 
 #[cfg(test)]
@@ -214,14 +226,15 @@ mod tests {
             uses("var f = () => this;"),
             ArrowUses {
                 this: true,
-                arguments: false
+                ..ArrowUses::default()
             }
         );
         assert_eq!(
             uses("g(() => () => [arguments, { a: this }]);"),
             ArrowUses {
                 this: true,
-                arguments: true
+                arguments: true,
+                ..ArrowUses::default()
             }
         );
         assert!(uses("if (x) { for (;;) { h(() => { return this.y; }); } }").this);
@@ -229,9 +242,23 @@ mod tests {
             uses("var e = () => eval(s);"),
             ArrowUses {
                 this: true,
-                arguments: true
+                arguments: true,
+                ..ArrowUses::default()
             }
         );
+    }
+
+    #[test]
+    fn test_body_arrow_uses_finds_assignments_to_arguments() {
+        for src in [
+            "arguments = 1;",
+            "arguments++;",
+            "if (x) { --arguments; }",
+            "f(() => arguments += 1);",
+        ] {
+            assert!(uses(src).assigns_arguments, "{src}");
+        }
+        assert!(!uses("function g() { arguments = 1; }").assigns_arguments);
     }
 
     #[test]
