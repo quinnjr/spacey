@@ -3707,6 +3707,24 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LeftParen)?;
         if !self.check(&TokenKind::RightParen) {
             loop {
+                if function_type {
+                    // `(public a: T) => U`, which `tsc` reports but erases.
+                    while matches!(
+                        self.current.kind,
+                        TokenKind::Public
+                            | TokenKind::Private
+                            | TokenKind::Protected
+                            | TokenKind::Readonly
+                    ) && {
+                        let next = self.scanner.peek_token().kind;
+                        matches!(
+                            next,
+                            TokenKind::This | TokenKind::LeftBrace | TokenKind::LeftBracket
+                        ) || is_binding_name(&next)
+                    } {
+                        self.advance();
+                    }
+                }
                 if self.check(&TokenKind::Ellipsis) {
                     self.advance();
                 }
@@ -3740,12 +3758,13 @@ impl<'a> Parser<'a> {
                         self.advance();
                         self.skip_type()?;
                     }
-                } else if function_type {
-                    self.skip_type()?;
                 } else {
-                    // A parenthesized type, which may be a type predicate,
-                    // `(x is string)`, as a return type.
-                    self.skip_type_or_predicate()?;
+                    self.skip_type()?;
+                }
+                // `(a = 1) => U`, which `tsc` reports but erases.
+                if function_type && self.check(&TokenKind::Equal) {
+                    self.advance();
+                    self.parse_assignment()?;
                 }
                 if !self.check(&TokenKind::Comma) {
                     break;
@@ -3765,46 +3784,45 @@ impl<'a> Parser<'a> {
 
     /// Whether the `(` here starts a function type's parameters rather
     /// than a parenthesized type, as `tsc` decides: it does when `)` or
-    /// `...` follows it, or a parameter's name or pattern followed by
-    /// `:`, `,`, `?` or `=`, or by `)` and `=>`.
+    /// `...` follows it, or a parameter's name (not a reserved word) or
+    /// binding pattern, after any modifiers, followed by `:`, `,`, `?` or
+    /// `=`, or by `)` and `=>`.
     fn starts_function_type(&self) -> bool {
         let mut scanner = self.scanner.clone();
         let mut token = next_token(&mut scanner);
         if matches!(token.kind, TokenKind::RightParen | TokenKind::Ellipsis) {
             return true;
         }
+        // A modifier is one only before a parameter: `(readonly: T)` names
+        // the parameter `readonly`.
         while matches!(
             token.kind,
             TokenKind::Public | TokenKind::Private | TokenKind::Protected | TokenKind::Readonly
         ) {
-            token = next_token(&mut scanner);
+            let mut ahead = scanner.clone();
+            let next = next_token(&mut ahead);
+            let starts_parameter = matches!(
+                next.kind,
+                TokenKind::This | TokenKind::LeftBrace | TokenKind::LeftBracket
+            ) || is_binding_name(&next.kind);
+            if !starts_parameter {
+                break;
+            }
+            scanner = ahead;
+            token = next;
         }
-        match token.kind {
+        let after = match token.kind {
             TokenKind::LeftBrace | TokenKind::LeftBracket => {
-                // A pattern: to the bracket that closes it.
-                let mut depth = 0usize;
-                loop {
-                    match token.kind {
-                        TokenKind::LeftBrace | TokenKind::LeftBracket | TokenKind::LeftParen => {
-                            depth += 1;
-                        }
-                        TokenKind::RightBrace | TokenKind::RightBracket | TokenKind::RightParen => {
-                            depth -= 1;
-                        }
-                        TokenKind::Eof => return false,
-                        _ => {}
-                    }
-                    if depth == 0 {
-                        break;
-                    }
-                    token = next_token(&mut scanner);
+                match skip_binding_pattern(&mut scanner, &token, 0) {
+                    Some(after) => after,
+                    None => return false,
                 }
             }
-            TokenKind::This => {}
-            ref kind if kind.identifier_name().is_some() => {}
+            TokenKind::This => next_token(&mut scanner),
+            ref kind if is_binding_name(kind) => next_token(&mut scanner),
             _ => return false,
-        }
-        match next_token(&mut scanner).kind {
+        };
+        match after.kind {
             TokenKind::Colon | TokenKind::Comma | TokenKind::Question | TokenKind::Equal => true,
             TokenKind::RightParen => next_token(&mut scanner).kind == TokenKind::Arrow,
             _ => false,
@@ -5296,6 +5314,116 @@ struct EnumScope {
     /// For a block, the enums declared in it, each with the variable that
     /// holds it in place of its name (see [`block_enum_variable`]).
     renamed: HashMap<String, Identifier>,
+}
+
+/// Whether a token may name a binding: an identifier, or a TypeScript
+/// keyword, which is one only in some places, but not a reserved word.
+fn is_binding_name(kind: &TokenKind) -> bool {
+    matches!(kind, TokenKind::Identifier(_)) || kind.is_typescript_keyword()
+}
+
+/// The most binding patterns [`skip_binding_pattern`] reads nested.
+const MAX_PATTERN_DEPTH: usize = 64;
+
+/// Reads, ahead with `scanner`, a binding pattern, `{ a, b: [c] = 1 }` or
+/// `[a, , ...b]`, from `open`, its `{` or `[`, as `tsc`'s lookahead does:
+/// the token after it, or `None` if it is not one, as an object or tuple
+/// type such as `{ a?: T }` or `[a: T]` is not.
+fn skip_binding_pattern(scanner: &mut Scanner, open: &Token, depth: usize) -> Option<Token> {
+    if depth > MAX_PATTERN_DEPTH {
+        return None;
+    }
+    let object = open.kind == TokenKind::LeftBrace;
+    let close = if object {
+        TokenKind::RightBrace
+    } else {
+        TokenKind::RightBracket
+    };
+    loop {
+        let mut token = next_token(scanner);
+        if token.kind == close {
+            return Some(next_token(scanner));
+        }
+        if !object && token.kind == TokenKind::Comma {
+            continue; // a hole
+        }
+        if token.kind == TokenKind::Ellipsis {
+            let element = next_token(scanner);
+            token = skip_binding_element(scanner, &element, depth)?;
+        } else if object {
+            // A property's name, then its binding, or the name alone.
+            let shorthand = is_binding_name(&token.kind);
+            match token.kind {
+                TokenKind::String(_) | TokenKind::Number(_) => {}
+                TokenKind::LeftBracket => {
+                    // A computed name, an expression: `[k: T]` is not one.
+                    skip_balanced(scanner, true)?;
+                }
+                ref kind if kind.identifier_name().is_some() => {}
+                _ => return None,
+            }
+            token = next_token(scanner);
+            if token.kind == TokenKind::Colon {
+                let element = next_token(scanner);
+                token = skip_binding_element(scanner, &element, depth)?;
+            } else if !shorthand {
+                return None;
+            }
+        } else {
+            token = skip_binding_element(scanner, &token, depth)?;
+        }
+        if token.kind == TokenKind::Equal {
+            token = skip_balanced(scanner, false)?;
+        }
+        match token.kind {
+            TokenKind::Comma => {}
+            ref kind if *kind == close => return Some(next_token(scanner)),
+            _ => return None,
+        }
+    }
+}
+
+/// Reads ahead a binding, a name or a pattern, from `token`: the token
+/// after it.
+fn skip_binding_element(scanner: &mut Scanner, token: &Token, depth: usize) -> Option<Token> {
+    match token.kind {
+        TokenKind::LeftBrace | TokenKind::LeftBracket => {
+            skip_binding_pattern(scanner, token, depth + 1)
+        }
+        ref kind if is_binding_name(kind) => Some(next_token(scanner)),
+        _ => None,
+    }
+}
+
+/// Reads ahead past tokens to a `,`, `}`, `]` or `)` outside the brackets
+/// among them: an initializer, whose end it returns; or, `in_brackets`,
+/// the rest of a computed name to its `]`, returning that, and `None` if
+/// a `:` is outside any bracket in it.
+fn skip_balanced(scanner: &mut Scanner, in_brackets: bool) -> Option<Token> {
+    let mut depth = 0usize;
+    loop {
+        let token = next_token(scanner);
+        match token.kind {
+            TokenKind::Eof => return None,
+            TokenKind::LeftBrace | TokenKind::LeftBracket | TokenKind::LeftParen => depth += 1,
+            TokenKind::RightBrace | TokenKind::RightBracket | TokenKind::RightParen
+                if depth > 0 =>
+            {
+                depth -= 1;
+            }
+            TokenKind::RightBracket if in_brackets => return Some(token),
+            TokenKind::Colon if in_brackets && depth == 0 => return None,
+            TokenKind::Comma
+            | TokenKind::RightBrace
+            | TokenKind::RightBracket
+            | TokenKind::RightParen
+                if !in_brackets && depth == 0 =>
+            {
+                return Some(token);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The key of a scope in [`Parser::lexical_names`]: the offset at which it

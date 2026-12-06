@@ -2573,10 +2573,6 @@ mod eval_tests {
                 "var c = (x: number): (() => number) => () => x; c(2)();",
                 2.0,
             ),
-            (
-                "var c = (x: unknown): (x is string) => true; c(1) ? 1 : 0;",
-                1.0,
-            ),
             ("var c = <T,>(x: T): (T | null) => x; c(3);", 3.0),
             ("var c = (): (readonly number[]) => [4]; c()[0];", 4.0),
             // Function types in parentheses still take their `=>`.
@@ -2615,5 +2611,91 @@ mod eval_tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn test_parentheses_in_types_follow_tsc() {
+        for (source, expected) in [
+            (
+                "var f: (readonly: boolean) => number = function () { return 1; }; f(true);",
+                1.0,
+            ),
+            (
+                "var f: (public: number) => number = function () { return 2; }; f(1);",
+                2.0,
+            ),
+            (
+                "var f: (private, x) => number = function () { return 3; }; f(1, 2);",
+                3.0,
+            ),
+            (
+                "var f: (protected?: number) => number = function () { return 4; }; f();",
+                4.0,
+            ),
+            (
+                "var f: (readonly) => number = function () { return 5; }; f(1);",
+                5.0,
+            ),
+            ("type O = { p: (readonly: boolean) => void }; 6;", 6.0),
+            (
+                "function g(cb: (readonly: boolean, private: number) => void) { return 7; } g(null);",
+                7.0,
+            ),
+            ("var h = (): (void) => { }; h() === undefined ? 9 : 0;", 9.0),
+            ("var h = (): (null) => null; h() === null ? 10 : 0;", 10.0),
+            ("var h = (): (true) => true; h() ? 11 : 0;", 11.0),
+            ("var h = true ? (): (void) => 12 : null; h();", 12.0),
+            (
+                "var h = (): ({ a: number; b: string }) => ({ a: 13, b: 'x' }); h().a;",
+                13.0,
+            ),
+            ("var h = (): ({ a?: number }) => ({ a: 14 }); h().a;", 14.0),
+            (
+                "var h = (): ({ m(): void }) => ({ m: function () {} }); typeof h().m === 'function' ? 15 : 0;",
+                15.0,
+            ),
+            (
+                "var h = (): ({ [k: string]: number }) => ({ z: 16 }); h().z;",
+                16.0,
+            ),
+            (
+                "var h = (): ({ readonly a: number }) => ({ a: 17 }); h().a;",
+                17.0,
+            ),
+            (
+                "var h = (): ([string?]) => ['y']; h()[0].length + 17;",
+                18.0,
+            ),
+            (
+                "var h = (): ([a: number, b?: string]) => [19]; h()[0];",
+                19.0,
+            ),
+            ("var h = (): ([...number[]]) => [20]; h()[0];", 20.0),
+            ("var h = (): ([a: number]) => [21]; h()[0];", 21.0),
+            // Patterns start function types.
+            (
+                "var f: ({ a, b }) => number = function (o) { return o.a + o.b; }; f({ a: 10, b: 12 });",
+                22.0,
+            ),
+            (
+                "var f: ([a, b]) => number = function (o) { return o[0] + o[1]; }; f([11, 12]);",
+                23.0,
+            ),
+            (
+                "var f: ({ a: { b } = {} }, [, c]) => number = function () { return 24; }; f({}, []);",
+                24.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+        for source in [
+            "var f: (readonly a: number[]) => number = function () { return 8; }; f([]);",
+            "var f: (public a: number, private b) => number = function () { return 8; }; f(1, 2);",
+            "var f: (a: number = 1, b = [2, 3]) => number = function () { return 8; }; f();",
+        ] {
+            assert_eq!(number(source), 8.0, "{source}");
+        }
+        // A type predicate in parentheses is not a type.
+        assert!(eval_ts("var c = (x: unknown): (x is string) => true;").is_err());
     }
 }
