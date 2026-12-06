@@ -3094,10 +3094,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The token after the current one, if no line terminator separates
-    /// them (comments that contain one count, as in ES5 7.4).
+    /// The token after the current one, as the parser reads it (`async`
+    /// and the like as names), if no line terminator separates them
+    /// (comments that contain one count, as in ES5 7.4).
     fn peek_on_same_line(&self) -> Option<Token> {
-        let next = self.scanner.peek_token();
+        let next = next_token(&mut self.scanner.clone());
         let between = self
             .source
             .get(self.current.span.end..next.span.start)
@@ -3137,7 +3138,9 @@ impl<'a> Parser<'a> {
                 | TokenKind::Interface
                 | TokenKind::Namespace
                 | TokenKind::Abstract => true,
-                TokenKind::Identifier(name) => name == "module" || name == "global",
+                TokenKind::Identifier(name) => {
+                    name == "module" || name == "global" || name == "async"
+                }
                 _ => false,
             })
     }

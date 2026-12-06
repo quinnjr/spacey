@@ -2815,4 +2815,29 @@ mod eval_tests {
             assert_eq!(number(source), expected, "{source}");
         }
     }
+
+    #[test]
+    fn test_declarations_may_be_named_by_contextual_words() {
+        for source in [
+            "type async = number; 'ok';",
+            "interface await { } 'ok';",
+            "namespace async { export var q = 1; } async.q === 1 ? 'ok' : 'no';",
+            "module async { } 'ok';",
+            "type yield = 1; 'ok';",
+            "type static = 1; type let = 2; 'ok';",
+            "function f(async: any): asserts async { } 'ok';",
+            "function g(yield: any): asserts yield is string { } 'ok';",
+            "declare let x: number; 'ok';",
+        ] {
+            assert_eq!(
+                eval_ts(source).map_err(|e| format!("{e:?}")),
+                Ok(OwnedValue::String("ok".into())),
+                "{source}"
+            );
+        }
+        assert_eq!(
+            number("namespace A { export var b = 1; } import async = A.b; async;"),
+            1.0
+        );
+    }
 }
