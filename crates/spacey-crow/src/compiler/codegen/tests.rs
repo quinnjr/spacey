@@ -634,8 +634,10 @@ fn test_arguments_at_top_level_is_global() {
 }
 
 #[test]
-fn test_assignment_to_undeclared_arguments_is_rejected() {
-    assert!(compile_source("function f(){ arguments = 1; }").is_err());
+fn test_assignment_to_arguments_stores_to_a_local() {
+    // Non-strict code may assign `arguments` (ES5 10.5): a local holds it.
+    assert!(compile_source("function f(){ arguments = 1; }").is_ok());
+    assert!(compile_source("'use strict'; function f(){ arguments = 1; }").is_err());
 }
 
 #[test]
@@ -1057,9 +1059,8 @@ fn test_for_in_member_target_stores_property() {
 
 #[test]
 fn test_for_in_let_declares_local() {
-    // Not the last statement: a last for-in would also take a hidden
-    // completion-value local.
-    let script = compile_script_ok("for (let k in o) {} ;");
+    // No expression statement: no hidden completion-value local either.
+    let script = compile_script_ok("for (let k in o) {}");
     assert_eq!(script.local_count, 1);
 }
 
@@ -1124,7 +1125,9 @@ fn test_catch_without_parameter_binds_hidden_slot() {
             })],
         })
         .expect("should compile");
-    assert_eq!(script.local_count, 1);
+    // The catch slot, and in script code the completion value and its
+    // value as the try statement starts.
+    assert_eq!(script.local_count, 3);
     let catch = script.code.handlers[0].catch_target.unwrap() as usize;
     assert_eq!(
         script.code.instructions[catch + 1].opcode,

@@ -447,6 +447,65 @@ impl TokenKind {
         )
     }
 
+    /// Whether a type goes on after this token, as after `=` or `|`, so
+    /// that a new line after it does not end a declaration.
+    #[must_use]
+    pub fn continues_type(&self) -> bool {
+        matches!(
+            self,
+            TokenKind::Equal
+                | TokenKind::Pipe
+                | TokenKind::Ampersand
+                | TokenKind::Colon
+                | TokenKind::Comma
+                | TokenKind::Arrow
+                | TokenKind::Question
+                | TokenKind::Extends
+                | TokenKind::Dot
+                | TokenKind::Keyof
+        )
+    }
+
+    /// Whether a declaration of an ambient namespace body may start with
+    /// this token, which ends a statement before it on an earlier line.
+    #[must_use]
+    pub fn starts_ambient_declaration(&self) -> bool {
+        match self {
+            TokenKind::Export
+            | TokenKind::Declare
+            | TokenKind::Enum
+            | TokenKind::Namespace
+            | TokenKind::Function
+            | TokenKind::Var
+            | TokenKind::Let
+            | TokenKind::Const
+            | TokenKind::Class
+            | TokenKind::Interface
+            | TokenKind::Type
+            | TokenKind::Import
+            | TokenKind::Abstract => true,
+            TokenKind::Identifier(word) => word == "module",
+            _ => false,
+        }
+    }
+
+    /// Returns true if this token starts a prefix operation: `++`, `--`,
+    /// `!`, `-`, `+`, `typeof`, `void`, `delete` or `~`.
+    pub fn is_prefix_operator(&self) -> bool {
+        matches!(
+            self,
+            TokenKind::PlusPlus
+                | TokenKind::MinusMinus
+                | TokenKind::Bang
+                | TokenKind::Minus
+                | TokenKind::Plus
+                | TokenKind::Typeof
+                | TokenKind::Void
+                | TokenKind::Delete
+                | TokenKind::Tilde
+        )
+    }
+
     /// Returns true if this token is a literal.
     pub fn is_literal(&self) -> bool {
         matches!(

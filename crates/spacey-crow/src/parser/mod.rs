@@ -34,6 +34,7 @@
 //! let program = parser.parse_program().expect("Should parse");
 //! ```
 
+mod namespace;
 mod parser;
 
 // Documentation and test submodules

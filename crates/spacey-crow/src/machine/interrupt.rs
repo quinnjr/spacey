@@ -1288,10 +1288,9 @@ mod tests {
             true
         })));
         cx.interrupt_handle().request();
-        assert_eq!(
-            eval_in(&mut cx, &huge_script(20_000)),
-            Ok("undefined".into())
-        );
+        // The script's value is its one expression statement's: the
+        // variable declarations after it have none (ES5 12.2).
+        assert_eq!(eval_in(&mut cx, &huge_script(20_000)), Ok("true".into()));
         assert_eq!(calls.get(), 1);
         assert_eq!(eval_in(&mut cx, "ran && during;"), Ok("1".into()));
     }

@@ -3,6 +3,7 @@
 use super::{Span, Token, TokenKind};
 
 /// A scanner that tokenizes JavaScript source code.
+#[derive(Clone)]
 pub struct Scanner<'a> {
     source: &'a str,
     chars: std::iter::Peekable<std::str::CharIndices<'a>>,
@@ -45,6 +46,14 @@ impl<'a> Scanner<'a> {
     /// Returns whether TypeScript mode is enabled.
     pub fn is_typescript_mode(&self) -> bool {
         self.typescript_mode
+    }
+
+    /// Moves the scanner to byte `pos` of the source, a character boundary,
+    /// from which the next token is scanned.
+    pub(crate) fn seek(&mut self, pos: usize) {
+        self.current_pos = pos;
+        self.base = pos;
+        self.chars = self.source[pos..].char_indices().peekable();
     }
 
     /// Peeks at the next token without consuming it.
