@@ -1,6 +1,6 @@
 # Spacey SpiderMonkey - ES5 Compatibility Roadmap
 
-**Status**: ES3 ✅ Complete (`tests/es3_compliance.js`: testsPassed 191, testsFailed 0, gated by `test_es3_compliance_full`) → ES5 🚧 In Progress (Phases 1–2 done)  
+**Status**: ES3 ✅ Complete (`tests/es3_compliance.js`: testsPassed 191, testsFailed 0, gated by `test_es3_compliance_full`) → ES5 ✅ Complete (`tests/es5_compliance.js`: testsPassed 359, testsFailed 0, gated by `test_es5_compliance_full`); Test262 not yet run  
 **Target**: Full ES5 compliance within 8 weeks  
 **Reference**: [ECMA-262 5.1 Edition](https://262.ecma-international.org/5.1/)
 
@@ -117,26 +117,26 @@ Essential for modern web applications.
 ## Phase 4: Strict Mode - Syntax (Week 4-5) 🟡 MEDIUM PRIORITY
 
 ### 4.1 Directive Prologue
-- [ ] Recognize `"use strict";` directive in scripts
-- [ ] Recognize `"use strict";` directive in function body
-- [ ] Propagate strict mode to nested functions
+- [x] Recognize `"use strict";` directive in scripts
+- [x] Recognize `"use strict";` directive in function body
+- [x] Propagate strict mode to nested functions
 
 ### 4.2 Syntax Errors in Strict Mode
-- [ ] Octal numeric literals forbidden (`0123`)
-- [ ] Octal escape sequences forbidden (`"\123"`)
-- [ ] `with` statement forbidden
-- [ ] `delete` on unqualified identifier forbidden
-- [ ] Duplicate parameter names forbidden
-- [ ] Duplicate property names in object literals (syntax error)
-- [ ] Assignment to `eval` or `arguments` forbidden
-- [ ] Reserved words as identifiers forbidden:
-  - [ ] `implements`, `interface`, `let`, `package`
-  - [ ] `private`, `protected`, `public`, `static`, `yield`
+- [x] Octal numeric literals forbidden (`0123`)
+- [x] Octal escape sequences forbidden (`"\123"`)
+- [x] `with` statement forbidden
+- [x] `delete` on unqualified identifier forbidden
+- [x] Duplicate parameter names forbidden
+- [ ] Duplicate property names in object literals (syntax error) — not adopted: ES2015 allows duplicates, and web content relies on it
+- [x] Assignment to `eval` or `arguments` forbidden
+- [x] Reserved words as identifiers forbidden:
+  - [x] `implements`, `interface`, `let`, `package`
+  - [x] `private`, `protected`, `public`, `static`, `yield`
 
 ### 4.3 Parser Updates
-- [ ] Track strict mode context during parsing
-- [ ] Report strict mode syntax errors at parse time
-- [ ] Handle strict mode propagation in function declarations
+- [x] Track strict mode context during parsing
+- [x] Report strict mode syntax errors at parse time
+- [x] Handle strict mode propagation in function declarations
 
 **Milestone 4 Deliverable**: Parser detects and enforces strict mode syntax rules
 
@@ -146,27 +146,27 @@ Essential for modern web applications.
 
 ### 5.1 `this` Binding Changes
 - [x] `this` is `undefined` (not global) in unbound function calls
-- [ ] Preserve `null`/`undefined` as `this` (no boxing)
+- [x] Preserve `null`/`undefined` as `this` (no boxing)
 
 ### 5.2 Assignment Restrictions
 - [x] Assignment to undeclared variable throws `ReferenceError`
-- [ ] Assignment to non-writable property throws `TypeError`
-- [ ] Assignment to getter-only property throws `TypeError`
-- [ ] Adding property to non-extensible object throws `TypeError`
-- [ ] `delete` on non-configurable property throws `TypeError`
+- [x] Assignment to non-writable property throws `TypeError`
+- [x] Assignment to getter-only property throws `TypeError`
+- [x] Adding property to non-extensible object throws `TypeError`
+- [x] `delete` on non-configurable property throws `TypeError`
 
 ### 5.3 eval Changes
-- [ ] `eval` does not introduce variables into enclosing scope
-- [ ] `eval` has its own variable environment
+- [x] `eval` does not introduce variables into enclosing scope
+- [x] `eval` has its own variable environment
 
 ### 5.4 arguments Changes
-- [ ] `arguments` object is not linked to parameters
-- [ ] `arguments.callee` throws `TypeError`
-- [ ] `arguments.caller` throws `TypeError`
+- [x] `arguments` object is not linked to parameters
+- [x] `arguments.callee` throws `TypeError`
+- [x] `arguments.caller` throws `TypeError`
 
 ### 5.5 Function Restrictions
-- [ ] `func.caller` access throws `TypeError`
-- [ ] `func.arguments` access throws `TypeError`
+- [x] `func.caller` access throws `TypeError`
+- [x] `func.arguments` access throws `TypeError`
 
 **Milestone 5 Deliverable**: Strict mode runtime behavior fully implemented
 
@@ -183,9 +183,9 @@ Essential for modern web applications.
 - [x] `new` on bound function uses original `[[Construct]]`
 
 ### 6.2 Internal Slots
-- [ ] `[[BoundThis]]` - the bound `this` value
-- [ ] `[[BoundArgs]]` - prepended arguments
-- [ ] `[[TargetFunction]]` - original function
+- [x] `[[BoundThis]]` - the bound `this` value
+- [x] `[[BoundArgs]]` - prepended arguments
+- [x] `[[TargetFunction]]` - original function
 
 **Milestone 6 Deliverable**: `Function.prototype.bind` works including `new` calls
 
@@ -201,16 +201,16 @@ Essential for modern web applications.
 - [x] `Date.now()`
 - [x] `Date.prototype.toISOString()`
 - [x] `Date.prototype.toJSON(key)`
-- [ ] `Date.parse` for ISO 8601 format
+- [x] `Date.parse` for ISO 8601 format
 
 ### 7.3 Syntax Additions
 - [x] Getter/setter in object literals: `{ get x() {}, set x(v) {} }`
-- [ ] Trailing commas in array literals clarified
+- [x] Trailing commas in array literals clarified
 - [x] Reserved words as property names: `obj.class`, `obj.if`
 
 ### 7.4 Other Changes
-- [ ] `undefined` is non-writable in global scope
-- [ ] `parseInt` doesn't treat leading `0` as octal by default
+- [x] `undefined` is non-writable in global scope
+- [x] `parseInt` doesn't treat leading `0` as octal by default
 
 **Milestone 7 Deliverable**: All ES5 features implemented
 
@@ -219,11 +219,11 @@ Essential for modern web applications.
 ## Phase 8: Testing & Compliance (Week 7-8) 🔴 HIGH PRIORITY
 
 ### 8.1 Test Suite
-- [ ] Create ES5-specific unit tests
-- [ ] Add property descriptor tests
-- [ ] Add array method tests
-- [ ] Add strict mode tests
-- [ ] Add JSON tests
+- [x] Create ES5-specific unit tests (`tests/es5_compliance.js`, `crates/spacey-crow/tests/es5_compliance_test.rs`)
+- [x] Add property descriptor tests
+- [x] Add array method tests
+- [x] Add strict mode tests
+- [x] Add JSON tests
 
 ### 8.2 Test262 Compliance
 - [ ] Set up Test262 ES5 test harness
@@ -232,10 +232,10 @@ Essential for modern web applications.
 - [ ] Track pass rate (target: 100%)
 
 ### 8.3 Edge Cases
-- [ ] Test sparse arrays with all iteration methods
-- [ ] Test frozen/sealed objects
-- [ ] Test strict mode in eval'd code
-- [ ] Test bound functions with `new`
+- [x] Test sparse arrays with all iteration methods
+- [x] Test frozen/sealed objects
+- [x] Test strict mode in eval'd code
+- [x] Test bound functions with `new`
 
 **Milestone 8 Deliverable**: 100% ES5 Test262 pass rate
 
@@ -290,39 +290,29 @@ Strict Mode Syntax ──► Strict Mode Runtime
 
 ## Progress Tracking
 
-| Phase | Description | Status | Tests |
+| Phase | Description | Status | Tests (`tests/es5_compliance.js`) |
 |-------|-------------|--------|-------|
-| 1 | Property Descriptors | ⬜ Not Started | 0/25 |
-| 2 | Array Methods | ⬜ Not Started | 0/15 |
-| 3 | JSON Support | ⬜ Not Started | 0/20 |
-| 4 | Strict Mode (Syntax) | ⬜ Not Started | 0/15 |
-| 5 | Strict Mode (Runtime) | ⬜ Not Started | 0/15 |
-| 6 | Function.bind | ⬜ Not Started | 0/7 |
-| 7 | Remaining Features | ⬜ Not Started | 0/15 |
-| 8 | Testing & Compliance | ⬜ Not Started | 0/? |
+| 1 | Property Descriptors | ✅ Done | Section 3 |
+| 2 | Array Methods | ✅ Done | Section 4 |
+| 3 | JSON Support | ✅ Done | Section 2 |
+| 4 | Strict Mode (Syntax) | ✅ Done | Section 1.1–1.3 |
+| 5 | Strict Mode (Runtime) | ✅ Done | Section 1.4 |
+| 6 | Function.bind | ✅ Done | Section 5 |
+| 7 | Remaining Features | ✅ Done | Sections 6–9 |
+| 8 | Testing & Compliance | 🚧 Suite done, Test262 not run | 359/359 |
 
-**Overall ES5 Progress**: 0/~117 items (0%)
+**Overall ES5 Progress**: every ES5 item except the strict-mode duplicate-key rule (not adopted); Test262 not yet run
 
 ---
 
 ## Commands
 
 ```bash
-# Run ES5 tests
-cargo test --features es5
+# Run the ES5 compliance suite
+cargo run -- tests/es5_compliance.js
 
-# Run specific ES5 feature tests
-cargo test test_property_descriptors
-cargo test test_array_methods
-cargo test test_json
-cargo test test_strict_mode
-
-# Run Test262 ES5 tests
-cargo run -- --test262 tests/test262/test/language/
-cargo run -- --test262 tests/test262/test/built-ins/
-
-# Check ES5 compliance percentage
-cargo run -- --compliance es5
+# Run the gated Rust tests for the ES3 and ES5 suites
+cargo nextest run -p spacey-crow --test es3_compliance_test --test es5_compliance_test
 ```
 
 ---
@@ -334,7 +324,6 @@ Found while reviewing the embedding core; not yet scheduled in a phase.
 - [ ] `const` reassignment is allowed (`const c = 1; c = 2;` succeeds)
 - [ ] BigInt literals (`10n`) are a `SyntaxError`
 - [ ] Computed keys in object literals (`{ [k]: v }`) are a `SyntaxError`
-- [ ] Direct `eval` runs in the global scope instead of the caller's
 
 ## Embedding API (Stage B, done)
 
@@ -443,7 +432,7 @@ Needs stage E (language work):
 
 Known gaps of stage C:
 
-- [ ] Reserved words such as `delete` are rejected as property names, so
+- [x] Reserved words such as `delete` are rejected as property names, so
   scripts must write `m['delete'](k)` instead of `m.delete(k)`
 - [ ] Plain objects record no realm, so a cross-realm `{ handleEvent }`
   callback interface throws its `TypeError` in the caller's realm

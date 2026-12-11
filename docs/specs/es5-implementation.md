@@ -74,200 +74,200 @@ Cannot be used as identifiers in strict mode:
 ## 2. JSON Support
 
 ### 2.1 JSON Object
-- [ ] `JSON` global object
+- [x] `JSON` global object
 
 ### 2.2 JSON.parse
-- [ ] `JSON.parse(text)`
-- [ ] `JSON.parse(text, reviver)`
-- [ ] Reviver function receives (key, value), returns transformed value
-- [ ] Reviver called bottom-up (leaves first)
-- [ ] Throw `SyntaxError` on invalid JSON
+- [x] `JSON.parse(text)`
+- [x] `JSON.parse(text, reviver)`
+- [x] Reviver function receives (key, value), returns transformed value
+- [x] Reviver called bottom-up (leaves first)
+- [x] Throw `SyntaxError` on invalid JSON
 
 ### 2.3 JSON.stringify
-- [ ] `JSON.stringify(value)`
-- [ ] `JSON.stringify(value, replacer)`
-- [ ] `JSON.stringify(value, replacer, space)`
-- [ ] Replacer as array (whitelist of keys)
-- [ ] Replacer as function (key, value) → transformed value
-- [ ] Space parameter for indentation (number or string)
-- [ ] Handle `toJSON()` method on objects
-- [ ] Return `undefined` for functions, symbols, undefined
-- [ ] Throw `TypeError` on circular references
-- [ ] `NaN` and `Infinity` become `null`
+- [x] `JSON.stringify(value)`
+- [x] `JSON.stringify(value, replacer)`
+- [x] `JSON.stringify(value, replacer, space)`
+- [x] Replacer as array (whitelist of keys)
+- [x] Replacer as function (key, value) → transformed value
+- [x] Space parameter for indentation (number or string)
+- [x] Handle `toJSON()` method on objects
+- [x] Return `undefined` for functions, symbols, undefined
+- [x] Throw `TypeError` on circular references
+- [x] `NaN` and `Infinity` become `null`
 
 ### 2.4 JSON Grammar Support
-- [ ] Objects `{ "key": value }`
-- [ ] Arrays `[ value, ... ]`
-- [ ] Strings (with limited escapes)
-- [ ] Numbers (no hex, no leading zeros except `0.x`, no `+` prefix)
-- [ ] `true`, `false`, `null`
-- [ ] Unicode `\uXXXX` escapes in strings
-- [ ] No trailing commas
-- [ ] No single quotes
-- [ ] No unquoted keys
+- [x] Objects `{ "key": value }`
+- [x] Arrays `[ value, ... ]`
+- [x] Strings (with limited escapes)
+- [x] Numbers (no hex, no leading zeros except `0.x`, no `+` prefix)
+- [x] `true`, `false`, `null`
+- [x] Unicode `\uXXXX` escapes in strings
+- [x] No trailing commas
+- [x] No single quotes
+- [x] No unquoted keys
 
 ---
 
 ## 3. Object Enhancements
 
 ### 3.1 Property Descriptors
-- [ ] Data descriptor: `{ value, writable, enumerable, configurable }`
-- [ ] Accessor descriptor: `{ get, set, enumerable, configurable }`
-- [ ] `[[DefineOwnProperty]]` internal method
-- [ ] Property attribute validation rules
+- [x] Data descriptor: `{ value, writable, enumerable, configurable }`
+- [x] Accessor descriptor: `{ get, set, enumerable, configurable }`
+- [x] `[[DefineOwnProperty]]` internal method
+- [x] Property attribute validation rules
 
 ### 3.2 Object Constructor Methods (ES5 Additions)
 
 #### Introspection
-- [ ] `Object.getPrototypeOf(O)`
-- [ ] `Object.getOwnPropertyDescriptor(O, P)`
-- [ ] `Object.getOwnPropertyNames(O)`
-- [ ] `Object.keys(O)` (enumerable own properties only)
+- [x] `Object.getPrototypeOf(O)`
+- [x] `Object.getOwnPropertyDescriptor(O, P)`
+- [x] `Object.getOwnPropertyNames(O)`
+- [x] `Object.keys(O)` (enumerable own properties only)
 
 #### Creation
-- [ ] `Object.create(O)`
-- [ ] `Object.create(O, Properties)`
+- [x] `Object.create(O)`
+- [x] `Object.create(O, Properties)`
 
 #### Property Definition
-- [ ] `Object.defineProperty(O, P, Attributes)`
-- [ ] `Object.defineProperties(O, Properties)`
+- [x] `Object.defineProperty(O, P, Attributes)`
+- [x] `Object.defineProperties(O, Properties)`
 
 #### Object Integrity
-- [ ] `Object.preventExtensions(O)` - prevent adding properties
-- [ ] `Object.seal(O)` - preventExtensions + all properties non-configurable
-- [ ] `Object.freeze(O)` - seal + all data properties non-writable
-- [ ] `Object.isExtensible(O)`
-- [ ] `Object.isSealed(O)`
-- [ ] `Object.isFrozen(O)`
+- [x] `Object.preventExtensions(O)` - prevent adding properties
+- [x] `Object.seal(O)` - preventExtensions + all properties non-configurable
+- [x] `Object.freeze(O)` - seal + all data properties non-writable
+- [x] `Object.isExtensible(O)`
+- [x] `Object.isSealed(O)`
+- [x] `Object.isFrozen(O)`
 
 ### 3.3 Internal Property Changes
-- [ ] `[[Extensible]]` internal property
-- [ ] Updated `[[DefineOwnProperty]]` semantics
-- [ ] `[[Get]]` checks accessor descriptors
-- [ ] `[[Put]]` checks writable attribute
+- [x] `[[Extensible]]` internal property
+- [x] Updated `[[DefineOwnProperty]]` semantics
+- [x] `[[Get]]` checks accessor descriptors
+- [x] `[[Put]]` checks writable attribute
 
 ---
 
 ## 4. Array Enhancements
 
 ### 4.1 Array Constructor Methods
-- [ ] `Array.isArray(arg)`
+- [x] `Array.isArray(arg)`
 
 ### 4.2 Array Prototype Methods (ES5 Additions)
 
 #### Index Search Methods
-- [ ] `Array.prototype.indexOf(searchElement [, fromIndex])`
-- [ ] `Array.prototype.lastIndexOf(searchElement [, fromIndex])`
+- [x] `Array.prototype.indexOf(searchElement [, fromIndex])`
+- [x] `Array.prototype.lastIndexOf(searchElement [, fromIndex])`
 
 #### Iteration Methods
-- [ ] `Array.prototype.every(callbackfn [, thisArg])`
+- [x] `Array.prototype.every(callbackfn [, thisArg])`
   - Returns `true` if callback returns truthy for all elements
-- [ ] `Array.prototype.some(callbackfn [, thisArg])`
+- [x] `Array.prototype.some(callbackfn [, thisArg])`
   - Returns `true` if callback returns truthy for any element
-- [ ] `Array.prototype.forEach(callbackfn [, thisArg])`
+- [x] `Array.prototype.forEach(callbackfn [, thisArg])`
   - Calls callback for each element, returns `undefined`
-- [ ] `Array.prototype.map(callbackfn [, thisArg])`
+- [x] `Array.prototype.map(callbackfn [, thisArg])`
   - Returns new array with callback results
-- [ ] `Array.prototype.filter(callbackfn [, thisArg])`
+- [x] `Array.prototype.filter(callbackfn [, thisArg])`
   - Returns new array with elements where callback returned truthy
 
 #### Reduction Methods
-- [ ] `Array.prototype.reduce(callbackfn [, initialValue])`
+- [x] `Array.prototype.reduce(callbackfn [, initialValue])`
   - Left-to-right reduction
   - Callback: `(accumulator, currentValue, index, array)`
-- [ ] `Array.prototype.reduceRight(callbackfn [, initialValue])`
+- [x] `Array.prototype.reduceRight(callbackfn [, initialValue])`
   - Right-to-left reduction
 
 ### 4.3 Callback Behavior
-- [ ] Callback receives `(element, index, array)`
-- [ ] `thisArg` parameter for `this` binding
-- [ ] Holes in sparse arrays are skipped
-- [ ] Generic (works on array-like objects)
+- [x] Callback receives `(element, index, array)`
+- [x] `thisArg` parameter for `this` binding
+- [x] Holes in sparse arrays are skipped
+- [x] Generic (works on array-like objects)
 
 ---
 
 ## 5. Function Enhancements
 
 ### 5.1 Function.prototype.bind
-- [ ] `Function.prototype.bind(thisArg [, arg1 [, arg2, ...]])`
-- [ ] Returns bound function with fixed `this`
-- [ ] Partial application (prepended arguments)
-- [ ] Bound function's `length` = original length - bound args
-- [ ] Bound function has no `prototype` property
-- [ ] `new` on bound function uses original `[[Construct]]`
-- [ ] `[[BoundThis]]`, `[[BoundArgs]]`, `[[TargetFunction]]` internals
+- [x] `Function.prototype.bind(thisArg [, arg1 [, arg2, ...]])`
+- [x] Returns bound function with fixed `this`
+- [x] Partial application (prepended arguments)
+- [x] Bound function's `length` = original length - bound args
+- [x] Bound function has no `prototype` property
+- [x] `new` on bound function uses original `[[Construct]]`
+- [x] `[[BoundThis]]`, `[[BoundArgs]]`, `[[TargetFunction]]` internals
 
 ---
 
 ## 6. String Enhancements
 
 ### 6.1 String.prototype.trim
-- [ ] `String.prototype.trim()`
-- [ ] Removes leading and trailing whitespace
-- [ ] Whitespace includes: space, tab, nbsp, BOM, Unicode Zs
-- [ ] Line terminators: LF, CR, LS, PS
+- [x] `String.prototype.trim()`
+- [x] Removes leading and trailing whitespace
+- [x] Whitespace includes: space, tab, nbsp, BOM, Unicode Zs
+- [x] Line terminators: LF, CR, LS, PS
 
 ### 6.2 Property Access by Index
-- [ ] `str[0]` syntax for character access (was implementation-defined in ES3)
-- [ ] Indexed properties are non-writable, non-configurable
+- [x] `str[0]` syntax for character access (was implementation-defined in ES3)
+- [x] Indexed properties are non-writable, non-configurable
 
 ---
 
 ## 7. Date Enhancements
 
 ### 7.1 Date Constructor Methods
-- [ ] `Date.now()`
+- [x] `Date.now()`
   - Returns current time in milliseconds since epoch
 
 ### 7.2 Date Prototype Methods
-- [ ] `Date.prototype.toISOString()`
+- [x] `Date.prototype.toISOString()`
   - Returns ISO 8601 format: `YYYY-MM-DDTHH:mm:ss.sssZ`
   - Throws `RangeError` for invalid dates
-- [ ] `Date.prototype.toJSON(key)`
+- [x] `Date.prototype.toJSON(key)`
   - Used by `JSON.stringify`
   - Calls `toISOString()` or returns `null` for invalid dates
 
 ### 7.3 Date.parse Improvements
-- [ ] Parse ISO 8601 format strings
-- [ ] `YYYY-MM-DD`
-- [ ] `YYYY-MM-DDTHH:mm:ss.sssZ`
-- [ ] Timezone offset `±HH:mm`
+- [x] Parse ISO 8601 format strings
+- [x] `YYYY-MM-DD`
+- [x] `YYYY-MM-DDTHH:mm:ss.sssZ`
+- [x] Timezone offset `±HH:mm`
 
 ---
 
 ## 8. Syntax Additions
 
 ### 8.1 Getter/Setter in Object Literals
-- [ ] `{ get propertyName() { ... } }`
-- [ ] `{ set propertyName(value) { ... } }`
-- [ ] Getter without setter = read-only
-- [ ] Setter without getter = write-only
+- [x] `{ get propertyName() { ... } }`
+- [x] `{ set propertyName(value) { ... } }`
+- [x] Getter without setter = read-only
+- [x] Setter without getter = write-only
 
 ### 8.2 Trailing Commas
-- [ ] Trailing comma in array literals (was ambiguous in ES3)
-- [ ] `[1, 2, 3,]` has length 3, not 4
+- [x] Trailing comma in array literals (was ambiguous in ES3)
+- [x] `[1, 2, 3,]` has length 3, not 4
 
 ### 8.3 Reserved Word Property Names
-- [ ] Reserved words allowed as property names: `obj.class`, `obj.if`
-- [ ] Reserved words allowed as property keys in object literals
+- [x] Reserved words allowed as property names: `obj.class`, `obj.if`
+- [x] Reserved words allowed as property keys in object literals
 
 ---
 
 ## 9. Other Changes
 
 ### 9.1 `undefined` Behavior
-- [ ] `undefined` is non-writable in global scope (was writable in ES3)
+- [x] `undefined` is non-writable in global scope (was writable in ES3)
 
 ### 9.2 parseInt Behavior
-- [ ] `parseInt` no longer treats leading `0` as octal by default
-- [ ] Must explicitly pass radix `8` for octal
+- [x] `parseInt` no longer treats leading `0` as octal by default
+- [x] Must explicitly pass radix `8` for octal
 
 ### 9.3 Array.prototype Methods Generic
-- [ ] ES5 array methods work on array-like objects
-- [ ] Use `ToObject` and `ToUint32(length)`
+- [x] ES5 array methods work on array-like objects
+- [x] Use `ToObject` and `ToUint32(length)`
 
 ### 9.4 Error Stack Traces (Non-Standard but Common)
-- [ ] `Error.prototype.stack` (implementation-defined, not in spec)
+- [x] `Error.prototype.stack` (implementation-defined, not in spec)
 
 ---
 
@@ -306,7 +306,9 @@ Cannot be used as identifiers in strict mode:
 
 ## Test262 ES5 Coverage
 
-After implementation, validate against Test262:
+The ES5 additions above are covered by `tests/es5_compliance.js`, gated by
+`test_es5_compliance_full` in `crates/spacey-crow/tests/es5_compliance_test.rs`.
+A Test262 runner does not exist yet; once it does, validate against Test262:
 
 ```bash
 # Run ES5-specific tests
