@@ -25,3 +25,6 @@ crates/spacey-browser/assets/ui/
 
 # Git worktrees, one per branch
 .worktrees/
+
+# Test262 checkout (scripts/fetch-test262.sh)
+/tests/test262/
