@@ -1,7 +1,10 @@
-# Spacey SpiderMonkey - ES5 Compatibility Roadmap
+# Spacey Roadmap
 
-**Status**: ES3 ✅ Complete (`tests/es3_compliance.js`: testsPassed 191, testsFailed 0, gated by `test_es3_compliance_full`) → ES5 ✅ Complete (`tests/es5_compliance.js`: testsPassed 359, testsFailed 0, gated by `test_es5_compliance_full`); Test262 not yet run  
-**Target**: Full ES5 compliance within 8 weeks  
+**Status**: ES3 ✅ Complete (`tests/es3_compliance.js`: 191/191, gated by
+`test_es3_compliance_full`) → ES5 ✅ Complete (`tests/es5_compliance.js`: 359/359,
+gated by `test_es5_compliance_full`). Test262 ES5 subset: 14883/15221 (97.78%),
+gated in CI against `tests/test262-es5-expected.txt`; see
+[Remaining ES5 Gaps](#remaining-es5-gaps-test262).  
 **Reference**: [ECMA-262 5.1 Edition](https://262.ecma-international.org/5.1/)
 
 ---
@@ -10,11 +13,11 @@
 
 - [Detailed ES5 Spec](docs/specs/es5-implementation.md)
 - [ES3 Completion Status](docs/specs/es3-implementation.md)
-- [Test262 ES5 Tests](https://github.com/tc39/test262)
+- [Test262](https://github.com/tc39/test262), run with `spacey --test262`
 
 ---
 
-## Phase 1: Property Descriptors & Object Methods (Week 1-2) 🔴 HIGH PRIORITY
+## Phase 1: Property Descriptors & Object Methods ✅
 
 The foundation for ES5 - all other features depend on property descriptors.
 
@@ -51,7 +54,7 @@ The foundation for ES5 - all other features depend on property descriptors.
 
 ---
 
-## Phase 2: Array Iteration Methods (Week 2-3) 🔴 HIGH PRIORITY
+## Phase 2: Array Iteration Methods ✅
 
 Most-used ES5 features in real-world code.
 
@@ -83,7 +86,7 @@ Most-used ES5 features in real-world code.
 
 ---
 
-## Phase 3: JSON Support (Week 3-4) 🔴 HIGH PRIORITY
+## Phase 3: JSON Support ✅
 
 Essential for modern web applications.
 
@@ -114,7 +117,7 @@ Essential for modern web applications.
 
 ---
 
-## Phase 4: Strict Mode - Syntax (Week 4-5) 🟡 MEDIUM PRIORITY
+## Phase 4: Strict Mode - Syntax ✅
 
 ### 4.1 Directive Prologue
 - [x] Recognize `"use strict";` directive in scripts
@@ -142,7 +145,7 @@ Essential for modern web applications.
 
 ---
 
-## Phase 5: Strict Mode - Runtime (Week 5-6) 🟡 MEDIUM PRIORITY
+## Phase 5: Strict Mode - Runtime ✅
 
 ### 5.1 `this` Binding Changes
 - [x] `this` is `undefined` (not global) in unbound function calls
@@ -172,7 +175,7 @@ Essential for modern web applications.
 
 ---
 
-## Phase 6: Function.prototype.bind (Week 6) 🟡 MEDIUM PRIORITY
+## Phase 6: Function.prototype.bind ✅
 
 ### 6.1 Implementation
 - [x] `Function.prototype.bind(thisArg [, arg1 [, arg2, ...]])`
@@ -191,7 +194,7 @@ Essential for modern web applications.
 
 ---
 
-## Phase 7: Remaining Features (Week 6-7) 🟢 LOW PRIORITY
+## Phase 7: Remaining Features ✅
 
 ### 7.1 String Enhancements
 - [x] `String.prototype.trim()`
@@ -216,7 +219,7 @@ Essential for modern web applications.
 
 ---
 
-## Phase 8: Testing & Compliance (Week 7-8) 🔴 HIGH PRIORITY
+## Phase 8: Testing & Compliance 🚧
 
 ### 8.1 Test Suite
 - [x] Create ES5-specific unit tests (`tests/es5_compliance.js`, `crates/spacey-crow/tests/es5_compliance_test.rs`)
@@ -226,10 +229,11 @@ Essential for modern web applications.
 - [x] Add JSON tests
 
 ### 8.2 Test262 Compliance
-- [ ] Set up Test262 ES5 test harness
-- [ ] Run `test/language/` tests
-- [ ] Run `test/built-ins/` tests
-- [ ] Track pass rate (target: 100%)
+- [x] Set up Test262 ES5 test harness (`spacey --test262`, `scripts/fetch-test262.sh`)
+- [x] Run `test/language/` tests
+- [x] Run `test/built-ins/` tests
+- [x] Track pass rate: CI fails on failures missing from
+  `tests/test262-es5-expected.txt` and names known failures that now pass
 
 ### 8.3 Edge Cases
 - [x] Test sparse arrays with all iteration methods
@@ -237,54 +241,21 @@ Essential for modern web applications.
 - [x] Test strict mode in eval'd code
 - [x] Test bound functions with `new`
 
-**Milestone 8 Deliverable**: 100% ES5 Test262 pass rate
+**Milestone 8 Deliverable**: 100% ES5 Test262 pass rate (now 97.78%; the
+remaining failures are listed under [Remaining ES5 Gaps](#remaining-es5-gaps-test262))
 
 ---
 
-## Implementation Order (Recommended)
+## Where ES5 Lives
 
-```
-Week 1:  Property descriptors infrastructure
-Week 2:  Object.defineProperty, Object.create, Object.keys
-Week 3:  Array iteration methods (forEach, map, filter, reduce)
-Week 4:  JSON.parse and JSON.stringify
-Week 5:  Strict mode syntax (parser changes)
-Week 6:  Strict mode runtime + Function.prototype.bind
-Week 7:  String.trim, Date enhancements, syntax additions
-Week 8:  Testing, edge cases, Test262 compliance
-```
-
----
-
-## Quick Reference: Files to Modify
+All paths are under `crates/spacey-crow/src/`.
 
 | Feature | Primary File(s) |
 |---------|-----------------|
-| Property Descriptors | `src/machine/object.rs`, `src/machine/property.rs` |
-| Object Methods | `src/machine/builtins/object.rs` |
-| Array Methods | `src/machine/builtins/array.rs` |
-| JSON | `src/machine/builtins/json.rs` (new) |
-| Strict Mode (syntax) | `src/parser/parser.rs`, `src/lexer/scanner.rs` |
-| Strict Mode (runtime) | `src/machine/interp.rs`, `src/machine/function.rs` |
-| Function.bind | `src/machine/builtins/function.rs` |
-| String.trim | `src/machine/builtins/string.rs` |
-| Date enhancements | `src/machine/builtins/date.rs` |
-
----
-
-## Dependencies
-
-```
-Property Descriptors ──┬──► Object Methods
-                       │
-                       ├──► Array Methods (generic behavior)
-                       │
-                       └──► Strict Mode (TypeError on violations)
-
-JSON ──► Object.toJSON behavior
-
-Strict Mode Syntax ──► Strict Mode Runtime
-```
+| Property descriptors | `machine/property.rs`, `machine/object.rs` |
+| Object, Array, JSON, Function, String, Date built-ins | `machine/builtins/{object,array,json,function,string,date}.rs` |
+| Strict mode (syntax) | `parser/parser.rs`, `lexer/scanner.rs` |
+| Strict mode (runtime), eval | `machine/interp.rs`, `machine/function.rs`, `compiler/codegen/` |
 
 ---
 
@@ -299,9 +270,10 @@ Strict Mode Syntax ──► Strict Mode Runtime
 | 5 | Strict Mode (Runtime) | ✅ Done | Section 1.4 |
 | 6 | Function.bind | ✅ Done | Section 5 |
 | 7 | Remaining Features | ✅ Done | Sections 6–9 |
-| 8 | Testing & Compliance | 🚧 Suite done, Test262 not run | 359/359 |
+| 8 | Testing & Compliance | 🚧 Test262 at 97.78% | 359/359; Test262 14883/15221 |
 
-**Overall ES5 Progress**: every ES5 item except the strict-mode duplicate-key rule (not adopted); Test262 not yet run
+**Overall ES5 Progress**: every ES5 item except the strict-mode duplicate-key rule (not
+adopted); Test262 failures remain, see below
 
 ---
 
@@ -313,9 +285,44 @@ cargo run -- tests/es5_compliance.js
 
 # Run the gated Rust tests for the ES3 and ES5 suites
 cargo nextest run -p spacey-crow --test es3_compliance_test --test es5_compliance_test
+
+# Fetch the pinned Test262 checkout, then run its ES5 tests against the
+# known failures (CI does the same)
+scripts/fetch-test262.sh
+cargo run --release -- --test262 --es5 --expect tests/test262-es5-expected.txt tests/test262/test
+
+# After a fix, rewrite the known-failures list
+cargo run --release -- --test262 --es5 -q --failures /tmp/failures.txt tests/test262/test
 ```
 
 ---
+
+## Remaining ES5 Gaps (Test262)
+
+The ES5 Test262 failures in `tests/test262-es5-expected.txt` that are real ES5
+gaps. The other failures are tests that carry an `es5id` but were rewritten
+for ES2015 rules Spacey does not follow: built-in `length` and RegExp flag
+properties being configurable or accessors, `Object.*` accepting primitives,
+array-likes' `length` using ToLength, the `RegExp(re, flags)` and `lastIndex`
+changes, `Error.prototype` and `RegExp.prototype` being plain objects, error
+constructors inheriting from `Error`, `for` completion values, and tests that
+use `let`, `const`, method shorthand or `Number.EPSILON`.
+
+- [ ] `\uXXXX` escapes in identifiers fail unless they start a longer name:
+  `var \u0061;` and `impl\u0065ments` are `SyntaxError`s
+- [ ] `return` outside a function (in a script or eval code) is accepted
+- [ ] A `switch` with two `default` clauses is accepted
+- [ ] An unterminated `/*` comment at the end of a script is accepted
+- [ ] LINE SEPARATOR and PARAGRAPH SEPARATOR inside a regexp literal are accepted
+- [ ] A regexp literal's `source` replaces lone surrogates with U+FFFD
+- [ ] Built-in functions that are not constructors (`String.prototype.indexOf`,
+  `String.fromCharCode`, `Function.prototype`, ...) can be called with `new`
+- [ ] A legacy octal literal (`01`) is accepted in eval code that inherits
+  strict mode from its caller
+- [ ] Simple assignment resolves its target after evaluating the right-hand
+  side, so `with (o) { x = (delete o.x, 2); }` loses the write to `o.x`
+- [ ] Regular expressions nesting 200 groups are rejected as too large (100
+  nested groups work)
 
 ## Known Gaps
 
@@ -522,20 +529,10 @@ Later:
 
 ---
 
-## Notes
-
-- **Start with Property Descriptors** - Everything else depends on them
-- **Array methods are high-impact** - Most used ES5 features in real code
-- **JSON is essential** - Required for any web application
-- **Strict mode can be phased** - Syntax first, then runtime behavior
-- **Test continuously** - Run Test262 after each milestone
-
----
-
 ## References
 
 - [ECMA-262 5.1 Edition (HTML)](https://262.ecma-international.org/5.1/)
 - [Annotated ES5](https://es5.github.io/)
-- [Test262 ES5 Tests](https://github.com/tc39/test262)
+- [Test262](https://github.com/tc39/test262)
 - [MDN JavaScript Reference](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference)
 - [ES5 Compatibility Table](https://kangax.github.io/compat-table/es5/)
