@@ -784,7 +784,7 @@ pub(crate) fn install(cx: &mut Context) {
     for (name, field) in getters {
         for (prefix, local) in [("get", true), ("getUTC", false)] {
             let slots = [Value::number(field as f64), Value::boolean(local)];
-            let f = cx.new_native_function(&format!("{prefix}{name}"), 0, date_get, &slots);
+            let f = cx.new_native_method(&format!("{prefix}{name}"), 0, date_get, &slots);
             define_hidden(cx, proto, &format!("{prefix}{name}"), Value::object(f));
         }
     }
@@ -806,7 +806,7 @@ pub(crate) fn install(cx: &mut Context) {
                 Value::boolean(local),
             ];
             let full = format!("{prefix}{name}");
-            let f = cx.new_native_function(&full, count, date_set, &slots);
+            let f = cx.new_native_method(&full, count, date_set, &slots);
             define_hidden(cx, proto, &full, Value::object(f));
         }
     }

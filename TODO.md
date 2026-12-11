@@ -1,8 +1,8 @@
 # Spacey Roadmap
 
 **Status**: ES3 ✅ Complete (`tests/es3_compliance.js`: 191/191, gated by
-`test_es3_compliance_full`) → ES5 ✅ Complete (`tests/es5_compliance.js`: 359/359,
-gated by `test_es5_compliance_full`). Test262 ES5 subset: 14883/15221 (97.78%),
+`test_es3_compliance_full`) → ES5 ✅ Complete (`tests/es5_compliance.js`: 380/380,
+gated by `test_es5_compliance_full`). Test262 ES5 subset: 14994/15221 (98.51%),
 gated in CI against `tests/test262-es5-expected.txt`; see
 [Remaining ES5 Gaps](#remaining-es5-gaps-test262).  
 **Reference**: [ECMA-262 5.1 Edition](https://262.ecma-international.org/5.1/)
@@ -241,8 +241,9 @@ Essential for modern web applications.
 - [x] Test strict mode in eval'd code
 - [x] Test bound functions with `new`
 
-**Milestone 8 Deliverable**: 100% ES5 Test262 pass rate (now 97.78%; the
-remaining failures are listed under [Remaining ES5 Gaps](#remaining-es5-gaps-test262))
+**Milestone 8 Deliverable**: 100% ES5 Test262 pass rate (now 98.51%; every
+remaining failure is a test rewritten for ES2015 rules, see
+[Remaining ES5 Gaps](#remaining-es5-gaps-test262))
 
 ---
 
@@ -270,7 +271,7 @@ All paths are under `crates/spacey-crow/src/`.
 | 5 | Strict Mode (Runtime) | ✅ Done | Section 1.4 |
 | 6 | Function.bind | ✅ Done | Section 5 |
 | 7 | Remaining Features | ✅ Done | Sections 6–9 |
-| 8 | Testing & Compliance | 🚧 Test262 at 97.78% | 359/359; Test262 14883/15221 |
+| 8 | Testing & Compliance | 🚧 Test262 at 98.51% | 380/380; Test262 14994/15221 |
 
 **Overall ES5 Progress**: every ES5 item except the strict-mode duplicate-key rule (not
 adopted); Test262 failures remain, see below
@@ -299,29 +300,29 @@ cargo run --release -- --test262 --es5 -q --failures /tmp/failures.txt tests/tes
 
 ## Remaining ES5 Gaps (Test262)
 
-The ES5 Test262 failures in `tests/test262-es5-expected.txt` that are real ES5
-gaps. The other failures are tests that carry an `es5id` but were rewritten
-for ES2015 rules Spacey does not follow: built-in `length` and RegExp flag
+The ES5 Test262 failures that were real ES5 gaps, all now fixed. Every failure
+left in `tests/test262-es5-expected.txt` is a test that carries an `es5id` but
+was rewritten for ES2015 rules Spacey does not follow: built-in `length` and RegExp flag
 properties being configurable or accessors, `Object.*` accepting primitives,
 array-likes' `length` using ToLength, the `RegExp(re, flags)` and `lastIndex`
 changes, `Error.prototype` and `RegExp.prototype` being plain objects, error
 constructors inheriting from `Error`, `for` completion values, and tests that
 use `let`, `const`, method shorthand or `Number.EPSILON`.
 
-- [ ] `\uXXXX` escapes in identifiers fail unless they start a longer name:
+- [x] `\uXXXX` escapes in identifiers fail unless they start a longer name:
   `var \u0061;` and `impl\u0065ments` are `SyntaxError`s
-- [ ] `return` outside a function (in a script or eval code) is accepted
-- [ ] A `switch` with two `default` clauses is accepted
-- [ ] An unterminated `/*` comment at the end of a script is accepted
-- [ ] LINE SEPARATOR and PARAGRAPH SEPARATOR inside a regexp literal are accepted
-- [ ] A regexp literal's `source` replaces lone surrogates with U+FFFD
-- [ ] Built-in functions that are not constructors (`String.prototype.indexOf`,
+- [x] `return` outside a function (in a script or eval code) is accepted
+- [x] A `switch` with two `default` clauses is accepted
+- [x] An unterminated `/*` comment at the end of a script is accepted
+- [x] LINE SEPARATOR and PARAGRAPH SEPARATOR inside a regexp literal are accepted
+- [x] A regexp literal's `source` replaces lone surrogates with U+FFFD
+- [x] Built-in functions that are not constructors (`String.prototype.indexOf`,
   `String.fromCharCode`, `Function.prototype`, ...) can be called with `new`
-- [ ] A legacy octal literal (`01`) is accepted in eval code that inherits
+- [x] A legacy octal literal (`01`) is accepted in eval code that inherits
   strict mode from its caller
-- [ ] Simple assignment resolves its target after evaluating the right-hand
+- [x] Simple assignment resolves its target after evaluating the right-hand
   side, so `with (o) { x = (delete o.x, 2); }` loses the write to `o.x`
-- [ ] Regular expressions nesting 200 groups are rejected as too large (100
+- [x] Regular expressions nesting 200 groups are rejected as too large (100
   nested groups work)
 
 ## Known Gaps

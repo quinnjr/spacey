@@ -59,8 +59,12 @@ use rustc_hash::FxHashMap;
 
 use crate::machine::convert::is_str_whitespace;
 
-/// The deepest nesting of groups and lookaheads a pattern may have.
-pub(crate) const MAX_NESTING: usize = 128;
+/// The deepest nesting of groups and lookaheads a pattern may have. Each
+/// level costs a few kilobytes of Rust stack in a debug build while the
+/// pattern is parsed and compiled: 256 levels fit beside the engine's own
+/// stack budget on a 2 MiB thread, and are more than Test262's ES5 tests
+/// (200) need.
+pub(crate) const MAX_NESTING: usize = 256;
 
 /// How many matcher or compiler steps pass between two calls of the step
 /// hook.

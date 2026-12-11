@@ -12,12 +12,14 @@
 //! global code, the way `Context::evaluate` does.
 
 use crate::ast::{Expression, Statement};
+use crate::lexer::source_text::encode_units;
 use crate::machine::builtins::global::caller_origin;
 use crate::machine::builtins::{
     define_constructor, define_method, define_symbol_method, type_error,
 };
 use crate::machine::function::FunctionImpl;
 use crate::machine::realm::Intrinsic;
+use crate::machine::string::JsString;
 use crate::machine::{
     CallArgs, Context, ErrorKind, JsResult, NativeFn, ObjectKind, PropertyDescriptor, PropertyKey,
     ScriptOrigin, Value, WellKnown,
@@ -64,7 +66,7 @@ pub(crate) fn install(cx: &mut Context) {
     cx.realm
         .set_intrinsic(Intrinsic::FunctionHasInstance, has_instance);
     // ES5 13.2.3: `length` 0 and not extensible.
-    let thrower = cx.new_native_function("", 0, throw_type_error, &[]);
+    let thrower = cx.new_native_method("", 0, throw_type_error, &[]);
     thrower.prevent_extensions();
     cx.realm.set_intrinsic(Intrinsic::ThrowTypeError, thrower);
     define_constructor(
@@ -124,12 +126,13 @@ fn function_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
                 let p = cx.to_string(p)?;
                 length += p.len() + 1;
                 cx.check_string_length(length)?;
-                params.push(p.to_rust_string_lossy());
+                // Lone surrogates are kept (see `source_text`).
+                params.push(encode_units(p.code_units()));
             }
             let body = cx.to_string(last)?;
             length += body.len();
             cx.check_string_length(length)?;
-            (params.join(","), body.to_rust_string_lossy())
+            (params.join(","), encode_units(body.code_units()))
         }
     };
     if !is_lone_function(cx, &format!("(function ({params}\n) {{}})")) {
@@ -140,7 +143,7 @@ fn function_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     }
     let source = format!("(function anonymous({params}\n) {{\n{body}\n}})");
     let (name, line) = caller_origin(cx);
-    cx.evaluate(&source, &ScriptOrigin { name: &name, line })
+    cx.evaluate_source_text(&source, &ScriptOrigin { name: &name, line })
 }
 
 /// `Function.prototype.toString` (ES5 15.3.4.2): a script function's source
@@ -164,18 +167,22 @@ fn function_to_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             } => template
                 .source
                 .and_then(|span| script.text.get(span.start..span.end))
-                .map(str::to_owned),
+                // Source text may encode lone surrogates.
+                .map(crate::lexer::source_text::decode_units),
             FunctionImpl::Native { .. } | FunctionImpl::Bound { .. } => None,
         },
         // A callable host object shows its class name.
-        ObjectKind::Host(data) => Some(format!(
-            "function {}() {{ [native code] }}",
-            data.class().name
-        )),
+        ObjectKind::Host(data) => Some(
+            format!("function {}() {{ [native code] }}", data.class().name)
+                .encode_utf16()
+                .collect(),
+        ),
         _ => None,
     };
     let text = match source {
-        Some(text) => text,
+        Some(units) => {
+            return Ok(Value::string(cx.heap.alloc(JsString::from_vec(units))));
+        }
         None => {
             let key = cx.key("name");
             let name = function

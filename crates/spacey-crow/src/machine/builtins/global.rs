@@ -66,8 +66,8 @@ fn eval(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let Some(source) = x.as_string() else {
         return Ok(x);
     };
-    // The parser reads Rust strings: lone surrogates become U+FFFD.
-    let source = source.to_rust_string_lossy();
+    // Lone surrogates are kept (see `source_text`).
+    let source = crate::lexer::source_text::encode_units(source.code_units());
     let (name, line) = caller_origin(cx);
     cx.evaluate_eval_code(&source, &crate::machine::ScriptOrigin { name: &name, line })
 }

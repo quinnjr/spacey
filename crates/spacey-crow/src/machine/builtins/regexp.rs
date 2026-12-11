@@ -352,7 +352,9 @@ fn compile_literal(
         return Ok(Ok(regex));
     }
     let (pattern, flags) = literal_parts(template, index);
-    let regex = match compile(cx, &units_of(pattern), &units_of(flags))? {
+    // The pattern is source text, which may encode lone surrogates.
+    let pattern = crate::lexer::source_text::decode_units(pattern);
+    let regex = match compile(cx, &pattern, &units_of(flags))? {
         Ok(regex) => Rc::new(regex),
         Err(e) => return Ok(Err(e.0)),
     };

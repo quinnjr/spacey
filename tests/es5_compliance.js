@@ -686,8 +686,8 @@ assert((function () { "use strict"; return this; }).bind(undefined)() === undefi
 console.log("\n--- Section 6: String Enhancements ---\n");
 
 assertEqual("  a b  ".trim(), "a b", "trim spaces");
-assertEqual("\t\n\v\f\r a  ﻿".trim(), "a", "trim tabs, line breaks, nbsp and BOM");
-assertEqual("  　a ".trim(), "a", "trim LS, PS and Unicode Zs");
+assertEqual("\t\n\v\f\r a \u00A0\uFEFF".trim(), "a", "trim tabs, line breaks, nbsp and BOM");
+assertEqual("\u2028\u2029\u3000a\u2003".trim(), "a", "trim LS, PS and Unicode Zs");
 assertEqual("".trim(), "", "trim empty");
 assertEqual("   ".trim(), "", "trim only whitespace");
 assertEqual(String.prototype.trim.call(42), "42", "trim is generic");
@@ -884,6 +884,53 @@ var indirect = eval;
     assertEqual(indirect("typeof es5Local"), "undefined", "indirect eval is global");
     assertEqual(eval("es5Local"), "local", "direct eval sees the caller's scope");
 })();
+
+// 9.5 Lexical grammar and evaluation order (Test262 regressions)
+var es5Escaped = {};
+eval("var \\u0065s5Esc = 1; es5Escaped.a = es5Esc; es5Escaped.b = impl\\u0065ments = 2;");
+assertEqual(es5Escaped.a, 1, "unicode escape in an identifier");
+assertEqual(es5Escaped.b, 2, "escaped future reserved word is an identifier in sloppy code");
+assertSyntaxError("var v\\u0061r = 1;", "escaped keyword is not an identifier");
+assertSyntaxError("return 1;", "return outside a function");
+assertSyntaxError("switch (1) { default: default: }", "two default clauses");
+assertSyntaxError("1 /* unterminated", "unterminated block comment");
+assertSyntaxError("/a\u2028b/", "line separator in a regexp literal");
+assertSyntaxError("/a\\\nb/", "escaped line feed in a regexp literal");
+(function () {
+    "use strict";
+    assertThrows(SyntaxError, function () { eval("010"); },
+        "eval code inherits strict mode for octal literals");
+})();
+assertEqual(eval("010"), 8, "sloppy eval accepts octal literals");
+(function () {
+    var lone = String.fromCharCode(0xD800);
+    assertEqual(eval("/" + lone + "/").source, lone, "regexp source keeps a lone surrogate");
+    assertEqual(eval("'" + lone + "'"), lone, "string literal keeps a lone surrogate");
+    assertEqual(Function("return '" + lone + "'")(), lone, "Function keeps a lone surrogate");
+})();
+assertThrows(TypeError, function () { new String.prototype.indexOf("a"); },
+    "built-in methods are not constructors");
+assertThrows(TypeError, function () { new String.fromCharCode(65); },
+    "built-in functions are not constructors");
+assertThrows(TypeError, function () { new Function.prototype(); },
+    "Function.prototype is not a constructor");
+assertThrows(TypeError, function () { new (Math.max.bind(null))(); },
+    "a bound non-constructor is not a constructor");
+assert(new String("s") instanceof String, "built-in constructors still construct");
+var es5Scope = { x: 1 };
+with (es5Scope) {
+    x = (delete es5Scope.x, 2);
+}
+assertEqual(es5Scope.x, 2, "assignment resolves its target before the right-hand side");
+(function () {
+    var x = 0;
+    (function () {
+        x = (eval("var x;"), 1);
+    })();
+    assertEqual(x, 1, "a var added by eval in the RHS does not capture the assignment");
+})();
+assert(new RegExp(new Array(201).join("(") + "a" + new Array(201).join(")")).test("a"),
+    "a regexp may nest 200 groups");
 
 // =============================================================================
 // Final Summary

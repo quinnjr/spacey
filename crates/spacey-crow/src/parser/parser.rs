@@ -516,6 +516,25 @@ impl<'a> Parser<'a> {
         self.stack_budget = bytes;
     }
 
+    /// Parses the program as strict code from its start, as eval code
+    /// called from strict code is (ES5 10.1.1), so that the parser's own
+    /// strict checks (octal literals and escapes) apply to it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::parser::Parser;
+    ///
+    /// assert!(Parser::new("01;").parse_program().is_ok());
+    ///
+    /// let mut parser = Parser::new("01;");
+    /// parser.set_strict(true);
+    /// assert!(parser.parse_program().is_err());
+    /// ```
+    pub fn set_strict(&mut self, strict: bool) {
+        self.strict = strict;
+    }
+
     /// Fails with a `SyntaxError` once the stack budget is spent, and with
     /// [`Error::Terminated`] when the interrupt check says so; called at
     /// every recursive entry point.
@@ -1501,6 +1520,7 @@ impl<'a> Parser<'a> {
     #[inline(always)]
     fn parse_switch_cases(&mut self) -> Result<Vec<SwitchCase>, Error> {
         let mut cases = Vec::new();
+        let mut seen_default = false;
 
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
             let test = if self.check(&TokenKind::Case) {
@@ -1509,6 +1529,13 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::Colon)?;
                 Some(expr)
             } else if self.check(&TokenKind::Default) {
+                // At most one default clause (ES5 12.11).
+                if seen_default {
+                    return Err(Error::SyntaxError(
+                        "More than one default clause in switch statement".into(),
+                    ));
+                }
+                seen_default = true;
                 self.advance();
                 self.expect(&TokenKind::Colon)?;
                 None
@@ -7154,5 +7181,29 @@ mod tests {
         // and the catch parameters.
         assert!(script.local_count < 110, "{}", script.local_count);
         assert_eq!(eval(&source).unwrap(), crate::OwnedValue::Number(1.0));
+    }
+
+    #[test]
+    fn test_switch_rejects_a_second_default_clause() {
+        let err = Parser::new("switch (x) { default: break; case 1: default: }")
+            .parse_program()
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("More than one default clause"));
+        assert!(
+            Parser::new("switch (x) { case 1: default: case 2: }")
+                .parse_program()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_set_strict_applies_strict_rules_from_the_start() {
+        assert!(Parser::new("010").parse_program().is_ok());
+        let mut strict = Parser::new("010");
+        strict.set_strict(true);
+        assert!(strict.parse_program().is_err());
+        let mut sloppy = Parser::new("010");
+        sloppy.set_strict(false);
+        assert!(sloppy.parse_program().is_ok());
     }
 }
