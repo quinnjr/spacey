@@ -660,8 +660,19 @@ mod tests {
         assert_eq!(result, OwnedValue::Number(8.0));
 
         // Variable assignment
-        let result = engine.eval("let x = 1; x = 2; x;").unwrap();
+        let result = engine.eval("let y = 1; y = 2; y;").unwrap();
         assert_eq!(result, OwnedValue::Number(2.0));
+
+        // Each eval is a script of the same realm: a global `let` may not
+        // be declared twice, and a `const` is never assigned.
+        assert!(matches!(
+            engine.eval("let x = 3;"),
+            Err(Error::SyntaxError(_))
+        ));
+        assert!(matches!(engine.eval("var a;"), Err(Error::SyntaxError(_))));
+        engine.eval("const c = 1;").unwrap();
+        assert!(matches!(engine.eval("c = 2;"), Err(Error::TypeError(_))));
+        assert_eq!(engine.eval("c;").unwrap(), OwnedValue::Number(1.0));
     }
 
     #[test]
@@ -870,7 +881,8 @@ mod tests {
         let js = dir.join("a.js");
         let ts = dir.join("a.ts");
         std::fs::write(&js, "var fromJs = 1; fromJs + 1;").unwrap();
-        std::fs::write(&ts, "let n: number = 40; n + 2;").unwrap();
+        // A block: the file runs more than once in the same realm.
+        std::fs::write(&ts, "{ let n: number = 40; n + 2; }").unwrap();
         let mut engine = Engine::new();
         assert_eq!(engine.eval_file(&js).unwrap(), OwnedValue::Number(2.0));
         assert_eq!(

@@ -555,8 +555,10 @@ mod tests {
         assert_eq!(ok("eval(\"var made = 4;\"); made;"), "4");
         assert_eq!(ok("eval(\"function g() { return 7; }\"); g();"), "7");
         assert_eq!(ok("eval.length;"), "1");
-        // Eval-declared vars are not deletable yet (ES5 10.5 says they are).
-        assert_eq!(ok("eval(\"var q = 1\"); delete q;"), "false");
+        // Eval-declared vars and functions are deletable (ES2015 18.2.1.2).
+        assert_eq!(ok("eval(\"var q = 1\"); delete q;"), "true");
+        assert_eq!(ok("eval(\"function q() {}\"); delete q;"), "true");
+        assert_eq!(ok("var q; eval(\"var q = 1\"); delete q;"), "false");
         assert_eq!(ok("var c = true; c?.5:1;"), "0.5");
         // Called by that name inside a function, eval is direct and sees
         // the function's scope.

@@ -67,6 +67,7 @@ fn statement(stmt: &Statement) -> bool {
         }
         Statement::ForIn(s) => for_left(&s.left) || expression(&s.right) || statement(&s.body),
         Statement::ForOf(s) => for_left(&s.left) || expression(&s.right) || statement(&s.body),
+        Statement::ParameterDefault(s) => expression(&s.value),
         Statement::Return(s) => optional(s.argument.as_ref()),
         Statement::Throw(s) => expression(&s.argument),
         Statement::Try(s) => {

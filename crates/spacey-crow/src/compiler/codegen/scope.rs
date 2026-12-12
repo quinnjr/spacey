@@ -8,6 +8,46 @@ use crate::Error;
 /// `local_count` are `u16` operands.
 pub const MAX_LOCAL_SLOTS: usize = u16::MAX as usize;
 
+/// What declared a local variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalKind {
+    /// A `var` (or a `var` binding Annex B.3.3 gives a block function).
+    Var,
+    /// A parameter.
+    Param,
+    /// A function declaration at the top level of a function body.
+    Function,
+    /// A function declaration in a block: lexical to the block.
+    BlockFunction,
+    /// A `let` binding.
+    Let,
+    /// A `const` binding.
+    Const,
+    /// A catch parameter.
+    Catch,
+    /// The name of a named function expression, inside it: immutable.
+    Callee,
+    /// A binding the compiler makes itself (`arguments` held in a local,
+    /// the lexical `this`); a declaration in the code may shadow it.
+    Implicit,
+}
+
+impl LocalKind {
+    /// Whether the binding has a temporal dead zone: `let` and `const`.
+    pub fn has_tdz(self) -> bool {
+        matches!(self, LocalKind::Let | LocalKind::Const)
+    }
+
+    /// Whether the binding is lexically declared, so a `var` of the same
+    /// name may not be hoisted through its scope.
+    pub fn is_lexical(self) -> bool {
+        matches!(
+            self,
+            LocalKind::Let | LocalKind::Const | LocalKind::BlockFunction
+        )
+    }
+}
+
 /// A local variable in a scope.
 #[derive(Debug, Clone)]
 pub struct Local {
@@ -15,10 +55,16 @@ pub struct Local {
     pub name: String,
     /// The scope depth where this was declared
     pub depth: usize,
-    /// Whether the variable is mutable (var/let vs const)
-    pub mutable: bool,
-    /// Whether the variable has been initialized
+    /// What declared the variable
+    pub kind: LocalKind,
+    /// Whether the variable's declaration has been compiled: for a `let` or
+    /// `const`, code compiled from here on in this scope runs after the
+    /// binding is initialized (unless `always_check`).
     pub initialized: bool,
+    /// Whether every access must check for the temporal dead zone, even
+    /// after `initialized`: `let`/`const` directly in a `switch`, where a
+    /// jump to a later case skips the declaration.
+    pub always_check: bool,
     /// The frame slot holding the variable
     pub slot: usize,
     /// Number of `with` statements of this function enclosing the declaration
@@ -80,26 +126,53 @@ impl Scope {
         count
     }
 
-    /// Declare a local variable, returning its slot.
-    pub fn declare(&mut self, name: String, mutable: bool) -> Result<usize, Error> {
-        // Check for duplicate in same scope
-        if self.declared_here(&name) {
+    /// Declare a local variable, returning its slot. A name already
+    /// declared at the current depth is a `SyntaxError`, unless that
+    /// declaration is [`LocalKind::Implicit`], which the new one shadows.
+    pub fn declare(&mut self, name: String, kind: LocalKind) -> Result<usize, Error> {
+        if self
+            .declared_here_local(&name)
+            .is_some_and(|local| local.kind != LocalKind::Implicit)
+        {
             return Err(Error::SyntaxError(format!(
-                "Variable '{}' already declared in this scope",
-                name
+                "Identifier '{name}' has already been declared"
             )));
         }
         let slot = self.next_slot()?;
-        self.push(self.local(name, mutable, slot, self.depth));
+        self.push(self.local(name, kind, slot, self.depth));
         Ok(slot)
     }
 
     /// Whether `name` is declared at the current depth.
     pub fn declared_here(&self, name: &str) -> bool {
+        self.declared_here_local(name).is_some()
+    }
+
+    /// The declaration of `name` at the current depth, if any.
+    pub fn declared_here_local(&self, name: &str) -> Option<&Local> {
         // Locals are ordered by depth and deeper ones are gone, so the
         // innermost declaration of `name` is at the current depth if any is.
         self.resolve_local(name)
-            .is_some_and(|local| local.depth >= self.depth)
+            .filter(|local| local.depth >= self.depth)
+    }
+
+    /// Whether a lexical declaration of `name` (see
+    /// [`LocalKind::is_lexical`]) is visible: a `var` of that name here
+    /// would be hoisted through its scope, an early error.
+    pub fn lexically_declared(&self, name: &str) -> bool {
+        self.by_name.get(name).is_some_and(|positions| {
+            positions
+                .iter()
+                .any(|&at| self.locals[at].kind.is_lexical())
+        })
+    }
+
+    /// Requires every access to the local in `slot` to check for the
+    /// temporal dead zone (see [`Local::always_check`]).
+    pub fn set_always_check(&mut self, slot: usize) {
+        if let Some(local) = self.locals.iter_mut().rev().find(|l| l.slot == slot) {
+            local.always_check = true;
+        }
     }
 
     /// Appends `local`, the innermost declaration of its name.
@@ -123,14 +196,14 @@ impl Scope {
     /// (non-strict code): the later parameter shadows the earlier one.
     pub fn declare_param(&mut self, name: String) -> Result<usize, Error> {
         let slot = self.next_slot()?;
-        self.push(self.local(name, true, slot, self.depth));
+        self.push(self.local(name, LocalKind::Param, slot, self.depth));
         Ok(slot)
     }
 
     /// Declare a binding one depth outside the current scope, returning its
     /// slot: the name of a named function expression, which anything the
     /// function body declares shadows.
-    pub fn declare_outer(&mut self, name: String, mutable: bool) -> Result<usize, Error> {
+    pub fn declare_outer(&mut self, name: String, kind: LocalKind) -> Result<usize, Error> {
         let slot = self.next_slot()?;
         let depth = self.depth.saturating_sub(1);
         // Keep the list ordered by depth.
@@ -139,7 +212,7 @@ impl Scope {
             .iter()
             .rposition(|local| local.depth <= depth)
             .map_or(0, |i| i + 1);
-        let local = self.local(name, mutable, slot, depth);
+        let local = self.local(name, kind, slot, depth);
         if at == self.locals.len() {
             self.push(local);
         } else {
@@ -169,12 +242,13 @@ impl Scope {
         Ok(slot)
     }
 
-    fn local(&self, name: String, mutable: bool, slot: usize, depth: usize) -> Local {
+    fn local(&self, name: String, kind: LocalKind, slot: usize, depth: usize) -> Local {
         Local {
             name,
             depth,
-            mutable,
+            kind,
             initialized: false,
+            always_check: false,
             slot,
             with_depth: self.with_depth,
         }
@@ -184,6 +258,13 @@ impl Scope {
     pub fn mark_initialized(&mut self, slot: usize) {
         if let Some(local) = self.locals.iter_mut().rev().find(|l| l.slot == slot) {
             local.initialized = true;
+        }
+    }
+
+    /// Mark the variable in `slot` as not initialized yet.
+    pub fn mark_uninitialized(&mut self, slot: usize) {
+        if let Some(local) = self.locals.iter_mut().rev().find(|l| l.slot == slot) {
+            local.initialized = false;
         }
     }
 
@@ -234,7 +315,7 @@ mod tests {
     fn test_scope_declare() {
         let mut scope = Scope::new();
         scope.begin_scope();
-        let idx = scope.declare("x".to_string(), true).unwrap();
+        let idx = scope.declare("x".to_string(), LocalKind::Var).unwrap();
         assert_eq!(idx, 0);
         assert_eq!(scope.locals.len(), 1);
     }
@@ -243,7 +324,7 @@ mod tests {
     fn test_scope_resolve() {
         let mut scope = Scope::new();
         scope.begin_scope();
-        scope.declare("x".to_string(), true).unwrap();
+        scope.declare("x".to_string(), LocalKind::Var).unwrap();
         assert_eq!(scope.resolve("x"), Some(0));
         assert_eq!(scope.resolve("y"), None);
     }
@@ -253,12 +334,12 @@ mod tests {
         let mut scope = Scope::new();
         scope.begin_scope();
         scope.begin_scope();
-        assert_eq!(scope.declare("a".to_string(), true).unwrap(), 0);
+        assert_eq!(scope.declare("a".to_string(), LocalKind::Var).unwrap(), 0);
         scope.mark_initialized(0);
         assert!(scope.locals[0].initialized);
         assert_eq!(scope.end_scope(), 1);
         assert_eq!(scope.resolve("a"), None);
-        assert_eq!(scope.declare("b".to_string(), true).unwrap(), 1);
+        assert_eq!(scope.declare("b".to_string(), LocalKind::Var).unwrap(), 1);
         assert_eq!(scope.resolve("b"), Some(1));
         assert_eq!(scope.slot_count, 2);
     }
@@ -266,9 +347,9 @@ mod tests {
     #[test]
     fn test_scope_records_with_depth_of_declaration() {
         let mut scope = Scope::new();
-        scope.declare("a".to_string(), true).unwrap();
+        scope.declare("a".to_string(), LocalKind::Var).unwrap();
         scope.with_depth = 2;
-        scope.declare("b".to_string(), true).unwrap();
+        scope.declare("b".to_string(), LocalKind::Var).unwrap();
         assert_eq!(scope.resolve_local("a").unwrap().with_depth, 0);
         assert_eq!(scope.resolve_local("b").unwrap().with_depth, 2);
         assert!(scope.resolve_local("c").is_none());
@@ -281,16 +362,21 @@ mod tests {
         assert_eq!(scope.declare_param("a".to_string()).unwrap(), 0);
         assert_eq!(scope.declare_param("a".to_string()).unwrap(), 1);
         assert_eq!(scope.resolve("a"), Some(1));
-        assert_eq!(scope.declare_outer("f".to_string(), false).unwrap(), 2);
+        assert_eq!(
+            scope
+                .declare_outer("f".to_string(), LocalKind::Callee)
+                .unwrap(),
+            2
+        );
         // The outer binding sorts before the parameters.
         assert_eq!(scope.locals[0].name, "f");
         assert!(!scope.declared_here("f"));
         assert!(scope.declared_here("a"));
-        assert_eq!(scope.declare("f".to_string(), true).unwrap(), 3);
+        assert_eq!(scope.declare("f".to_string(), LocalKind::Var).unwrap(), 3);
         assert_eq!(scope.resolve("f"), Some(3));
         // A duplicate is found even when an outer binding was declared
         // after it.
-        assert!(scope.declare("a".to_string(), true).is_err());
+        assert!(scope.declare("a".to_string(), LocalKind::Var).is_err());
     }
 
     #[test]
@@ -300,9 +386,9 @@ mod tests {
         assert_eq!(scope.declare_hidden().unwrap(), MAX_LOCAL_SLOTS - 1);
         for result in [
             scope.declare_hidden(),
-            scope.declare("x".to_string(), true),
+            scope.declare("x".to_string(), LocalKind::Var),
             scope.declare_param("p".to_string()),
-            scope.declare_outer("o".to_string(), false),
+            scope.declare_outer("o".to_string(), LocalKind::Callee),
         ] {
             assert!(matches!(result, Err(Error::SyntaxError(_))));
         }
@@ -312,8 +398,49 @@ mod tests {
     fn test_scope_duplicate_error() {
         let mut scope = Scope::new();
         scope.begin_scope();
-        scope.declare("x".to_string(), true).unwrap();
-        let result = scope.declare("x".to_string(), true);
+        scope.declare("x".to_string(), LocalKind::Var).unwrap();
+        let result = scope.declare("x".to_string(), LocalKind::Var);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_scope_implicit_bindings_may_be_shadowed() {
+        let mut scope = Scope::new();
+        scope.begin_scope();
+        let implicit = scope
+            .declare("arguments".to_string(), LocalKind::Implicit)
+            .unwrap();
+        let shadow = scope
+            .declare("arguments".to_string(), LocalKind::Let)
+            .unwrap();
+        assert_ne!(implicit, shadow);
+        assert_eq!(scope.resolve("arguments"), Some(shadow));
+        assert!(
+            scope
+                .declare("arguments".to_string(), LocalKind::Var)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_scope_lexical_declarations_are_found_through_depths() {
+        let mut scope = Scope::new();
+        scope.begin_scope();
+        scope.declare("v".to_string(), LocalKind::Var).unwrap();
+        scope.declare("c".to_string(), LocalKind::Catch).unwrap();
+        scope.begin_scope();
+        let slot = scope.declare("l".to_string(), LocalKind::Let).unwrap();
+        scope
+            .declare("f".to_string(), LocalKind::BlockFunction)
+            .unwrap();
+        scope.begin_scope();
+        assert!(scope.lexically_declared("l"));
+        assert!(scope.lexically_declared("f"));
+        assert!(!scope.lexically_declared("v"));
+        assert!(!scope.lexically_declared("c"));
+        assert!(!scope.lexically_declared("missing"));
+        scope.set_always_check(slot);
+        assert!(scope.resolve_local("l").unwrap().always_check);
+        assert!(LocalKind::Const.has_tdz() && !LocalKind::BlockFunction.has_tdz());
     }
 }

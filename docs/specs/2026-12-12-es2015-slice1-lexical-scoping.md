@@ -1,6 +1,6 @@
 # ES2015 Slice 1: Lexical Scoping
 
-**Status:** approved design, 2026-12-12
+**Status:** implemented, 2026-12-12 (this describes what was built)
 **Parent:** `2026-12-12-es2015-design.md`
 **Depends on:** slice 0 (`--es2015`, native `$262.evalScript`)
 **Spec:** ES2015 8.1 (environment records), 13.2 (blocks), 13.3.1
@@ -8,12 +8,12 @@
 13.15 (`try`), 15.1.8 (GlobalDeclarationInstantiation), 18.2.1.2
 (EvalDeclarationInstantiation), B.3.3 (block-level functions)
 
-## Where Spacey is
+## Where Spacey was
 
 The parser accepts `let` and `const`, and the compiler gives each a local
 slot, but blocks do not open scopes, so:
 
-| Program | Today | ES2015 |
+| Program | Before | ES2015 |
 |---------|-------|--------|
 | `let a = 1; { let a = 2; }` | SyntaxError (already declared) | fine |
 | `{ let z = 1; } typeof z` | `"number"` | `"undefined"` |
@@ -24,93 +24,110 @@ slot, but blocks do not open scopes, so:
 | `for (let k in {a:1, b:2}) f.push(() => k)` | `b,b` | `a,b` |
 
 A captured slot gets its heap cell once, when the frame is entered
-(`machine/interp.rs`, frame setup), so one binding per iteration cannot be
+(`machine/interp.rs`, frame setup), so one binding per iteration could not be
 expressed at all. That is the core change of this slice.
 
 ## Compiler
 
-**Block scopes.** `codegen::Scope` already has `begin_scope`/`end_scope`
-and per-depth declarations; the compiler starts using them for every
-construct that has a lexical environment: block statements, each `switch`
-case block (one scope for all its clauses), `for`/`for`-`in` heads, `catch`
-clauses and function bodies. Entering a scope declares all of its
-`let`/`const` (and, in strict code, its function declarations) before any
-statement of it compiles, so earlier code and hoisted functions resolve to
-them. Slot numbers stay unique within a function; nothing about the frame
-layout changes.
+**Block scopes.** `codegen::Scope` has `begin_scope`/`end_scope` and
+per-depth declarations; the compiler uses them for every construct with a
+lexical environment: block statements, each `switch` case block (one scope
+for all its clauses), `for`/`for`-`in` heads, `catch` clauses (the parameter,
+and the block inside it) and function bodies. Entering a scope declares all
+of its `let`/`const` and function declarations before any statement of it
+compiles, so earlier code and hoisted functions resolve to them. What a body
+or block declares is found by `codegen/declarations.rs`. Slot numbers stay
+unique within a function; the frame layout does not change.
 
-**Fresh cells.** New opcode `FreshCell slot`: replaces the captured slot's
-cell with a new one holding the uninitialized marker. Emitted at entry to a
-scope for each captured lexical binding it declares. Uncaptured slots need
-no instruction (the marker is stored with `InitLocal`, below). For
-`for (let ...; ...; ...)` the compiler emits the per-iteration copy of
-CreatePerIterationEnvironment: `CopyCell slot` makes a new cell holding the
-current cell's value, before the first test and after each body run (before
-the update). `for (let/const x in ...)` gives each iteration a fresh binding
-the same way. `for`-`of` reuses this in slice 3.
+**Fresh bindings.** `ResetLexical slot` gives a slot a fresh binding (a new
+cell, if captured) holding the uninitialized marker; it is emitted for each
+`let`/`const` at entry to its scope. For `for (let ...; ...; ...)`,
+`RenewLocal slot` makes the per-iteration copy of
+CreatePerIterationEnvironment, a new cell holding the current cell's value,
+after the initializer and before each update (a `const` head needs none).
+`for (let/const x in ...)` resets the binding for each key, and once before
+the object expression, which is in its dead zone. `for`-`of` reuses this in
+slice 3.
 
-**The uninitialized marker.** A `Value` with the undefined tag and payload
-1: a distinct bit pattern that script can never observe. Lexical slots and
-cells start holding it.
+**The uninitialized marker.** `Value::UNINITIALIZED`, the undefined tag with
+payload 1: a distinct bit pattern that script never observes. It lives only
+in lexical slots and cells.
 
-- `InitLocal slot` stores without a check (the declaration's own
-  initialization; `let x;` stores `undefined`).
+- The declaration itself stores with a plain `StoreLocal` (`let x;` stores
+  `undefined`).
 - `CheckInit name` after a load throws `ReferenceError: Cannot access 'x'
-  before initialization` on the marker. Emitted for every load and store of
-  a lexical binding unless the compiler proves the access comes after the
-  initialization in the same function's straight-line code (same scope,
-  later statement, not inside a loop that jumps back above it). Accesses
-  from inner functions always check.
-- `typeof x` on an uninitialized binding throws too (it is a declared
-  binding).
-- Every value check that uses only the tag (`is_undefined` and the like)
-  is audited so the marker cannot be mistaken for `undefined` if it leaked;
-  a debug assertion in the interpreter guards against it reaching the
-  operand stack except through `LoadLocal` followed by `CheckInit`.
+  before initialization` on the marker. It is emitted for loads and before
+  stores, `typeof` included, except in code compiled after the declaration
+  in its scope: scopes are re-entered with fresh bindings, never jumped back
+  into, so that code (closures included) runs after the initialization. A
+  `switch` can jump over a declaration, so its bindings are always checked.
 
-**`const`.** A store to a `const` binding compiles to: evaluate the right
-side, `CheckInit` (a TDZ error wins over the const error), then throw
-`TypeError: Assignment to constant variable 'c'`. Compound assignment,
-`++`/`--` and `for`-`in` targets do the same. Strict and sloppy modes
-behave alike (ES2015 13.3.1, 8.1.1.1.5).
+**`const`.** A store to a `const` compiles to: evaluate the right side,
+`CheckInit` (a TDZ error wins), then `ThrowConstAssign`, a `TypeError`.
+Compound assignment, `++`/`--` and `for`-`in` targets do the same, in strict
+and sloppy code alike. The name of a named function expression is also
+immutable: assigning it inside the function is ignored, or a `TypeError` in
+strict code.
+
+**Parameter scope.** Default values used to be rewritten into the body, so
+they saw its declarations. They are now a statement of their own in the AST
+(`Statement::ParameterDefault`), applied before the body in the parameters'
+scope, where a parameter is in its dead zone until its turn (ES2015 9.2.12).
+The body is then a scope inside: a `var` named like a parameter is another
+variable starting with its value, and the arguments object does not alias
+the parameters. Functions without default values keep one scope.
+
+**Completion values.** `if`, `switch`, `try`, `with` and loops that evaluate
+no expression statement complete with `undefined`, where ES5 kept the value
+before them (`eval("1; if (0) 2;")`).
 
 **Early errors** (all `SyntaxError`, at compile time):
 
 - the same name declared twice by `let`/`const`/(strict or block-level)
-  function in one scope, or `let`/`const` beside a `var` of the same name
+  function in one scope (sloppy code may repeat a block function, B.3.3.4), or `let`/`const` beside a `var` of the same name
   that is declared in or hoisted through that scope;
 - `let`/`const` named `let`; `const` without an initializer (except in
   `for`-`in`/`for`-`of` heads);
 - a lexical name in a `catch` block equal to the catch parameter;
 - a lexical declaration directly as the body of `if`, `while`, `for`,
-  labelled statements and `with` (`if (x) let y = 1;`);
+  labelled statements and `with` (`if (x) let y = 1;`), or a function
+  declaration there, except in sloppy code as a branch of `if` (B.3.4) or
+  under a label (B.3.2);
 - a lexical name of the function body equal to a parameter name.
 
 `let` as an identifier keeps working in sloppy mode where ES2015 allows it
-(`var let = 1`, `let` followed by a line break and not `[`, `{` or an
-identifier).
+(`var let = 1`; `let` as the body of a statement unless `[` follows). No
+binding of any kind may be named by a reserved word, with or without
+escapes.
 
 ## Global and eval code
 
-**Global lexical environment.** Each realm gets a declarative record for
-the top-level `let`/`const` (and later `class`) of its scripts, shared by
-all scripts in the realm and not visible as global object properties. A
-script's top-level lexical bindings become slots in that record, not
-frame locals. New opcodes `LoadGlobalLex`/`StoreGlobalLex`/`InitGlobalLex`
-address it by index, resolved at compile time against the record's names
-as they stand when the script is compiled; the same TDZ marker applies.
-Before running a script, GlobalDeclarationInstantiation checks its
-declarations against the record and the global object and throws a
-`SyntaxError` without running any of it on a clash: a lexical name already
-lexically declared, a lexical name that is a non-configurable global
-property, or a `var`/function name already lexically declared. Name
-resolution from any code looks in the record before the global object.
+**Global lexical environment.** Each realm holds a declarative record for
+the top-level `let`/`const` (and later `class`) of its scripts, by name,
+shared by all scripts in the realm and not visible as global object
+properties. `LoadGlobal`, `StoreGlobal`, `TypeOfGlobal` and `DeleteGlobal`
+look there before the global object; the record is looked up by name at run
+time because a later script may add to it. `InitGlobalLex` initializes a
+binding.
+
+`DeclareGlobals` is GlobalDeclarationInstantiation, and the global part of
+EvalDeclarationInstantiation. It runs first and checks everything before
+declaring anything: a `SyntaxError` for a lexical name already lexically
+declared or a non-configurable global property, or a `var`/function name
+already lexically declared; a `TypeError` for a `var` or function the global
+object cannot take. Properties made by eval code are deletable. A `let` may
+therefore shadow a `var` that eval code made: ES2015 forbade it through
+[[VarNames]], which the current specification and Test262 have dropped.
 
 **Eval.** Direct and indirect eval code gets its own lexical scope:
 `let`/`const` in eval code never leak to the caller or the global
-environment. In sloppy direct eval, a `var` that would conflict with a
-lexical binding of an enclosing scope is a `SyntaxError`
-(EvalDeclarationInstantiation step 5).
+environment. `EvalBinding::flags` tells the eval code how to access each of
+the caller's variables, and whether a `var` of that name is the same
+variable (the caller's own `var`, parameter or function), a `SyntaxError`
+(declared lexically in between, EvalDeclarationInstantiation step 5; in a
+default value, the parameters too) or a new one (over a catch parameter or
+the name of a function expression). Flags pass through nested eval code and
+stop at function boundaries.
 
 ## Annex B.3.3: block-level functions
 
@@ -120,9 +137,9 @@ block, and additionally, when replacing the declaration by `var F` would not
 cause an early error, the function also gets a `var` binding in the
 enclosing function (initialized to `undefined` at function entry). When the
 declaration is evaluated, the block binding's value is copied to the `var`
-binding. B.3.3.2 and B.3.3.3 apply the same rule to global and eval code.
-Today's behaviour (`{ function q() {} } typeof q` is `"function"`) remains
-true after the block runs; before it, `q` is `undefined`.
+binding, past any `with`. B.3.3.2 and B.3.3.3 apply the same rule to global
+and eval code. So `{ function q() {} } typeof q` is still `"function"`, and
+before the block runs `q` is `undefined`.
 
 ## Out of scope
 
@@ -132,9 +149,9 @@ slice 3; both are tested there.
 
 ## Testing
 
-- Codegen unit tests: scope depth per construct, slot uniqueness, where
-  `FreshCell`/`CopyCell`/`CheckInit` are and are not emitted (the
-  straight-line elision included), each early error.
+- Codegen unit tests: what each body declares, where `ResetLexical`,
+  `RenewLocal`, `CheckInit` and `ThrowConstAssign` are and are not emitted,
+  each early error.
 - Interpreter unit tests: the table above; TDZ through closures, `typeof`,
   default parameters referencing later parameters; per-iteration copies
   with `continue`, `break` and closures created in the test and update

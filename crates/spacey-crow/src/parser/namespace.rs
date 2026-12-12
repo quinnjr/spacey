@@ -150,10 +150,19 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
     }
 
     fn function(&mut self, params: &[Identifier], body: &mut [Statement]) -> Result<(), Error> {
-        let mut scope: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
-        hoisted_names(body, &mut scope);
-        lexical_names(body, &mut scope);
-        self.scoped(scope, |this| this.statements(body))
+        let scope: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+        self.scoped(scope, |this| {
+            // The default values do not see the body's declarations.
+            for statement in body.iter_mut() {
+                if let Statement::ParameterDefault(default) = statement {
+                    this.expression(&mut default.value)?;
+                }
+            }
+            let mut scope = HashSet::new();
+            hoisted_names(body, &mut scope);
+            lexical_names(body, &mut scope);
+            this.scoped(scope, |this| this.statements(body))
+        })
     }
 
     fn block(&mut self, body: &mut [Statement]) -> Result<(), Error> {
@@ -283,6 +292,8 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
                 None => Ok(()),
             },
             Statement::Throw(statement) => self.expression(&mut statement.argument),
+            // Visited before the body (see `function`).
+            Statement::ParameterDefault(_) => Ok(()),
             Statement::Try(statement) => {
                 self.block(&mut statement.block.body)?;
                 if let Some(handler) = &mut statement.handler {
@@ -515,6 +526,7 @@ fn hoisted_names_of(statement: &Statement, names: &mut HashSet<String>) {
         Statement::With(statement) => hoisted_names_of(&statement.body, names),
         Statement::Labeled(statement) => hoisted_names_of(&statement.body, names),
         Statement::Expression(_)
+        | Statement::ParameterDefault(_)
         | Statement::Return(_)
         | Statement::Break
         | Statement::BreakLabel(_)

@@ -56,6 +56,13 @@ impl Value {
     /// The example is the unit test `tests::doc_value_undefined`.
     pub const UNDEFINED: Value = Value::from_bits(TAG_UNDEFINED);
 
+    /// The marker an uninitialized `let`/`const` binding holds (its
+    /// temporal dead zone): the undefined tag with payload 1. Script never
+    /// sees it: it lives only in local slots and cells, and every load that
+    /// may find it is followed by `CheckInit`, which throws on it. It is
+    /// not `undefined` (see [`Value::is_undefined`]).
+    pub const UNINITIALIZED: Value = Value::from_bits(TAG_UNDEFINED | 1);
+
     /// The `null` value.
     ///
     /// # Examples
@@ -166,6 +173,11 @@ impl Value {
     /// The example is the unit test `tests::doc_value_is_undefined`.
     pub fn is_undefined(self) -> bool {
         self.0 == TAG_UNDEFINED
+    }
+
+    /// Whether this is the [`Value::UNINITIALIZED`] marker.
+    pub fn is_uninitialized(self) -> bool {
+        self == Value::UNINITIALIZED
     }
 
     /// Whether this is `null`.
@@ -515,6 +527,15 @@ mod tests {
         assert!(v.is_number());
         assert_eq!(v.as_number(), Some(1.5));
         assert_eq!(std::mem::size_of::<Value>(), 8);
+    }
+
+    #[test]
+    fn test_uninitialized_marker_is_distinct() {
+        use crate::machine::Value;
+        assert!(Value::UNINITIALIZED.is_uninitialized());
+        assert!(!Value::UNINITIALIZED.is_undefined());
+        assert!(!Value::UNDEFINED.is_uninitialized());
+        assert!(Value::UNINITIALIZED.as_object().is_none());
     }
 
     /// Moved from the doc example of `Value::UNDEFINED`.

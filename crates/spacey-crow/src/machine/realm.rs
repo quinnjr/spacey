@@ -17,9 +17,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use rustc_hash::FxHashMap;
+
 #[cfg(doc)]
 use crate::machine::Context;
 use crate::machine::function::{FunctionImpl, NativeCode, NativeFn};
+use crate::machine::interp::VarCell;
+use crate::machine::property::PropertyKey;
 use crate::machine::regex::Regex;
 use crate::machine::scope::{EMBEDDER_DATA_SLOTS, RegistrySlot};
 use crate::machine::{
@@ -204,6 +208,19 @@ pub(crate) struct Realm {
     /// The embedder's data slots (see `Scope::set_realm_data`), dropped
     /// with the realm. Not traced: they hold no engine values.
     embedder_data: RefCell<EmbedderData>,
+    /// The declarative part of the global environment (ES2015 8.1.1.4):
+    /// the top-level `let` and `const` bindings of every script run in the
+    /// realm, which are not properties of the global object.
+    lexicals: RefCell<FxHashMap<PropertyKey, GlobalLexical>>,
+}
+
+/// A `let` or `const` of a realm's global lexical environment.
+#[derive(Clone, Copy)]
+pub(crate) struct GlobalLexical {
+    /// The binding's value, or the uninitialized marker.
+    pub(crate) cell: Gc<VarCell>,
+    /// Whether it is a `const`.
+    pub(crate) constant: bool,
 }
 
 /// The embedder data slots of a context or a realm.
@@ -219,6 +236,24 @@ pub(crate) fn check_data_slot(slot: usize) -> usize {
 }
 
 impl Realm {
+    /// The global `let` or `const` named `key`, if a script declared one.
+    pub(crate) fn lexical(&self, key: PropertyKey) -> Option<GlobalLexical> {
+        let lexicals = self.lexicals.borrow();
+        if lexicals.is_empty() {
+            return None;
+        }
+        lexicals.get(&key).copied()
+    }
+
+    /// Adds the global lexical binding `key`, which must not exist yet.
+    pub(crate) fn add_lexical(&self, key: PropertyKey, binding: GlobalLexical) {
+        let previous = self.lexicals.borrow_mut().insert(key, binding);
+        debug_assert!(
+            previous.is_none(),
+            "a global lexical binding was redeclared"
+        );
+    }
+
     /// The registry entry for the class at `class` and `slot`.
     pub(crate) fn registry_get(&self, class: usize, slot: RegistrySlot) -> Option<Gc<Object>> {
         self.registry.borrow().get(&(class, slot)).copied()
@@ -277,6 +312,7 @@ impl Realm {
             intrinsics: std::array::from_fn(|_| Cell::new(None)),
             registry: RefCell::new(HashMap::new()),
             embedder_data: RefCell::new(Default::default()),
+            lexicals: RefCell::new(FxHashMap::default()),
         });
         *global.kind_mut() = ObjectKind::Global(realm);
         let call: NativeFn = function_prototype_call;
@@ -372,7 +408,8 @@ impl Realm {
 }
 
 impl Trace for Realm {
-    /// Marks the global object and every intrinsic.
+    /// Marks the global object, every intrinsic, the registry and the
+    /// global lexical environment with the names that key it.
     fn trace(&self, tracer: &mut Tracer) {
         tracer.mark(self.global);
         for intrinsic in &self.intrinsics {
@@ -383,6 +420,19 @@ impl Trace for Realm {
         for &o in self.registry.borrow().values() {
             tracer.mark(o);
         }
+        for (&key, binding) in self.lexicals.borrow().iter() {
+            mark_key(tracer, key);
+            tracer.mark(binding.cell);
+        }
+    }
+}
+
+/// Marks the string or symbol a property key holds.
+fn mark_key(tracer: &mut Tracer, key: PropertyKey) {
+    match key {
+        PropertyKey::String(s) => tracer.mark(s),
+        PropertyKey::Symbol(symbol) => tracer.mark(symbol),
+        PropertyKey::Index(_) => {}
     }
 }
 

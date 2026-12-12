@@ -7,7 +7,8 @@
 //!
 //! | Statement | Key Operations | Notes |
 //! |-----------|----------------|-------|
-//! | `var/let/const` | `DeclareGlobalVar`, `StoreLocal`, `StoreGlobal` | Hoisted for `var` |
+//! | `var` | `DeclareGlobals`, `StoreLocal`, `StoreGlobal` | Hoisted to the function |
+//! | `let/const` | `ResetLexical`, `StoreLocal`, `InitGlobalLex` | Bound at scope entry, TDZ |
 //! | `if/else` | `JumpIfFalse`, `Jump` | Conditional branching |
 //! | `while` | `JumpIfFalse`, `Jump` (back) | Loop with condition |
 //! | `do-while` | `JumpIfTrue` | Loop with post-condition |
@@ -21,7 +22,7 @@
 //!
 //! ## Variable Hoisting
 //!
-//! ES3 `var` declarations are hoisted to the top of their containing function:
+//! `var` declarations are hoisted to the top of their containing function:
 //!
 //! ```text
 //! // Input:
@@ -34,9 +35,23 @@
 //! x = 5;           // assignment stays in place
 //! ```
 //!
-//! The compiler performs two passes:
-//! 1. `collect_hoisted_var_names` - Find all `var` declarations
-//! 2. `hoist_declarations` - Pre-declare variables with `undefined`
+//! `hoist_declarations` instantiates a body's declarations before its
+//! statements run (ES2015 9.2.12, 15.1.8, 18.2.1.2): its `var`s and
+//! top-level functions, the `var` bindings Annex B.3.3 gives block-level
+//! functions, and its `let` and `const` bindings. The `declarations`
+//! module finds them.
+//!
+//! ## Lexical Scoping
+//!
+//! Every block, `switch` case block, `for` head and catch block is a scope.
+//! As it is entered, its `let` and `const` bindings get fresh slots holding
+//! the uninitialized marker (`ResetLexical`) and its function declarations
+//! are made. A read of a binding that may still be uninitialized is
+//! followed by `CheckInit` (the temporal dead zone); an assignment to a
+//! `const` compiles to `ThrowConstAssign`. A `for (let ...)` loop copies
+//! its bindings for each iteration (`RenewLocal`). In script code the
+//! top-level `let` and `const` bindings live in the realm's global lexical
+//! environment (`DeclareGlobals`, `InitGlobalLex`).
 //!
 //! ## Control Flow Compilation
 //!

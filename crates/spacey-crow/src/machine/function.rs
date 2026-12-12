@@ -1000,7 +1000,7 @@ impl Context {
         let stack_base = self.vm.stack.len();
         let argc = stack_base - base - 2;
         let bound_params = argc.min(template.params.len());
-        let mapped = if template.uses_arguments && !template.strict {
+        let mapped = if template.uses_arguments && !template.strict && template.simple_parameters {
             bound_params
         } else {
             0

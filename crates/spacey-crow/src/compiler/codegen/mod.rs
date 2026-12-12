@@ -34,6 +34,7 @@
 //! `WithBase`, which searches only those `with` objects.
 
 mod arrow_scan;
+mod declarations;
 mod eval_scan;
 mod scope;
 
@@ -44,18 +45,18 @@ mod tests;
 pub mod expressions;
 pub mod statements;
 
-pub use scope::{Local, Scope};
+pub use scope::{Local, LocalKind, Scope};
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Error;
 use crate::ast::*;
 use crate::compiler::bytecode::{
-    Bytecode, Capture, Constant, EvalBinding, EvalScope, FunctionTemplate, Handler, Instruction,
-    OpCode, Operand,
+    BindingFlags, Bytecode, Capture, Constant, EvalBinding, EvalScope, FunctionTemplate,
+    GlobalDeclarations, Handler, Instruction, OpCode, Operand,
 };
 use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, InterruptPoll, StackScope};
 
@@ -120,6 +121,8 @@ struct FunctionState {
     strict: bool,
     /// Whether `LoadArguments` was emitted
     uses_arguments: bool,
+    /// Whether a parameter has a default value.
+    has_defaults: bool,
     /// Whether this is function code (as opposed to script code)
     is_function: bool,
     /// Whether this is an arrow function's code, whose `this` and
@@ -141,13 +144,19 @@ struct FunctionState {
     /// Hidden locals a finished try statement held its saved completion
     /// values in, free for the next one.
     spare_slots: Vec<u16>,
-    /// Slots of the body's top-level `let`/`const` bindings, declared ahead
-    /// by hoisting and not yet reached by their declaration.
-    predeclared: Vec<usize>,
-    /// Whether the function pushed a variable object for direct eval code
-    /// to declare on (see `OpCode::PushVarScope`): the outermost `with`
-    /// level of its scope.
-    var_object: bool,
+    /// Whether top-level `let` and `const` declarations go to the realm's
+    /// global lexical environment: in script code that is not eval code.
+    global_lexicals: bool,
+    /// Whether parameter default values are being compiled, whose direct
+    /// eval code may not declare a `var` named like a parameter.
+    in_parameters: bool,
+    /// The block-level function declarations that Annex B.3.3 copies to a
+    /// `var` binding when they are evaluated, keyed by address.
+    annex_b: FxHashMap<usize, AnnexBTarget>,
+    /// The number of `with` levels of the function outside the variable
+    /// object it pushed last for direct eval code to declare on (see
+    /// `OpCode::PushVarScope`), if it has one.
+    var_object: Option<usize>,
 }
 
 /// A function whose compilation is suspended while an inner one compiles.
@@ -161,9 +170,9 @@ struct EnclosingFrame {
 /// Where a name not local to the current function comes from.
 #[derive(Debug, Clone, Copy)]
 enum Lookup {
-    /// A capture, and the `with` statements of enclosing functions between
-    /// the current function and the binding.
-    Capture(Capture, usize),
+    /// A capture, the `with` statements of enclosing functions between the
+    /// current function and the binding, and how to access it.
+    Capture(Capture, usize, BindingFlags),
     /// A global, and every `with` statement of the enclosing functions.
     Global(usize),
 }
@@ -171,10 +180,39 @@ enum Lookup {
 /// Where a name resolves to.
 #[derive(Debug, Clone, Copy)]
 enum Binding {
-    Local(u16),
-    Capture(u16),
+    Local(u16, BindingFlags),
+    Capture(u16, BindingFlags),
     Arguments,
     Global,
+}
+
+/// Where Annex B.3.3 copies a block-level function when its declaration is
+/// evaluated: the `var` binding of the same name.
+#[derive(Debug, Clone, Copy)]
+enum AnnexBTarget {
+    /// A local of the function.
+    Local(u16),
+    /// A global `var` (see [`OpCode::StoreGlobalAnnexB`]).
+    Global,
+    /// The `var` eval code declares in its caller's variable environment.
+    Eval,
+}
+
+/// How code must access the local variable `local` (see [`BindingFlags`]).
+/// A `let` or `const` whose declaration has been compiled needs no check:
+/// code compiled after it in its scope runs after it, as scopes are
+/// re-entered (with fresh bindings) rather than jumped back into; a
+/// `switch` is the exception (`always_check`).
+fn local_flags(local: &Local) -> BindingFlags {
+    BindingFlags {
+        check_init: (local.kind.has_tdz() || local.kind == LocalKind::Param)
+            && (!local.initialized || local.always_check),
+        constant: local.kind == LocalKind::Const,
+        callee: local.kind == LocalKind::Callee,
+        // Only for eval code of this frame: see `eval_scope_here`.
+        lexical: false,
+        var_scoped: false,
+    }
 }
 
 /// The body of a function being compiled.
@@ -201,19 +239,24 @@ enum Modify<'a> {
 /// functions in it, which capture it: a name no source code can spell.
 const LEXICAL_THIS: &str = "#this";
 
+/// The kind of statement whose body [`Compiler::compile_substatement`]
+/// compiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Substatement {
+    /// A branch of an `if`.
+    IfBranch,
+    /// The body of a `while`, `do`-`while`, `for`, `for`-`in`/`of` or `with`.
+    Loop,
+    /// The body of a labelled statement.
+    Label,
+}
+
 /// How a function literal appears in the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FunctionKind {
     Declaration,
     Expression,
     Arrow,
-}
-
-/// The hoisted `var` names of a body: each once, in source order.
-#[derive(Default)]
-struct VarNames {
-    order: Vec<String>,
-    seen: FxHashSet<String>,
 }
 
 /// Compiles AST to bytecode.
@@ -239,10 +282,6 @@ pub struct Compiler<'i> {
     /// For direct eval code, the call site's scope: the script frame then
     /// compiles as a closure of the calling function.
     eval_scope: Option<Arc<EvalScope>>,
-    /// The names non-strict direct eval code declares on the caller's
-    /// variable object: references to them look there, not at bindings
-    /// of enclosing functions that the call site also sees.
-    eval_vars: FxHashSet<String>,
 }
 
 impl<'i> Compiler<'i> {
@@ -266,7 +305,6 @@ impl<'i> Compiler<'i> {
             interrupt: InterruptPoll::default(),
             eval_code: false,
             eval_scope: None,
-            eval_vars: FxHashSet::default(),
         }
     }
 
@@ -443,156 +481,58 @@ impl<'i> Compiler<'i> {
     }
 
     // ========================================================================
-    // Hoisting (ES3 Section 10.1.3)
+    // Hoisting and declaration instantiation (ES2015 9.2.12, 15.1.8, 18.2.1.2)
     // ========================================================================
 
-    /// Collects hoisted `var` names (each once) and function declarations,
-    /// in source order.
-    fn collect_hoisted(statements: &[Statement]) -> (Vec<String>, Vec<&FunctionDeclaration>) {
-        let mut var_names = VarNames::default();
-        let mut func_decls = Vec::new();
-        for stmt in statements {
-            Self::collect_hoisted_from_statement(stmt, &mut var_names, &mut func_decls);
-        }
-        (var_names.order, func_decls)
-    }
-
-    fn push_var_names(decl: &VariableDeclaration, var_names: &mut VarNames) {
-        if decl.kind == VariableKind::Var {
-            for declarator in &decl.declarations {
-                if var_names.seen.insert(declarator.id.name.clone()) {
-                    var_names.order.push(declarator.id.name.clone());
-                }
-            }
-        }
-    }
-
-    /// Recursively collect hoisted declarations from a statement.
-    fn collect_hoisted_from_statement<'a>(
-        stmt: &'a Statement,
-        var_names: &mut VarNames,
-        func_decls: &mut Vec<&'a FunctionDeclaration>,
-    ) {
-        match stmt {
-            Statement::VariableDeclaration(decl) => Self::push_var_names(decl, var_names),
-            Statement::FunctionDeclaration(func_decl) => func_decls.push(func_decl),
-            Statement::Block(block) => block
-                .body
-                .iter()
-                .for_each(|s| Self::collect_hoisted_from_statement(s, var_names, func_decls)),
-            Statement::If(if_stmt) => {
-                Self::collect_hoisted_from_statement(&if_stmt.consequent, var_names, func_decls);
-                if let Some(alt) = &if_stmt.alternate {
-                    Self::collect_hoisted_from_statement(alt, var_names, func_decls);
-                }
-            }
-            Statement::While(while_stmt) => {
-                Self::collect_hoisted_from_statement(&while_stmt.body, var_names, func_decls)
-            }
-            Statement::DoWhile(do_while) => {
-                Self::collect_hoisted_from_statement(&do_while.body, var_names, func_decls)
-            }
-            Statement::For(for_stmt) => {
-                if let Some(ForInit::Declaration(decl)) = &for_stmt.init {
-                    Self::push_var_names(decl, var_names);
-                }
-                Self::collect_hoisted_from_statement(&for_stmt.body, var_names, func_decls);
-            }
-            Statement::ForIn(for_in) => {
-                if let ForInLeft::Declaration(decl) = &for_in.left {
-                    Self::push_var_names(decl, var_names);
-                }
-                Self::collect_hoisted_from_statement(&for_in.body, var_names, func_decls);
-            }
-            Statement::ForOf(for_of) => {
-                if let ForInLeft::Declaration(decl) = &for_of.left {
-                    Self::push_var_names(decl, var_names);
-                }
-                Self::collect_hoisted_from_statement(&for_of.body, var_names, func_decls);
-            }
-            Statement::Switch(switch_stmt) => switch_stmt
-                .cases
-                .iter()
-                .flat_map(|case| case.consequent.iter())
-                .for_each(|s| Self::collect_hoisted_from_statement(s, var_names, func_decls)),
-            Statement::Try(try_stmt) => {
-                try_stmt
-                    .block
-                    .body
-                    .iter()
-                    .for_each(|s| Self::collect_hoisted_from_statement(s, var_names, func_decls));
-                if let Some(handler) = &try_stmt.handler {
-                    handler.body.body.iter().for_each(|s| {
-                        Self::collect_hoisted_from_statement(s, var_names, func_decls)
-                    });
-                }
-                if let Some(finalizer) = &try_stmt.finalizer {
-                    finalizer.body.iter().for_each(|s| {
-                        Self::collect_hoisted_from_statement(s, var_names, func_decls)
-                    });
-                }
-            }
-            Statement::With(with_stmt) => {
-                Self::collect_hoisted_from_statement(&with_stmt.body, var_names, func_decls)
-            }
-            Statement::Labeled(labeled) => {
-                Self::collect_hoisted_from_statement(&labeled.body, var_names, func_decls)
-            }
-            // Other statements don't contain nested declarations
-            _ => {}
-        }
-    }
-
-    /// Hoist variable and function declarations of a script or function body.
-    ///
-    /// Script code declares globals with `DeclareGlobalVar`; function code
-    /// gets local slots. Function declarations are instantiated here, before
-    /// any other statement of the body runs.
+    /// Instantiates the declarations of a script, eval or function body
+    /// before any of its statements runs: its `var`s and top-level
+    /// functions (in script code as globals, in non-strict eval code in
+    /// the caller's variable environment, otherwise as locals), the `var`
+    /// bindings Annex B.3.3 gives block-level functions, and its own `let`
+    /// and `const` bindings (in script code, the realm's global lexical
+    /// environment). Function declarations are instantiated here.
     fn hoist_declarations(&mut self, statements: &[Statement]) -> Result<(), Error> {
-        let (var_names, func_decls) = Self::collect_hoisted(statements);
+        let var_names = declarations::var_names(statements);
+        let func_decls = declarations::top_level_functions(statements);
         for name in &var_names {
             self.check_strict_binding(name)?;
         }
+        let annex_b = self.annex_b_functions(statements);
+        let annex_b_names: Vec<&str> = annex_b.iter().map(|f| f.id.name.as_str()).collect();
 
         // Where each hoisted function is stored once instantiated; `None`
-        // for an ordinary assignment to its name.
+        // for a variable of the eval code's caller.
         let mut func_targets: Vec<Option<Instruction>> = Vec::with_capacity(func_decls.len());
         // Only the script frame has `is_function` false, and strict eval
         // code is the one script that keeps its declarations local.
         let local = self.state.is_function || (self.eval_code && self.state.strict);
-        if !local && let Some(scope) = self.eval_scope.clone() {
-            // Non-strict direct eval code declares in the caller's variable
-            // environment (ES5 10.5): a variable of the caller itself is
-            // already declared there; other names go on the caller's
-            // variable object, or the global object for global code.
-            let mut declared: FxHashSet<&str> = FxHashSet::default();
+        if !self.state.is_function && !self.eval_code {
+            self.declare_script_globals(statements, &var_names, &func_decls, &annex_b_names)?;
+            for f in &func_decls {
+                let idx = self.string_constant(&f.id.name);
+                func_targets.push(Some(Instruction::with_operand(
+                    OpCode::StoreGlobal,
+                    Operand::Property(idx),
+                )));
+            }
+        } else if !local {
+            let lexical: FxHashSet<&str> = declarations::lexical_declarations(statements)
+                .into_iter()
+                .flat_map(|decl| decl.declarations.iter())
+                .map(|declarator| declarator.id.name.as_str())
+                .collect();
             let names = var_names
                 .iter()
                 .map(String::as_str)
                 .chain(func_decls.iter().map(|f| f.id.name.as_str()));
             for name in names {
-                let own = scope
-                    .binding(name)
-                    .is_some_and(|b| b.capture.from_parent_local);
-                if !declared.insert(name) || own {
-                    continue;
+                if lexical.contains(name) {
+                    return Err(redeclaration(name));
                 }
-                if scope.var_object.is_some() {
-                    self.eval_vars.insert(name.to_owned());
-                }
-                let idx = self.string_constant(name);
-                self.emit(match scope.var_object {
-                    Some(count) => Instruction::with_operand(
-                        OpCode::DeclareEvalVar,
-                        Operand::With { name: idx, count },
-                    ),
-                    None => {
-                        Instruction::with_operand(OpCode::DeclareGlobalVar, Operand::Property(idx))
-                    }
-                });
             }
+            self.declare_eval_vars(&var_names, &func_decls, &annex_b_names)?;
             func_targets.resize(func_decls.len(), None);
-        } else if local {
+        } else {
             // Names already declared in the body's scope (parameters, earlier
             // hoisted names) are reused; anything else, including the name
             // of a named function expression, gets a new slot.
@@ -604,22 +544,38 @@ impl<'i> Compiler<'i> {
             if self.state.is_function
                 && !self.state.is_arrow
                 && var_names.iter().any(|name| name == "arguments")
-                && !self.scope.declared_here("arguments")
+                && self.scope.resolve("arguments").is_none()
             {
                 self.declare_arguments_local()?;
             }
-            for name in &var_names {
-                if !self.scope.declared_here(name) {
-                    let slot = self.scope.declare(name.clone(), true)?;
-                    self.scope.mark_initialized(slot);
+            let names = var_names
+                .iter()
+                .map(String::as_str)
+                .chain(annex_b_names.iter().copied());
+            for name in names {
+                if self.scope.declared_here(name) {
+                    continue;
+                }
+                // Where default values give the parameters a scope of their
+                // own, a `var` starts with the value of the parameter it is
+                // named like (ES2015 9.2.12 step 28.f).
+                let parameter = self
+                    .scope
+                    .resolve_local(name)
+                    .filter(|local| matches!(local.kind, LocalKind::Param | LocalKind::Implicit))
+                    .map(|local| local.slot);
+                let slot = self.scope.declare(name.to_owned(), LocalKind::Var)?;
+                self.scope.mark_initialized(slot);
+                if let Some(parameter) = parameter {
+                    self.copy_local(parameter as u16, slot as u16);
                 }
             }
             for func_decl in &func_decls {
                 let name = &func_decl.id.name;
-                let slot = if self.scope.declared_here(name) {
-                    self.scope.resolve(name).expect("declared here")
-                } else {
-                    self.scope.declare(name.clone(), true)?
+                self.check_strict_binding(name)?;
+                let slot = match self.scope.declared_here_local(name) {
+                    Some(local) if local.kind != LocalKind::Implicit => local.slot,
+                    _ => self.scope.declare(name.clone(), LocalKind::Function)?,
                 };
                 self.scope.mark_initialized(slot);
                 func_targets.push(Some(Instruction::with_operand(
@@ -627,66 +583,317 @@ impl<'i> Compiler<'i> {
                     Operand::Local(slot as u16),
                 )));
             }
-        } else {
-            let mut declared: FxHashSet<&str> = FxHashSet::default();
-            let names = var_names
-                .iter()
-                .map(String::as_str)
-                .chain(func_decls.iter().map(|f| f.id.name.as_str()));
-            for name in names {
-                if declared.insert(name) {
-                    let idx = self.string_constant(name);
-                    self.emit(Instruction::with_operand(
-                        OpCode::DeclareGlobalVar,
-                        Operand::Property(idx),
-                    ));
+        }
+        for f in annex_b {
+            let target = if !local {
+                if self.eval_code {
+                    AnnexBTarget::Eval
+                } else {
+                    AnnexBTarget::Global
                 }
-            }
-            for func_decl in &func_decls {
-                let idx = self.string_constant(&func_decl.id.name);
-                func_targets.push(Some(Instruction::with_operand(
-                    OpCode::StoreGlobal,
-                    Operand::Property(idx),
-                )));
-            }
+            } else {
+                let slot = self.scope.resolve(&f.id.name).expect("declared above");
+                AnnexBTarget::Local(slot as u16)
+            };
+            self.state.annex_b.insert(function_key(f), target);
         }
 
-        // The body's top-level `let`/`const` bindings are declared before
-        // the hoisted functions are compiled, so those functions capture
-        // them instead of resolving the names to globals. Only bodies with
-        // hoisted functions need it.
-        if !func_decls.is_empty() {
-            for stmt in statements {
-                if let Statement::VariableDeclaration(decl) = stmt
-                    && decl.kind != VariableKind::Var
-                {
-                    for declarator in &decl.declarations {
-                        let mutable = decl.kind != VariableKind::Const;
-                        let slot = self.scope.declare(declarator.id.name.clone(), mutable)?;
-                        self.state.predeclared.push(slot);
-                    }
+        // The body's own `let` and `const` bindings exist before its
+        // functions are made, so those functions capture them. In script
+        // code they are global (see `declare_script_globals`).
+        if !self.state.global_lexicals {
+            // A parameter may lie in the scope outside this one.
+            let names = declarations::lexical_declarations(statements)
+                .into_iter()
+                .flat_map(|decl| decl.declarations.iter());
+            for declarator in names {
+                if self.is_parameter(&declarator.id.name) {
+                    return Err(redeclaration(&declarator.id.name));
                 }
             }
+            let body: Vec<&Statement> = statements.iter().collect();
+            self.declare_scope_bindings(&body, false, false)?;
         }
 
         for (func_decl, store) in func_decls.iter().zip(func_targets) {
-            let template = self.compile_function(
-                Some(&func_decl.id.name),
-                &func_decl.params,
-                FunctionBody::Statements(&func_decl.body),
-                FunctionKind::Declaration,
-                func_decl.span,
-            )?;
+            let template = self.compile_function_declaration(func_decl)?;
             self.emit_closure(template);
             match store {
                 Some(store) => {
                     self.emit(store);
                 }
-                None => self.emit_store_name(&func_decl.id.name)?,
+                None => self.emit_eval_var_store(&func_decl.id.name, OpCode::StoreGlobal)?,
             }
         }
 
         Ok(())
+    }
+
+    /// Compiles a function declaration to a template.
+    fn compile_function_declaration(
+        &mut self,
+        func_decl: &FunctionDeclaration,
+    ) -> Result<Arc<FunctionTemplate>, Error> {
+        self.compile_function(
+            Some(&func_decl.id.name),
+            &func_decl.params,
+            FunctionBody::Statements(&func_decl.body),
+            FunctionKind::Declaration,
+            func_decl.span,
+        )
+    }
+
+    /// The block-level functions of the body `statements` that Annex B.3.3
+    /// gives a `var` binding: none in strict code; in function code, none
+    /// named like a parameter or `arguments`; in direct eval code, none
+    /// named like a lexical binding of the caller (EvalDeclarationInstantiation
+    /// would reject the `var`).
+    fn annex_b_functions<'a>(&self, statements: &'a [Statement]) -> Vec<&'a FunctionDeclaration> {
+        if self.state.strict {
+            return Vec::new();
+        }
+        let is_function = self.state.is_function;
+        let eval_scope = self.eval_scope.clone();
+        declarations::annex_b_functions(statements, &|name| {
+            if is_function {
+                return self.is_parameter(name) || name == "arguments";
+            }
+            eval_scope
+                .as_deref()
+                .and_then(|scope| scope.binding(name))
+                .is_some_and(|binding| binding.flags.lexical)
+        })
+    }
+
+    /// Whether `name` is a parameter of the current function, as its body's
+    /// declarations are instantiated.
+    fn is_parameter(&self, name: &str) -> bool {
+        self.scope
+            .resolve_local(name)
+            .is_some_and(|local| local.kind == LocalKind::Param)
+    }
+
+    /// Declares the global names of script code (ES2015 15.1.8): checks
+    /// its `let`/`const` names against each other and its `var` and
+    /// function names, then emits `DeclareGlobals`.
+    fn declare_script_globals(
+        &mut self,
+        statements: &[Statement],
+        var_names: &[String],
+        func_decls: &[&FunctionDeclaration],
+        annex_b_names: &[&str],
+    ) -> Result<(), Error> {
+        self.state.global_lexicals = true;
+        let mut lexicals: Vec<(String, bool)> = Vec::new();
+        let mut declared: FxHashSet<&str> = var_names
+            .iter()
+            .map(String::as_str)
+            .chain(func_decls.iter().map(|f| f.id.name.as_str()))
+            .collect();
+        for decl in declarations::lexical_declarations(statements) {
+            let constant = decl.kind == VariableKind::Const;
+            for declarator in &decl.declarations {
+                let name = &declarator.id.name;
+                self.check_lexical_binding(name)?;
+                if constant && declarator.init.is_none() {
+                    return Err(missing_const_initializer(name));
+                }
+                if !declared.insert(name) {
+                    return Err(redeclaration(name));
+                }
+                lexicals.push((name.clone(), constant));
+            }
+        }
+        let functions: Vec<&str> = func_decls.iter().map(|f| f.id.name.as_str()).collect();
+        self.emit_declare_globals(lexicals, var_names, &functions, annex_b_names);
+        Ok(())
+    }
+
+    /// `DeclareGlobals` for the given names (repeated ones are fine), if
+    /// there are any.
+    fn emit_declare_globals(
+        &mut self,
+        lexicals: Vec<(String, bool)>,
+        var_names: &[String],
+        func_names: &[&str],
+        annex_b_names: &[&str],
+    ) {
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        let mut functions = Vec::new();
+        for &name in func_names {
+            if seen.insert(name) {
+                functions.push(name.to_owned());
+            }
+        }
+        let mut vars = Vec::new();
+        for name in var_names {
+            if seen.insert(name) {
+                vars.push(name.clone());
+            }
+        }
+        let mut annex_b = Vec::new();
+        for &name in annex_b_names {
+            if seen.insert(name) {
+                annex_b.push(name.to_owned());
+            }
+        }
+        if lexicals.is_empty() && seen.is_empty() {
+            return;
+        }
+        let decls = GlobalDeclarations {
+            lexicals,
+            functions,
+            vars,
+            annex_b,
+            deletable: self.eval_code,
+        };
+        let idx = self
+            .bytecode
+            .add_constant(Constant::GlobalDeclarations(Arc::new(decls)));
+        self.emit(Instruction::with_operand(
+            OpCode::DeclareGlobals,
+            Operand::Constant(idx),
+        ));
+    }
+
+    /// Declares the `var`s and functions of non-strict eval code in the
+    /// caller's variable environment (ES2015 18.2.1.2): the caller's
+    /// variable object, or the global object for global code; a `var` of
+    /// the caller itself is already declared there. A name declared
+    /// lexically between the two is a `SyntaxError` (step 5).
+    fn declare_eval_vars(
+        &mut self,
+        var_names: &[String],
+        func_decls: &[&FunctionDeclaration],
+        annex_b_names: &[&str],
+    ) -> Result<(), Error> {
+        let functions: Vec<&str> = func_decls.iter().map(|f| f.id.name.as_str()).collect();
+        let scope = self.eval_scope.clone();
+        let scope = scope.as_deref();
+        let names = || {
+            var_names
+                .iter()
+                .map(String::as_str)
+                .chain(functions.iter().copied())
+        };
+        let binding = |name: &str| scope.and_then(|scope| scope.binding(name));
+        for name in names() {
+            if binding(name).is_some_and(|b| b.flags.lexical) {
+                return Err(redeclaration(name));
+            }
+        }
+        let Some(count) = scope.and_then(|scope| scope.var_object) else {
+            self.emit_declare_globals(Vec::new(), var_names, &functions, annex_b_names);
+            return Ok(());
+        };
+        let mut declared: FxHashSet<&str> = FxHashSet::default();
+        for name in names().chain(annex_b_names.iter().copied()) {
+            if binding(name).is_some_and(|b| b.flags.var_scoped) || !declared.insert(name) {
+                continue;
+            }
+            let idx = self.string_constant(name);
+            self.emit(Instruction::with_operand(
+                OpCode::DeclareEvalVar,
+                Operand::With { name: idx, count },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Declares the bindings of a scope as it is entered (ES2015 13.2.14,
+    /// BlockDeclarationInstantiation): each `let` and `const` directly in
+    /// `body`, uninitialized (`ResetLexical`), and with `functions` (a
+    /// block, not a body) each function declared directly in it, made
+    /// here. `switch_scope` marks the bindings of a `switch`'s case
+    /// clauses, which always need checking.
+    fn declare_scope_bindings(
+        &mut self,
+        body: &[&Statement],
+        functions: bool,
+        switch_scope: bool,
+    ) -> Result<(), Error> {
+        for stmt in body {
+            if let Statement::VariableDeclaration(decl) = stmt
+                && decl.kind != VariableKind::Var
+            {
+                let slots = self.declare_lexical(decl, true)?;
+                if switch_scope {
+                    for slot in slots {
+                        self.scope.set_always_check(slot);
+                    }
+                }
+            }
+        }
+        if !functions {
+            return Ok(());
+        }
+        let mut made = Vec::new();
+        for stmt in body {
+            let Some(f) = declarations::labelled_function(stmt) else {
+                continue;
+            };
+            let name = &f.id.name;
+            self.check_strict_binding(name)?;
+            // Non-strict code may declare a block function twice (Annex
+            // B.3.3.4); the last one wins.
+            let slot = match self.scope.declared_here_local(name) {
+                Some(local) if local.kind == LocalKind::BlockFunction && !self.state.strict => {
+                    local.slot
+                }
+                _ => self.scope.declare(name.clone(), LocalKind::BlockFunction)?,
+            };
+            self.scope.mark_initialized(slot);
+            made.push((f, slot));
+        }
+        for (f, slot) in made {
+            let template = self.compile_function_declaration(f)?;
+            self.emit_closure(template);
+            self.emit(Instruction::with_operand(
+                OpCode::StoreLocal,
+                Operand::Local(slot as u16),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Declares the `let` or `const` bindings of `decl` in the current
+    /// scope, uninitialized, returning their slots. `needs_init`: a `const`
+    /// must have an initializer (all but `for`-`in`/`of` heads).
+    fn declare_lexical(
+        &mut self,
+        decl: &VariableDeclaration,
+        needs_init: bool,
+    ) -> Result<Vec<usize>, Error> {
+        let kind = match decl.kind {
+            VariableKind::Const => LocalKind::Const,
+            _ => LocalKind::Let,
+        };
+        let mut slots = Vec::with_capacity(decl.declarations.len());
+        for declarator in &decl.declarations {
+            let name = &declarator.id.name;
+            self.check_lexical_binding(name)?;
+            if needs_init && kind == LocalKind::Const && declarator.init.is_none() {
+                return Err(missing_const_initializer(name));
+            }
+            let slot = self.scope.declare(name.clone(), kind)?;
+            self.emit(Instruction::with_operand(
+                OpCode::ResetLexical,
+                Operand::Local(slot as u16),
+            ));
+            slots.push(slot);
+        }
+        Ok(slots)
+    }
+
+    /// A `SyntaxError` for a name a `let` or `const` may not bind: `let`
+    /// (ES2015 13.3.1.1), and in strict code what no binding may be.
+    fn check_lexical_binding(&self, name: &str) -> Result<(), Error> {
+        if name == "let" {
+            return Err(Error::SyntaxError(
+                "let is disallowed as a lexically bound name".into(),
+            ));
+        }
+        self.check_strict_binding(name)
     }
 
     // ========================================================================
@@ -719,8 +926,9 @@ impl<'i> Compiler<'i> {
     /// Compiles a program to the template of its script code.
     ///
     /// The script template has no name, parameters or captures. Its locals
-    /// are script-level `let`/`const` bindings and catch parameters, which
-    /// functions may capture (see `captured_locals`). Its code ends with
+    /// are the `let`/`const` bindings of its blocks and loops and its catch
+    /// parameters, which functions may capture (see `captured_locals`);
+    /// top-level ones are global (see `OpCode::DeclareGlobals`). Its code ends with
     /// `Halt`, the completion value on top of the stack.
     ///
     /// # Examples
@@ -729,7 +937,7 @@ impl<'i> Compiler<'i> {
     /// use spacey_crow::compiler::Compiler;
     /// use spacey_crow::parser::Parser;
     ///
-    /// let program = Parser::new("let x = 1; var f = function(){ return x; };")
+    /// let program = Parser::new("{ let x = 1; var f = function(){ return x; }; }")
     ///     .parse_program()
     ///     .unwrap();
     /// let script = Compiler::new().compile_script(&program).unwrap();
@@ -766,8 +974,8 @@ impl<'i> Compiler<'i> {
         // The completion value (ES5 14): the value of the last expression
         // statement that ran, kept in a hidden local that each expression
         // statement stores to, and `undefined` if none ran. A statement that
-        // runs none, such as `var x;` or `if (false) 1;`, leaves it as it
-        // was (ES5 12.1-12.14).
+        // is a declaration or empty leaves it as it was; any other that
+        // evaluates none makes it `undefined` (see `reset_completion`).
         self.state.wants_completion = true;
         let body = self.compile_statement_list(&program.body);
         self.state.wants_completion = false;
@@ -814,6 +1022,7 @@ impl<'i> Compiler<'i> {
             captured_locals: state.captured_locals.into_iter().collect(),
             strict: state.strict,
             uses_arguments: state.uses_arguments,
+            simple_parameters: !state.has_defaults,
             lines: state.lines,
             source,
         }
@@ -875,17 +1084,35 @@ impl<'i> Compiler<'i> {
         if let FunctionBody::Statements(statements) = body {
             self.state.strict |= has_use_strict(statements);
         }
-        let calls_eval = match body {
-            FunctionBody::Statements(statements) => eval_scan::body_calls_eval(statements),
+        let defaults: Vec<&ParameterDefault> = match body {
+            FunctionBody::Statements(statements) => statements
+                .iter()
+                .filter_map(|stmt| match stmt {
+                    Statement::ParameterDefault(default) => Some(default),
+                    _ => None,
+                })
+                .collect(),
+            FunctionBody::Expression(_) => Vec::new(),
+        };
+        self.state.has_defaults = !defaults.is_empty();
+        let body_calls_eval = match body {
+            FunctionBody::Statements(statements) => statements
+                .iter()
+                .filter(|stmt| !matches!(stmt, Statement::ParameterDefault(_)))
+                .any(|stmt| eval_scan::body_calls_eval(std::slice::from_ref(stmt))),
             FunctionBody::Expression(expr) => eval_scan::expression_calls_eval(expr),
         };
+        let calls_eval = body_calls_eval
+            || defaults
+                .iter()
+                .any(|default| eval_scan::expression_calls_eval(&default.value));
+        // Non-strict direct eval code may declare variables: they go on a
+        // variable object outside every other binding of the function but
+        // its own name, searched like a `with` object. Default values have
+        // one outside the parameters, and the body then has its own inside
+        // (ES2015 9.2.12 steps 20 and 28).
         if calls_eval && !self.state.strict {
-            // Non-strict direct eval code may declare variables here: they
-            // go on a variable object outside every other binding of the
-            // function, searched like a `with` object.
-            self.emit(Instruction::simple(OpCode::PushVarScope));
-            self.scope.with_depth += 1;
-            self.state.var_object = true;
+            self.push_var_object();
         }
         // The function's own strictness covers its name and parameters.
         if let Some(name) = name {
@@ -907,6 +1134,7 @@ impl<'i> Compiler<'i> {
         }
         // The arrow functions in the body use its `this` and `arguments`.
         let arrow_uses = match body {
+            // The default values are among the statements.
             FunctionBody::Statements(statements) if kind != FunctionKind::Arrow => {
                 arrow_scan::body_arrow_uses(statements)
             }
@@ -935,13 +1163,27 @@ impl<'i> Compiler<'i> {
             && name != "arguments"
             && self.scope.resolve(name).is_none()
         {
-            let slot = self.scope.declare_outer(name.to_string(), false)?;
+            // Outside the variable object, if there is one.
+            let with_depth = std::mem::take(&mut self.scope.with_depth);
+            let slot = self
+                .scope
+                .declare_outer(name.to_string(), LocalKind::Callee);
+            self.scope.with_depth = with_depth;
+            let slot = slot?;
             self.scope.mark_initialized(slot);
             self.emit(Instruction::simple(OpCode::LoadCallee));
             self.emit(Instruction::with_operand(
                 OpCode::StoreLocal,
                 Operand::Local(slot as u16),
             ));
+        }
+
+        if !defaults.is_empty() {
+            self.compile_parameter_defaults(params, &defaults)?;
+            if body_calls_eval && !self.state.strict {
+                self.push_var_object();
+            }
+            self.scope.begin_scope();
         }
 
         match body {
@@ -962,10 +1204,87 @@ impl<'i> Compiler<'i> {
         Ok(())
     }
 
+    /// `PushVarScope`: gives the function a variable object for the `var`s
+    /// of direct eval code, here.
+    fn push_var_object(&mut self) {
+        self.emit(Instruction::simple(OpCode::PushVarScope));
+        self.state.var_object = Some(self.scope.with_depth);
+        self.scope.with_depth += 1;
+    }
+
+    /// Applies the parameters' default values, in order and in the
+    /// parameters' own scope (ES2015 9.2.12 steps 24-26): a parameter is in
+    /// its temporal dead zone until its turn comes, which matters from the
+    /// first one with a default value. The body's declarations come after,
+    /// in a scope inside this one.
+    fn compile_parameter_defaults(
+        &mut self,
+        params: &[Identifier],
+        defaults: &[&ParameterDefault],
+    ) -> Result<(), Error> {
+        let default_of = |param: &Identifier| defaults.iter().find(|d| d.name.name == param.name);
+        let Some(first) = params.iter().position(|param| default_of(param).is_some()) else {
+            return Ok(());
+        };
+        // Slot `i` holds argument `i`. The dead zones are only needed if a
+        // default value may look at a parameter that is not bound yet.
+        let dead_zones = (first..params.len())
+            .any(|i| default_of(&params[i]).is_some_and(|d| may_observe(&d.value, &params[i..])));
+        let mut arguments: Vec<u16> = Vec::new();
+        for slot in first..params.len() {
+            let slot = slot as u16;
+            if dead_zones {
+                let argument = self.scope.declare_hidden()? as u16;
+                self.copy_local(slot, argument);
+                self.emit(Instruction::with_operand(
+                    OpCode::ResetLexical,
+                    Operand::Local(slot),
+                ));
+                self.scope.mark_uninitialized(usize::from(slot));
+                arguments.push(argument);
+            } else {
+                arguments.push(slot);
+            }
+        }
+        self.state.in_parameters = true;
+        let result = (first..).zip(arguments).try_for_each(|(i, argument)| {
+            let default = default_of(&params[i]);
+            if default.is_none() && !dead_zones {
+                return Ok(());
+            }
+            self.emit(Instruction::with_operand(
+                OpCode::LoadLocal,
+                Operand::Local(argument),
+            ));
+            if let Some(default) = default {
+                self.emit(Instruction::simple(OpCode::Dup));
+                self.emit(Instruction::simple(OpCode::LoadUndefined));
+                self.emit(Instruction::simple(OpCode::StrictEq));
+                let given = self.emit(Instruction::with_operand(
+                    OpCode::JumpIfFalse,
+                    Operand::Jump(0),
+                ));
+                self.emit(Instruction::simple(OpCode::Pop));
+                self.compile_expression(&default.value)?;
+                self.patch_jump_here(given);
+            }
+            self.emit(Instruction::with_operand(
+                OpCode::StoreLocal,
+                Operand::Local(i as u16),
+            ));
+            self.scope.mark_initialized(i);
+            Ok(())
+        });
+        self.state.in_parameters = false;
+        result
+    }
+
     /// Declares a local `arguments` here, holding the function's arguments
     /// object, for code that reaches or assigns it by name.
     fn declare_arguments_local(&mut self) -> Result<(), Error> {
-        let slot = self.scope.declare("arguments".to_owned(), true)?;
+        let slot = self
+            .scope
+            .declare("arguments".to_owned(), LocalKind::Implicit)?;
         self.scope.mark_initialized(slot);
         self.emit_static_load(Binding::Arguments, "arguments");
         self.emit(Instruction::with_operand(
@@ -977,7 +1296,9 @@ impl<'i> Compiler<'i> {
 
     /// Declares [`LEXICAL_THIS`] here, holding this code's `this`.
     fn declare_lexical_this(&mut self) -> Result<(), Error> {
-        let slot = self.scope.declare(LEXICAL_THIS.to_owned(), false)?;
+        let slot = self
+            .scope
+            .declare(LEXICAL_THIS.to_owned(), LocalKind::Implicit)?;
         self.scope.mark_initialized(slot);
         self.emit(Instruction::simple(OpCode::LoadThis));
         self.emit(Instruction::with_operand(
@@ -1055,7 +1376,10 @@ impl<'i> Compiler<'i> {
         let own_withs = self.scope.with_depth;
         if let Some(local) = self.scope.resolve_local(name) {
             let withs = own_withs - local.with_depth;
-            return Ok((Binding::Local(local.slot as u16), with_count(withs)));
+            return Ok((
+                Binding::Local(local.slot as u16, local_flags(local)),
+                with_count(withs),
+            ));
         }
         if self.state.is_function && !self.state.is_arrow && name == "arguments" {
             // `arguments` is bound by the function itself.
@@ -1064,18 +1388,12 @@ impl<'i> Compiler<'i> {
         let eval_scope = self.eval_scope.clone();
         let lookup = match eval_scope.as_deref() {
             // Direct eval code: the call site's names.
-            Some(scope) if self.enclosing.is_empty() => {
-                eval_lookup(scope, &self.eval_vars, name, 0)
-            }
-            _ => Self::capture_for_child(
-                &mut self.enclosing,
-                name,
-                eval_scope.as_deref().map(|scope| (scope, &self.eval_vars)),
-            )?,
+            Some(scope) if self.enclosing.is_empty() => eval_lookup(scope, name, 0),
+            _ => Self::capture_for_child(&mut self.enclosing, name, eval_scope.as_deref())?,
         };
         Ok(match lookup {
-            Lookup::Capture(capture, withs) => (
-                Binding::Capture(add_capture(&mut self.state, capture)?),
+            Lookup::Capture(capture, withs, flags) => (
+                Binding::Capture(add_capture(&mut self.state, capture)?, flags),
                 with_count(own_withs + withs),
             ),
             Lookup::Global(withs) => (Binding::Global, with_count(own_withs + withs)),
@@ -1093,7 +1411,7 @@ impl<'i> Compiler<'i> {
     fn capture_for_child(
         frames: &mut [EnclosingFrame],
         name: &str,
-        eval_scope: Option<(&EvalScope, &FxHashSet<String>)>,
+        eval_scope: Option<&EvalScope>,
     ) -> Result<Lookup, Error> {
         let Some((parent, outer)) = frames.split_last_mut() else {
             return Ok(Lookup::Global(0));
@@ -1105,6 +1423,7 @@ impl<'i> Compiler<'i> {
             // Slots are below `MAX_LOCAL_SLOTS`, so they fit.
             let index = local.slot as u16;
             let withs = parent_withs - local.with_depth;
+            let flags = local_flags(local);
             parent.state.captured_locals.insert(index);
             return Ok(Lookup::Capture(
                 Capture {
@@ -1112,17 +1431,25 @@ impl<'i> Compiler<'i> {
                     index,
                 },
                 withs,
+                flags,
             ));
         }
         if !parent.state.is_function {
-            if let Some((scope, eval_vars)) = eval_scope {
-                return Ok(match eval_lookup(scope, eval_vars, name, parent_withs) {
-                    Lookup::Capture(capture, withs) => Lookup::Capture(
+            if let Some(scope) = eval_scope {
+                return Ok(match eval_lookup(scope, name, parent_withs) {
+                    Lookup::Capture(capture, withs, flags) => Lookup::Capture(
                         Capture {
                             from_parent_local: false,
                             index: add_capture(&mut parent.state, capture)?,
                         },
                         withs,
+                        // A function boundary: eval code in the child has
+                        // the child's variables, not the caller's.
+                        BindingFlags {
+                            lexical: false,
+                            var_scoped: false,
+                            ..flags
+                        },
                     ),
                     global => global,
                 });
@@ -1132,24 +1459,36 @@ impl<'i> Compiler<'i> {
         }
         Ok(match Self::capture_for_child(outer, name, eval_scope)? {
             Lookup::Global(withs) => Lookup::Global(withs + parent_withs),
-            Lookup::Capture(capture, withs) => Lookup::Capture(
+            Lookup::Capture(capture, withs, flags) => Lookup::Capture(
                 Capture {
                     from_parent_local: false,
                     index: add_capture(&mut parent.state, capture)?,
                 },
                 withs + parent_withs,
+                flags,
             ),
         })
     }
 
-    /// `[] -> [value]` for a resolved name, ignoring `with`.
+    /// `[] -> [value]` for a resolved name, ignoring `with`; a binding that
+    /// may be in its temporal dead zone is checked.
     fn emit_static_load(&mut self, binding: Binding, name: &str) {
         let instruction = match binding {
-            Binding::Local(slot) => {
-                Instruction::with_operand(OpCode::LoadLocal, Operand::Local(slot))
+            Binding::Local(slot, flags) => {
+                self.emit(Instruction::with_operand(
+                    OpCode::LoadLocal,
+                    Operand::Local(slot),
+                ));
+                self.emit_check_init(flags, name);
+                return;
             }
-            Binding::Capture(idx) => {
-                Instruction::with_operand(OpCode::LoadUpvalue, Operand::Capture(idx))
+            Binding::Capture(idx, flags) => {
+                self.emit(Instruction::with_operand(
+                    OpCode::LoadUpvalue,
+                    Operand::Capture(idx),
+                ));
+                self.emit_check_init(flags, name);
+                return;
             }
             Binding::Arguments => {
                 self.state.uses_arguments = true;
@@ -1163,14 +1502,62 @@ impl<'i> Compiler<'i> {
         self.emit(instruction);
     }
 
-    /// `[value] -> []` for a resolved name, ignoring `with`.
+    /// `CheckInit` after a load of a binding that may be uninitialized.
+    fn emit_check_init(&mut self, flags: BindingFlags, name: &str) {
+        if flags.check_init {
+            let idx = self.string_constant(name);
+            self.emit(Instruction::with_operand(
+                OpCode::CheckInit,
+                Operand::Property(idx),
+            ));
+        }
+    }
+
+    /// `[value] -> []` for an assignment to a resolved name, ignoring
+    /// `with`. A binding in its temporal dead zone throws a
+    /// `ReferenceError`, then a `const` a `TypeError`; an assignment to
+    /// the name of a named function expression inside it is ignored, or in
+    /// strict code a `TypeError`.
     fn emit_static_store(&mut self, binding: Binding, name: &str) -> Result<(), Error> {
-        let instruction = match binding {
-            Binding::Local(slot) => {
-                Instruction::with_operand(OpCode::StoreLocal, Operand::Local(slot))
+        let (load, store, flags) = match binding {
+            Binding::Local(slot, flags) => (
+                Instruction::with_operand(OpCode::LoadLocal, Operand::Local(slot)),
+                Instruction::with_operand(OpCode::StoreLocal, Operand::Local(slot)),
+                flags,
+            ),
+            Binding::Capture(idx, flags) => (
+                Instruction::with_operand(OpCode::LoadUpvalue, Operand::Capture(idx)),
+                Instruction::with_operand(OpCode::StoreUpvalue, Operand::Capture(idx)),
+                flags,
+            ),
+            Binding::Arguments | Binding::Global => {
+                return self.emit_static_store_other(binding, name);
             }
-            Binding::Capture(idx) => {
-                Instruction::with_operand(OpCode::StoreUpvalue, Operand::Capture(idx))
+        };
+        if flags.check_init {
+            self.emit(load);
+            self.emit_check_init(flags, name);
+            self.emit(Instruction::simple(OpCode::Pop));
+        }
+        if flags.constant || (flags.callee && self.state.strict) {
+            let idx = self.string_constant(name);
+            self.emit(Instruction::with_operand(
+                OpCode::ThrowConstAssign,
+                Operand::Property(idx),
+            ));
+        } else if flags.callee {
+            self.emit(Instruction::simple(OpCode::Pop));
+        } else {
+            self.emit(store);
+        }
+        Ok(())
+    }
+
+    /// [`Compiler::emit_static_store`] for `arguments` and globals.
+    fn emit_static_store_other(&mut self, binding: Binding, name: &str) -> Result<(), Error> {
+        let instruction = match binding {
+            Binding::Local(..) | Binding::Capture(..) => {
+                unreachable!("emit_static_store handles locals and captures")
             }
             Binding::Arguments => {
                 return Err(Error::SyntaxError(
@@ -1363,6 +1750,20 @@ impl<'i> Compiler<'i> {
     fn compile_statement(&mut self, stmt: &Statement) -> Result<(), Error> {
         self.guard_stack()?;
         self.mark_line(stmt.line());
+        if matches!(
+            stmt,
+            Statement::If(_)
+                | Statement::Switch(_)
+                | Statement::Try(_)
+                | Statement::With(_)
+                | Statement::While(_)
+                | Statement::DoWhile(_)
+                | Statement::For(_)
+                | Statement::ForIn(_)
+                | Statement::ForOf(_)
+        ) {
+            self.reset_completion()?;
+        }
         match stmt {
             Statement::Expression(expr) => {
                 self.compile_expression(&expr.expression)?;
@@ -1390,7 +1791,7 @@ impl<'i> Compiler<'i> {
                 self.emit(Instruction::simple(OpCode::Return));
                 return Ok(());
             }
-            Statement::Block(block) => self.compile_statement_list(&block.body)?,
+            Statement::Block(block) => self.compile_block(&block.body)?,
             Statement::If(if_stmt) => self.compile_if_statement(if_stmt)?,
             Statement::Throw(throw_stmt) => {
                 self.compile_expression(&throw_stmt.argument)?;
@@ -1414,8 +1815,13 @@ impl<'i> Compiler<'i> {
             Statement::DoWhile(do_while) => self.compile_do_while_statement(do_while)?,
             Statement::Switch(switch_stmt) => self.compile_switch_statement(switch_stmt)?,
             Statement::Try(try_stmt) => self.compile_try_statement(try_stmt)?,
-            // Function declarations are instantiated when hoisted.
-            Statement::FunctionDeclaration(_) | Statement::Empty => {}
+            // Applied before the body (see `compile_parameter_defaults`).
+            Statement::ParameterDefault(_) => {}
+            // Function declarations are instantiated when their scope is
+            // entered; a block-level one Annex B.3.3 gives a `var` binding
+            // is copied to it here.
+            Statement::FunctionDeclaration(f) => self.compile_annex_b_copy(f)?,
+            Statement::Empty => {}
             Statement::With(with_stmt) => self.compile_with_statement(with_stmt)?,
             Statement::Labeled(labeled) => self.compile_labeled_statement(labeled)?,
             Statement::Debugger => {
@@ -1452,8 +1858,23 @@ impl<'i> Compiler<'i> {
         Ok(slot)
     }
 
-    /// A hidden local for a value a try statement saves: a spare one, or a
-    /// new one.
+    /// Where a completion value is kept, makes it `undefined`: that of an
+    /// `if`, `switch`, `try`, `with` or loop that evaluates no expression
+    /// statement (ES2015 13.6.7, 13.7, 13.11.7, 13.12.11, 13.15.8).
+    fn reset_completion(&mut self) -> Result<(), Error> {
+        if self.state.wants_completion {
+            let slot = self.completion_slot()?;
+            self.emit(Instruction::simple(OpCode::LoadUndefined));
+            self.emit(Instruction::with_operand(
+                OpCode::StoreLocal,
+                Operand::Local(slot),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A hidden local for the completion value of a `finally` block: a
+    /// spare one, or a new one.
     fn spare_slot(&mut self) -> Result<u16, Error> {
         match self.state.spare_slots.pop() {
             Some(slot) => Ok(slot),
@@ -1507,7 +1928,7 @@ impl<'i> Compiler<'i> {
         let start = self.bytecode.instructions.len();
         self.state.cleanups += 1;
         self.scope.with_depth += 1;
-        let body = self.compile_statement(&with_stmt.body);
+        let body = self.compile_substatement(&with_stmt.body, Substatement::Loop);
         self.scope.with_depth -= 1;
         self.state.cleanups -= 1;
         body?;
@@ -1546,7 +1967,7 @@ impl<'i> Compiler<'i> {
         } else {
             let held = self.state.held;
             self.enter_loop(JumpScope::Label, held, held);
-            self.compile_statement(&labeled.body)?;
+            self.compile_substatement(&labeled.body, Substatement::Label)?;
             let end = self.bytecode.instructions.len();
             self.exit_loop(end, None);
         }
@@ -1554,45 +1975,185 @@ impl<'i> Compiler<'i> {
         Ok(())
     }
 
+    /// Compiles a `var`, `let` or `const` statement. A `let` or `const`
+    /// was declared as its scope was entered (`declare_scope_bindings`);
+    /// here it is initialized. A `var` was hoisted: only its initializer
+    /// runs here, and it may not be hoisted through a scope that declares
+    /// its name lexically (ES2015 13.2.1.1, 14.1.2).
     fn compile_variable_declaration(&mut self, decl: &VariableDeclaration) -> Result<(), Error> {
-        let mutable = decl.kind != VariableKind::Const;
-
         for declarator in &decl.declarations {
             let name = &declarator.id.name;
             if decl.kind == VariableKind::Var {
-                // Already hoisted: only an initialiser does anything here.
+                self.check_var_hoisting(name)?;
                 if let Some(init) = &declarator.init {
                     self.compile_name_assignment(name, init, false)?;
                 }
-            } else {
-                self.check_strict_binding(name)?;
-                match &declarator.init {
-                    Some(init) => self.compile_expression(init)?,
-                    None => {
-                        self.emit(Instruction::simple(OpCode::LoadUndefined));
-                    }
+                continue;
+            }
+            match &declarator.init {
+                Some(init) => self.compile_expression(init)?,
+                None => {
+                    self.emit(Instruction::simple(OpCode::LoadUndefined));
                 }
-                let predeclared = self
-                    .scope
-                    .resolve(name)
-                    .filter(|_| self.scope.declared_here(name))
-                    .and_then(|slot| {
-                        let at = self.state.predeclared.iter().position(|&s| s == slot)?;
-                        Some(self.state.predeclared.swap_remove(at))
-                    });
-                let slot = match predeclared {
-                    Some(slot) => slot,
-                    None => self.scope.declare(name.clone(), mutable)?,
-                };
+            }
+            if self.state.global_lexicals && self.scope.depth == 0 {
+                let idx = self.string_constant(name);
+                self.emit(Instruction::with_operand(
+                    OpCode::InitGlobalLex,
+                    Operand::Property(idx),
+                ));
+                continue;
+            }
+            let slot = self.lexical_slot(name)?;
+            self.emit(Instruction::with_operand(
+                OpCode::StoreLocal,
+                Operand::Local(slot as u16),
+            ));
+            self.scope.mark_initialized(slot);
+        }
+        Ok(())
+    }
+
+    /// The slot of the `let` or `const` `name` of the current scope.
+    fn lexical_slot(&self, name: &str) -> Result<usize, Error> {
+        self.scope
+            .declared_here_local(name)
+            .filter(|local| local.kind.has_tdz())
+            .map(|local| local.slot)
+            .ok_or_else(|| {
+                Error::InternalError(format!(
+                    "'{name}' was not declared as its scope was entered"
+                ))
+            })
+    }
+
+    /// A `SyntaxError` if a `var` named `name` here would be hoisted
+    /// through a scope that declares `name` lexically.
+    fn check_var_hoisting(&self, name: &str) -> Result<(), Error> {
+        if self.scope.lexically_declared(name) {
+            return Err(redeclaration(name));
+        }
+        Ok(())
+    }
+
+    /// Annex B.3.3: when the declaration of block-level function `f` that
+    /// has a `var` binding too is evaluated, copies the block's binding of
+    /// `f` to the `var`.
+    fn compile_annex_b_copy(&mut self, f: &FunctionDeclaration) -> Result<(), Error> {
+        let Some(&target) = self.state.annex_b.get(&function_key(f)) else {
+            return Ok(());
+        };
+        let name = &f.id.name;
+        let slot = self
+            .scope
+            .declared_here_local(name)
+            .map(|local| local.slot)
+            .ok_or_else(|| Error::InternalError(format!("block function '{name}' not bound")))?;
+        self.emit(Instruction::with_operand(
+            OpCode::LoadLocal,
+            Operand::Local(slot as u16),
+        ));
+        match target {
+            AnnexBTarget::Local(var_slot) => {
                 self.emit(Instruction::with_operand(
                     OpCode::StoreLocal,
-                    Operand::Local(slot as u16),
+                    Operand::Local(var_slot),
                 ));
-                self.scope.mark_initialized(slot);
             }
+            AnnexBTarget::Global => {
+                let idx = self.string_constant(name);
+                self.emit(Instruction::with_operand(
+                    OpCode::StoreGlobalAnnexB,
+                    Operand::Property(idx),
+                ));
+            }
+            AnnexBTarget::Eval => self.emit_eval_var_store(name, OpCode::StoreGlobalAnnexB)?,
         }
-
         Ok(())
+    }
+
+    /// `[value] -> []`: stores a function of non-strict eval code to the
+    /// `var` of the same name in the caller's variable environment, past
+    /// any `with` or local in between: the caller's own variable, a
+    /// property of its variable object or, in global code, a global, for
+    /// which `store_global` is emitted.
+    fn emit_eval_var_store(&mut self, name: &str, store_global: OpCode) -> Result<(), Error> {
+        let scope = self.eval_scope.clone();
+        let scope = scope.as_deref();
+        if let Some(binding) = scope
+            .and_then(|scope| scope.binding(name))
+            .filter(|binding| binding.flags.var_scoped)
+        {
+            let index = add_capture(&mut self.state, binding.capture)?;
+            self.emit(Instruction::with_operand(
+                OpCode::StoreUpvalue,
+                Operand::Capture(index),
+            ));
+            return Ok(());
+        }
+        let idx = self.string_constant(name);
+        let instruction = match scope.and_then(|scope| scope.var_object) {
+            Some(count) => {
+                let count = with_count(self.scope.with_depth + usize::from(count));
+                Instruction::with_operand(OpCode::StoreEvalVar, Operand::With { name: idx, count })
+            }
+            None => Instruction::with_operand(store_global, Operand::Property(idx)),
+        };
+        self.emit(instruction);
+        Ok(())
+    }
+
+    /// Compiles a block: a scope of its own, whose `let`, `const` and
+    /// function declarations are bound as it is entered.
+    fn compile_block(&mut self, body: &[Statement]) -> Result<(), Error> {
+        self.scope.begin_scope();
+        let result = (|| {
+            let stmts: Vec<&Statement> = body.iter().collect();
+            self.declare_scope_bindings(&stmts, true, false)?;
+            self.compile_statement_list(body)
+        })();
+        self.scope.end_scope();
+        result
+    }
+
+    /// Compiles the body of an `if`, a loop, a `with` or a label, which may
+    /// not be a declaration (ES2015 13.6.1, 13.7.1.1, 13.11.1, 13.13.1;
+    /// `let` and `const` cannot be parsed there). A function declaration
+    /// as the branch of an `if` in non-strict code is compiled as if in a
+    /// block (Annex B.3.4), and a labelled one as a label's body in
+    /// non-strict code (Annex B.3.2).
+    fn compile_substatement(&mut self, stmt: &Statement, kind: Substatement) -> Result<(), Error> {
+        match stmt {
+            Statement::VariableDeclaration(decl) if decl.kind != VariableKind::Var => {
+                Err(Error::SyntaxError(
+                    "Lexical declaration cannot appear in a single-statement context".into(),
+                ))
+            }
+            Statement::FunctionDeclaration(_)
+                if !self.state.strict && kind != Substatement::Loop =>
+            {
+                match kind {
+                    Substatement::IfBranch => self.compile_block(std::slice::from_ref(stmt)),
+                    _ => self.compile_statement(stmt),
+                }
+            }
+            Statement::FunctionDeclaration(_) => Err(Error::SyntaxError(if self.state.strict {
+                "In strict mode code, functions can only be declared at top level or inside a block"
+                    .into()
+            } else {
+                "Function declarations are not allowed in a single-statement context".into()
+            })),
+            Statement::Labeled(_)
+                if kind != Substatement::Label
+                    && declarations::labelled_function(stmt).is_some() =>
+            {
+                Err(Error::SyntaxError(
+                    "Labelled function declarations are not allowed in a single-statement context"
+                        .into(),
+                ))
+            }
+            _ => self.compile_statement(stmt),
+        }
     }
 
     fn compile_if_statement(&mut self, if_stmt: &IfStatement) -> Result<(), Error> {
@@ -1606,7 +2167,7 @@ impl<'i> Compiler<'i> {
         ));
 
         // Compile then branch
-        self.compile_statement(&if_stmt.consequent)?;
+        self.compile_substatement(&if_stmt.consequent, Substatement::IfBranch)?;
 
         if let Some(alternate) = &if_stmt.alternate {
             // Jump over else branch
@@ -1615,7 +2176,7 @@ impl<'i> Compiler<'i> {
                 Operand::Jump(0), // Placeholder
             ));
             self.patch_jump_here(jump_to_else);
-            self.compile_statement(alternate)?;
+            self.compile_substatement(alternate, Substatement::IfBranch)?;
             self.patch_jump_here(jump_to_end);
         } else {
             self.patch_jump_here(jump_to_else);
@@ -1634,7 +2195,7 @@ impl<'i> Compiler<'i> {
             OpCode::JumpIfFalse,
             Operand::Jump(0),
         ));
-        self.compile_statement(&while_stmt.body)?;
+        self.compile_substatement(&while_stmt.body, Substatement::Loop)?;
         // Code after a nested body belongs to the loop statement again.
         self.mark_line(while_stmt.line);
         self.emit(Instruction::with_operand(
@@ -1649,7 +2210,41 @@ impl<'i> Compiler<'i> {
         Ok(())
     }
 
+    /// Compiles `for (init; test; update) body`. A `let` head has a scope
+    /// of its own and a fresh copy of its bindings for each iteration, made
+    /// after the initializer and before each update (ES2015 13.7.4.7-9),
+    /// so closures made in one iteration keep that iteration's values. A
+    /// `const` head is never assigned again and needs no copies.
     fn compile_for_statement(&mut self, for_stmt: &ForStatement) -> Result<(), Error> {
+        let lexical = match &for_stmt.init {
+            Some(ForInit::Declaration(decl)) if decl.kind != VariableKind::Var => Some(decl),
+            _ => None,
+        };
+        if lexical.is_none() {
+            return self.compile_for_loop(for_stmt, &[]);
+        }
+        self.scope.begin_scope();
+        let result = (|| {
+            let decl = lexical.expect("checked above");
+            let slots = self.declare_lexical(decl, true)?;
+            let per_iteration: Vec<u16> = if decl.kind == VariableKind::Let {
+                slots.into_iter().map(|slot| slot as u16).collect()
+            } else {
+                Vec::new()
+            };
+            self.compile_for_loop(for_stmt, &per_iteration)
+        })();
+        self.scope.end_scope();
+        result
+    }
+
+    /// The loop of [`Compiler::compile_for_statement`], renewing the
+    /// bindings in `per_iteration` for each iteration.
+    fn compile_for_loop(
+        &mut self,
+        for_stmt: &ForStatement,
+        per_iteration: &[u16],
+    ) -> Result<(), Error> {
         let held = self.state.held;
         self.enter_loop(JumpScope::Loop, held, held);
 
@@ -1664,6 +2259,7 @@ impl<'i> Compiler<'i> {
                 }
             }
         }
+        self.emit_renew_locals(per_iteration);
 
         let loop_start = self.bytecode.instructions.len();
 
@@ -1677,12 +2273,13 @@ impl<'i> Compiler<'i> {
             None
         };
 
-        self.compile_statement(&for_stmt.body)?;
+        self.compile_substatement(&for_stmt.body, Substatement::Loop)?;
         // The update belongs to the `for` statement, not to its body.
         self.mark_line(for_stmt.line);
 
         // Continue target is before the update expression
         let continue_target = self.bytecode.instructions.len();
+        self.emit_renew_locals(per_iteration);
         if let Some(update) = &for_stmt.update {
             self.compile_expression(update)?;
             self.emit(Instruction::simple(OpCode::Pop));
@@ -1701,11 +2298,45 @@ impl<'i> Compiler<'i> {
         Ok(())
     }
 
+    /// `RenewLocal` for each slot: the next iteration's copies of a `for`
+    /// loop's `let` bindings.
+    fn emit_renew_locals(&mut self, slots: &[u16]) {
+        for &slot in slots {
+            self.emit(Instruction::with_operand(
+                OpCode::RenewLocal,
+                Operand::Local(slot),
+            ));
+        }
+    }
+
     /// Compiles `for (left in right) body` (also used for `for`-`of`).
     ///
     /// The iteration state occupies two stack slots for the whole loop;
     /// `break` targets the `ForInDone` that drops them.
+    ///
+    /// A `let` or `const` head has a scope of its own: while `right` runs
+    /// its bindings exist uninitialized (ES2015 13.7.5.12 step 2), and
+    /// each iteration gets fresh ones.
     fn compile_for_in_like(
+        &mut self,
+        left: &ForInLeft,
+        right: &Expression,
+        body: &Statement,
+        line: u32,
+    ) -> Result<(), Error> {
+        let lexical =
+            matches!(left, ForInLeft::Declaration(decl) if decl.kind != VariableKind::Var);
+        if !lexical {
+            return self.compile_for_in_loop(left, right, body, line);
+        }
+        self.scope.begin_scope();
+        let result = self.compile_for_in_loop(left, right, body, line);
+        self.scope.end_scope();
+        result
+    }
+
+    /// The loop of [`Compiler::compile_for_in_like`], in the head's scope.
+    fn compile_for_in_loop(
         &mut self,
         left: &ForInLeft,
         right: &Expression,
@@ -1732,9 +2363,16 @@ impl<'i> Compiler<'i> {
                 init: Some(init),
             }) = decl.declarations.first()
         {
+            self.check_var_hoisting(&id.name)?;
             self.compile_expression(init)?;
             self.emit_store_name(&id.name)?;
         }
+        let lexical_slot = match left {
+            ForInLeft::Declaration(decl) if decl.kind != VariableKind::Var => {
+                Some(self.declare_lexical(decl, false)?[0] as u16)
+            }
+            _ => None,
+        };
 
         let held = self.held_plus(2)?;
         self.enter_loop(JumpScope::Loop, held, held);
@@ -1754,21 +2392,23 @@ impl<'i> Compiler<'i> {
             ForInLeft::Declaration(decl) => {
                 if let Some(declarator) = decl.declarations.first() {
                     let name = &declarator.id.name;
-                    if decl.kind == VariableKind::Var {
-                        self.emit_store_name(name)?;
-                    } else {
-                        self.check_strict_binding(name)?;
-                        let slot = match self.scope.resolve(name) {
-                            Some(slot) => slot,
-                            None => self
-                                .scope
-                                .declare(name.clone(), decl.kind != VariableKind::Const)?,
-                        };
-                        self.emit(Instruction::with_operand(
-                            OpCode::StoreLocal,
-                            Operand::Local(slot as u16),
-                        ));
-                        self.scope.mark_initialized(slot);
+                    match lexical_slot {
+                        None => {
+                            self.check_var_hoisting(name)?;
+                            self.emit_store_name(name)?;
+                        }
+                        Some(slot) => {
+                            // A fresh binding for this iteration.
+                            self.emit(Instruction::with_operand(
+                                OpCode::ResetLexical,
+                                Operand::Local(slot),
+                            ));
+                            self.emit(Instruction::with_operand(
+                                OpCode::StoreLocal,
+                                Operand::Local(slot),
+                            ));
+                            self.scope.mark_initialized(usize::from(slot));
+                        }
                     }
                 } else {
                     self.emit(Instruction::simple(OpCode::Pop));
@@ -1801,7 +2441,7 @@ impl<'i> Compiler<'i> {
             }
         }
 
-        self.compile_statement(body)?;
+        self.compile_substatement(body, Substatement::Loop)?;
         // The back edge and `ForInDone` belong to the loop statement.
         self.mark_line(line);
         self.emit(Instruction::with_operand(
@@ -1823,7 +2463,7 @@ impl<'i> Compiler<'i> {
         self.enter_loop(JumpScope::Loop, held, held);
 
         let loop_start = self.bytecode.instructions.len();
-        self.compile_statement(&do_while.body)?;
+        self.compile_substatement(&do_while.body, Substatement::Loop)?;
         // The test belongs to the `do` statement, not to its body.
         self.mark_line(do_while.line);
 
@@ -1849,6 +2489,29 @@ impl<'i> Compiler<'i> {
 
         self.compile_expression(&switch_stmt.discriminant)?;
         self.state.held = held;
+
+        // The case clauses share one scope, entered after the discriminant
+        // (ES2015 13.12.11); a jump to a case may skip a declaration, so
+        // its `let` and `const` bindings are always checked.
+        self.scope.begin_scope();
+        let result = self.compile_case_block(switch_stmt, held);
+        self.scope.end_scope();
+        result
+    }
+
+    /// The case clauses of [`Compiler::compile_switch_statement`], with the
+    /// discriminant on the stack.
+    fn compile_case_block(
+        &mut self,
+        switch_stmt: &SwitchStatement,
+        held: u16,
+    ) -> Result<(), Error> {
+        let body: Vec<&Statement> = switch_stmt
+            .cases
+            .iter()
+            .flat_map(|case| case.consequent.iter())
+            .collect();
+        self.declare_scope_bindings(&body, true, true)?;
 
         let mut case_jumps = Vec::new();
         let mut default_case = None;
@@ -1917,23 +2580,12 @@ impl<'i> Compiler<'i> {
     ///
     /// Where a completion value is kept, the statement's is that of the try
     /// block; or, when an exception is caught, the catch block's, so the
-    /// value from before the statement is restored as the catch block
-    /// starts; or, when the `finally` block ends by `break` or `continue`,
-    /// that block's (ES5 12.14), kept apart until then. A block without an
-    /// expression statement leaves the value from before the statement.
+    /// value is `undefined` again as the catch block starts; or, when the
+    /// `finally` block ends by `break` or `continue`, that block's (ES2015
+    /// 13.15.8), kept apart until then.
     fn compile_try_statement(&mut self, try_stmt: &TryStatement) -> Result<(), Error> {
         let depth = self.state.held;
         let has_finally = try_stmt.finalizer.is_some();
-        // The completion local, and the value it had as the statement
-        // started.
-        let saved = if self.state.wants_completion {
-            let completion = self.completion_slot()?;
-            let saved = self.spare_slot()?;
-            self.copy_local(completion, saved);
-            Some((completion, saved))
-        } else {
-            None
-        };
         let start = self.bytecode.instructions.len();
         let mut to_after = Vec::new();
         let mut to_finally = None;
@@ -1941,7 +2593,7 @@ impl<'i> Compiler<'i> {
         if has_finally {
             self.state.cleanups += 1;
         }
-        self.compile_statement_list(&try_stmt.block.body)?;
+        self.compile_block(&try_stmt.block.body)?;
         if has_finally {
             self.emit(Instruction::simple(OpCode::NormalCompletion));
             if try_stmt.handler.is_some() {
@@ -1957,7 +2609,7 @@ impl<'i> Compiler<'i> {
         if let Some(handler) = &try_stmt.handler {
             catch_target = Some(end as u32);
             self.scope.begin_scope();
-            let result = self.compile_catch_clause(handler, saved);
+            let result = self.compile_catch_clause(handler);
             self.scope.end_scope();
             result?;
             if has_finally {
@@ -1978,27 +2630,24 @@ impl<'i> Compiler<'i> {
             self.state.held = self.held_plus(2)?;
             // A finally block that completes normally does not change the
             // completion value.
-            // Its expression statements store to a local of its own,
-            // which starts with the value from before the statement.
-            let finally_value = match saved {
-                Some((completion, saved)) => {
+            // Its expression statements store to a local of its own.
+            let finally_value = match self.state.completion {
+                Some(completion) if self.state.wants_completion => {
                     let value = self.spare_slot()?;
-                    self.copy_local(saved, value);
+                    self.state.completion = Some(value);
+                    self.reset_completion()?;
                     self.state.finally_values.push(FinallyValue {
                         value,
                         outer: completion,
                         jump_scopes: self.state.loop_stack.len(),
                     });
-                    Some(self.state.completion.replace(value))
+                    Some(completion)
                 }
-                None => None,
+                _ => None,
             };
-            let result = finalizer
-                .body
-                .iter()
-                .try_for_each(|stmt| self.compile_statement(stmt));
+            let result = self.compile_block(&finalizer.body);
             if let Some(completion) = finally_value {
-                self.state.completion = completion;
+                self.state.completion = Some(completion);
                 if let Some(finally) = self.state.finally_values.pop() {
                     self.state.spare_slots.push(finally.value);
                 }
@@ -2018,21 +2667,12 @@ impl<'i> Compiler<'i> {
             finally_target,
             stack_depth: depth,
         });
-        if let Some((_, saved)) = saved {
-            self.state.spare_slots.push(saved);
-        }
         Ok(())
     }
 
-    /// Binds the catch parameter to a fresh slot and compiles the catch body.
-    ///
-    /// With `saved`, the completion local and the value it had as the try
-    /// statement started, which the catch block starts from.
-    fn compile_catch_clause(
-        &mut self,
-        handler: &CatchClause,
-        saved: Option<(u16, u16)>,
-    ) -> Result<(), Error> {
+    /// Binds the catch parameter to a fresh slot and compiles the catch
+    /// body, a block scope of its own.
+    fn compile_catch_clause(&mut self, handler: &CatchClause) -> Result<(), Error> {
         if let Some(param) = &handler.param {
             self.check_strict_binding(&param.name)?;
         }
@@ -2041,7 +2681,7 @@ impl<'i> Compiler<'i> {
             .param
             .as_ref()
             .map_or_else(String::new, |p| p.name.clone());
-        let slot = self.scope.declare(name, true)? as u16;
+        let slot = self.scope.declare(name, LocalKind::Catch)? as u16;
         self.scope.mark_initialized(usize::from(slot));
         self.emit(Instruction::with_operand(
             OpCode::ResetLocal,
@@ -2052,10 +2692,26 @@ impl<'i> Compiler<'i> {
             OpCode::StoreLocal,
             Operand::Local(slot),
         ));
-        if let Some((completion, saved)) = saved {
-            self.copy_local(saved, completion);
+        self.reset_completion()?;
+        // The block may not declare the parameter's name lexically (ES2015
+        // 13.15.1); a `var` may (Annex B.3.5).
+        if let Some(param) = &handler.param {
+            let body = &handler.body.body;
+            let clash = declarations::lexical_declarations(body)
+                .into_iter()
+                .flat_map(|decl| decl.declarations.iter())
+                .map(|declarator| &declarator.id.name)
+                .chain(
+                    declarations::block_functions(body)
+                        .into_iter()
+                        .map(|f| &f.id.name),
+                )
+                .any(|name| *name == param.name);
+            if clash {
+                return Err(redeclaration(&param.name));
+            }
         }
-        self.compile_statement_list(&handler.body.body)
+        self.compile_block(&handler.body.body)
     }
 
     // ========================================================================
@@ -2344,24 +3000,51 @@ impl<'i> Compiler<'i> {
                 continue;
             }
             let (binding, withs) = self.resolve(&name)?;
-            let capture = match binding {
-                Binding::Local(slot) => {
+            let (capture, flags) = match binding {
+                Binding::Local(slot, mut flags) => {
                     self.state.captured_locals.insert(slot);
-                    Capture {
-                        from_parent_local: true,
-                        index: slot,
-                    }
+                    let function_level = self.scope.resolve_local(&name).is_some_and(|local| {
+                        matches!(
+                            local.kind,
+                            LocalKind::Var
+                                | LocalKind::Param
+                                | LocalKind::Function
+                                | LocalKind::Implicit
+                        )
+                    });
+                    // Eval code in a parameter's default value declares its
+                    // `var`s inside the parameters' scope.
+                    // Where there are default values, the parameters are in a
+                    // scope outside the body's variables.
+                    let outside = self.state.has_defaults
+                        && self.scope.resolve_local(&name).is_some_and(|local| {
+                            matches!(local.kind, LocalKind::Param | LocalKind::Implicit)
+                        });
+                    flags.var_scoped = function_level && !outside;
+                    flags.lexical = self.scope.lexically_declared(&name)
+                        || (function_level && self.state.in_parameters);
+                    (
+                        Capture {
+                            from_parent_local: true,
+                            index: slot,
+                        },
+                        flags,
+                    )
                 }
-                Binding::Capture(index) => Capture {
-                    from_parent_local: false,
-                    index,
-                },
+                Binding::Capture(index, flags) => (
+                    Capture {
+                        from_parent_local: false,
+                        index,
+                    },
+                    flags,
+                ),
                 Binding::Arguments | Binding::Global => continue,
             };
             bindings.push(EvalBinding {
                 name,
                 capture,
                 withs,
+                flags,
             });
         }
         let own_withs = self.scope.with_depth;
@@ -2371,7 +3054,7 @@ impl<'i> Compiler<'i> {
                 .iter()
                 .map(|f| f.scope.with_depth)
                 .sum::<usize>();
-        let mut var_object = self.state.var_object.then_some(own_withs);
+        let mut var_object = self.state.var_object.map(|outside| own_withs - outside);
         if self.enclosing.is_empty()
             && let Some(scope) = &self.eval_scope
         {
@@ -2795,19 +3478,46 @@ fn add_capture(state: &mut FunctionState, capture: Capture) -> Result<u16, Error
 
 /// How the script frame of direct eval code obtains `name`, which it does
 /// not declare: as the capture (from the calling frame) of the call site's
-/// binding, or as a global past every `with` of the call site, which include
-/// the caller's variable object holding `eval_vars`. `frame_withs` counts
-/// the frame's own `with` statements around the reference.
-fn eval_lookup(
-    scope: &EvalScope,
-    eval_vars: &FxHashSet<String>,
-    name: &str,
-    frame_withs: usize,
-) -> Lookup {
-    match scope.binding(name).filter(|_| !eval_vars.contains(name)) {
-        Some(binding) => Lookup::Capture(binding.capture, frame_withs + usize::from(binding.withs)),
+/// binding, or as a global, past the `with` statements of the call site in
+/// between, which include the caller's variable object holding the `var`s of
+/// eval code. `frame_withs` counts the frame's own `with` statements around
+/// the reference.
+fn eval_lookup(scope: &EvalScope, name: &str, frame_withs: usize) -> Lookup {
+    match scope.binding(name) {
+        Some(binding) => Lookup::Capture(
+            binding.capture,
+            frame_withs + usize::from(binding.withs),
+            binding.flags,
+        ),
         None => Lookup::Global(frame_withs + usize::from(scope.withs)),
     }
+}
+
+/// Whether evaluating the default value `expr` might read or write one of
+/// the parameters `unbound`: it names one, or is code not looked into.
+fn may_observe(expr: &Expression, unbound: &[Identifier]) -> bool {
+    match expr {
+        Expression::Literal(_) | Expression::This => false,
+        Expression::Identifier(id) => unbound.iter().any(|param| param.name == id.name),
+        Expression::Unary(e) => may_observe(&e.argument, unbound),
+        Expression::Binary(e) => may_observe(&e.left, unbound) || may_observe(&e.right, unbound),
+        _ => true,
+    }
+}
+
+/// The key of a function declaration in [`FunctionState::annex_b`].
+fn function_key(f: &FunctionDeclaration) -> usize {
+    std::ptr::from_ref(f) as usize
+}
+
+/// The `SyntaxError` of declaring `name` twice.
+fn redeclaration(name: &str) -> Error {
+    Error::SyntaxError(format!("Identifier '{name}' has already been declared"))
+}
+
+/// The `SyntaxError` of a `const` without an initializer.
+fn missing_const_initializer(name: &str) -> Error {
+    Error::SyntaxError(format!("Missing initializer in const declaration '{name}'"))
 }
 
 /// The `count` operand of `WithBase` for `n` enclosing `with` statements;

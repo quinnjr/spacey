@@ -825,7 +825,11 @@ fn test_completion_values_of_compound_statements() {
         ("for (var k in {a: 1}) { 'fi'; }", "fi"),
         ("for (var k in {}) { 'fi'; }", "undefined"),
         ("var i = 0; while (i < 3) { i++; }", "2"),
-        ("var i = 0; while (i < 3) { i++; if (i == 2) break; }", "1"),
+        // The `if` that breaks has no value of its own (ES2015 13.6.7).
+        (
+            "var i = 0; while (i < 3) { i++; if (i == 2) break; }",
+            "undefined",
+        ),
         ("var i = 0; while (i < 3) { i++; 'w' + i; continue; }", "w3"),
         ("var i = 0; while (i < 3) { 'w' + i; i++; continue; }", "2"),
         ("var i = 0; do { i++; } while (i < 3);", "2"),

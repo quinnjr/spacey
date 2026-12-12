@@ -61,6 +61,9 @@ pub enum Statement {
     With(WithStatement),
     /// Labeled statement
     Labeled(LabeledStatement),
+    /// A parameter's default value: among a function body's statements,
+    /// but evaluated before the body, in the parameters' scope
+    ParameterDefault(ParameterDefault),
     /// Debugger statement
     Debugger,
     /// Empty statement (;)
@@ -103,6 +106,7 @@ impl Statement {
             | Statement::ContinueLabel(_)
             | Statement::Try(_)
             | Statement::Labeled(_)
+            | Statement::ParameterDefault(_)
             | Statement::Debugger
             | Statement::Empty => 0,
         }
@@ -372,6 +376,16 @@ pub struct WithStatement {
     /// The 1-based line, relative to the start of the source, on which
     /// the statement starts; 0 when unknown (built outside the parser).
     pub line: u32,
+}
+
+/// The default value of a parameter (ES2015 9.2.12): `name` gets `value`
+/// when its argument is `undefined`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParameterDefault {
+    /// The parameter
+    pub name: Identifier,
+    /// The value
+    pub value: Expression,
 }
 
 /// A labeled statement (ES3 Section 12.12).

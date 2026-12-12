@@ -82,6 +82,74 @@ pub enum Constant {
     /// What a direct `eval` at a call site needs to compile its code there
     /// (the operand of [`OpCode::CallEval`] and [`OpCode::CallMethodEval`]).
     EvalScope(Arc<EvalScope>),
+    /// The declarations a script makes in the global environment (the
+    /// operand of [`OpCode::DeclareGlobals`]).
+    GlobalDeclarations(Arc<GlobalDeclarations>),
+}
+
+/// The names script or eval code declares in the global environment, checked
+/// and instantiated by [`OpCode::DeclareGlobals`] before any of the code runs
+/// (ES2015 15.1.8, GlobalDeclarationInstantiation, and 18.2.1.2,
+/// EvalDeclarationInstantiation).
+///
+/// # Examples
+///
+/// ```
+/// use spacey_crow::compiler::GlobalDeclarations;
+///
+/// // const x = 1; var v; function f() {}
+/// let decls = GlobalDeclarations {
+///     lexicals: vec![("x".into(), true)],
+///     functions: vec!["f".into()],
+///     vars: vec!["v".into()],
+///     ..GlobalDeclarations::default()
+/// };
+/// assert!(decls.lexicals[0].1, "x is a const");
+/// assert!(!decls.deletable, "only eval code makes deletable globals");
+/// ```
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GlobalDeclarations {
+    /// The script's top-level `let` and `const` names, each with whether it
+    /// is a `const`; empty for eval code, which keeps its own.
+    pub lexicals: Vec<(String, bool)>,
+    /// The top-level function names.
+    pub functions: Vec<String>,
+    /// The `var` names that are not also function names.
+    pub vars: Vec<String>,
+    /// The block-level functions Annex B.3.3 gives a `var`.
+    pub annex_b: Vec<String>,
+    /// Whether the properties made may be deleted: those of eval code.
+    pub deletable: bool,
+}
+
+/// What code must do to access a variable another scope declared.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_crow::compiler::BindingFlags;
+///
+/// let flags = BindingFlags { check_init: true, constant: true, ..BindingFlags::default() };
+/// assert!(flags.check_init && !flags.callee);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BindingFlags {
+    /// Every access checks for the temporal dead zone (see
+    /// [`OpCode::CheckInit`]).
+    pub check_init: bool,
+    /// Assignment throws a `TypeError`: a `const`.
+    pub constant: bool,
+    /// Assignment does nothing in non-strict code and throws a `TypeError`
+    /// in strict code: the name of a named function expression, inside it.
+    pub callee: bool,
+    /// Non-strict eval code here may not declare a `var` of the same name:
+    /// a `let`, `const` or block-level function of the calling function
+    /// (and, where a parameter's default value calls `eval`, its
+    /// parameters) lies between it and the function's variables.
+    pub lexical: bool,
+    /// A `var` of the same name in non-strict eval code here is this
+    /// binding: a `var`, parameter or function of the calling function.
+    pub var_scoped: bool,
 }
 
 /// The names a direct `eval` call site can see, for compiling the eval code
@@ -102,6 +170,7 @@ pub enum Constant {
 ///         name: "x".into(),
 ///         capture: Capture { from_parent_local: true, index: 0 },
 ///         withs: 0,
+///         flags: Default::default(),
 ///     }],
 ///     withs: 0,
 ///     var_object: None,
@@ -151,6 +220,8 @@ pub struct EvalBinding {
     pub capture: Capture,
     /// The `with` statements between the call site and the declaration.
     pub withs: u16,
+    /// How the eval code must access it.
+    pub flags: BindingFlags,
 }
 
 /// How a closure obtains one captured variable when it is created.
@@ -218,6 +289,10 @@ pub struct FunctionTemplate {
     /// function; in non-strict code its indices alias the parameters (see
     /// the module documentation).
     pub uses_arguments: bool,
+    /// Whether the arguments object of non-strict code aliases the
+    /// parameters: not when a parameter has a default value (ES2015 9.2.12
+    /// step 22).
+    pub simple_parameters: bool,
     /// The line table: `(first instruction, line)` pairs, ascending by
     /// instruction. Instruction `pc` belongs to the line of the last pair
     /// whose first instruction is at most `pc` (see
@@ -607,10 +682,14 @@ pub enum OpCode {
     /// Store to a local slot: `Local(i)`, `[value] -> []`. Writes through
     /// the cell if slot `i` is captured.
     StoreLocal,
-    /// Load a global: `Property(name)`, `[] -> [value]`. Throws
-    /// `ReferenceError` if the global object has no property `name`.
+    /// Load a global: `Property(name)`, `[] -> [value]`. A `let` or
+    /// `const` of the realm's global lexical environment comes first: its
+    /// value, or a `ReferenceError` while it is uninitialized. Otherwise
+    /// throws `ReferenceError` if the global object has no property `name`.
     LoadGlobal,
-    /// Store a global: `Property(name)`, `[value] -> []`. In non-strict code
+    /// Store a global: `Property(name)`, `[value] -> []`. A global `let` is
+    /// assigned (a `ReferenceError` while it is uninitialized), and a
+    /// global `const` throws a `TypeError`. Otherwise, in non-strict code
     /// it creates the property if it is missing. In strict code it throws
     /// `ReferenceError` if the global object has no property `name`, and
     /// `TypeError` if the assignment is refused (a read-only property).
@@ -623,26 +702,66 @@ pub enum OpCode {
     StoreUpvalue,
     /// `typeof` of an unresolvable-safe global: `Property(name)`,
     /// `[] -> [type string]`. Yields `"undefined"` when the global object
-    /// has no property `name` instead of throwing.
+    /// has no property `name` instead of throwing. A global `let` or
+    /// `const` comes first, and throws a `ReferenceError` while it is
+    /// uninitialized.
     TypeOfGlobal,
     /// `delete` of an identifier that resolves to a global: `Property(name)`,
     /// `[] -> [bool]`. Deletes the global object's own property `name`:
     /// false if it is non-configurable, true otherwise (also when there is
-    /// no such property). Never emitted in strict code, where `delete` of an
-    /// identifier is a `SyntaxError`.
+    /// no such property). A global `let` or `const` is not deleted: false.
+    /// Never emitted in strict code, where `delete` of an identifier is a
+    /// `SyntaxError`.
     DeleteGlobal,
-    /// Declare a global `var` or function: `Property(name)`, `[] -> []`. If
-    /// the global object has no own property `name`, define it as a
-    /// writable, enumerable, non-configurable (DontDelete) data property
-    /// holding `undefined`; otherwise do nothing. Emitted only at the start
-    /// of script code, once per hoisted `var` and function declaration.
-    DeclareGlobalVar,
     /// Give a local slot a fresh binding: `Local(i)`, `[] -> []`. If slot
     /// `i` is captured, a new cell holding `undefined` replaces the frame's
     /// cell (closures created earlier keep the old one); otherwise the slot
     /// is set to `undefined`. Emitted at the start of every catch block for
     /// the catch parameter.
     ResetLocal,
+    /// Give a `let` or `const` slot a fresh, uninitialized binding:
+    /// `Local(i)`, `[] -> []`. As `ResetLocal`, but the binding holds the
+    /// uninitialized marker until its declaration stores a value. Emitted
+    /// where a scope that declares the binding is entered.
+    ResetLexical,
+    /// Copy a `let` binding for the next loop iteration: `Local(i)`,
+    /// `[] -> []`. If slot `i` is captured, a new cell holding the current
+    /// value replaces the frame's cell, so closures made in earlier
+    /// iterations keep theirs (ES2015 13.7.4.9,
+    /// CreatePerIterationEnvironment); otherwise nothing happens.
+    RenewLocal,
+    /// Check a binding's value is initialized: `Property(name)`,
+    /// `[value] -> [value]`. Throws a `ReferenceError` naming `name` if
+    /// `value` is the uninitialized marker (the binding is in its temporal
+    /// dead zone).
+    CheckInit,
+    /// Throw a `TypeError` for an assignment to the constant `name`:
+    /// `Property(name)`. Emitted in place of the store.
+    ThrowConstAssign,
+    /// Instantiate the global declarations of script or eval code:
+    /// `Constant(i)` naming a [`Constant::GlobalDeclarations`], `[] -> []`.
+    /// Before anything is declared, throws
+    ///
+    /// - a `SyntaxError` if a lexical name is already lexically declared in
+    ///   the realm or is a non-configurable property of the global object,
+    ///   or if a `var` or function name is lexically declared;
+    /// - a `TypeError` if the global object cannot take a `var` (it is not
+    ///   extensible) or function (nor may the property be redefined).
+    ///
+    /// Then creates an uninitialized binding for each lexical name in the
+    /// realm's global lexical environment, and a property holding
+    /// `undefined` for each function (redefining a configurable one) and
+    /// each missing `var`. Functions are stored by the code that follows.
+    /// Emitted first in code that declares anything globally.
+    DeclareGlobals,
+    /// Initialize a global `let` or `const`: `Property(name)`,
+    /// `[value] -> []`.
+    InitGlobalLex,
+    /// Copy a block function to its Annex B.3.3.2 global `var`:
+    /// `Property(name)`, `[value] -> []`. Sets the global object's
+    /// property, unless `name` is lexically declared in the realm or
+    /// `DeclareGlobals` could not declare it.
+    StoreGlobalAnnexB,
 
     // Property operations
     /// Get a property. `Property(name)`: `[obj] -> [value]`; no operand:
@@ -842,6 +961,12 @@ pub enum OpCode {
     /// property holding `undefined`, unless it already has one (ES5 10.5
     /// step 5).
     DeclareEvalVar,
+    /// Copy a block function of non-strict direct eval code to its Annex
+    /// B.3.3.3 `var`: `With { name, count }`, `[value] -> []`. Sets `name`
+    /// on the object at position `count` of the with chain (as for
+    /// `DeclareEvalVar`, counting the eval code's own `with` objects), the
+    /// caller's variable object, without consulting any other.
+    StoreEvalVar,
 
     // Iteration
     /// Initialize for-in iteration: `[obj] -> [s1, s2]`. The iteration state
