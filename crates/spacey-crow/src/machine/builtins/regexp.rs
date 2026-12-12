@@ -62,6 +62,7 @@ use crate::compiler::{Constant, FunctionTemplate};
 use crate::machine::builtins::{
     define_constructor, define_method, new_string_from_units, range_error, to_integer, type_error,
 };
+use crate::machine::function::STACK_OVERFLOW;
 use crate::machine::realm::Intrinsic;
 use crate::machine::regex::{Captures, CompileError, Exec, MatchError, PatternError, Regex};
 use crate::machine::{
@@ -253,6 +254,8 @@ fn compile(
         Ok(regex) => Ok(Ok(regex)),
         Err(CompileError::Syntax(e)) => Ok(Err(e)),
         Err(CompileError::Stopped) => Err(stopped.expect("the hook threw")),
+        // Out of stack, as when a call nests too deep.
+        Err(CompileError::StackExhausted) => Err(range_error(cx, STACK_OVERFLOW)),
     }
 }
 
@@ -1359,5 +1362,22 @@ mod tests {
         let src = "var arg = {toString: function () { gc(); return \"[a-z]\"; }};
                    \"1b\".match(arg)[0] + \"1b\".search(arg);";
         assert_eq!(ok_gc(src), "b1");
+    }
+
+    #[test]
+    fn test_compile_out_of_stack_throws_a_range_error() {
+        let mut cx = Context::new();
+        let _scope = crate::stack_budget::StackScope::enter();
+        cx.vm.stack_budget = 0;
+        let pattern: Vec<u16> = "(a)".encode_utf16().collect();
+        assert!(super::compile(&mut cx, &pattern, &[]).is_err());
+        let thrown = cx.take_exception().expect("a pending exception");
+        let thrown = thrown.as_object().expect("an error object");
+        let (name, message) = (cx.key("name"), cx.key("message"));
+        let name = cx.get(thrown, name).unwrap();
+        let message = cx.get(thrown, message).unwrap();
+        let text = |v: crate::machine::Value| v.as_string().unwrap().to_rust_string_lossy();
+        assert_eq!(text(name), "RangeError");
+        assert_eq!(text(message), super::STACK_OVERFLOW);
     }
 }

@@ -105,7 +105,7 @@ pub(crate) const DEFAULT_STACK_LIMIT: usize = 10_000;
 /// The example is the unit test `tests::doc_max_rust_depth`.
 pub(crate) const MAX_RUST_DEPTH: usize = 512;
 
-const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
+pub(crate) const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
 
 /// The arguments of a call to a native function.
 ///
