@@ -11,7 +11,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use spacey_crow::lexer::{Scanner, TokenKind};
+use spacey_satellite::lexer::{Scanner, TokenKind};
 
 fuzz_target!(|source: &str| {
     let mut scanner = Scanner::new(source);

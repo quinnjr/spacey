@@ -10,7 +10,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use spacey_crow::parser::Parser;
+use spacey_satellite::parser::Parser;
 
 fuzz_target!(|source: &str| {
     let _ = Parser::new(source).parse_program();

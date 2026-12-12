@@ -1,5 +1,7 @@
 # Stage D: Crow's bindings on Spacey — design
 
+> Written before the rename: read `spacey-crow` as `spacey-satellite` and "Crow" as Satellite.
+
 Date: 2026-12-03. Parent spec: `2026-12-02-spacey-only-servo-design.md`
 (section "Porting Servo (stages D and F)"). That document predates the
 rename; read its `spacey-servo` as `spacey_crow::bindings` and its "Servo"

@@ -307,7 +307,7 @@ Cannot be used as identifiers in strict mode:
 ## Test262 ES5 Coverage
 
 The ES5 additions above are covered by `tests/es5_compliance.js`, gated by
-`test_es5_compliance_full` in `crates/spacey-crow/tests/es5_compliance_test.rs`.
+`test_es5_compliance_full` in `crates/spacey-satellite/tests/es5_compliance_test.rs`.
 A Test262 runner does not exist yet; once it does, validate against Test262:
 
 ```bash

@@ -18,7 +18,7 @@ mod repl;
 mod test262;
 
 use owo_colors::OwoColorize;
-use spacey_crow::AsyncEngine;
+use spacey_satellite::AsyncEngine;
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;

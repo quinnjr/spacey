@@ -91,7 +91,7 @@ fn test_gc_collect_removes_unreachable_objects() { }
 /// # Examples
 ///
 /// ```
-/// use spacey_crow::Parser;
+/// use spacey_satellite::Parser;
 ///
 /// let mut parser = Parser::new("1 + 2");
 /// let expr = parser.parse_expression().unwrap();
@@ -102,7 +102,7 @@ fn test_gc_collect_removes_unreachable_objects() { }
 /// Returns `ParseError` if the source contains invalid syntax:
 ///
 /// ```
-/// use spacey_crow::Parser;
+/// use spacey_satellite::Parser;
 ///
 /// let mut parser = Parser::new("1 +");
 /// assert!(parser.parse_expression().is_err());
@@ -140,7 +140,7 @@ pub fn parse_expression(&mut self) -> Result<Expression, ParseError> { }
 
 ```rust
 /// ```
-/// # use spacey_crow::Engine;
+/// # use spacey_satellite::Engine;
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let engine = Engine::new();
 /// let result = engine.eval("1 + 1")?;

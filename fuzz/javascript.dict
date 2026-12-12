@@ -1,4 +1,4 @@
-# libFuzzer dictionary of JavaScript tokens for the spacey-crow targets.
+# libFuzzer dictionary of JavaScript tokens for the spacey-satellite targets.
 "break"
 "case"
 "catch"
