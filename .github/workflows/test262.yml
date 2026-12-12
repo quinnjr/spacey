@@ -1,10 +1,11 @@
-name: Test262
+name: Test262 report
+
+# A weekly report against Test262's latest `main`, for information only. The
+# pinned-commit gates for the ES5 and ES2015 subsets run in ci.yml on every
+# push and pull request; this shows the whole suite's pass rate and how the
+# ES2015 subset fares on newer tests before the pin is moved.
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   schedule:
     # Run weekly on Sundays at 00:00 UTC
     - cron: '0 0 * * 0'
@@ -36,33 +37,37 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-test262-
 
-      - name: Clone Test262
-        run: |
-          git clone --depth 1 https://github.com/tc39/test262.git tests/test262
+      - name: Fetch the latest Test262
+        run: TEST262_REF=main scripts/fetch-test262.sh
 
       - name: Build release binary
         run: cargo build --release
 
-      - name: Run Test262 (subset)
+      - name: Run the whole suite and the ES2015 subset
+        # Failures are expected here; the report is the result.
         run: |
-          echo "Test262 runner not yet implemented"
-          echo "This workflow will run the ECMAScript conformance test suite"
-          echo "once the test harness is implemented."
-          # TODO: Implement test262 runner
-          # cargo run --release -- --test262 tests/test262/test
-        continue-on-error: true
+          tests=(tests/test262/test/built-ins tests/test262/test/language tests/test262/test/annexB)
+          {
+            echo "## Test262 report"
+            echo
+            echo "Test262 $(git -C tests/test262 rev-parse --short HEAD)"
+            echo
+            echo "### Whole suite"
+            echo '```'
+            target/release/spacey --test262 --quiet --failures all-failures.txt "${tests[@]}" || true
+            echo '```'
+            echo
+            echo "### ES2015 subset against tests/test262-es2015-expected.txt"
+            echo '```'
+            target/release/spacey --test262 --es2015 --quiet \
+              --expect tests/test262-es2015-expected.txt "${tests[@]}" || true
+            echo '```'
+          } | tee test262-report.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Generate compliance report
-        run: |
-          echo "## Test262 Compliance Report" > test262-report.md
-          echo "" >> test262-report.md
-          echo "Test262 runner pending implementation." >> test262-report.md
-          echo "" >> test262-report.md
-          echo "See [TODO.md](TODO.md) for implementation roadmap." >> test262-report.md
-
-      - name: Upload compliance report
+      - name: Upload the report
         uses: actions/upload-artifact@v4
         with:
           name: test262-report
-          path: test262-report.md
-
+          path: |
+            test262-report.md
+            all-failures.txt

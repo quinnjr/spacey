@@ -119,7 +119,7 @@ fn test_options_parse_defaults_and_values() {
         "b".into(),
     ])
     .unwrap();
-    assert!(options.es5_only && options.quiet);
+    assert!(options.subset == Subset::Es5 && options.quiet);
     assert_eq!(options.jobs, 3);
     assert_eq!(options.timeout, Duration::from_millis(1500));
     assert_eq!(options.failures_out, Some(PathBuf::from("out.txt")));
@@ -127,7 +127,7 @@ fn test_options_parse_defaults_and_values() {
     assert_eq!(options.paths, [PathBuf::from("a"), PathBuf::from("b")]);
 
     let defaults = options_for(&["x"]);
-    assert!(!defaults.es5_only && !defaults.quiet);
+    assert!(defaults.subset == Subset::All && !defaults.quiet);
     assert!(defaults.jobs >= 1);
     assert_eq!(defaults.timeout, Duration::from_secs(10));
 }
@@ -167,31 +167,80 @@ fn test_modes_follow_flags() {
 #[test]
 fn test_skip_reason_filters_unsupported_and_non_es5_tests() {
     assert_eq!(
-        skip_reason(&meta("flags: [module]"), false),
+        skip_reason(&meta("flags: [module]"), Subset::All),
         Some(SkipReason::Module)
     );
     assert_eq!(
-        skip_reason(&meta("flags: [async]"), false),
+        skip_reason(&meta("flags: [async]"), Subset::All),
         Some(SkipReason::Async)
     );
     assert_eq!(
-        skip_reason(&meta("flags: [CanBlockIsTrue]"), false),
+        skip_reason(&meta("flags: [CanBlockIsTrue]"), Subset::All),
         Some(SkipReason::CanBlock)
     );
-    assert_eq!(skip_reason(&meta("esid: x"), false), None);
+    assert_eq!(skip_reason(&meta("esid: x"), Subset::All), None);
     assert_eq!(
-        skip_reason(&meta("esid: x"), true),
+        skip_reason(&meta("esid: x"), Subset::Es5),
         Some(SkipReason::NotEs5)
     );
     assert_eq!(
-        skip_reason(&meta("es5id: 1\nfeatures: [Symbol]"), true),
+        skip_reason(&meta("es5id: 1\nfeatures: [Symbol]"), Subset::Es5),
         Some(SkipReason::NotEs5)
     );
-    assert_eq!(skip_reason(&meta("es5id: 1"), true), None);
+    assert_eq!(skip_reason(&meta("es5id: 1"), Subset::Es5), None);
     assert_eq!(SkipReason::NotEs5.to_string(), "not an ES5 test");
     assert_eq!(SkipReason::Module.to_string(), "module");
     assert_eq!(SkipReason::Async.to_string(), "async");
     assert_eq!(SkipReason::CanBlock.to_string(), "needs blocking agents");
+}
+
+#[test]
+fn test_skip_reason_es2015_accepts_only_es2015_features() {
+    let es2015 = |yaml: &str| skip_reason(&meta(yaml), Subset::Es2015);
+    assert_eq!(es2015("esid: x"), None);
+    assert_eq!(es2015("es5id: 1"), None);
+    assert_eq!(
+        es2015("features: [let, Symbol.iterator, cross-realm]"),
+        None
+    );
+    assert_eq!(es2015("features: [async-functions]"), None);
+    assert_eq!(
+        es2015("features: [let, exponentiation]"),
+        Some(SkipReason::NotEs2015)
+    );
+    assert_eq!(
+        es2015("features: [tail-call-optimization]"),
+        Some(SkipReason::NotEs2015)
+    );
+    assert_eq!(es2015("flags: [module]"), Some(SkipReason::Module));
+    assert_eq!(
+        SkipReason::NotEs2015.to_string(),
+        "needs a feature outside ES2015"
+    );
+}
+
+#[test]
+fn test_es2015_features_are_sorted_and_unique() {
+    assert!(ES2015_FEATURES.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[test]
+fn test_options_parse_subset_flags() {
+    assert_eq!(options_for(&["--es2015", "x"]).subset, Subset::Es2015);
+    assert_eq!(options_for(&["--es5", "--es5", "x"]).subset, Subset::Es5);
+    let both = |args: [&str; 3]| {
+        Options::parse(&args.map(String::from))
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        both(["--es5", "--es2015", "x"]),
+        "--es5 and --es2015 cannot be combined"
+    );
+    assert_eq!(
+        both(["--es2015", "--es5", "x"]),
+        "--es5 and --es2015 cannot be combined"
+    );
 }
 
 #[test]
@@ -204,9 +253,9 @@ fn test_build_source_orders_harness_and_mode() {
     assert!(!sloppy.contains("use strict"));
     let assert_at = sloppy.find("assert.sameValue").unwrap();
     let sta_at = sloppy.find("function Test262Error").unwrap();
-    let shim_at = sloppy.find("var $262").unwrap();
     let include_at = sloppy.find("function double").unwrap();
-    assert!(assert_at < sta_at && sta_at < shim_at && shim_at < include_at);
+    assert!(assert_at < sta_at && sta_at < include_at);
+    assert!(!sloppy.contains("$262"), "$262 is installed natively");
     assert!(sloppy.ends_with("TEST"));
 
     let strict = build_source(&harness, &meta, "TEST", Mode::Strict).unwrap();
@@ -415,7 +464,7 @@ fn test_run_tests_judges_each_mode() {
     assert_eq!(keys, sorted);
 
     let mut es5 = options;
-    es5.es5_only = true;
+    es5.subset = Subset::Es5;
     let (es5_outcomes, es5_report) = run_all(&checkout, &es5);
     // bad.js fails on its frontmatter before it can be filtered.
     assert_eq!(es5_outcomes.len(), 7);

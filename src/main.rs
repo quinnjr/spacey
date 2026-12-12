@@ -196,6 +196,10 @@ fn print_help() {
     println!("{}", "TEST262 OPTIONS:".white().bold());
     println!("    {:20} Only tests written against ES5", "--es5".cyan());
     println!(
+        "    {:20} Only tests of ES2015 features (and async functions)",
+        "--es2015".cyan()
+    );
+    println!(
         "    {:20} Worker threads (default: one per core)",
         "-j, --jobs <N>".cyan()
     );

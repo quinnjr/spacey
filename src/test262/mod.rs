@@ -13,10 +13,18 @@
 //!
 //! Get a checkout with `scripts/fetch-test262.sh`. With `--es5`, only
 //! tests written against ES5 (those with an `es5id` and no `features`) run.
+//! With `--es2015`, only tests whose `features` all belong to ES2015 (see
+//! [`ES2015_FEATURES`]) run; Test262 tags every feature added after ES2015,
+//! so untagged tests are included.
+//!
+//! The `$262` host object is native (see [`host`]): `evalScript` runs its
+//! source as a separate script, `createRealm` makes a new realm with its
+//! own `$262`, and `gc` collects.
 //! A file of known failures (`--expect`) makes the run fail only on new
 //! failures and reports the ones that started passing, so the pass rate can
 //! be tracked as it improves.
 
+pub mod host;
 pub mod metadata;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -34,22 +42,6 @@ use spacey_crow::{Engine, Error, InterruptHandle};
 
 use metadata::{Metadata, Phase};
 
-/// Defines the `$262` host object the tests may use. Only what a single
-/// realm script host can offer is real; the rest throws so the test fails
-/// visibly.
-const HOST_SHIM: &str = r#"
-var $262 = {
-    global: this,
-    evalScript: function (source) { return (0, eval)(source); },
-    gc: function () {},
-    createRealm: function () { throw new Test262Error("$262.createRealm is not supported"); },
-    detachArrayBuffer: function () {
-        throw new Test262Error("$262.detachArrayBuffer is not supported");
-    },
-    agent: {}
-};
-"#;
-
 /// The stack size of a worker thread; deep-recursion tests need room for
 /// the engine's stack budget to trip before the thread overflows.
 const WORKER_STACK: usize = 8 << 20;
@@ -59,8 +51,8 @@ const WORKER_STACK: usize = 8 << 20;
 pub struct Options {
     /// Test files or directories, inside one Test262 checkout.
     pub paths: Vec<PathBuf>,
-    /// Run only the tests written against ES5.
-    pub es5_only: bool,
+    /// Which tests run.
+    pub subset: Subset,
     /// The number of worker threads.
     pub jobs: usize,
     /// How long one test may run before it is interrupted.
@@ -95,7 +87,7 @@ impl Options {
     pub fn parse(args: &[String]) -> Result<Options, UsageError> {
         let mut options = Options {
             paths: Vec::new(),
-            es5_only: false,
+            subset: Subset::All,
             jobs: thread::available_parallelism().map_or(1, |n| n.get()),
             timeout: Duration::from_secs(10),
             failures_out: None,
@@ -110,7 +102,8 @@ impl Options {
                     .ok_or_else(|| UsageError(format!("{name} requires a value")))
             };
             match arg.as_str() {
-                "--es5" => options.es5_only = true,
+                "--es5" => options.select(Subset::Es5)?,
+                "--es2015" => options.select(Subset::Es2015)?,
                 "-q" | "--quiet" => options.quiet = true,
                 "-j" | "--jobs" => {
                     let jobs = value(arg)?;
@@ -141,7 +134,99 @@ impl Options {
         }
         Ok(options)
     }
+
+    /// Records the `--es5` or `--es2015` choice; the two exclude each other.
+    fn select(&mut self, subset: Subset) -> Result<(), UsageError> {
+        if self.subset != Subset::All && self.subset != subset {
+            return Err(UsageError(
+                "--es5 and --es2015 cannot be combined".to_owned(),
+            ));
+        }
+        self.subset = subset;
+        Ok(())
+    }
 }
+
+/// Which tests of the checkout a run includes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Subset {
+    /// Every test the runner can run.
+    All,
+    /// Tests written against ES5: an `es5id` and no `features` (`--es5`).
+    Es5,
+    /// Tests whose `features` are all in [`ES2015_FEATURES`] (`--es2015`).
+    Es2015,
+}
+
+/// The Test262 feature tags `--es2015` accepts, sorted: the ES2015
+/// language features and built-ins, plus `async-functions` (ES2017, part of
+/// the ES2015 target in `docs/specs/2026-12-12-es2015-design.md`) and
+/// `cross-realm` (a host capability `$262.createRealm` provides).
+pub const ES2015_FEATURES: &[&str] = &[
+    "ArrayBuffer",
+    "DataView",
+    "DataView.prototype.getFloat32",
+    "DataView.prototype.getFloat64",
+    "DataView.prototype.getInt16",
+    "DataView.prototype.getInt32",
+    "DataView.prototype.getInt8",
+    "DataView.prototype.getUint16",
+    "DataView.prototype.getUint32",
+    "DataView.prototype.setUint8",
+    "Float32Array",
+    "Float64Array",
+    "Int16Array",
+    "Int32Array",
+    "Int8Array",
+    "Map",
+    "Object.is",
+    "Promise",
+    "Proxy",
+    "Reflect",
+    "Reflect.construct",
+    "Reflect.set",
+    "Reflect.setPrototypeOf",
+    "Set",
+    "String.fromCodePoint",
+    "String.prototype.endsWith",
+    "String.prototype.includes",
+    "Symbol",
+    "Symbol.hasInstance",
+    "Symbol.isConcatSpreadable",
+    "Symbol.iterator",
+    "Symbol.match",
+    "Symbol.replace",
+    "Symbol.search",
+    "Symbol.species",
+    "Symbol.split",
+    "Symbol.toPrimitive",
+    "Symbol.toStringTag",
+    "Symbol.unscopables",
+    "TypedArray",
+    "Uint16Array",
+    "Uint32Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "WeakMap",
+    "WeakSet",
+    "__proto__",
+    "arrow-function",
+    "async-functions",
+    "class",
+    "computed-property-names",
+    "const",
+    "cross-realm",
+    "default-parameters",
+    "destructuring-assignment",
+    "destructuring-binding",
+    "for-of",
+    "generators",
+    "let",
+    "new.target",
+    "rest-parameters",
+    "super",
+    "template",
+];
 
 /// The mode a test runs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -176,6 +261,8 @@ pub enum Outcome {
 pub enum SkipReason {
     /// `--es5` and the test is not an ES5 test.
     NotEs5,
+    /// `--es2015` and the test needs a feature outside ES2015.
+    NotEs2015,
     /// The test is a module.
     Module,
     /// The test is asynchronous.
@@ -188,6 +275,7 @@ impl fmt::Display for SkipReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             SkipReason::NotEs5 => "not an ES5 test",
+            SkipReason::NotEs2015 => "needs a feature outside ES2015",
             SkipReason::Module => "module",
             SkipReason::Async => "async",
             SkipReason::CanBlock => "needs blocking agents",
@@ -313,7 +401,7 @@ fn is_test_file(path: &Path) -> bool {
 }
 
 /// Why a test is skipped, or `None` to run it.
-pub fn skip_reason(meta: &Metadata, es5_only: bool) -> Option<SkipReason> {
+pub fn skip_reason(meta: &Metadata, subset: Subset) -> Option<SkipReason> {
     if meta.has_flag("module") {
         return Some(SkipReason::Module);
     }
@@ -323,10 +411,22 @@ pub fn skip_reason(meta: &Metadata, es5_only: bool) -> Option<SkipReason> {
     if meta.has_flag("CanBlockIsTrue") {
         return Some(SkipReason::CanBlock);
     }
-    if es5_only && (meta.es5id.is_none() || !meta.features.is_empty()) {
-        return Some(SkipReason::NotEs5);
+    match subset {
+        Subset::All => None,
+        Subset::Es5 if meta.es5id.is_none() || !meta.features.is_empty() => {
+            Some(SkipReason::NotEs5)
+        }
+        Subset::Es5 => None,
+        Subset::Es2015
+            if meta
+                .features
+                .iter()
+                .any(|f| ES2015_FEATURES.binary_search(&f.as_str()).is_err()) =>
+        {
+            Some(SkipReason::NotEs2015)
+        }
+        Subset::Es2015 => None,
     }
-    None
 }
 
 /// The modes `meta` asks the test to run in.
@@ -342,8 +442,8 @@ pub fn modes(meta: &Metadata) -> Vec<Mode> {
     }
 }
 
-/// The script to run for a test: the harness, `$262` and the test's
-/// includes, then the test itself; strict mode puts a `"use strict";`
+/// The script to run for a test: the harness and the test's includes,
+/// then the test itself (`$262` is installed natively, see [`host`]); strict mode puts a `"use strict";`
 /// directive first so all of it is strict.
 ///
 /// # Errors
@@ -366,7 +466,6 @@ pub fn build_source(
         source.push_str(harness.get(name)?);
         source.push('\n');
     }
-    source.push_str(HOST_SHIM);
     for name in &meta.includes {
         source.push_str(harness.get(name)?);
         source.push('\n');
@@ -462,6 +561,9 @@ type Slot = Mutex<Option<(Instant, InterruptHandle)>>;
 fn evaluate(meta: &Metadata, source: &str, prelude: usize, slot: &Slot) -> Outcome {
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut engine = Engine::new();
+        engine.context().scope(|s| {
+            host::install(s);
+        });
         let handle = engine.context().interrupt_handle();
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), handle));
         let parse_negative = meta
@@ -505,7 +607,7 @@ fn run_file(
     root: &Path,
     path: &Path,
     harness: &Harness,
-    es5_only: bool,
+    subset: Subset,
     slot: &Slot,
 ) -> FileResult {
     let id = path
@@ -528,7 +630,7 @@ fn run_file(
         Ok(meta) => meta,
         Err(e) => return fail(Mode::Sloppy, format!("bad frontmatter: {e}")),
     };
-    if let Some(reason) = skip_reason(&meta, es5_only) {
+    if let Some(reason) = skip_reason(&meta, subset) {
         return FileResult::Skipped(reason);
     }
     let results = modes(&meta)
@@ -622,7 +724,7 @@ pub fn run_tests(root: &Path, files: &[PathBuf], harness: &Harness, options: &Op
                             let Some(path) = files.get(i) else {
                                 break;
                             };
-                            let result = run_file(root, path, harness, options.es5_only, slot);
+                            let result = run_file(root, path, harness, options.subset, slot);
                             let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
                             match result {
                                 FileResult::Ran(results) => report.results.extend(results),
