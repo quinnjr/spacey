@@ -521,6 +521,16 @@ fn silence_worker_panics() {
     });
 }
 
+/// Sets its flag when dropped, so that the watchdog stops however
+/// [`run_tests`] leaves its thread scope, even by a panic.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Runs `files` (inside the checkout at `root`) on `options.jobs` threads.
 pub fn run_tests(root: &Path, files: &[PathBuf], harness: &Harness, options: &Options) -> Report {
     let next = AtomicUsize::new(0);
@@ -545,6 +555,9 @@ pub fn run_tests(root: &Path, files: &[PathBuf], harness: &Harness, options: &Op
                 thread::sleep(Duration::from_millis(50));
             }
         });
+        // A worker that panics or fails to spawn unwinds out of the scope
+        // closure; the watchdog must stop then too, or the scope never ends.
+        let finished = SetOnDrop(&done);
 
         let workers: Vec<_> = slots
             .iter()
@@ -577,7 +590,7 @@ pub fn run_tests(root: &Path, files: &[PathBuf], harness: &Harness, options: &Op
                 panic::resume_unwind(payload);
             }
         }
-        done.store(true, Ordering::Relaxed);
+        drop(finished);
         if let Err(payload) = watchdog.join() {
             panic::resume_unwind(payload);
         }

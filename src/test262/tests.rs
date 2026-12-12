@@ -482,3 +482,21 @@ fn test_main_rejects_bad_setups() {
             .contains("absent.txt")
     );
 }
+
+#[test]
+fn test_set_on_drop_stops_a_waiting_thread_when_the_scope_panics() {
+    let done = AtomicBool::new(false);
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let _finished = SetOnDrop(&done);
+            panic!("a worker failed to spawn");
+        });
+    }));
+    assert!(result.is_err());
+    assert!(done.load(Ordering::Relaxed));
+}
