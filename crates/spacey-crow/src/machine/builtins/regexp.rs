@@ -62,6 +62,7 @@ use crate::compiler::{Constant, FunctionTemplate};
 use crate::machine::builtins::{
     define_constructor, define_method, new_string_from_units, range_error, to_integer, type_error,
 };
+use crate::machine::function::STACK_OVERFLOW;
 use crate::machine::realm::Intrinsic;
 use crate::machine::regex::{Captures, CompileError, Exec, MatchError, PatternError, Regex};
 use crate::machine::{
@@ -239,7 +240,8 @@ fn compile(
 ) -> JsResult<Result<Regex, PatternError>> {
     let mut used = 0;
     let mut stopped: Option<Thrown> = None;
-    let result = Regex::compile(pattern, flags, &mut |steps| match regexp_step_hook(
+    let budget = cx.vm.stack_budget;
+    let result = Regex::compile(pattern, flags, budget, &mut |steps| match regexp_step_hook(
         cx, &mut used, steps,
     ) {
         Ok(()) => true,
@@ -252,6 +254,8 @@ fn compile(
         Ok(regex) => Ok(Ok(regex)),
         Err(CompileError::Syntax(e)) => Ok(Err(e)),
         Err(CompileError::Stopped) => Err(stopped.expect("the hook threw")),
+        // Out of stack, as when a call nests too deep.
+        Err(CompileError::StackExhausted) => Err(range_error(cx, STACK_OVERFLOW)),
     }
 }
 
@@ -352,7 +356,9 @@ fn compile_literal(
         return Ok(Ok(regex));
     }
     let (pattern, flags) = literal_parts(template, index);
-    let regex = match compile(cx, &units_of(pattern), &units_of(flags))? {
+    // The pattern is source text, which may encode lone surrogates.
+    let pattern = crate::lexer::source_text::decode_units(pattern);
+    let regex = match compile(cx, &pattern, &units_of(flags))? {
         Ok(regex) => Rc::new(regex),
         Err(e) => return Ok(Err(e.0)),
     };
@@ -1356,5 +1362,22 @@ mod tests {
         let src = "var arg = {toString: function () { gc(); return \"[a-z]\"; }};
                    \"1b\".match(arg)[0] + \"1b\".search(arg);";
         assert_eq!(ok_gc(src), "b1");
+    }
+
+    #[test]
+    fn test_compile_out_of_stack_throws_a_range_error() {
+        let mut cx = Context::new();
+        let _scope = crate::stack_budget::StackScope::enter();
+        cx.vm.stack_budget = 0;
+        let pattern: Vec<u16> = "(a)".encode_utf16().collect();
+        assert!(super::compile(&mut cx, &pattern, &[]).is_err());
+        let thrown = cx.take_exception().expect("a pending exception");
+        let thrown = thrown.as_object().expect("an error object");
+        let (name, message) = (cx.key("name"), cx.key("message"));
+        let name = cx.get(thrown, name).unwrap();
+        let message = cx.get(thrown, message).unwrap();
+        let text = |v: crate::machine::Value| v.as_string().unwrap().to_rust_string_lossy();
+        assert_eq!(text(name), "RangeError");
+        assert_eq!(text(message), super::STACK_OVERFLOW);
     }
 }

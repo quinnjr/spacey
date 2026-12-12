@@ -283,9 +283,11 @@ impl Realm {
         let function_prototype = heap.alloc(Object::new(
             Some(object_prototype),
             ObjectKind::Function(FunctionData {
+                // Not a constructor (ES5 15.3.4).
                 imp: FunctionImpl::Native {
                     f: NativeCode::Raw(call),
                     slots: Box::new([]),
+                    constructor: false,
                 },
                 realm,
             }),

@@ -1,5 +1,6 @@
 //! The scanner that produces tokens from source text.
 
+use super::source_text::{self, Escape, MARK};
 use super::{Span, Token, TokenKind};
 
 /// A scanner that tokenizes JavaScript source code.
@@ -73,7 +74,14 @@ impl<'a> Scanner<'a> {
 
     /// Returns the next token from the source.
     pub fn next_token(&mut self) -> Token {
-        self.skip_whitespace_and_comments();
+        let comment_start = self.current_pos;
+        if !self.skip_whitespace_and_comments() {
+            // An unterminated `/*` comment (ES5 7.4).
+            return Token::new(
+                TokenKind::Invalid,
+                Span::new(comment_start, self.current_pos),
+            );
+        }
 
         let start = self.current_pos;
 
@@ -120,7 +128,11 @@ impl<'a> Scanner<'a> {
             '0'..='9' => self.scan_number(ch),
 
             // Identifiers and keywords
-            _ if is_id_start(ch) => self.scan_identifier(ch),
+            _ if is_id_start(ch) => self.scan_identifier(ch, false),
+            '\\' => match self.scan_identifier_escape() {
+                Some(first) if is_id_start(first) => self.scan_identifier(first, true),
+                _ => TokenKind::Invalid,
+            },
 
             // Private identifiers
             '#' => self.scan_private_identifier(),
@@ -152,7 +164,9 @@ impl<'a> Scanner<'a> {
         iter.next().map(|(_, ch)| ch)
     }
 
-    fn skip_whitespace_and_comments(&mut self) {
+    /// Skips whitespace and comments up to the next token. Returns false if
+    /// a `/*` comment is not closed before the end of the source.
+    fn skip_whitespace_and_comments(&mut self) -> bool {
         loop {
             match self.peek() {
                 // WhiteSpace and LineTerminator (ES5 7.2, 7.3): Unicode
@@ -179,18 +193,23 @@ impl<'a> Scanner<'a> {
                             self.advance(); // consume '/'
                             self.advance(); // consume '*'
                             let mut prev = ' ';
+                            let mut closed = false;
                             while let Some(ch) = self.peek() {
                                 self.advance();
                                 if prev == '*' && ch == '/' {
+                                    closed = true;
                                     break;
                                 }
                                 prev = ch;
                             }
+                            if !closed {
+                                return false;
+                            }
                         }
-                        _ => break, // Not a comment, it's a division operator
+                        _ => return true, // Not a comment, it's a division operator
                     }
                 }
-                _ => break,
+                _ => return true,
             }
         }
     }
@@ -282,8 +301,9 @@ impl<'a> Scanner<'a> {
         // Scan the pattern until we find the closing '/'
         loop {
             match self.peek() {
-                None | Some('\n') | Some('\r') => {
-                    // Unterminated regex literal
+                None | Some('\n' | '\r' | '\u{2028}' | '\u{2029}') => {
+                    // Unterminated regex literal: no line terminator may
+                    // appear in one (ES5 7.8.5).
                     return Token::new(TokenKind::Invalid, Span::new(start, self.current_pos));
                 }
                 Some('/') if !in_char_class => {
@@ -292,11 +312,21 @@ impl<'a> Scanner<'a> {
                     break;
                 }
                 Some('\\') => {
-                    // Escape sequence - include both characters
+                    // Escape sequence - include both characters; the
+                    // escaped one may not be a line terminator.
                     self.advance();
                     pattern.push('\\');
-                    if let Some((_, ch)) = self.advance() {
-                        pattern.push(ch);
+                    match self.peek() {
+                        None | Some('\n' | '\r' | '\u{2028}' | '\u{2029}') => {
+                            return Token::new(
+                                TokenKind::Invalid,
+                                Span::new(start, self.current_pos),
+                            );
+                        }
+                        Some(ch) => {
+                            pattern.push(ch);
+                            self.advance();
+                        }
                     }
                 }
                 Some('[') => {
@@ -551,6 +581,8 @@ impl<'a> Scanner<'a> {
                             }
                         }
                         '\n' | '\u{2028}' | '\u{2029}' => {}
+                        // An escaped lone surrogate or mark stands for itself.
+                        MARK => units.push(self.decode_mark()),
                         // Any other character stands for itself.
                         _ => {
                             let mut buf = [0u16; 2];
@@ -558,6 +590,7 @@ impl<'a> Scanner<'a> {
                         }
                     }
                 }
+                Some((_, MARK)) => units.push(self.decode_mark()),
                 Some((_, ch)) => {
                     let mut buf = [0u16; 2];
                     units.extend_from_slice(ch.encode_utf16(&mut buf));
@@ -601,6 +634,28 @@ impl<'a> Scanner<'a> {
         value
     }
 
+    /// The code unit that a [`MARK`] just read stands for in encoded source
+    /// text (see `source_text`): it consumes the character after the mark
+    /// when the two form an escape.
+    fn decode_mark(&mut self) -> u16 {
+        match source_text::decode_escape(self.peek()) {
+            Some(escape) => {
+                self.advance();
+                match escape {
+                    Escape::Mark => MARK as u16,
+                    Escape::Surrogate(unit) => unit,
+                }
+            }
+            None => MARK as u16,
+        }
+    }
+
+    /// [`Scanner::decode_mark`] for a Rust string: a lone surrogate becomes
+    /// U+FFFD.
+    fn decode_mark_lossy(&mut self) -> char {
+        char::from_u32(u32::from(self.decode_mark())).unwrap_or(char::REPLACEMENT_CHARACTER)
+    }
+
     fn scan_template(&mut self) -> TokenKind {
         let mut value = String::new();
 
@@ -622,10 +677,12 @@ impl<'a> Scanner<'a> {
                             '\\' => value.push('\\'),
                             '`' => value.push('`'),
                             '$' => value.push('$'),
+                            MARK => value.push(self.decode_mark_lossy()),
                             _ => value.push(escaped),
                         }
                     }
                 }
+                Some((_, MARK)) => value.push(self.decode_mark_lossy()),
                 Some((_, ch)) => value.push(ch),
             }
         }
@@ -805,16 +862,64 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn scan_identifier(&mut self, first: char) -> TokenKind {
+    /// The character a `\uHHHH` or `\u{H...}` escape in an identifier
+    /// stands for, after its `\`: `None` if the escape is malformed or
+    /// names a surrogate or no character.
+    fn scan_identifier_escape(&mut self) -> Option<char> {
+        if self.peek() != Some('u') {
+            return None;
+        }
+        self.advance();
+        if self.peek() == Some('{') {
+            self.advance();
+            let mut value: u32 = 0;
+            let mut digits = 0;
+            while let Some(digit) = self.peek().and_then(|c| c.to_digit(16)) {
+                self.advance();
+                value = value.checked_mul(16)?.checked_add(digit)?;
+                digits += 1;
+            }
+            if digits == 0 || self.peek() != Some('}') {
+                return None;
+            }
+            self.advance();
+            return char::from_u32(value);
+        }
+        char::from_u32(u32::from(self.scan_hex_digits(4)?))
+    }
+
+    /// Scans an identifier, keyword or reserved word whose first character
+    /// `first` has been read; `escaped` if it was written as an escape.
+    /// A name spelt with escapes is never a keyword (ES5 7.6.1): one that
+    /// spells a reserved word is invalid, and one that spells a contextual
+    /// keyword is a plain identifier.
+    fn scan_identifier(&mut self, first: char, mut escaped: bool) -> TokenKind {
         let mut name = String::from(first);
 
-        while let Some(ch) = self.peek() {
-            if is_id_continue(ch) {
-                name.push(ch);
-                self.advance();
-            } else {
-                break;
+        loop {
+            match self.peek() {
+                Some(ch) if is_id_continue(ch) => {
+                    name.push(ch);
+                    self.advance();
+                }
+                Some('\\') => {
+                    self.advance();
+                    match self.scan_identifier_escape() {
+                        Some(ch) if is_id_continue(ch) => name.push(ch),
+                        _ => return TokenKind::Invalid,
+                    }
+                    escaped = true;
+                }
+                _ => break,
             }
+        }
+
+        if escaped {
+            return if is_reserved_word(&name) {
+                TokenKind::EscapedReservedWord(name)
+            } else {
+                TokenKind::Identifier(name)
+            };
         }
 
         // Check for JavaScript keywords first
@@ -905,6 +1010,50 @@ impl<'a> Scanner<'a> {
             TokenKind::PrivateIdentifier(name)
         }
     }
+}
+
+/// Whether `name` is a ReservedWord (ES5 7.6.1) outside strict code:
+/// a keyword, a future reserved word or a literal name.
+fn is_reserved_word(name: &str) -> bool {
+    matches!(
+        name,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+    )
 }
 
 /// Checks if a character can start an identifier.
@@ -1631,5 +1780,117 @@ mod tests {
         assert!(matches!(scanner.next_token().kind, TokenKind::Satisfies));
         assert!(matches!(scanner.next_token().kind, TokenKind::Out));
         assert!(matches!(scanner.next_token().kind, TokenKind::Accessor));
+    }
+
+    #[test]
+    fn test_identifier_unicode_escapes_decode_to_names() {
+        for (source, name) in [
+            (r"\u0061", "a"),
+            (r"impl\u0065ments", "implements"),
+            (r"\u{62}c", "bc"),
+            (r"\u0024\u0024", "$$"),
+            (r"a\u0062c", "abc"),
+        ] {
+            assert_eq!(
+                Scanner::new(source).next_token().kind,
+                TokenKind::Identifier(name.to_owned()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_identifier_escapes_must_name_identifier_characters() {
+        // An escaped reserved word is neither the keyword nor an identifier
+        // (ES5 7.6.1), only a property name.
+        for (source, word) in [
+            (r"v\u0061r", "var"),
+            (r"\u0074rue", "true"),
+            (r"cl\u{61}ss", "class"),
+        ] {
+            assert_eq!(
+                Scanner::new(source).next_token().kind,
+                TokenKind::EscapedReservedWord(word.to_owned()),
+                "{source}"
+            );
+        }
+        for source in [r"\u0031a", r"a\u002Db", r"\u00", r"\x61", r"a\"] {
+            assert_eq!(
+                Scanner::new(source).next_token().kind,
+                TokenKind::Invalid,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unterminated_block_comment_is_invalid() {
+        let mut scanner = Scanner::new("1 /* never closed");
+        assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 1.0));
+        assert_eq!(scanner.next_token().kind, TokenKind::Invalid);
+        let mut closed = Scanner::new("/* closed */ 2");
+        assert!(matches!(closed.next_token().kind, TokenKind::Number(n) if n == 2.0));
+    }
+
+    fn rescan_regex(body: &str) -> TokenKind {
+        let source = format!("x = /{body}/g");
+        let mut scanner = Scanner::new(&source);
+        scanner.next_token();
+        scanner.next_token();
+        let slash = scanner.next_token();
+        scanner.rescan_as_regex(slash.span.start).kind
+    }
+
+    #[test]
+    fn test_regex_literal_rejects_line_terminators() {
+        assert!(matches!(rescan_regex("a"), TokenKind::RegExp { .. }));
+        for body in [
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\nb",
+            "[\u{2028}]",
+            "a\\\nb",
+            "a\\\u{2028}b",
+        ] {
+            assert_eq!(rescan_regex(body), TokenKind::Invalid, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn test_string_literal_decodes_encoded_lone_surrogates() {
+        let units = [0x27, 0x61, 0xD800, 0x62, super::MARK as u16, 0x27];
+        let source = source_text::encode_units(&units);
+        assert_eq!(
+            Scanner::new(&source).next_token().kind,
+            TokenKind::StringUnits(vec![0x61, 0xD800, 0x62, super::MARK as u16])
+        );
+        // A mark that starts no escape stands for itself.
+        let lone_mark = format!("'{}a'", super::MARK);
+        assert_eq!(
+            Scanner::new(&lone_mark).next_token().kind,
+            TokenKind::String(format!("{}a", super::MARK))
+        );
+    }
+
+    #[test]
+    fn test_escaped_encoded_surrogate_stands_for_itself() {
+        // `'\` + lone surrogate + `'`, as eval builds it from a JS string.
+        let source = source_text::encode_units(&[0x27, 0x5C, 0xD800, 0x27]);
+        assert_eq!(
+            Scanner::new(&source).next_token().kind,
+            TokenKind::StringUnits(vec![0xD800])
+        );
+        let mark = super::MARK as u16;
+        let source = source_text::encode_units(&[0x27, 0x5C, mark, 0x27]);
+        assert_eq!(
+            Scanner::new(&source).next_token().kind,
+            TokenKind::String(super::MARK.to_string())
+        );
+        // In a template the surrogate cannot be kept.
+        let source = source_text::encode_units(&[0x60, 0x5C, 0xD800, mark, 0x60]);
+        assert_eq!(
+            Scanner::new(&source).next_token().kind,
+            TokenKind::Template(format!("\u{FFFD}{}", super::MARK))
+        );
     }
 }

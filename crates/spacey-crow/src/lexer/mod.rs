@@ -30,6 +30,7 @@
 //! ```
 
 mod scanner;
+pub mod source_text;
 mod token;
 
 // Documentation and test submodules

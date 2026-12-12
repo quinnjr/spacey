@@ -109,7 +109,7 @@ pub(crate) fn define_method(
     arity: u32,
     f: NativeFn,
 ) -> Gc<Object> {
-    let function = cx.new_native_function(name, arity, f, &[]);
+    let function = cx.new_native_method(name, arity, f, &[]);
     define_hidden(cx, object, name, Value::object(function));
     function
 }
@@ -127,7 +127,7 @@ pub(crate) fn define_symbol_method(
     configurable: bool,
 ) -> Gc<Object> {
     let name = format!("[Symbol.{}]", which.name());
-    let function = cx.new_native_function(&name, arity, f, &[]);
+    let function = cx.new_native_method(&name, arity, f, &[]);
     let key = PropertyKey::Symbol(cx.well_known(which));
     let defined = object.define_own_property(
         key,
@@ -150,10 +150,10 @@ pub(crate) fn define_accessor(
     // Allocation never collects, so the getter needs no rooting while the
     // setter is made.
     let get = get.map_or(Value::UNDEFINED, |f| {
-        Value::object(cx.new_native_function(&format!("get {name}"), 0, f, &[]))
+        Value::object(cx.new_native_method(&format!("get {name}"), 0, f, &[]))
     });
     let set = set.map_or(Value::UNDEFINED, |f| {
-        Value::object(cx.new_native_function(&format!("set {name}"), 1, f, &[]))
+        Value::object(cx.new_native_method(&format!("set {name}"), 1, f, &[]))
     });
     define(
         cx,

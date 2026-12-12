@@ -143,7 +143,7 @@ impl Context {
 pub(crate) fn install(cx: &mut Context) {
     let console = cx.new_object();
     for (i, (name, _)) in LEVELS.iter().enumerate() {
-        let f = cx.new_native_function(name, 0, console_message, &[Value::number(i as f64)]);
+        let f = cx.new_native_method(name, 0, console_message, &[Value::number(i as f64)]);
         super::define_hidden(cx, console, name, Value::object(f));
     }
     let assert: NativeFn = console_assert;
@@ -156,7 +156,7 @@ pub(crate) fn install(cx: &mut Context) {
     }
     let global = cx.global();
     super::define_hidden(cx, global, "console", Value::object(console));
-    let print = cx.new_native_function("print", 0, console_message, &[Value::number(0.0)]);
+    let print = cx.new_native_method("print", 0, console_message, &[Value::number(0.0)]);
     super::define_hidden(cx, global, "print", Value::object(print));
 }
 

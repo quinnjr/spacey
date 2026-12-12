@@ -15,6 +15,7 @@
 //! - Parallel compilation support
 
 mod repl;
+mod test262;
 
 use owo_colors::OwoColorize;
 use spacey_crow::AsyncEngine;
@@ -56,6 +57,7 @@ async fn main() -> ExitCode {
                         run_eval(&args[2]).await
                     }
                 }
+                "--test262" => run_test262(args[2..].to_vec()).await,
                 _ if arg.starts_with('-') => {
                     eprintln!("{}: unknown option '{}'", "Error".red().bold(), arg.cyan());
                     eprintln!("Use {} for usage information", "--help".cyan());
@@ -107,6 +109,24 @@ async fn run_file(path: &str) -> ExitCode {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Run Test262 tests (see [`test262`]). The runner keeps every core busy
+/// with its own threads, so it runs off the async executor.
+async fn run_test262(args: Vec<String>) -> ExitCode {
+    let run = tokio::task::spawn_blocking(move || test262::main(&args)).await;
+    match run {
+        Ok(Ok(true)) => ExitCode::SUCCESS,
+        Ok(Ok(false)) => ExitCode::FAILURE,
+        Ok(Err(message)) => {
+            eprintln!("{}: {}", "Error".red().bold(), message);
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("{}: test262 runner failed: {}", "Error".red().bold(), e);
             ExitCode::FAILURE
         }
     }
@@ -167,6 +187,31 @@ fn print_help() {
         "    {:20} Evaluate JavaScript code",
         "-e, --eval <CODE>".cyan()
     );
+    println!(
+        "    {:20} Run Test262 tests (see below)",
+        "--test262 <PATH>...".cyan()
+    );
+    println!();
+
+    println!("{}", "TEST262 OPTIONS:".white().bold());
+    println!("    {:20} Only tests written against ES5", "--es5".cyan());
+    println!(
+        "    {:20} Worker threads (default: one per core)",
+        "-j, --jobs <N>".cyan()
+    );
+    println!(
+        "    {:20} Seconds before a test is interrupted (default: 10)",
+        "--timeout <SECS>".cyan()
+    );
+    println!(
+        "    {:20} Write the failing tests to FILE",
+        "--failures <FILE>".cyan()
+    );
+    println!(
+        "    {:20} Fail only on failures not listed in FILE",
+        "--expect <FILE>".cyan()
+    );
+    println!("    {:20} Do not print each failure", "-q, --quiet".cyan());
     println!();
 
     println!("{}", "ARGUMENTS:".white().bold());

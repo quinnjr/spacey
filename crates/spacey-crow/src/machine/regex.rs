@@ -58,9 +58,15 @@ use std::sync::OnceLock;
 use rustc_hash::FxHashMap;
 
 use crate::machine::convert::is_str_whitespace;
+use crate::stack_budget;
 
-/// The deepest nesting of groups and lookaheads a pattern may have.
-pub(crate) const MAX_NESTING: usize = 128;
+/// The deepest nesting of groups and lookaheads a pattern may have (more
+/// than Test262's ES5 tests, 200, need). Parsing and compiling recurse once
+/// per level, so each level also checks the caller's stack budget (see
+/// [`crate::stack_budget`]): a pattern compiled when the stack is already
+/// deep fails with [`CompileError::StackExhausted`] before the thread could
+/// overflow.
+pub(crate) const MAX_NESTING: usize = 256;
 
 /// How many matcher or compiler steps pass between two calls of the step
 /// hook.
@@ -90,6 +96,9 @@ pub(crate) enum CompileError {
     Syntax(PatternError),
     /// The step hook asked the compiler to stop.
     Stopped,
+    /// Parsing or compiling would use more stack than the budget leaves:
+    /// not a fault of the pattern, but of how deep the caller already is.
+    StackExhausted,
 }
 
 impl From<PatternError> for CompileError {
@@ -450,27 +459,37 @@ impl Regex {
     ///
     /// # Errors
     ///
-    /// As [`Regex::compile`], but never stops.
+    /// As [`Regex::compile`], but never stops. It checks no stack budget:
+    /// [`MAX_NESTING`] alone bounds its recursion, which suits the small
+    /// patterns it is for (realm setup compiles the empty one, at any
+    /// stack depth).
     pub(crate) fn new(pattern: &[u16], flags: &[u16]) -> Result<Regex, PatternError> {
-        match Regex::compile(pattern, flags, &mut |_| true) {
+        match Regex::compile(pattern, flags, usize::MAX, &mut |_| true) {
             Ok(regex) => Ok(regex),
             Err(CompileError::Syntax(e)) => Err(e),
-            Err(CompileError::Stopped) => unreachable!("the hook never stops"),
+            Err(CompileError::Stopped | CompileError::StackExhausted) => {
+                unreachable!("no hook stops and no budget runs out")
+            }
         }
     }
 
     /// Compiles `pattern` with `flags`. `hook` is called with the steps
     /// taken since its last call, every [`TICK_INTERVAL`] steps and at the
-    /// end; when it returns `false` compiling stops.
+    /// end; when it returns `false` compiling stops. Parsing and compiling
+    /// use at most `stack_budget` bytes of stack below the outermost engine
+    /// entry (see [`crate::stack_budget`]).
     ///
     /// # Errors
     ///
     /// [`CompileError::Syntax`] for flags other than `g`, `i` and `m` (each
-    /// at most once) and for patterns that do not parse or nest deeper than
-    /// [`MAX_NESTING`]; [`CompileError::Stopped`] when the hook stopped it.
+    /// at most once) and for patterns that do not parse, nest deeper than
+    /// [`MAX_NESTING`]; [`CompileError::StackExhausted`] when they need more
+    /// stack than the budget leaves; [`CompileError::Stopped`] when the
+    /// hook stopped it.
     pub(crate) fn compile(
         pattern: &[u16],
         flags: &[u16],
+        stack_budget: usize,
         hook: &mut dyn FnMut(u64) -> bool,
     ) -> Result<Regex, CompileError> {
         let (global, ignore_case, multiline) = parse_flags(flags)?;
@@ -484,8 +503,14 @@ impl Regex {
             depth: 0,
             groups: 0,
             total_groups: count_groups(pattern),
+            stack_budget,
+            stack_exhausted: false,
         };
-        let node = parser.parse_disjunction()?;
+        let node = match parser.parse_disjunction() {
+            Ok(node) => node,
+            Err(_) if parser.stack_exhausted => return Err(CompileError::StackExhausted),
+            Err(e) => return Err(e.into()),
+        };
         if parser.pos < pattern.len() {
             // Only an unmatched `)` stops a top-level disjunction early.
             return Err(parser.error("Unmatched ')'").into());
@@ -499,6 +524,7 @@ impl Regex {
             closures: FxHashMap::default(),
             hook,
             steps: 0,
+            stack_budget,
         };
         compiler.emit_node(&node)?;
         compiler.insts.push(Inst::Match);
@@ -646,12 +672,29 @@ fn count_groups(pattern: &[u16]) -> u32 {
     count
 }
 
+/// The error for a pattern nested too deep.
+const TOO_LARGE: &str = "Regular expression too large";
+
+/// The error `what` about `pattern`, showing at most its first 64 units.
+fn pattern_error(pattern: &[u16], what: &str) -> PatternError {
+    const SHOWN: usize = 64;
+    let mut shown = String::from_utf16_lossy(&pattern[..pattern.len().min(SHOWN)]);
+    if pattern.len() > SHOWN {
+        shown.push_str("...");
+    }
+    PatternError(format!("Invalid regular expression: /{shown}/: {what}"))
+}
+
 struct Parser<'a> {
     src: &'a [u16],
     pos: usize,
     depth: usize,
     groups: u32,
     total_groups: u32,
+    /// See [`Regex::compile`].
+    stack_budget: usize,
+    /// Whether parsing stopped because the stack budget ran out.
+    stack_exhausted: bool,
 }
 
 fn hex_value(u: u16) -> Option<u32> {
@@ -670,12 +713,7 @@ enum ClassAtom {
 
 impl Parser<'_> {
     fn error(&self, what: &str) -> PatternError {
-        const SHOWN: usize = 64;
-        let mut shown = String::from_utf16_lossy(&self.src[..self.src.len().min(SHOWN)]);
-        if self.src.len() > SHOWN {
-            shown.push_str("...");
-        }
-        PatternError(format!("Invalid regular expression: /{shown}/: {what}"))
+        pattern_error(self.src, what)
     }
 
     fn peek(&self) -> Option<u16> {
@@ -830,7 +868,11 @@ impl Parser<'_> {
     fn parse_group(&mut self) -> Result<Node, PatternError> {
         self.depth += 1;
         if self.depth > MAX_NESTING {
-            return Err(self.error("Regular expression too large"));
+            return Err(self.error(TOO_LARGE));
+        }
+        if stack_budget::exceeds(self.stack_budget) {
+            self.stack_exhausted = true;
+            return Err(self.error("stack exhausted"));
         }
         let kind = if self.eat(b'?') {
             match self.peek() {
@@ -1024,6 +1066,8 @@ struct Compiler<'h> {
     closures: FxHashMap<Vec<(u16, u16)>, Ranges>,
     hook: &'h mut dyn FnMut(u64) -> bool,
     steps: u64,
+    /// See [`Regex::compile`].
+    stack_budget: usize,
 }
 
 impl Compiler<'_> {
@@ -1108,6 +1152,9 @@ impl Compiler<'_> {
 
     fn emit_node(&mut self, node: &Node) -> Result<(), CompileError> {
         self.tick(1)?;
+        if stack_budget::exceeds(self.stack_budget) {
+            return Err(CompileError::StackExhausted);
+        }
         match node {
             Node::Empty => {}
             Node::Char(_) | Node::Any | Node::Class(..) => {
@@ -1986,6 +2033,30 @@ mod tests {
     }
 
     #[test]
+    fn test_regex_compile_fails_cleanly_when_the_stack_budget_is_spent() {
+        use crate::stack_budget::DEFAULT_STACK_BUDGET;
+
+        let _scope = crate::stack_budget::StackScope::enter();
+        let compile_with = |pattern: &str, budget: usize| {
+            Regex::compile(&units(pattern), &[], budget, &mut |_| true)
+        };
+        // No stack left: the first group (or, without groups, the first
+        // node compiled) stops instead of recursing further, and the
+        // pattern is not blamed for it.
+        for pattern in ["(a)", "a"] {
+            assert_eq!(
+                compile_with(pattern, 0).err(),
+                Some(CompileError::StackExhausted),
+                "{pattern}"
+            );
+        }
+        let deep = "(".repeat(MAX_NESTING) + &")".repeat(MAX_NESTING);
+        assert!(compile_with(&deep, DEFAULT_STACK_BUDGET).is_ok());
+        // `Regex::new` checks no budget, so it works at any depth.
+        assert!(Regex::new(&[], &[]).is_ok());
+    }
+
+    #[test]
     fn test_regex_source_and_flags() {
         let re = compile("a/b[/]", "mig");
         assert_eq!(String::from_utf16_lossy(&re.source), "a\\/b[/]");
@@ -2111,15 +2182,25 @@ mod tests {
         let pattern = "[a-z\\u00e0-\\u00ff]x".repeat(5000);
         let mut total = 0u64;
         let mut calls = 0;
-        let re = Regex::compile(&units(&pattern), &units("i"), &mut |steps| {
-            total += steps;
-            calls += 1;
-            true
-        })
+        let re = Regex::compile(
+            &units(&pattern),
+            &units("i"),
+            crate::stack_budget::DEFAULT_STACK_BUDGET,
+            &mut |steps| {
+                total += steps;
+                calls += 1;
+                true
+            },
+        )
         .unwrap();
         assert!(calls > 1 && total > 5000, "{calls} calls, {total} steps");
         assert_eq!(re.group_count, 0);
-        let stopped = Regex::compile(&units(&pattern), &units("i"), &mut |_| false);
+        let stopped = Regex::compile(
+            &units(&pattern),
+            &units("i"),
+            crate::stack_budget::DEFAULT_STACK_BUDGET,
+            &mut |_| false,
+        );
         assert_eq!(stopped.err(), Some(CompileError::Stopped));
         // Case closures, distinct ones included, stay cheap.
         let distinct: String = (0..2000)

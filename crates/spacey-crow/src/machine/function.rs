@@ -105,7 +105,7 @@ pub(crate) const DEFAULT_STACK_LIMIT: usize = 10_000;
 /// The example is the unit test `tests::doc_max_rust_depth`.
 pub(crate) const MAX_RUST_DEPTH: usize = 512;
 
-const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
+pub(crate) const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
 
 /// The arguments of a call to a native function.
 ///
@@ -208,8 +208,14 @@ pub(crate) enum FunctionImpl {
         /// The script the function was defined in, for error locations.
         script: Rc<ScriptSource>,
     },
-    /// A Rust function and its slots.
-    Native { f: NativeCode, slots: Box<[Value]> },
+    /// A Rust function and its slots. `constructor` is false for the
+    /// built-in functions that are not constructors, which `new` rejects
+    /// (ES5 15).
+    Native {
+        f: NativeCode,
+        slots: Box<[Value]>,
+        constructor: bool,
+    },
     /// A bound function (ES5 15.3.4.5).
     Bound {
         target: Gc<Object>,
@@ -383,10 +389,33 @@ impl Context {
         let imp = FunctionImpl::Native {
             f,
             slots: slots.into(),
+            constructor: true,
         };
         // Allocation never collects, so `slots` need no rooting here.
         let function = self.new_function_object(imp);
         self.define_function_properties(function, name, arity);
+        function
+    }
+
+    /// Creates a native function object like
+    /// [`Context::new_native_function`] that is not a constructor: `new`
+    /// on it throws a `TypeError`, as on the built-in methods (ES5 15). The
+    /// result is not rooted.
+    pub(crate) fn new_native_method(
+        &mut self,
+        name: &str,
+        arity: u32,
+        f: NativeFn,
+        slots: &[Value],
+    ) -> Gc<Object> {
+        let function = self.new_native_function(name, arity, f, slots);
+        if let ObjectKind::Function(FunctionData {
+            imp: FunctionImpl::Native { constructor, .. },
+            ..
+        }) = &mut *function.kind_mut()
+        {
+            *constructor = false;
+        }
         function
     }
 
@@ -755,15 +784,22 @@ impl Context {
             let callee_value = self.vm.stack[base + 1];
             let target = match callee_value.as_object() {
                 Some(callee) => match &*callee.kind() {
-                    ObjectKind::Function(data) => Some(match &data.imp {
+                    ObjectKind::Function(data) => match &data.imp {
                         FunctionImpl::Script {
                             template, script, ..
-                        } => Target::Script(Arc::clone(template), Rc::clone(script), data.realm),
-                        FunctionImpl::Native { f, .. } => Target::Native(*f, data.realm),
+                        } => Some(Target::Script(
+                            Arc::clone(template),
+                            Rc::clone(script),
+                            data.realm,
+                        )),
+                        FunctionImpl::Native {
+                            constructor: false, ..
+                        } if construct => None,
+                        FunctionImpl::Native { f, .. } => Some(Target::Native(*f, data.realm)),
                         FunctionImpl::Bound { target, this, args } => {
-                            Target::Bound(*target, *this, args.clone())
+                            Some(Target::Bound(*target, *this, args.clone()))
                         }
-                    }),
+                    },
                     ObjectKind::Host(data) => {
                         let class = data.class();
                         let hook = if construct {
@@ -890,10 +926,17 @@ impl Context {
         result
     }
 
-    /// A short description of a value that is not callable, for messages.
+    /// A short description of a value that cannot be called (or, for a
+    /// function, constructed), for messages.
     fn describe_callee(&self, v: Value) -> &'static str {
         if v.is_null() {
             "null"
+        } else if v
+            .as_object()
+            .is_some_and(|o| matches!(&*o.kind(), ObjectKind::Function(_)))
+        {
+            // A built-in that is not a constructor.
+            "function"
         } else if v.is_object() {
             "object"
         } else {

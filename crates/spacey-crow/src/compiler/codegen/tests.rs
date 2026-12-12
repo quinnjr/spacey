@@ -1441,3 +1441,15 @@ fn test_interrupt_check_aborts_parse_and_compile() {
         Err(Error::Terminated)
     ));
 }
+
+#[test]
+fn test_return_outside_a_function_is_a_syntax_error() {
+    for src in ["return;", "if (true) { return 1; }", "{ return }"] {
+        assert!(
+            matches!(compile_source(src), Err(Error::SyntaxError(m)) if m.contains("Illegal return")),
+            "{src}"
+        );
+    }
+    compile_ok("function f() { return 1; }");
+    compile_ok("var f = function () { if (true) { return; } };");
+}

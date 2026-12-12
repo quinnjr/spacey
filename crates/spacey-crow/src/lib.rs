@@ -282,6 +282,35 @@ impl Engine {
         self.run(source, EVAL_ORIGIN, false)
     }
 
+    /// Parses and compiles `source` as a script without running it, so that
+    /// an early error (ES5 16) can be told from one thrown while running.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SyntaxError`] for a script with an early error, and
+    /// [`Error::Terminated`] when the engine was interrupted.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_crow::{Engine, Error};
+    ///
+    /// let mut engine = Engine::new();
+    /// assert!(engine.check("throw new SyntaxError('at run time');").is_ok());
+    /// assert!(matches!(engine.check("return;"), Err(Error::SyntaxError(_))));
+    /// assert!(matches!(engine.check("/(/;"), Err(Error::SyntaxError(_))));
+    /// // Nothing ran.
+    /// assert!(engine.check("var checked = 1;").is_ok());
+    /// assert!(matches!(engine.eval("checked;"), Err(Error::ReferenceError(_))));
+    /// ```
+    pub fn check(&mut self, source: &str) -> Result<(), Error> {
+        match self.context.check_syntax(source) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(Error::SyntaxError(message)),
+            Err(Thrown) => Err(self.take_error()),
+        }
+    }
+
     /// Evaluates the JavaScript file at `path`, named by its path in error
     /// reports. See [`Engine::eval`].
     ///

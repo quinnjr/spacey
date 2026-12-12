@@ -86,14 +86,26 @@ pub(crate) fn is_callable(v: Value) -> bool {
     })
 }
 
-/// Whether `v` has a `[[Construct]]`: a function, or a host object whose
-/// class has a `construct` hook.
+/// Whether `v` has a `[[Construct]]`: a function other than a built-in
+/// that is not a constructor (or a function bound to one), or a host
+/// object whose class has a `construct` hook.
 pub(crate) fn is_constructor(v: Value) -> bool {
-    v.as_object().is_some_and(|o| match &*o.kind() {
-        ObjectKind::Function(_) => true,
-        ObjectKind::Host(data) => data.class().construct.is_some(),
-        _ => false,
-    })
+    let Some(mut o) = v.as_object() else {
+        return false;
+    };
+    // A chain of bound functions is as long as script made it: walk it.
+    loop {
+        let next = match &*o.kind() {
+            ObjectKind::Function(data) => match &data.imp {
+                FunctionImpl::Native { constructor, .. } => return *constructor,
+                FunctionImpl::Bound { target, .. } => *target,
+                FunctionImpl::Script { .. } => return true,
+            },
+            ObjectKind::Host(data) => return data.class().construct.is_some(),
+            _ => return false,
+        };
+        o = next;
+    }
 }
 
 /// A seed for a context's `Math.random`: the time, a per-process counter
@@ -2140,5 +2152,19 @@ mod tests {
         let before = ctx.heap_live_count();
         ctx.new_object();
         assert_eq!(ctx.heap_live_count(), before + 1);
+    }
+
+    #[test]
+    fn test_is_constructor_walks_long_bound_chains_without_recursing() {
+        let mut ctx = Context::new();
+        let origin = crate::machine::ScriptOrigin { name: "t", line: 1 };
+        let build = |base: &str| {
+            format!("var f = {base}; for (var i = 0; i < 200000; i++) {{ f = f.bind(null); }} f")
+        };
+        let chain = ctx.evaluate(&build("function () {}"), &origin).unwrap();
+        assert!(is_constructor(chain));
+        let chain = ctx.evaluate(&build("Math.max"), &origin).unwrap();
+        assert!(!is_constructor(chain));
+        assert!(!is_constructor(num(1.0)));
     }
 }

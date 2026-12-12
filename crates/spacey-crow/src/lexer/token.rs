@@ -58,6 +58,10 @@ pub enum TokenKind {
     StringUnits(Vec<u16>),
     /// Template literal part
     Template(String),
+    /// A reserved word spelled with a Unicode escape (`\u0069f`): a property
+    /// name (an IdentifierName, ES5 7.6), but neither the keyword nor an
+    /// identifier
+    EscapedReservedWord(String),
     /// Regular expression literal
     RegExp {
         pattern: String,
@@ -305,7 +309,7 @@ impl TokenKind {
     /// ```
     pub fn identifier_name(&self) -> Option<&str> {
         Some(match self {
-            TokenKind::Identifier(name) => name,
+            TokenKind::Identifier(name) | TokenKind::EscapedReservedWord(name) => name,
             TokenKind::Await => "await",
             TokenKind::Break => "break",
             TokenKind::Case => "case",

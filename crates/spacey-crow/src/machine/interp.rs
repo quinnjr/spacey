@@ -485,12 +485,43 @@ impl Context {
     /// });
     /// ```
     pub(crate) fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
+        let source = crate::lexer::source_text::encode_str(source);
+        self.evaluate_with(&source, origin, false, false)
+    }
+
+    /// Parses and compiles `source` as script code without running it,
+    /// with every early error (ES5 16) checked: `Ok(Err(message))` holds
+    /// the message of the `SyntaxError` the script would throw before
+    /// running; `Err` is a termination.
+    pub(crate) fn check_syntax(&mut self, source: &str) -> JsResult<Result<(), String>> {
+        let source = crate::lexer::source_text::encode_str(source);
+        let entry = self.begin_entry();
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if self.interrupt.terminating {
+                return Err(Thrown);
+            }
+            let _scope = StackScope::enter();
+            self.enter_rust_call()?;
+            let compiled = self.compile_source(&source, false, false, None);
+            self.leave_rust_call();
+            compiled.map(|template| template.map(drop))
+        }));
+        self.end_entry(entry, result)
+    }
+
+    /// [`Context::evaluate`] for source text already encoded (see
+    /// [`crate::lexer::source_text`]), as `Function` builds it.
+    pub(crate) fn evaluate_source_text(
+        &mut self,
+        source: &str,
+        origin: &ScriptOrigin,
+    ) -> JsResult<Value> {
         self.evaluate_with(source, origin, false, false)
     }
 
     /// [`Context::evaluate`] for the argument of `eval`, which is eval code
     /// (ES5 10.4.2): when strict, its declarations stay out of the global
-    /// object.
+    /// object. `source` is encoded (see [`crate::lexer::source_text`]).
     pub(crate) fn evaluate_eval_code(
         &mut self,
         source: &str,
@@ -506,7 +537,8 @@ impl Context {
         source: &str,
         origin: &ScriptOrigin,
     ) -> JsResult<Value> {
-        self.evaluate_with(source, origin, true, false)
+        let source = crate::lexer::source_text::encode_str(source);
+        self.evaluate_with(&source, origin, true, false)
     }
 
     fn evaluate_with(
@@ -585,6 +617,8 @@ impl Context {
             };
             parser.set_stack_budget(budget);
             parser.set_interrupt_check(&mut check);
+            // Eval code called from strict code is strict from its start.
+            parser.set_strict(eval_scope.as_ref().is_some_and(|scope| scope.strict));
             let program = parser.parse_program();
             drop(parser);
             program.and_then(|program| {
@@ -674,8 +708,8 @@ impl Context {
                     panic!("CallEval names an eval scope constant");
                 };
                 let scope = Arc::clone(scope);
-                // The parser reads Rust strings: lone surrogates become U+FFFD.
-                let source = source.to_rust_string_lossy();
+                // Lone surrogates are kept (see `source_text`).
+                let source = crate::lexer::source_text::encode_units(source.code_units());
                 self.direct_eval(&source, scope)?
             }
             None => x,

@@ -1250,6 +1250,70 @@ impl<'i> Compiler<'i> {
         Ok(())
     }
 
+    /// `[] -> [value]` (`keep`) or `[] -> []`: assigns `value` to the
+    /// identifier `name`. The reference is resolved before `value` runs (ES5
+    /// 11.13.1, 12.2): the `with` object (or eval variable object) that has
+    /// `name` then gets the value even if `value` deletes the property, and
+    /// a binding `value` creates there does not capture it.
+    fn compile_name_assignment(
+        &mut self,
+        name: &str,
+        value: &Expression,
+        keep: bool,
+    ) -> Result<(), Error> {
+        self.check_strict_assignment(name)?;
+        let (binding, withs) = self.resolve(name)?;
+        if withs == 0 {
+            self.compile_expression(value)?;
+            if keep {
+                self.emit(Instruction::simple(OpCode::Dup));
+            }
+            return self.emit_static_store(binding, name);
+        }
+        // [base]: the `with` object that has `name`, or undefined.
+        let idx = self.string_constant(name);
+        self.emit(Instruction::with_operand(
+            OpCode::WithBase,
+            Operand::With {
+                name: idx,
+                count: withs,
+            },
+        ));
+        self.compile_expression(value)?;
+        self.emit_store_to_with_base(binding, name)?;
+        if !keep {
+            self.emit(Instruction::simple(OpCode::Pop));
+        }
+        Ok(())
+    }
+
+    /// `[base, value] -> [value]`: stores `value` as `name` on `base`, the
+    /// `with` object `WithBase` found, or through `binding` when `base` is
+    /// undefined.
+    fn emit_store_to_with_base(&mut self, binding: Binding, name: &str) -> Result<(), Error> {
+        self.emit(Instruction::simple(OpCode::Swap));
+        self.emit(Instruction::simple(OpCode::Dup));
+        let static_store = self.emit(Instruction::with_operand(
+            OpCode::JumpIfFalse,
+            Operand::Jump(0),
+        ));
+        // [value, base] -> [base, value] -> [value]
+        self.emit(Instruction::simple(OpCode::Swap));
+        let idx = self.string_constant(name);
+        self.emit(Instruction::with_operand(
+            OpCode::SetProperty,
+            Operand::Property(idx),
+        ));
+        let done = self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
+        // [value, undefined] -> [value]
+        self.patch_jump_here(static_store);
+        self.emit(Instruction::simple(OpCode::Pop));
+        self.emit(Instruction::simple(OpCode::Dup));
+        self.emit_static_store(binding, name)?;
+        self.patch_jump_here(done);
+        Ok(())
+    }
+
     /// `[] -> [type string]` for `typeof identifier`.
     fn emit_typeof_name(&mut self, name: &str) -> Result<(), Error> {
         let (binding, withs) = self.resolve(name)?;
@@ -1314,6 +1378,10 @@ impl<'i> Compiler<'i> {
                 return Ok(());
             }
             Statement::Return(ret) => {
+                // Only function code may return (ES5 12.9).
+                if !self.state.is_function {
+                    return Err(Error::SyntaxError("Illegal return statement".into()));
+                }
                 if let Some(arg) = &ret.argument {
                     self.compile_expression(arg)?;
                 } else {
@@ -1494,8 +1562,7 @@ impl<'i> Compiler<'i> {
             if decl.kind == VariableKind::Var {
                 // Already hoisted: only an initialiser does anything here.
                 if let Some(init) = &declarator.init {
-                    self.compile_expression(init)?;
-                    self.emit_store_name(name)?;
+                    self.compile_name_assignment(name, init, false)?;
                 }
             } else {
                 self.check_strict_binding(name)?;
@@ -2061,9 +2128,7 @@ impl<'i> Compiler<'i> {
 
         match assign.left.as_ref() {
             Expression::Identifier(id) => {
-                self.compile_expression(&assign.right)?;
-                self.emit(Instruction::simple(OpCode::Dup)); // Keep value on stack
-                self.emit_store_name(&id.name)?;
+                self.compile_name_assignment(&id.name, &assign.right, true)?;
             }
             Expression::Member(member) => {
                 self.compile_expression(&member.object)?;
@@ -2122,28 +2187,9 @@ impl<'i> Compiler<'i> {
                     self.patch_jump_here(not_found);
                     self.emit_static_load(binding, name);
                     self.patch_jump_here(loaded);
-                    // [(result,) base, new]
+                    // [(result,) base, new] -> [(result,) new]
                     self.emit_modify(modify, 1)?;
-                    self.emit(Instruction::simple(OpCode::Swap));
-                    self.emit(Instruction::simple(OpCode::Dup));
-                    let static_store = self.emit(Instruction::with_operand(
-                        OpCode::JumpIfFalse,
-                        Operand::Jump(0),
-                    ));
-                    // [new, base] -> [base, new] -> [new]
-                    self.emit(Instruction::simple(OpCode::Swap));
-                    let idx = self.string_constant(name);
-                    self.emit(Instruction::with_operand(
-                        OpCode::SetProperty,
-                        Operand::Property(idx),
-                    ));
-                    let done = self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
-                    // [new, undefined] -> [new]
-                    self.patch_jump_here(static_store);
-                    self.emit(Instruction::simple(OpCode::Pop));
-                    self.emit(Instruction::simple(OpCode::Dup));
-                    self.emit_static_store(binding, name)?;
-                    self.patch_jump_here(done);
+                    self.emit_store_to_with_base(binding, name)?;
                 }
             }
             Expression::Member(member) => {
