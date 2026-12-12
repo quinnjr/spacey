@@ -389,9 +389,35 @@ fn error_name(error: &Error) -> String {
     }
 }
 
-/// Judges how an evaluation ended against what the test expects.
-pub fn judge(meta: &Metadata, result: Result<(), Error>) -> Outcome {
-    match (&meta.negative, result) {
+/// Judges a test against what it expects: `early` is how checking its
+/// source for early errors ended (see [`Engine::check`]), and `run` runs it.
+/// A parse-phase negative test must fail that check, and passes without
+/// running; any other test must pass it, and is judged by how its run ends.
+pub fn judge(
+    meta: &Metadata,
+    early: Result<(), Error>,
+    run: impl FnOnce() -> Result<(), Error>,
+) -> Outcome {
+    let parse_negative = meta
+        .negative
+        .as_ref()
+        .is_some_and(|negative| negative.phase == Phase::Parse);
+    match early {
+        Err(Error::Terminated) => return Outcome::Fail("timed out".to_owned()),
+        Err(e) if !parse_negative => {
+            return Outcome::Fail(format!("early error: {e}"));
+        }
+        Ok(()) if parse_negative => {
+            let negative = meta.negative.as_ref().expect("checked above");
+            return Outcome::Fail(format!(
+                "expected a parse {} error, but it parsed",
+                negative.error_type
+            ));
+        }
+        Err(e) => return judge_error(meta, e),
+        Ok(()) => {}
+    }
+    match (&meta.negative, run()) {
         (None, Ok(())) => Outcome::Pass,
         (None, Err(Error::Terminated)) | (Some(_), Err(Error::Terminated)) => {
             Outcome::Fail("timed out".to_owned())
@@ -402,13 +428,17 @@ pub fn judge(meta: &Metadata, result: Result<(), Error>) -> Outcome {
             phase_name(negative.phase),
             negative.error_type
         )),
-        (Some(negative), Err(e)) => {
-            if error_name(&e) == negative.error_type {
-                Outcome::Pass
-            } else {
-                Outcome::Fail(format!("expected {}, got {}", negative.error_type, e))
-            }
-        }
+        (Some(_), Err(e)) => judge_error(meta, e),
+    }
+}
+
+/// Judges the error `e` a negative test ended with.
+fn judge_error(meta: &Metadata, e: Error) -> Outcome {
+    let negative = meta.negative.as_ref().expect("a negative test");
+    if error_name(&e) == negative.error_type {
+        Outcome::Pass
+    } else {
+        Outcome::Fail(format!("expected {}, got {}", negative.error_type, e))
     }
 }
 
@@ -424,17 +454,34 @@ fn phase_name(phase: Phase) -> &'static str {
 /// The test a worker is running, for the watchdog.
 type Slot = Mutex<Option<(Instant, InterruptHandle)>>;
 
-/// Runs `source` in a fresh engine, publishing its interrupt handle in
-/// `slot` while it runs. A panic in the engine becomes a failure rather
-/// than ending the run.
-fn evaluate(source: &str, slot: &Slot) -> Result<(), Error> {
+/// Checks and judges `source`, whose first `prelude` bytes are the harness,
+/// in a fresh engine, publishing its interrupt handle in `slot` meanwhile.
+/// A parse-phase negative test fails when the harness itself does not
+/// parse, which would satisfy it. A panic in the engine becomes a failure
+/// rather than ending the run.
+fn evaluate(meta: &Metadata, source: &str, prelude: usize, slot: &Slot) -> Outcome {
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut engine = Engine::new();
         let handle = engine.context().interrupt_handle();
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), handle));
-        let result = engine.eval(source).map(drop);
+        let parse_negative = meta
+            .negative
+            .as_ref()
+            .is_some_and(|negative| negative.phase == Phase::Parse);
+        let harness = if parse_negative {
+            engine.check(&source[..prelude])
+        } else {
+            Ok(())
+        };
+        let outcome = match harness {
+            Err(e) => Outcome::Fail(format!("the harness does not parse: {e}")),
+            Ok(()) => {
+                let early = engine.check(source);
+                judge(meta, early, || engine.eval(source).map(drop))
+            }
+        };
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        result
+        outcome
     }));
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     ran.unwrap_or_else(|payload| {
@@ -443,7 +490,7 @@ fn evaluate(source: &str, slot: &Slot) -> Result<(), Error> {
             .map(|s| (*s).to_owned())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "unknown panic".to_owned());
-        Err(Error::InternalError(format!("engine panicked: {message}")))
+        Outcome::Fail(Error::InternalError(format!("engine panicked: {message}")).to_string())
     })
 }
 
@@ -488,7 +535,10 @@ fn run_file(
         .into_iter()
         .map(|mode| {
             let outcome = match build_source(harness, &meta, &test, mode) {
-                Ok(source) => judge(&meta, evaluate(&source, slot)),
+                Ok(source) => {
+                    let prelude = source.len() - test.len();
+                    evaluate(&meta, &source, prelude, slot)
+                }
                 Err(e) => Outcome::Fail(e),
             };
             TestResult {

@@ -227,43 +227,62 @@ fn test_build_source_orders_harness_and_mode() {
 
 #[test]
 fn test_judge_compares_with_negative_expectations() {
+    let ok = || Ok(());
+    let never = || -> Result<(), Error> { panic!("a parse-phase verdict must not run the test") };
+    let syntax = || Err(Error::SyntaxError("s".into()));
+
     let positive = meta("");
-    assert_eq!(judge(&positive, Ok(())), Outcome::Pass);
+    assert_eq!(judge(&positive, Ok(()), ok), Outcome::Pass);
     assert_eq!(
-        judge(&positive, Err(Error::TypeError("t".into()))),
+        judge(&positive, Ok(()), || Err(Error::TypeError("t".into()))),
         Outcome::Fail(Error::TypeError("t".into()).to_string())
     );
     assert_eq!(
-        judge(&positive, Err(Error::Terminated)),
+        judge(&positive, Ok(()), || Err(Error::Terminated)),
         Outcome::Fail("timed out".into())
     );
-
-    let parse = meta("negative:\n  phase: parse\n  type: SyntaxError");
     assert_eq!(
-        judge(&parse, Err(Error::SyntaxError("s".into()))),
-        Outcome::Pass
-    );
-    assert_eq!(
-        judge(&parse, Ok(())),
-        Outcome::Fail("expected a parse SyntaxError error, but it completed".into())
+        judge(&positive, Err(Error::Terminated), never),
+        Outcome::Fail("timed out".into())
     );
     assert!(matches!(
-        judge(&parse, Err(Error::Thrown("Test262Error: evaluated".into()))),
+        judge(&positive, syntax(), never),
+        Outcome::Fail(m) if m.starts_with("early error: ")
+    ));
+
+    // A parse-phase test needs an early error, and is never run.
+    let parse = meta("negative:\n  phase: parse\n  type: SyntaxError");
+    assert_eq!(judge(&parse, syntax(), never), Outcome::Pass);
+    assert_eq!(
+        judge(&parse, Ok(()), never),
+        Outcome::Fail("expected a parse SyntaxError error, but it parsed".into())
+    );
+    assert!(matches!(
+        judge(&parse, Err(Error::Thrown("Test262Error: evaluated".into())), never),
         Outcome::Fail(m) if m.starts_with("expected SyntaxError, got ")
     ));
     assert_eq!(
-        judge(&parse, Err(Error::Terminated)),
+        judge(&parse, Err(Error::Terminated), never),
         Outcome::Fail("timed out".into())
     );
 
+    // A runtime-phase test must parse, then throw while running.
     let thrown = meta("negative:\n  phase: runtime\n  type: Test262Error");
     assert_eq!(
-        judge(&thrown, Err(Error::Thrown("Test262Error: x".into()))),
+        judge(&thrown, Ok(()), || Err(Error::Thrown(
+            "Test262Error: x".into()
+        ))),
         Outcome::Pass
     );
+    let runtime_syntax = meta("negative:\n  phase: runtime\n  type: SyntaxError");
+    assert_eq!(judge(&runtime_syntax, Ok(()), syntax), Outcome::Pass);
+    assert!(matches!(
+        judge(&runtime_syntax, syntax(), never),
+        Outcome::Fail(m) if m.starts_with("early error: ")
+    ));
     let resolution = meta("negative:\n  phase: resolution\n  type: ReferenceError");
     assert_eq!(
-        judge(&resolution, Ok(())),
+        judge(&resolution, Ok(()), ok),
         Outcome::Fail("expected a resolution ReferenceError error, but it completed".into())
     );
     for (error, name) in [
@@ -333,6 +352,24 @@ fn test_run_tests_judges_each_mode() {
     checkout.test("bad.js", "negative:\n  phase: early\n  type: E", "");
     checkout.test("missing-include.js", "includes: [nope.js]", "");
     checkout.test("loop.js", "flags: [noStrict]", "while (true) {}");
+    // A harness that does not parse must not satisfy a parse-phase test.
+    checkout.write("harness/broken.js", "var = ;\n");
+    checkout.test(
+        "broken-harness.js",
+        "includes: [broken.js]\nnegative:\n  phase: parse\n  type: SyntaxError\nflags: [noStrict]",
+        "$DONOTEVALUATE();\nvar = ;",
+    );
+    // A runtime-phase SyntaxError must come from running, not parsing.
+    checkout.test(
+        "runtime-syntax.js",
+        "negative:\n  phase: runtime\n  type: SyntaxError\nflags: [noStrict]",
+        "eval('var = ;');",
+    );
+    checkout.test(
+        "early-runtime.js",
+        "negative:\n  phase: runtime\n  type: SyntaxError\nflags: [noStrict]",
+        "var = ;",
+    );
 
     let mut options = options();
     options.timeout = Duration::from_millis(200);
@@ -360,9 +397,18 @@ fn test_run_tests_judges_each_mode() {
         outcomes["test/loop.js (sloppy)"],
         Outcome::Fail("timed out".into())
     );
+    assert!(
+        matches!(&outcomes["test/broken-harness.js (sloppy)"], Outcome::Fail(m)
+        if m.starts_with("the harness does not parse: "))
+    );
+    assert_eq!(outcomes["test/runtime-syntax.js (sloppy)"], Outcome::Pass);
+    assert!(
+        matches!(&outcomes["test/early-runtime.js (sloppy)"], Outcome::Fail(m)
+        if m.starts_with("early error: "))
+    );
     assert_eq!(report.skipped[&SkipReason::Module], 1);
-    assert_eq!(report.passed(), 7);
-    assert_eq!(report.failures().len(), 7);
+    assert_eq!(report.passed(), 8);
+    assert_eq!(report.failures().len(), 9);
     let keys: Vec<_> = report.failures().iter().map(|f| f.key()).collect();
     let mut sorted = keys.clone();
     sorted.sort();
@@ -373,7 +419,7 @@ fn test_run_tests_judges_each_mode() {
     let (es5_outcomes, es5_report) = run_all(&checkout, &es5);
     // bad.js fails on its frontmatter before it can be filtered.
     assert_eq!(es5_outcomes.len(), 7);
-    assert_eq!(es5_report.skipped[&SkipReason::NotEs5], 5);
+    assert_eq!(es5_report.skipped[&SkipReason::NotEs5], 8);
 }
 
 #[test]
