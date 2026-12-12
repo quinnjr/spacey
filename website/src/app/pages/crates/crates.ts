@@ -78,7 +78,7 @@ export class CratesComponent {
         'Execute .js and .ts files directly',
         'Colorful error messages'
       ],
-      dependencies: ['spacey-crow'],
+      dependencies: ['spacey-satellite'],
       usage: `cargo install spacey
 
 # Run the REPL
@@ -90,9 +90,9 @@ spacey run script.js`,
       docsRsUrl: 'https://docs.rs/spacey'
     },
     {
-      name: 'spacey-crow',
-      description: 'Core JavaScript engine and Crow integration',
-      longDescription: 'The heart of Spacey. A complete JavaScript engine written in pure Rust, inspired by Mozilla\'s SpiderMonkey. Includes lexer, parser, compiler, and virtual machine, plus the bindings module that Crow\'s WebIDL bindings sit on.',
+      name: 'spacey-satellite',
+      description: 'Core JavaScript engine and Satellite integration',
+      longDescription: 'The heart of Spacey. A complete JavaScript engine written in pure Rust, inspired by Mozilla\'s SpiderMonkey. Includes lexer, parser, compiler, and virtual machine, plus the bindings module that Satellite\'s WebIDL bindings sit on.',
       icon: this.faGear,
       color: '#9059ff',
       features: [
@@ -100,10 +100,10 @@ spacey run script.js`,
         'Native TypeScript parsing',
         'Bytecode compiler & VM',
         'Precise mark-and-sweep garbage collector',
-        'Crow WebIDL binding layer (spacey_crow::bindings)'
+        'Satellite WebIDL binding layer (spacey_satellite::bindings)'
       ],
       dependencies: [],
-      usage: `use spacey_crow::Engine;
+      usage: `use spacey_satellite::Engine;
 
 fn main() {
     let mut engine = Engine::new();
@@ -113,8 +113,8 @@ fn main() {
         Err(e) => eprintln!("Error: {}", e),
     }
 }`,
-      cratesIoUrl: 'https://crates.io/crates/spacey-crow',
-      docsRsUrl: 'https://docs.rs/spacey-crow'
+      cratesIoUrl: 'https://crates.io/crates/spacey-satellite',
+      docsRsUrl: 'https://docs.rs/spacey-satellite'
     },
     {
       name: 'spacey-macros',

@@ -222,7 +222,7 @@ Essential for modern web applications.
 ## Phase 8: Testing & Compliance 🚧
 
 ### 8.1 Test Suite
-- [x] Create ES5-specific unit tests (`tests/es5_compliance.js`, `crates/spacey-crow/tests/es5_compliance_test.rs`)
+- [x] Create ES5-specific unit tests (`tests/es5_compliance.js`, `crates/spacey-satellite/tests/es5_compliance_test.rs`)
 - [x] Add property descriptor tests
 - [x] Add array method tests
 - [x] Add strict mode tests
@@ -249,7 +249,7 @@ remaining failure is a test rewritten for ES2015 rules, see
 
 ## Where ES5 Lives
 
-All paths are under `crates/spacey-crow/src/`.
+All paths are under `crates/spacey-satellite/src/`.
 
 | Feature | Primary File(s) |
 |---------|-----------------|
@@ -285,7 +285,7 @@ adopted); Test262 failures remain, see below
 cargo run -- tests/es5_compliance.js
 
 # Run the gated Rust tests for the ES3 and ES5 suites
-cargo nextest run -p spacey-crow --test es3_compliance_test --test es5_compliance_test
+cargo nextest run -p spacey-satellite --test es3_compliance_test --test es5_compliance_test
 
 # Fetch the pinned Test262 checkout, then run its ES5 tests against the
 # known failures (CI does the same)
@@ -366,7 +366,7 @@ collection and read a freed cell.
   `Rc`-shared host-value path of stage D (`HostRoot`, `HostRef`, the sweep
   dropping a value a root still shares) only Tree Borrows is verified;
   Stacked Borrows already fails earlier in `Heap::sweep` (below)
-- [x] Criterion benchmarks (`cargo bench -p spacey-crow --bench engine`)
+- [x] Criterion benchmarks (`cargo bench -p spacey-satellite --bench engine`)
 
 Known limits of stage B:
 
@@ -391,7 +391,7 @@ Known limits of stage B:
 ## Binding Support (Stage C, done)
 
 Stage C of `docs/specs/2026-12-02-spacey-only-servo-design.md` rebuilt
-`spacey-servo` (now the `bindings` module of `spacey-crow`) as the layer
+`spacey-servo` (now the `bindings` module of `spacey-satellite`) as the layer
 WebIDL bindings sit on. The placeholder
 `DomBindings`, `EventLoop` and `SpaceyRuntime` are gone; the per-realm
 evaluation API (`Completion`, `RealmId`, `evaluate_in_realm`,
@@ -421,7 +421,7 @@ evaluation API (`Completion`, `RealmId`, `evaluate_in_realm`,
   method tables (`keys`, `values`, `entries`, `forEach`, `get`, `has`,
   `set`, `add`, `delete`, `clear`), the `size` attribute and iterator
   objects
-- [x] Fake DOM integration suite (`crates/spacey-crow/tests/bindings_fake_dom/`):
+- [x] Fake DOM integration suite (`crates/spacey-satellite/tests/bindings_fake_dom/`):
   document, element and text nodes with attributes, a live child
   collection and event listeners, passing in release and debug builds with
   forced collection
@@ -449,7 +449,7 @@ Known gaps of stage C:
   and iterator objects share a per-realm prototype that does not inherit
   from `%IteratorPrototype%`
 
-Deferred to stage D (the Crow port), done in stage D part 1:
+Deferred to stage D (the Satellite port), done in stage D part 1:
 
 - [x] `[LegacyUnenumerableNamedProperties]`
 - [x] An indexed setter on a prototype of the receiver
@@ -457,7 +457,7 @@ Deferred to stage D (the Crow port), done in stage D part 1:
 - [x] Iterable methods that reject derived-interface receivers
 - [x] `Maplike` keys of float type are compared with `==`, so a `NaN` key
   never matches itself as SameValueZero requires
-- [x] The `DomError` variants Crow has that `spacey_crow::bindings` lacks:
+- [x] The `DomError` variants Satellite has that `spacey_satellite::bindings` lacks:
   `QuotaExceeded`, `InUseAttribute`, `Operation`, `NotReadable`,
   `Encoding`, `Data`, `Constraint`, and an equivalent of `JSFailed`
 - [x] The callback lifetime model: callbacks are weak and kept alive only by
@@ -472,12 +472,12 @@ Deferred to stage D (the Crow port), done in stage D part 1:
 - [x] Constructors ignore `new.target`, so interfaces cannot be subclassed
   yet
 
-Stage D part 2 (Crow side of `docs/specs/2026-12-03-stage-d-crow-bindings-design.md`):
+Stage D part 2 (Satellite side of `docs/specs/2026-12-03-stage-d-crow-bindings-design.md`):
 
 - [ ] Vocabulary modules: `src/script_bindings` `root`, `reflector`, `trace`
-  and `JSContext` rewritten over `spacey_crow::bindings`
+  and `JSContext` rewritten over `spacey_satellite::bindings`
 - [ ] Generator: `codegen/codegen.py` emits against that vocabulary and
-  `spacey_crow::bindings`, interface kind by interface kind (plain,
+  `spacey_satellite::bindings`, interface kind by interface kind (plain,
   callback, dictionary, enum, union, namespace, legacy platform object,
   iterable, global)
 - [ ] Remaining runtime modules: every `src/script_bindings` module that
@@ -485,7 +485,7 @@ Stage D part 2 (Crow side of `docs/specs/2026-12-03-stage-d-crow-bindings-design
 - [ ] `NotSupportedError` stubs for the debugger operations
   (`Debugger*.webidl`) and the Wasm paths (`buffer_source`,
   `structuredclone`, the `js::` Wasm types)
-- [ ] `js` (mozjs) removed from Crow's `Cargo.toml`; unit tests green
+- [ ] `js` (mozjs) removed from Satellite's `Cargo.toml`; unit tests green
 - [ ] The generator emits every interface's `HostView::view_of` table
   mechanically, from the same inheritance table as `this_object`'s class
   check, with a test that the two agree: a hand-written table missing a

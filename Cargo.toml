@@ -2,10 +2,10 @@
 resolver = "2"
 members = [
     "crates/spacey-macros",
-    "crates/spacey-crow",
+    "crates/spacey-satellite",
 ]
-# Only built as part of a Crow checkout; depends on mozjs (SpiderMonkey).
-exclude = ["crates/spacey-crow-js"]
+# Only built as part of a Satellite checkout; depends on mozjs (SpiderMonkey).
+exclude = ["crates/spacey-satellite-js"]
 
 [workspace.package]
 version = "0.2.0"
@@ -18,7 +18,7 @@ repository = "https://github.com/quinnjr/spacey"
 
 [workspace.dependencies]
 # Shared dependencies across workspace
-spacey-crow = { path = "crates/spacey-crow" }
+spacey-satellite = { path = "crates/spacey-satellite" }
 tokio = { version = "1.42", features = ["rt-multi-thread", "fs", "sync", "macros"] }
 
 [package]
@@ -39,7 +39,7 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
-spacey-crow = { workspace = true }
+spacey-satellite = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true }

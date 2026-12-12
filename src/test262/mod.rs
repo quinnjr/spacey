@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use spacey_crow::{Engine, Error, InterruptHandle};
+use spacey_satellite::{Engine, Error, InterruptHandle};
 
 use metadata::{Metadata, Phase};
 

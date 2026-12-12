@@ -1,5 +1,5 @@
 [package]
-name = "spacey-crow-fuzz"
+name = "spacey-satellite-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-spacey-crow = { path = "../crates/spacey-crow", default-features = false }
+spacey-satellite = { path = "../crates/spacey-satellite", default-features = false }
 
 # Kept out of the main workspace: it builds only on nightly, with
 # `cargo fuzz`.

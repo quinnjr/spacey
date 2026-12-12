@@ -1,9 +1,9 @@
 <!-- Spacey Documentation Website - Mozilla Protocol Theme -->
 <!-- SEO: Hidden content for search engines -->
 <div class="sr-only" aria-hidden="true">
-  <h1>Spacey - Pure Rust JavaScript Engine for Crow Browser</h1>
-  <p>Spacey is an experimental JavaScript engine written in pure Rust, designed as a SpiderMonkey alternative for the Crow web browser. It offers memory safety, ES3 compliance, native TypeScript support, and seamless Crow integration.</p>
-  <p>Keywords: Crow browser JavaScript engine, SpiderMonkey alternative, Rust JavaScript engine, Crow browser engine, pure Rust JS engine, Crow SpiderMonkey replacement, memory safe JavaScript runtime, Crow integration, web browser engine Rust</p>
+  <h1>Spacey - Pure Rust JavaScript Engine for Satellite Browser</h1>
+  <p>Spacey is an experimental JavaScript engine written in pure Rust, designed as a SpiderMonkey alternative for the Satellite web browser. It offers memory safety, ES3 compliance, native TypeScript support, and seamless Satellite integration.</p>
+  <p>Keywords: Satellite browser JavaScript engine, SpiderMonkey alternative, Rust JavaScript engine, Satellite browser engine, pure Rust JS engine, Satellite SpiderMonkey replacement, memory safe JavaScript runtime, Satellite integration, web browser engine Rust</p>
 </div>
 
 <main class="min-h-screen text-white overflow-x-hidden" style="background: var(--color-background);" itemscope itemtype="https://schema.org/SoftwareApplication">
@@ -88,7 +88,7 @@
           <span class="animate-ping absolute inline-flex h-full w-full rounded-full opacity-75" style="background: #ff7139;"></span>
           <span class="relative inline-flex rounded-full h-2 w-2" style="background: #ff7139;"></span>
         </span>
-        Experimental · Targeting Crow Browser
+        Experimental · Targeting Satellite Browser
       </div>
 
       <h1 class="text-5xl lg:text-7xl font-bold mb-6 leading-tight" style="font-family: var(--font-heading);">
@@ -101,7 +101,7 @@
 
       <p class="text-xl lg:text-2xl max-w-3xl mx-auto mb-12 leading-relaxed" style="color: var(--color-text-muted);">
         A from-scratch JavaScript engine designed for the
-        <a href="https://github.com/quinnjr/crow" target="_blank" class="underline decoration-2 hover:opacity-80" style="color: #ff7139; text-decoration-color: rgba(255, 113, 57, 0.3);">Crow</a>
+        <a href="https://github.com/quinnjr/crow" target="_blank" class="underline decoration-2 hover:opacity-80" style="color: #ff7139; text-decoration-color: rgba(255, 113, 57, 0.3);">Satellite</a>
         web browser. Memory-safe, modern, and built with Rust's power.
       </p>
 
@@ -153,7 +153,7 @@
             <fa-icon [icon]="faBolt" class="text-2xl" style="color: #9059ff;"></fa-icon>
           </div>
           <h3 class="text-xl font-semibold mb-2">Pure Rust</h3>
-          <p style="color: var(--color-text-muted);">No C++ dependencies. Enables tighter integration with Rust-based projects like Crow.</p>
+          <p style="color: var(--color-text-muted);">No C++ dependencies. Enables tighter integration with Rust-based projects like Satellite.</p>
         </div>
 
         <!-- Feature Card 3 -->
@@ -188,8 +188,8 @@
           <div class="w-12 h-12 mb-4 rounded-xl flex items-center justify-center transition-colors" style="background: rgba(236, 72, 153, 0.1);">
             <fa-icon [icon]="faGlobe" class="text-2xl" style="color: #ec4899;"></fa-icon>
           </div>
-          <h3 class="text-xl font-semibold mb-2">Built for Crow</h3>
-          <p style="color: var(--color-text-muted);">Developed alongside the Crow browser engine, with a dedicated integration crate for embedding the engine in the browser.</p>
+          <h3 class="text-xl font-semibold mb-2">Built for Satellite</h3>
+          <p style="color: var(--color-text-muted);">Developed alongside the Satellite browser engine, with a dedicated integration crate for embedding the engine in the browser.</p>
         </div>
       </div>
     </div>
@@ -272,8 +272,8 @@
           <!-- Crates -->
           <div class="grid md:grid-cols-3 gap-4">
             <div class="p-4 rounded-xl" style="background: rgba(255, 113, 57, 0.05); border: 1px solid rgba(255, 113, 57, 0.2);">
-              <div class="font-mono mb-2" style="color: #ff7139;">spacey-crow</div>
-              <div class="text-xs" style="color: var(--color-text-muted);">Core JS engine and Crow integration</div>
+              <div class="font-mono mb-2" style="color: #ff7139;">spacey-satellite</div>
+              <div class="text-xs" style="color: var(--color-text-muted);">Core JS engine and Satellite integration</div>
             </div>
             <div class="p-4 rounded-xl" style="background: rgba(144, 89, 255, 0.05); border: 1px solid rgba(144, 89, 255, 0.2);">
               <div class="font-mono mb-2" style="color: #9059ff;">spacey-macros</div>
@@ -336,7 +336,7 @@
               <span class="text-xs font-mono" style="color: var(--color-text-muted);">main.rs</span>
               <button class="text-xs transition-colors hover:text-white" style="color: var(--color-text-muted);" (click)="copyCode('rust')">Copy</button>
             </div>
-            <pre class="p-4 overflow-x-auto text-sm"><code style="color: var(--color-text-muted);"><span style="color: #9059ff;">use</span> spacey_crow::Engine;
+            <pre class="p-4 overflow-x-auto text-sm"><code style="color: var(--color-text-muted);"><span style="color: #9059ff;">use</span> spacey_satellite::Engine;
 
 <span style="color: #9059ff;">fn</span> <span style="color: #ff7139;">main</span>() {{ '{' }}
     <span style="color: #9059ff;">let mut</span> engine = Engine::new();
@@ -457,7 +457,7 @@ console.log(greet({{ '{' }} name: <span style="color: #10b981;">"World"</span>, 
 
         <div class="flex items-center gap-6 text-sm" style="color: var(--color-text-muted);">
           <a href="https://github.com/quinnjr/spacey" target="_blank" class="hover:text-white transition-colors">GitHub</a>
-          <a href="https://github.com/quinnjr/crow" target="_blank" class="hover:text-white transition-colors">Crow</a>
+          <a href="https://github.com/quinnjr/crow" target="_blank" class="hover:text-white transition-colors">Satellite</a>
           <a href="mailto:quinn.josephr@protonmail.com" class="hover:text-white transition-colors">Contact</a>
           <span>MPL-2.0 License</span>
         </div>
@@ -475,22 +475,22 @@ console.log(greet({{ '{' }} name: <span style="color: #10b981;">"World"</span>, 
   <!-- SEO: Additional semantic content -->
   <aside class="sr-only" aria-label="Additional information for search engines">
     <article itemscope itemtype="https://schema.org/Article">
-      <h2 itemprop="headline">Why Choose Spacey for Crow Browser</h2>
+      <h2 itemprop="headline">Why Choose Spacey for Satellite Browser</h2>
       <p itemprop="description">
-        Spacey is the ideal JavaScript engine replacement for Crow because it's written entirely in Rust,
+        Spacey is the ideal JavaScript engine replacement for Satellite because it's written entirely in Rust,
         eliminating the C++ FFI boundary that exists with SpiderMonkey. This means tighter integration,
-        unified memory management, and a simpler build process for the Crow project.
+        unified memory management, and a simpler build process for the Satellite project.
       </p>
       <p>
-        For Crow developers looking for a SpiderMonkey alternative, Spacey provides:
-        Native Rust API without FFI overhead, integrated garbage collection with Crow's memory model,
+        For Satellite developers looking for a SpiderMonkey alternative, Spacey provides:
+        Native Rust API without FFI overhead, integrated garbage collection with Satellite's memory model,
         Cargo-only builds without complex C++ toolchain requirements, and community-driven development
-        aligned with Crow's goals.
+        aligned with Satellite's goals.
       </p>
       <p itemprop="keywords">
-        Crow browser, Crow JavaScript engine, SpiderMonkey alternative, Rust JavaScript engine,
-        Crow browser engine, pure Rust JS engine, memory safe JavaScript, Crow integration,
-        web browser engine, Rust web browser, JavaScript runtime Rust, Crow project
+        Satellite browser, Satellite JavaScript engine, SpiderMonkey alternative, Rust JavaScript engine,
+        Satellite browser engine, pure Rust JS engine, memory safe JavaScript, Satellite integration,
+        web browser engine, Rust web browser, JavaScript runtime Rust, Satellite project
       </p>
     </article>
   </aside>

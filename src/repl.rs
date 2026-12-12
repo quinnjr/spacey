@@ -14,7 +14,7 @@ use rustyline::hint::Hinter;
 use rustyline::history::DefaultHistory;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Config, Editor, Helper};
-use spacey_crow::{Engine, Error, Local, Scope, ValueType};
+use spacey_satellite::{Engine, Error, Local, Scope, ValueType};
 use std::borrow::Cow;
 use std::path::PathBuf;
 
@@ -660,7 +660,7 @@ fn format_value(s: &mut Scope<'_>, value: Local<'_>) -> String {
 }
 
 /// Print a formatted error message
-fn print_error(error: &spacey_crow::Error) {
+fn print_error(error: &spacey_satellite::Error) {
     let error_str = error.to_string();
 
     // Split error type from message
@@ -696,7 +696,7 @@ mod tests {
     #[test]
     fn test_format_value_of_each_type() {
         let mut engine = Engine::new();
-        let origin = spacey_crow::ScriptOrigin {
+        let origin = spacey_satellite::ScriptOrigin {
             name: "test",
             line: 1,
         };
@@ -739,15 +739,15 @@ mod tests {
     }
 
     thread_local! {
-        static STOP: std::cell::RefCell<Option<spacey_crow::InterruptHandle>> =
+        static STOP: std::cell::RefCell<Option<spacey_satellite::InterruptHandle>> =
             const { std::cell::RefCell::new(None) };
     }
 
     /// Requests an interrupt of the engine whose handle is in `STOP`.
     fn stop<'s>(
         s: &mut Scope<'s>,
-        _args: &spacey_crow::Args<'s>,
-    ) -> spacey_crow::JsResult<Local<'s>> {
+        _args: &spacey_satellite::Args<'s>,
+    ) -> spacey_satellite::JsResult<Local<'s>> {
         STOP.with(|h| h.borrow().as_ref().expect("a handle").request());
         Ok(s.undefined())
     }

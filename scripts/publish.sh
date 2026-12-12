@@ -96,7 +96,7 @@ LAYER_1=(
 
 # Layer 2: Depends on Layer 1 only or no internal deps
 LAYER_2=(
-    "crates/spacey-crow"
+    "crates/spacey-satellite"
 )
 
 # Layer 3: Root crate
@@ -227,5 +227,5 @@ echo -e "${NC}"
 echo -e "${BLUE}📚 Crate links:${NC}"
 echo "   https://crates.io/crates/spacey"
 echo "   https://crates.io/crates/spacey-macros"
-echo "   https://crates.io/crates/spacey-crow"
+echo "   https://crates.io/crates/spacey-satellite"
 echo ""

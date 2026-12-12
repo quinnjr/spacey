@@ -1,0 +1,2865 @@
+//! Code generation from AST to bytecode.
+//!
+//! This module contains the `Compiler` which transforms parsed JavaScript AST
+//! into [`FunctionTemplate`]s and [`Bytecode`] (see [`crate::compiler::bytecode`]
+//! for the execution model the output assumes).
+//!
+//! ## Structure
+//!
+//! - `mod.rs` - Main `Compiler` struct and compilation logic
+//! - `scope.rs` - Variable scope management
+//! - `tests.rs` - Compiler unit tests
+//!
+//! ## Documentation Submodules
+//!
+//! - `statements` - Statement compilation documentation
+//! - `expressions` - Expression compilation documentation
+//!
+//! ## Name resolution
+//!
+//! Every identifier is resolved at compile time, innermost first, to:
+//!
+//! 1. a local slot of the current function (parameters, hoisted `var`s and
+//!    function declarations, `let`/`const`, catch parameters, the name of a
+//!    named function expression);
+//! 2. `arguments`, inside function code, when not declared as a local;
+//! 3. a capture: a local of an enclosing function (or a script-level
+//!    `let`/`const`/catch parameter), reached through the `captures` of every
+//!    function in between;
+//! 4. otherwise a property of the global object (script-level `var`s and
+//!    function declarations are always globals).
+//!
+//! A reference with a `with` statement lexically between it and its binding
+//! (including in an enclosing function) is additionally guarded by
+//! `WithBase`, which searches only those `with` objects.
+
+mod arrow_scan;
+mod eval_scan;
+mod scope;
+
+#[cfg(test)]
+mod tests;
+
+// Documentation and test submodules
+pub mod expressions;
+pub mod statements;
+
+pub use scope::{Local, Scope};
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use rustc_hash::FxHashSet;
+
+use crate::Error;
+use crate::ast::*;
+use crate::compiler::bytecode::{
+    Bytecode, Capture, Constant, EvalBinding, EvalScope, FunctionTemplate, Handler, Instruction,
+    OpCode, Operand,
+};
+use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, InterruptPoll, StackScope};
+
+/// What a `break`/`continue` context belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JumpScope {
+    /// A loop: targets of unlabelled `break` and `continue`.
+    Loop,
+    /// A `switch`: target of unlabelled `break` only.
+    Switch,
+    /// A labelled statement that is not a loop or switch: `break label` only.
+    Label,
+}
+
+/// Tracks break/continue jump targets for loops, switches and labels.
+#[derive(Debug, Clone)]
+struct LoopContext {
+    /// Instruction indices that need to be patched for break
+    break_jumps: Vec<usize>,
+    /// Instruction indices that need to be patched for continue (loops only)
+    continue_jumps: Vec<usize>,
+    /// What kind of statement this context belongs to
+    kind: JumpScope,
+    /// Optional label for this loop/switch
+    label: Option<String>,
+    /// Operand-stack height expected at the break target
+    break_held: u16,
+    /// Operand-stack height expected at the continue target
+    continue_held: u16,
+    /// Number of protected regions with a `finally` open at entry
+    cleanups: usize,
+}
+
+/// Per-function compilation state that is not part of the output.
+/// A `finally` block being compiled in code that keeps a completion value:
+/// the hidden local its expression statements store to, the completion
+/// local around it, and how many jump scopes enclose it.
+#[derive(Debug)]
+struct FinallyValue {
+    value: u16,
+    outer: u16,
+    jump_scopes: usize,
+}
+
+#[derive(Debug, Default)]
+struct FunctionState {
+    /// Stack of loop/switch/label contexts for break/continue
+    loop_stack: Vec<LoopContext>,
+    /// Pending label to apply to the next loop/switch
+    pending_label: Option<String>,
+    /// The function's captures
+    captures: Vec<Capture>,
+    /// Local slots captured by inner functions
+    captured_locals: BTreeSet<u16>,
+    /// Constant-pool indices of string constants, for deduplication
+    strings: HashMap<String, u32>,
+    /// Operand-stack slots held by enclosing statements
+    held: u16,
+    /// Open try/catch regions (with a `finally`) and `with` bodies
+    cleanups: usize,
+    /// Whether the code is strict
+    strict: bool,
+    /// Whether `LoadArguments` was emitted
+    uses_arguments: bool,
+    /// Whether this is function code (as opposed to script code)
+    is_function: bool,
+    /// Whether this is an arrow function's code, whose `this` and
+    /// `arguments` are those of the code around it (see [`LEXICAL_THIS`]).
+    is_arrow: bool,
+    /// The line table (see [`FunctionTemplate::lines`])
+    lines: Vec<(u32, u32)>,
+    /// Whether expression statements store their value as the completion
+    /// value: in script code, outside `finally` blocks.
+    wants_completion: bool,
+    /// The hidden local that holds the completion value, once an expression
+    /// statement needed it. A script frame's locals start `undefined`, the
+    /// completion value before any expression statement runs.
+    completion: Option<u16>,
+    /// The `finally` blocks being compiled, innermost last, whose own
+    /// completion value a `break` or `continue` out of them takes (see
+    /// `compile_try_statement`).
+    finally_values: Vec<FinallyValue>,
+    /// Hidden locals a finished try statement held its saved completion
+    /// values in, free for the next one.
+    spare_slots: Vec<u16>,
+    /// Slots of the body's top-level `let`/`const` bindings, declared ahead
+    /// by hoisting and not yet reached by their declaration.
+    predeclared: Vec<usize>,
+    /// Whether the function pushed a variable object for direct eval code
+    /// to declare on (see `OpCode::PushVarScope`): the outermost `with`
+    /// level of its scope.
+    var_object: bool,
+}
+
+/// A function whose compilation is suspended while an inner one compiles.
+#[derive(Debug)]
+struct EnclosingFrame {
+    bytecode: Bytecode,
+    scope: Scope,
+    state: FunctionState,
+}
+
+/// Where a name not local to the current function comes from.
+#[derive(Debug, Clone, Copy)]
+enum Lookup {
+    /// A capture, and the `with` statements of enclosing functions between
+    /// the current function and the binding.
+    Capture(Capture, usize),
+    /// A global, and every `with` statement of the enclosing functions.
+    Global(usize),
+}
+
+/// Where a name resolves to.
+#[derive(Debug, Clone, Copy)]
+enum Binding {
+    Local(u16),
+    Capture(u16),
+    Arguments,
+    Global,
+}
+
+/// The body of a function being compiled.
+enum FunctionBody<'a> {
+    Statements(&'a [Statement]),
+    Expression(&'a Expression),
+}
+
+/// How [`Compiler::compile_modify`] computes the value it stores from the
+/// old one.
+#[derive(Clone, Copy)]
+enum Modify<'a> {
+    /// `target op= right`: stores and yields `old op right`.
+    Compound(OpCode, &'a Expression),
+    /// `++target` (`Add`) or `--target` (`Sub`): stores and yields
+    /// `ToNumber(old) ± 1`.
+    Prefix(OpCode),
+    /// `target++` or `target--`: stores `ToNumber(old) ± 1` and yields
+    /// `ToNumber(old)`.
+    Postfix(OpCode),
+}
+
+/// The local in which a function or script keeps its `this` for the arrow
+/// functions in it, which capture it: a name no source code can spell.
+const LEXICAL_THIS: &str = "#this";
+
+/// How a function literal appears in the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FunctionKind {
+    Declaration,
+    Expression,
+    Arrow,
+}
+
+/// The hoisted `var` names of a body: each once, in source order.
+#[derive(Default)]
+struct VarNames {
+    order: Vec<String>,
+    seen: FxHashSet<String>,
+}
+
+/// Compiles AST to bytecode.
+///
+/// The lifetime is that of an interrupt check the engine may install while
+/// it compiles; a compiler made with [`Compiler::new`] has none.
+pub struct Compiler<'i> {
+    /// The bytecode being generated for the current function
+    pub bytecode: Bytecode,
+    /// Current scope for variable resolution
+    pub scope: Scope,
+    /// State of the current function
+    state: FunctionState,
+    /// Functions enclosing the current one, outermost (the script) first
+    enclosing: Vec<EnclosingFrame>,
+    /// Stack bytes the compiler may use (see [`crate::stack_budget`]).
+    stack_budget: usize,
+    /// Polled with the stack guard, to interrupt a long compilation.
+    interrupt: InterruptPoll<'i>,
+    /// Whether the program is eval code (ES5 10.1, 10.4.2), whose `var`
+    /// and function declarations are local when it is strict.
+    eval_code: bool,
+    /// For direct eval code, the call site's scope: the script frame then
+    /// compiles as a closure of the calling function.
+    eval_scope: Option<Arc<EvalScope>>,
+    /// The names non-strict direct eval code declares on the caller's
+    /// variable object: references to them look there, not at bindings
+    /// of enclosing functions that the call site also sees.
+    eval_vars: FxHashSet<String>,
+}
+
+impl<'i> Compiler<'i> {
+    /// Creates a new compiler.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::compiler::Compiler;
+    ///
+    /// let compiler = Compiler::new();
+    /// assert!(compiler.bytecode.instructions.is_empty());
+    /// ```
+    pub fn new() -> Self {
+        Self {
+            bytecode: Bytecode::new(),
+            scope: Scope::new(),
+            state: FunctionState::default(),
+            enclosing: Vec::new(),
+            stack_budget: DEFAULT_STACK_BUDGET,
+            interrupt: InterruptPoll::default(),
+            eval_code: false,
+            eval_scope: None,
+            eval_vars: FxHashSet::default(),
+        }
+    }
+
+    /// Compiles the program as direct eval code (ES5 10.4.2) run at the
+    /// call site `scope` describes: its code sees the names visible there,
+    /// is strict if the call site is, and ends with `Return` of its
+    /// completion value, to run as a closure of the calling frame.
+    pub(crate) fn set_eval_scope(&mut self, scope: Arc<EvalScope>) {
+        self.eval_code = true;
+        self.eval_scope = Some(scope);
+    }
+
+    /// Compiles the program as eval code: strict eval code then declares
+    /// its `var`s and functions in a new environment of its own, as script
+    /// locals, instead of on the global object (ES5 10.4.2 step 3).
+    pub(crate) fn set_eval_code(&mut self, eval_code: bool) {
+        self.eval_code = eval_code;
+    }
+
+    /// Makes the compiler call `check` now and then while it works (see
+    /// `InterruptPoll`); when it returns `false`, compilation fails with
+    /// [`Error::Terminated`].
+    pub(crate) fn set_interrupt_check(&mut self, check: &'i mut dyn FnMut() -> bool) {
+        self.interrupt.set(check);
+    }
+
+    /// Sets how many bytes of Rust stack the compiler may use, measured
+    /// from the outermost engine entry on this thread (see
+    /// [`crate::stack_budget`]). Nesting that needs more is a `SyntaxError`.
+    /// The default is [`DEFAULT_STACK_BUDGET`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::compiler::Compiler;
+    /// use spacey_satellite::parser::Parser;
+    ///
+    /// let program = Parser::new("[[[[[[[[1]]]]]]]];").parse_program().unwrap();
+    /// let mut compiler = Compiler::new();
+    /// compiler.set_stack_budget(64);
+    /// assert!(compiler.compile_script(&program).is_err());
+    /// ```
+    pub fn set_stack_budget(&mut self, bytes: usize) {
+        self.stack_budget = bytes;
+    }
+
+    /// The operand-stack height held by enclosing statements plus `n`; a
+    /// `SyntaxError` past `u16::MAX` (handler depths and `Leave` depths are
+    /// `u16` operands).
+    fn held_plus(&self, n: u16) -> Result<u16, Error> {
+        self.state
+            .held
+            .checked_add(n)
+            .ok_or_else(|| Error::SyntaxError("statements nested too deeply".into()))
+    }
+
+    /// Fails with a `SyntaxError` once the stack budget is spent; called at
+    /// every recursive entry point.
+    fn guard_stack(&mut self) -> Result<(), Error> {
+        self.interrupt.poll()?;
+        if stack_budget::exceeds(self.stack_budget) {
+            return Err(Error::SyntaxError("nesting too deep".into()));
+        }
+        Ok(())
+    }
+
+    // ========================================================================
+    // Break / continue
+    // ========================================================================
+
+    /// Enter a loop, switch or label context, consuming any pending label.
+    fn enter_loop(&mut self, kind: JumpScope, break_held: u16, continue_held: u16) {
+        let label = self.state.pending_label.take();
+        self.state.loop_stack.push(LoopContext {
+            break_jumps: Vec::new(),
+            continue_jumps: Vec::new(),
+            kind,
+            label,
+            break_held,
+            continue_held,
+            cleanups: self.state.cleanups,
+        });
+    }
+
+    /// Exit a context and patch all break/continue jumps.
+    fn exit_loop(&mut self, break_target: usize, continue_target: Option<usize>) {
+        if let Some(ctx) = self.state.loop_stack.pop() {
+            for jump_idx in ctx.break_jumps {
+                self.patch_jump(jump_idx, break_target);
+            }
+            if let Some(target) = continue_target {
+                for jump_idx in ctx.continue_jumps {
+                    self.patch_jump(jump_idx, target);
+                }
+            }
+        }
+    }
+
+    /// Points the `Jump`/`Leave` (or conditional jump) at `jump_idx` to `target`.
+    fn patch_jump(&mut self, jump_idx: usize, target: usize) {
+        let instruction = &mut self.bytecode.instructions[jump_idx];
+        instruction.operand = match instruction.operand {
+            Some(Operand::Leave { depth, .. }) => Some(Operand::Leave {
+                target: target as u32,
+                depth,
+            }),
+            _ => Some(Operand::Jump(target as i32)),
+        };
+    }
+
+    /// Points the jump at `jump_idx` to the next instruction to be emitted.
+    fn patch_jump_here(&mut self, jump_idx: usize) {
+        let here = self.bytecode.instructions.len();
+        self.patch_jump(jump_idx, here);
+    }
+
+    /// Emit a break (`is_continue == false`) or continue jump.
+    fn emit_loop_exit(&mut self, label: Option<&str>, is_continue: bool) -> Result<(), Error> {
+        let found = self.state.loop_stack.iter().rposition(|ctx| match label {
+            Some(target) => ctx.label.as_deref() == Some(target),
+            None if is_continue => ctx.kind == JumpScope::Loop,
+            None => ctx.kind != JumpScope::Label,
+        });
+        let Some(ctx_idx) = found else {
+            return Err(Error::SyntaxError(match (label, is_continue) {
+                (Some(target), _) => format!("label '{}' not found", target),
+                (None, false) => "break outside of loop or switch".into(),
+                (None, true) => "continue outside of loop".into(),
+            }));
+        };
+        let ctx = &self.state.loop_stack[ctx_idx];
+        if is_continue && ctx.kind != JumpScope::Loop {
+            return Err(Error::SyntaxError(
+                "continue must target a loop (continue inside switch or label)".into(),
+            ));
+        }
+        let depth = if is_continue {
+            ctx.continue_held
+        } else {
+            ctx.break_held
+        };
+        let leaves_cleanups = self.state.cleanups > ctx.cleanups;
+        // Leaving a `finally` block this way, the try statement completes
+        // with the block's value (ES5 12.14), innermost first.
+        let leaving: Vec<(u16, u16)> = self
+            .state
+            .finally_values
+            .iter()
+            .rev()
+            .take_while(|finally| ctx_idx < finally.jump_scopes)
+            .map(|finally| (finally.value, finally.outer))
+            .collect();
+        for (value, outer) in leaving {
+            self.copy_local(value, outer);
+        }
+        let jump_idx = if leaves_cleanups {
+            self.emit(Instruction::with_operand(
+                OpCode::Leave,
+                Operand::Leave { target: 0, depth },
+            ))
+        } else {
+            for _ in depth..self.state.held {
+                self.emit(Instruction::simple(OpCode::Pop));
+            }
+            self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)))
+        };
+        let ctx = &mut self.state.loop_stack[ctx_idx];
+        if is_continue {
+            ctx.continue_jumps.push(jump_idx);
+        } else {
+            ctx.break_jumps.push(jump_idx);
+        }
+        Ok(())
+    }
+
+    // ========================================================================
+    // Hoisting (ES3 Section 10.1.3)
+    // ========================================================================
+
+    /// Collects hoisted `var` names (each once) and function declarations,
+    /// in source order.
+    fn collect_hoisted(statements: &[Statement]) -> (Vec<String>, Vec<&FunctionDeclaration>) {
+        let mut var_names = VarNames::default();
+        let mut func_decls = Vec::new();
+        for stmt in statements {
+            Self::collect_hoisted_from_statement(stmt, &mut var_names, &mut func_decls);
+        }
+        (var_names.order, func_decls)
+    }
+
+    fn push_var_names(decl: &VariableDeclaration, var_names: &mut VarNames) {
+        if decl.kind == VariableKind::Var {
+            for declarator in &decl.declarations {
+                if var_names.seen.insert(declarator.id.name.clone()) {
+                    var_names.order.push(declarator.id.name.clone());
+                }
+            }
+        }
+    }
+
+    /// Recursively collect hoisted declarations from a statement.
+    fn collect_hoisted_from_statement<'a>(
+        stmt: &'a Statement,
+        var_names: &mut VarNames,
+        func_decls: &mut Vec<&'a FunctionDeclaration>,
+    ) {
+        match stmt {
+            Statement::VariableDeclaration(decl) => Self::push_var_names(decl, var_names),
+            Statement::FunctionDeclaration(func_decl) => func_decls.push(func_decl),
+            Statement::Block(block) => block
+                .body
+                .iter()
+                .for_each(|s| Self::collect_hoisted_from_statement(s, var_names, func_decls)),
+            Statement::If(if_stmt) => {
+                Self::collect_hoisted_from_statement(&if_stmt.consequent, var_names, func_decls);
+                if let Some(alt) = &if_stmt.alternate {
+                    Self::collect_hoisted_from_statement(alt, var_names, func_decls);
+                }
+            }
+            Statement::While(while_stmt) => {
+                Self::collect_hoisted_from_statement(&while_stmt.body, var_names, func_decls)
+            }
+            Statement::DoWhile(do_while) => {
+                Self::collect_hoisted_from_statement(&do_while.body, var_names, func_decls)
+            }
+            Statement::For(for_stmt) => {
+                if let Some(ForInit::Declaration(decl)) = &for_stmt.init {
+                    Self::push_var_names(decl, var_names);
+                }
+                Self::collect_hoisted_from_statement(&for_stmt.body, var_names, func_decls);
+            }
+            Statement::ForIn(for_in) => {
+                if let ForInLeft::Declaration(decl) = &for_in.left {
+                    Self::push_var_names(decl, var_names);
+                }
+                Self::collect_hoisted_from_statement(&for_in.body, var_names, func_decls);
+            }
+            Statement::ForOf(for_of) => {
+                if let ForInLeft::Declaration(decl) = &for_of.left {
+                    Self::push_var_names(decl, var_names);
+                }
+                Self::collect_hoisted_from_statement(&for_of.body, var_names, func_decls);
+            }
+            Statement::Switch(switch_stmt) => switch_stmt
+                .cases
+                .iter()
+                .flat_map(|case| case.consequent.iter())
+                .for_each(|s| Self::collect_hoisted_from_statement(s, var_names, func_decls)),
+            Statement::Try(try_stmt) => {
+                try_stmt
+                    .block
+                    .body
+                    .iter()
+                    .for_each(|s| Self::collect_hoisted_from_statement(s, var_names, func_decls));
+                if let Some(handler) = &try_stmt.handler {
+                    handler.body.body.iter().for_each(|s| {
+                        Self::collect_hoisted_from_statement(s, var_names, func_decls)
+                    });
+                }
+                if let Some(finalizer) = &try_stmt.finalizer {
+                    finalizer.body.iter().for_each(|s| {
+                        Self::collect_hoisted_from_statement(s, var_names, func_decls)
+                    });
+                }
+            }
+            Statement::With(with_stmt) => {
+                Self::collect_hoisted_from_statement(&with_stmt.body, var_names, func_decls)
+            }
+            Statement::Labeled(labeled) => {
+                Self::collect_hoisted_from_statement(&labeled.body, var_names, func_decls)
+            }
+            // Other statements don't contain nested declarations
+            _ => {}
+        }
+    }
+
+    /// Hoist variable and function declarations of a script or function body.
+    ///
+    /// Script code declares globals with `DeclareGlobalVar`; function code
+    /// gets local slots. Function declarations are instantiated here, before
+    /// any other statement of the body runs.
+    fn hoist_declarations(&mut self, statements: &[Statement]) -> Result<(), Error> {
+        let (var_names, func_decls) = Self::collect_hoisted(statements);
+        for name in &var_names {
+            self.check_strict_binding(name)?;
+        }
+
+        // Where each hoisted function is stored once instantiated; `None`
+        // for an ordinary assignment to its name.
+        let mut func_targets: Vec<Option<Instruction>> = Vec::with_capacity(func_decls.len());
+        // Only the script frame has `is_function` false, and strict eval
+        // code is the one script that keeps its declarations local.
+        let local = self.state.is_function || (self.eval_code && self.state.strict);
+        if !local && let Some(scope) = self.eval_scope.clone() {
+            // Non-strict direct eval code declares in the caller's variable
+            // environment (ES5 10.5): a variable of the caller itself is
+            // already declared there; other names go on the caller's
+            // variable object, or the global object for global code.
+            let mut declared: FxHashSet<&str> = FxHashSet::default();
+            let names = var_names
+                .iter()
+                .map(String::as_str)
+                .chain(func_decls.iter().map(|f| f.id.name.as_str()));
+            for name in names {
+                let own = scope
+                    .binding(name)
+                    .is_some_and(|b| b.capture.from_parent_local);
+                if !declared.insert(name) || own {
+                    continue;
+                }
+                if scope.var_object.is_some() {
+                    self.eval_vars.insert(name.to_owned());
+                }
+                let idx = self.string_constant(name);
+                self.emit(match scope.var_object {
+                    Some(count) => Instruction::with_operand(
+                        OpCode::DeclareEvalVar,
+                        Operand::With { name: idx, count },
+                    ),
+                    None => {
+                        Instruction::with_operand(OpCode::DeclareGlobalVar, Operand::Property(idx))
+                    }
+                });
+            }
+            func_targets.resize(func_decls.len(), None);
+        } else if local {
+            // Names already declared in the body's scope (parameters, earlier
+            // hoisted names) are reused; anything else, including the name
+            // of a named function expression, gets a new slot.
+            //
+            // `var arguments` declares the name the function already binds
+            // to its arguments object, which keeps that value until it is
+            // assigned (ES5 10.5 steps 7 and 8); an arrow function binds no
+            // arguments object, so its `var` is a new variable.
+            if self.state.is_function
+                && !self.state.is_arrow
+                && var_names.iter().any(|name| name == "arguments")
+                && !self.scope.declared_here("arguments")
+            {
+                self.declare_arguments_local()?;
+            }
+            for name in &var_names {
+                if !self.scope.declared_here(name) {
+                    let slot = self.scope.declare(name.clone(), true)?;
+                    self.scope.mark_initialized(slot);
+                }
+            }
+            for func_decl in &func_decls {
+                let name = &func_decl.id.name;
+                let slot = if self.scope.declared_here(name) {
+                    self.scope.resolve(name).expect("declared here")
+                } else {
+                    self.scope.declare(name.clone(), true)?
+                };
+                self.scope.mark_initialized(slot);
+                func_targets.push(Some(Instruction::with_operand(
+                    OpCode::StoreLocal,
+                    Operand::Local(slot as u16),
+                )));
+            }
+        } else {
+            let mut declared: FxHashSet<&str> = FxHashSet::default();
+            let names = var_names
+                .iter()
+                .map(String::as_str)
+                .chain(func_decls.iter().map(|f| f.id.name.as_str()));
+            for name in names {
+                if declared.insert(name) {
+                    let idx = self.string_constant(name);
+                    self.emit(Instruction::with_operand(
+                        OpCode::DeclareGlobalVar,
+                        Operand::Property(idx),
+                    ));
+                }
+            }
+            for func_decl in &func_decls {
+                let idx = self.string_constant(&func_decl.id.name);
+                func_targets.push(Some(Instruction::with_operand(
+                    OpCode::StoreGlobal,
+                    Operand::Property(idx),
+                )));
+            }
+        }
+
+        // The body's top-level `let`/`const` bindings are declared before
+        // the hoisted functions are compiled, so those functions capture
+        // them instead of resolving the names to globals. Only bodies with
+        // hoisted functions need it.
+        if !func_decls.is_empty() {
+            for stmt in statements {
+                if let Statement::VariableDeclaration(decl) = stmt
+                    && decl.kind != VariableKind::Var
+                {
+                    for declarator in &decl.declarations {
+                        let mutable = decl.kind != VariableKind::Const;
+                        let slot = self.scope.declare(declarator.id.name.clone(), mutable)?;
+                        self.state.predeclared.push(slot);
+                    }
+                }
+            }
+        }
+
+        for (func_decl, store) in func_decls.iter().zip(func_targets) {
+            let template = self.compile_function(
+                Some(&func_decl.id.name),
+                &func_decl.params,
+                FunctionBody::Statements(&func_decl.body),
+                FunctionKind::Declaration,
+                func_decl.span,
+            )?;
+            self.emit_closure(template);
+            match store {
+                Some(store) => {
+                    self.emit(store);
+                }
+                None => self.emit_store_name(&func_decl.id.name)?,
+            }
+        }
+
+        Ok(())
+    }
+
+    // ========================================================================
+    // Main Compilation Entry Point
+    // ========================================================================
+
+    /// Compiles a program to the bytecode of its script code.
+    ///
+    /// Equivalent to `compile_script(program)?.code`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::compiler::{Compiler, OpCode};
+    /// use spacey_satellite::parser::Parser;
+    ///
+    /// let program = Parser::new("1 + 2;").parse_program().unwrap();
+    /// let code = Compiler::new().compile(&program).unwrap();
+    /// assert_eq!(code.instructions.last().unwrap().opcode, OpCode::Halt);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::SyntaxError` for early errors such as `break` outside
+    /// a loop.
+    pub fn compile(&mut self, program: &Program) -> Result<Bytecode, Error> {
+        self.compile_script(program).map(|template| template.code)
+    }
+
+    /// Compiles a program to the template of its script code.
+    ///
+    /// The script template has no name, parameters or captures. Its locals
+    /// are script-level `let`/`const` bindings and catch parameters, which
+    /// functions may capture (see `captured_locals`). Its code ends with
+    /// `Halt`, the completion value on top of the stack.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::compiler::Compiler;
+    /// use spacey_satellite::parser::Parser;
+    ///
+    /// let program = Parser::new("let x = 1; var f = function(){ return x; };")
+    ///     .parse_program()
+    ///     .unwrap();
+    /// let script = Compiler::new().compile_script(&program).unwrap();
+    /// assert_eq!(script.local_count, 1);
+    /// assert_eq!(script.captured_locals, vec![0]);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::SyntaxError` for early errors:
+    ///
+    /// ```
+    /// use spacey_satellite::compiler::Compiler;
+    /// use spacey_satellite::parser::Parser;
+    ///
+    /// let program = Parser::new("continue;").parse_program().unwrap();
+    /// assert!(Compiler::new().compile_script(&program).is_err());
+    /// ```
+    pub fn compile_script(&mut self, program: &Program) -> Result<FunctionTemplate, Error> {
+        let _scope = StackScope::enter();
+        self.state.strict = has_use_strict(&program.body)
+            || self.eval_scope.as_ref().is_some_and(|scope| scope.strict);
+        // Eval code called in an arrow function has the `this` of the code
+        // around the arrow, as the arrow has.
+        self.state.is_arrow = self
+            .eval_scope
+            .as_ref()
+            .is_some_and(|scope| scope.lexical_this);
+        if !self.state.is_arrow && arrow_scan::body_arrow_uses(&program.body).this {
+            self.declare_lexical_this()?;
+        }
+        self.hoist_declarations(&program.body)?;
+
+        // The completion value (ES5 14): the value of the last expression
+        // statement that ran, kept in a hidden local that each expression
+        // statement stores to, and `undefined` if none ran. A statement that
+        // runs none, such as `var x;` or `if (false) 1;`, leaves it as it
+        // was (ES5 12.1-12.14).
+        self.state.wants_completion = true;
+        let body = self.compile_statement_list(&program.body);
+        self.state.wants_completion = false;
+        body?;
+        match self.state.completion.take() {
+            Some(slot) => {
+                self.emit(Instruction::with_operand(
+                    OpCode::LoadLocal,
+                    Operand::Local(slot),
+                ));
+            }
+            None => {
+                self.emit(Instruction::simple(OpCode::LoadUndefined));
+            }
+        }
+
+        // Direct eval code runs as a closure and returns its completion.
+        let end = if self.eval_scope.is_some() {
+            OpCode::Return
+        } else {
+            OpCode::Halt
+        };
+        self.emit(Instruction::simple(end));
+
+        Ok(self.finish_template(None, Vec::new(), None))
+    }
+
+    /// Takes the current function's output as a template, leaving fresh state.
+    fn finish_template(
+        &mut self,
+        name: Option<String>,
+        params: Vec<String>,
+        source: Option<Span>,
+    ) -> FunctionTemplate {
+        let scope = std::mem::take(&mut self.scope);
+        let state = std::mem::take(&mut self.state);
+        FunctionTemplate {
+            name,
+            params,
+            code: std::mem::take(&mut self.bytecode),
+            // `Scope` hands out at most `MAX_LOCAL_SLOTS` slots.
+            local_count: u16::try_from(scope.slot_count).expect("slot count fits u16"),
+            captures: state.captures,
+            captured_locals: state.captured_locals.into_iter().collect(),
+            strict: state.strict,
+            uses_arguments: state.uses_arguments,
+            lines: state.lines,
+            source,
+        }
+    }
+
+    // ========================================================================
+    // Functions
+    // ========================================================================
+
+    /// Compiles a function literal into a template, with the current
+    /// function as its parent for capture resolution.
+    ///
+    /// Checks the stack budget itself: hoisting compiles nested function
+    /// declarations here without passing through `compile_statement`.
+    fn compile_function(
+        &mut self,
+        name: Option<&str>,
+        params: &[Identifier],
+        body: FunctionBody<'_>,
+        kind: FunctionKind,
+        span: Span,
+    ) -> Result<Arc<FunctionTemplate>, Error> {
+        self.guard_stack()?;
+        let strict = self.state.strict;
+        self.enclosing.push(EnclosingFrame {
+            bytecode: std::mem::take(&mut self.bytecode),
+            scope: std::mem::take(&mut self.scope),
+            state: std::mem::take(&mut self.state),
+        });
+        self.state.is_function = true;
+        self.state.is_arrow = kind == FunctionKind::Arrow;
+        self.state.strict = strict;
+
+        let result = self.compile_function_body(name, params, body, kind);
+        let template = self.finish_template(
+            name.map(str::to_string),
+            params.iter().map(|p| p.name.clone()).collect(),
+            Some(span),
+        );
+
+        let parent = self
+            .enclosing
+            .pop()
+            .expect("compile_function pushed the parent frame");
+        self.bytecode = parent.bytecode;
+        self.scope = parent.scope;
+        self.state = parent.state;
+
+        result.map(|()| Arc::new(template))
+    }
+
+    fn compile_function_body(
+        &mut self,
+        name: Option<&str>,
+        params: &[Identifier],
+        body: FunctionBody<'_>,
+        kind: FunctionKind,
+    ) -> Result<(), Error> {
+        if let FunctionBody::Statements(statements) = body {
+            self.state.strict |= has_use_strict(statements);
+        }
+        let calls_eval = match body {
+            FunctionBody::Statements(statements) => eval_scan::body_calls_eval(statements),
+            FunctionBody::Expression(expr) => eval_scan::expression_calls_eval(expr),
+        };
+        if calls_eval && !self.state.strict {
+            // Non-strict direct eval code may declare variables here: they
+            // go on a variable object outside every other binding of the
+            // function, searched like a `with` object.
+            self.emit(Instruction::simple(OpCode::PushVarScope));
+            self.scope.with_depth += 1;
+            self.state.var_object = true;
+        }
+        // The function's own strictness covers its name and parameters.
+        if let Some(name) = name {
+            self.check_strict_binding(name)?;
+        }
+        self.scope.begin_scope();
+        for param in params {
+            self.check_strict_binding(&param.name)?;
+            // Repeated names are allowed in non-strict code (ES3 10.1.3):
+            // the last one wins. Slot `i` is still parameter `i`.
+            if self.state.strict && self.scope.declared_here(&param.name) {
+                return Err(Error::SyntaxError(format!(
+                    "Duplicate parameter name '{}' not allowed in strict mode",
+                    param.name
+                )));
+            }
+            let slot = self.scope.declare_param(param.name.clone())?;
+            self.scope.mark_initialized(slot);
+        }
+        // The arrow functions in the body use its `this` and `arguments`.
+        let arrow_uses = match body {
+            FunctionBody::Statements(statements) if kind != FunctionKind::Arrow => {
+                arrow_scan::body_arrow_uses(statements)
+            }
+            _ => arrow_scan::ArrowUses::default(),
+        };
+        if arrow_uses.this {
+            self.declare_lexical_this()?;
+        }
+        if (calls_eval || arrow_uses.arguments || arrow_uses.assigns_arguments)
+            && kind != FunctionKind::Arrow
+            && self.scope.resolve("arguments").is_none()
+        {
+            // Eval code and arrow functions reach the arguments object
+            // through a local, which they capture like the function's other
+            // variables; an assignment to `arguments` stores to it.
+            self.declare_arguments_local()?;
+        }
+
+        // A named function expression can refer to itself by name. The
+        // binding sits outside the body's scope, so a parameter, `var` or
+        // function declaration of the same name shadows it (ES3 13).
+        // A function's own `arguments` hides a name `arguments` of its own
+        // (ES5 10.5 step 7 comes after the name's binding, outside).
+        if kind == FunctionKind::Expression
+            && let Some(name) = name
+            && name != "arguments"
+            && self.scope.resolve(name).is_none()
+        {
+            let slot = self.scope.declare_outer(name.to_string(), false)?;
+            self.scope.mark_initialized(slot);
+            self.emit(Instruction::simple(OpCode::LoadCallee));
+            self.emit(Instruction::with_operand(
+                OpCode::StoreLocal,
+                Operand::Local(slot as u16),
+            ));
+        }
+
+        match body {
+            FunctionBody::Statements(statements) => {
+                self.hoist_declarations(statements)?;
+                for stmt in statements {
+                    self.compile_statement(stmt)?;
+                }
+                // Implicit return undefined if no explicit return
+                self.emit(Instruction::simple(OpCode::LoadUndefined));
+                self.emit(Instruction::simple(OpCode::Return));
+            }
+            FunctionBody::Expression(expr) => {
+                self.compile_expression(expr)?;
+                self.emit(Instruction::simple(OpCode::Return));
+            }
+        }
+        Ok(())
+    }
+
+    /// Declares a local `arguments` here, holding the function's arguments
+    /// object, for code that reaches or assigns it by name.
+    fn declare_arguments_local(&mut self) -> Result<(), Error> {
+        let slot = self.scope.declare("arguments".to_owned(), true)?;
+        self.scope.mark_initialized(slot);
+        self.emit_static_load(Binding::Arguments, "arguments");
+        self.emit(Instruction::with_operand(
+            OpCode::StoreLocal,
+            Operand::Local(slot as u16),
+        ));
+        Ok(())
+    }
+
+    /// Declares [`LEXICAL_THIS`] here, holding this code's `this`.
+    fn declare_lexical_this(&mut self) -> Result<(), Error> {
+        let slot = self.scope.declare(LEXICAL_THIS.to_owned(), false)?;
+        self.scope.mark_initialized(slot);
+        self.emit(Instruction::simple(OpCode::LoadThis));
+        self.emit(Instruction::with_operand(
+            OpCode::StoreLocal,
+            Operand::Local(slot as u16),
+        ));
+        Ok(())
+    }
+
+    /// Emits `Closure` for a compiled template.
+    fn emit_closure(&mut self, template: Arc<FunctionTemplate>) {
+        let idx = self.bytecode.add_constant(Constant::Function(template));
+        self.emit(Instruction::with_operand(
+            OpCode::Closure,
+            Operand::Constant(idx),
+        ));
+    }
+
+    // ========================================================================
+    // Names
+    // ========================================================================
+
+    /// Returns the index of a string constant, adding it once per function.
+    fn string_constant(&mut self, s: &str) -> u32 {
+        if let Some(&idx) = self.state.strings.get(s) {
+            return idx;
+        }
+        let idx = self.bytecode.add_constant(Constant::String(s.to_string()));
+        self.state.strings.insert(s.to_string(), idx);
+        idx
+    }
+
+    /// In strict code, a `SyntaxError` for an identifier reference or label
+    /// that is a strict-only reserved word (ES5 7.6.1.2).
+    fn check_strict_reference(&self, name: &str) -> Result<(), Error> {
+        if self.state.strict && is_strict_reserved_word(name) {
+            return Err(Error::SyntaxError(format!(
+                "Unexpected reserved word '{name}' in strict mode"
+            )));
+        }
+        Ok(())
+    }
+
+    /// In strict code, a `SyntaxError` for declaring `name` as a variable,
+    /// function, parameter or catch parameter: `eval`, `arguments` (ES5
+    /// 12.2.1, 12.14.1, 13.1) or a strict-only reserved word.
+    fn check_strict_binding(&self, name: &str) -> Result<(), Error> {
+        self.check_strict_assignment(name)?;
+        self.check_strict_reference(name)
+    }
+
+    /// In strict code, a `SyntaxError` for assigning to `eval` or
+    /// `arguments` (ES5 11.13.1, 11.13.2, 11.3, 11.4.4, 11.4.5, 12.6.4).
+    fn check_strict_assignment(&self, name: &str) -> Result<(), Error> {
+        if self.state.strict && matches!(name, "eval" | "arguments") {
+            return Err(Error::SyntaxError(format!(
+                "'{name}' cannot be declared or assigned in strict mode"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Resolves a name, recording any capture it needs.
+    ///
+    /// Also returns how many `with` statements lie lexically between the
+    /// reference and the binding: those whose objects can shadow it.
+    ///
+    /// # Errors
+    ///
+    /// A `SyntaxError` when a function would need more than `u16::MAX`
+    /// captures, or in strict code when `name` is a strict-only reserved
+    /// word.
+    fn resolve(&mut self, name: &str) -> Result<(Binding, u16), Error> {
+        self.check_strict_reference(name)?;
+        let own_withs = self.scope.with_depth;
+        if let Some(local) = self.scope.resolve_local(name) {
+            let withs = own_withs - local.with_depth;
+            return Ok((Binding::Local(local.slot as u16), with_count(withs)));
+        }
+        if self.state.is_function && !self.state.is_arrow && name == "arguments" {
+            // `arguments` is bound by the function itself.
+            return Ok((Binding::Arguments, with_count(own_withs)));
+        }
+        let eval_scope = self.eval_scope.clone();
+        let lookup = match eval_scope.as_deref() {
+            // Direct eval code: the call site's names.
+            Some(scope) if self.enclosing.is_empty() => {
+                eval_lookup(scope, &self.eval_vars, name, 0)
+            }
+            _ => Self::capture_for_child(
+                &mut self.enclosing,
+                name,
+                eval_scope.as_deref().map(|scope| (scope, &self.eval_vars)),
+            )?,
+        };
+        Ok(match lookup {
+            Lookup::Capture(capture, withs) => (
+                Binding::Capture(add_capture(&mut self.state, capture)?),
+                with_count(own_withs + withs),
+            ),
+            Lookup::Global(withs) => (Binding::Global, with_count(own_withs + withs)),
+        })
+    }
+
+    /// How a function directly inside `frames.last()` obtains `name`, adding
+    /// the captures that requires to the intermediate functions, with the
+    /// number of `with` statements of `frames` lying between that function
+    /// and the binding (for a global, every `with`).
+    ///
+    /// For direct eval code, `eval_scope` is its call site's scope and the
+    /// names it declares on the caller's variable object, which the script
+    /// frame (the outermost) resolves the names it does not declare in.
+    fn capture_for_child(
+        frames: &mut [EnclosingFrame],
+        name: &str,
+        eval_scope: Option<(&EvalScope, &FxHashSet<String>)>,
+    ) -> Result<Lookup, Error> {
+        let Some((parent, outer)) = frames.split_last_mut() else {
+            return Ok(Lookup::Global(0));
+        };
+        // `scope.with_depth` of a suspended frame is its nesting at the point
+        // where the inner function is defined.
+        let parent_withs = parent.scope.with_depth;
+        if let Some(local) = parent.scope.resolve_local(name) {
+            // Slots are below `MAX_LOCAL_SLOTS`, so they fit.
+            let index = local.slot as u16;
+            let withs = parent_withs - local.with_depth;
+            parent.state.captured_locals.insert(index);
+            return Ok(Lookup::Capture(
+                Capture {
+                    from_parent_local: true,
+                    index,
+                },
+                withs,
+            ));
+        }
+        if !parent.state.is_function {
+            if let Some((scope, eval_vars)) = eval_scope {
+                return Ok(match eval_lookup(scope, eval_vars, name, parent_withs) {
+                    Lookup::Capture(capture, withs) => Lookup::Capture(
+                        Capture {
+                            from_parent_local: false,
+                            index: add_capture(&mut parent.state, capture)?,
+                        },
+                        withs,
+                    ),
+                    global => global,
+                });
+            }
+            let outer_withs: usize = outer.iter().map(|f| f.scope.with_depth).sum();
+            return Ok(Lookup::Global(parent_withs + outer_withs));
+        }
+        Ok(match Self::capture_for_child(outer, name, eval_scope)? {
+            Lookup::Global(withs) => Lookup::Global(withs + parent_withs),
+            Lookup::Capture(capture, withs) => Lookup::Capture(
+                Capture {
+                    from_parent_local: false,
+                    index: add_capture(&mut parent.state, capture)?,
+                },
+                withs + parent_withs,
+            ),
+        })
+    }
+
+    /// `[] -> [value]` for a resolved name, ignoring `with`.
+    fn emit_static_load(&mut self, binding: Binding, name: &str) {
+        let instruction = match binding {
+            Binding::Local(slot) => {
+                Instruction::with_operand(OpCode::LoadLocal, Operand::Local(slot))
+            }
+            Binding::Capture(idx) => {
+                Instruction::with_operand(OpCode::LoadUpvalue, Operand::Capture(idx))
+            }
+            Binding::Arguments => {
+                self.state.uses_arguments = true;
+                Instruction::simple(OpCode::LoadArguments)
+            }
+            Binding::Global => {
+                let idx = self.string_constant(name);
+                Instruction::with_operand(OpCode::LoadGlobal, Operand::Property(idx))
+            }
+        };
+        self.emit(instruction);
+    }
+
+    /// `[value] -> []` for a resolved name, ignoring `with`.
+    fn emit_static_store(&mut self, binding: Binding, name: &str) -> Result<(), Error> {
+        let instruction = match binding {
+            Binding::Local(slot) => {
+                Instruction::with_operand(OpCode::StoreLocal, Operand::Local(slot))
+            }
+            Binding::Capture(idx) => {
+                Instruction::with_operand(OpCode::StoreUpvalue, Operand::Capture(idx))
+            }
+            Binding::Arguments => {
+                return Err(Error::SyntaxError(
+                    "assignment to 'arguments' is not supported".into(),
+                ));
+            }
+            Binding::Global => {
+                let idx = self.string_constant(name);
+                Instruction::with_operand(OpCode::StoreGlobal, Operand::Property(idx))
+            }
+        };
+        self.emit(instruction);
+        Ok(())
+    }
+
+    /// `[] -> [object]` then `Dup; JumpIfFalse`: leaves the `with` object
+    /// that has `name` on the stack, or jumps (with `undefined` on the stack)
+    /// to the instruction the returned index is patched to.
+    fn emit_with_test(&mut self, name: &str, count: u16) -> usize {
+        let idx = self.string_constant(name);
+        self.emit(Instruction::with_operand(
+            OpCode::WithBase,
+            Operand::With { name: idx, count },
+        ));
+        self.emit(Instruction::simple(OpCode::Dup));
+        self.emit(Instruction::with_operand(
+            OpCode::JumpIfFalse,
+            Operand::Jump(0),
+        ))
+    }
+
+    fn emit_get_named(&mut self, name: &str) {
+        let idx = self.string_constant(name);
+        self.emit(Instruction::with_operand(
+            OpCode::GetProperty,
+            Operand::Property(idx),
+        ));
+    }
+
+    /// `[] -> [value]` for an identifier reference.
+    fn emit_load_name(&mut self, name: &str) -> Result<(), Error> {
+        let (binding, withs) = self.resolve(name)?;
+        if withs == 0 {
+            self.emit_static_load(binding, name);
+            return Ok(());
+        }
+        let not_found = self.emit_with_test(name, withs);
+        self.emit_get_named(name);
+        let done = self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
+        self.patch_jump_here(not_found);
+        self.emit(Instruction::simple(OpCode::Pop));
+        self.emit_static_load(binding, name);
+        self.patch_jump_here(done);
+        Ok(())
+    }
+
+    /// `[value] -> []` for an assignment to an identifier.
+    fn emit_store_name(&mut self, name: &str) -> Result<(), Error> {
+        self.check_strict_assignment(name)?;
+        let (binding, withs) = self.resolve(name)?;
+        if withs == 0 {
+            return self.emit_static_store(binding, name);
+        }
+        let not_found = self.emit_with_test(name, withs);
+        self.emit(Instruction::simple(OpCode::Swap));
+        let idx = self.string_constant(name);
+        self.emit(Instruction::with_operand(
+            OpCode::SetProperty,
+            Operand::Property(idx),
+        ));
+        self.emit(Instruction::simple(OpCode::Pop));
+        let done = self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
+        self.patch_jump_here(not_found);
+        self.emit(Instruction::simple(OpCode::Pop));
+        self.emit_static_store(binding, name)?;
+        self.patch_jump_here(done);
+        Ok(())
+    }
+
+    /// `[] -> [value]` (`keep`) or `[] -> []`: assigns `value` to the
+    /// identifier `name`. The reference is resolved before `value` runs (ES5
+    /// 11.13.1, 12.2): the `with` object (or eval variable object) that has
+    /// `name` then gets the value even if `value` deletes the property, and
+    /// a binding `value` creates there does not capture it.
+    fn compile_name_assignment(
+        &mut self,
+        name: &str,
+        value: &Expression,
+        keep: bool,
+    ) -> Result<(), Error> {
+        self.check_strict_assignment(name)?;
+        let (binding, withs) = self.resolve(name)?;
+        if withs == 0 {
+            self.compile_expression(value)?;
+            if keep {
+                self.emit(Instruction::simple(OpCode::Dup));
+            }
+            return self.emit_static_store(binding, name);
+        }
+        // [base]: the `with` object that has `name`, or undefined.
+        let idx = self.string_constant(name);
+        self.emit(Instruction::with_operand(
+            OpCode::WithBase,
+            Operand::With {
+                name: idx,
+                count: withs,
+            },
+        ));
+        self.compile_expression(value)?;
+        self.emit_store_to_with_base(binding, name)?;
+        if !keep {
+            self.emit(Instruction::simple(OpCode::Pop));
+        }
+        Ok(())
+    }
+
+    /// `[base, value] -> [value]`: stores `value` as `name` on `base`, the
+    /// `with` object `WithBase` found, or through `binding` when `base` is
+    /// undefined.
+    fn emit_store_to_with_base(&mut self, binding: Binding, name: &str) -> Result<(), Error> {
+        self.emit(Instruction::simple(OpCode::Swap));
+        self.emit(Instruction::simple(OpCode::Dup));
+        let static_store = self.emit(Instruction::with_operand(
+            OpCode::JumpIfFalse,
+            Operand::Jump(0),
+        ));
+        // [value, base] -> [base, value] -> [value]
+        self.emit(Instruction::simple(OpCode::Swap));
+        let idx = self.string_constant(name);
+        self.emit(Instruction::with_operand(
+            OpCode::SetProperty,
+            Operand::Property(idx),
+        ));
+        let done = self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
+        // [value, undefined] -> [value]
+        self.patch_jump_here(static_store);
+        self.emit(Instruction::simple(OpCode::Pop));
+        self.emit(Instruction::simple(OpCode::Dup));
+        self.emit_static_store(binding, name)?;
+        self.patch_jump_here(done);
+        Ok(())
+    }
+
+    /// `[] -> [type string]` for `typeof identifier`.
+    fn emit_typeof_name(&mut self, name: &str) -> Result<(), Error> {
+        let (binding, withs) = self.resolve(name)?;
+        let mut pending = None;
+        if withs > 0 {
+            let not_found = self.emit_with_test(name, withs);
+            self.emit_get_named(name);
+            self.emit(Instruction::simple(OpCode::TypeOf));
+            let done = self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
+            self.patch_jump_here(not_found);
+            self.emit(Instruction::simple(OpCode::Pop));
+            pending = Some(done);
+        }
+        if let Binding::Global = binding {
+            let idx = self.string_constant(name);
+            self.emit(Instruction::with_operand(
+                OpCode::TypeOfGlobal,
+                Operand::Property(idx),
+            ));
+        } else {
+            self.emit_static_load(binding, name);
+            self.emit(Instruction::simple(OpCode::TypeOf));
+        }
+        if let Some(done) = pending {
+            self.patch_jump_here(done);
+        }
+        Ok(())
+    }
+
+    /// `[] -> [receiver, callee]` for a call of an identifier that a `with`
+    /// object may shadow (`withs > 0`).
+    fn emit_with_callee(&mut self, name: &str, binding: Binding, withs: u16) {
+        let not_found = self.emit_with_test(name, withs);
+        self.emit(Instruction::simple(OpCode::Dup));
+        self.emit_get_named(name);
+        let done = self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
+        // Not found: the `undefined` left by `WithBase` is the receiver.
+        self.patch_jump_here(not_found);
+        self.emit_static_load(binding, name);
+        self.patch_jump_here(done);
+    }
+
+    // ========================================================================
+    // Statement Compilation
+    // ========================================================================
+
+    fn compile_statement(&mut self, stmt: &Statement) -> Result<(), Error> {
+        self.guard_stack()?;
+        self.mark_line(stmt.line());
+        match stmt {
+            Statement::Expression(expr) => {
+                self.compile_expression(&expr.expression)?;
+                if self.state.wants_completion {
+                    let slot = self.completion_slot()?;
+                    self.emit(Instruction::with_operand(
+                        OpCode::StoreLocal,
+                        Operand::Local(slot),
+                    ));
+                } else {
+                    self.emit(Instruction::simple(OpCode::Pop));
+                }
+                return Ok(());
+            }
+            Statement::Return(ret) => {
+                // Only function code may return (ES5 12.9).
+                if !self.state.is_function {
+                    return Err(Error::SyntaxError("Illegal return statement".into()));
+                }
+                if let Some(arg) = &ret.argument {
+                    self.compile_expression(arg)?;
+                } else {
+                    self.emit(Instruction::simple(OpCode::LoadUndefined));
+                }
+                self.emit(Instruction::simple(OpCode::Return));
+                return Ok(());
+            }
+            Statement::Block(block) => self.compile_statement_list(&block.body)?,
+            Statement::If(if_stmt) => self.compile_if_statement(if_stmt)?,
+            Statement::Throw(throw_stmt) => {
+                self.compile_expression(&throw_stmt.argument)?;
+                self.emit(Instruction::simple(OpCode::Throw));
+                return Ok(());
+            }
+            Statement::Break => return self.emit_loop_exit(None, false),
+            Statement::BreakLabel(label) => return self.emit_loop_exit(Some(label), false),
+            Statement::Continue => return self.emit_loop_exit(None, true),
+            Statement::ContinueLabel(label) => return self.emit_loop_exit(Some(label), true),
+            Statement::VariableDeclaration(decl) => self.compile_variable_declaration(decl)?,
+            Statement::While(while_stmt) => self.compile_while_statement(while_stmt)?,
+            Statement::For(for_stmt) => self.compile_for_statement(for_stmt)?,
+            Statement::ForIn(for_in) => {
+                self.compile_for_in_like(&for_in.left, &for_in.right, &for_in.body, for_in.line)?
+            }
+            Statement::ForOf(_) => {
+                // Compiling it as for-in would silently iterate keys.
+                return Err(Error::SyntaxError("for-of is not supported".into()));
+            }
+            Statement::DoWhile(do_while) => self.compile_do_while_statement(do_while)?,
+            Statement::Switch(switch_stmt) => self.compile_switch_statement(switch_stmt)?,
+            Statement::Try(try_stmt) => self.compile_try_statement(try_stmt)?,
+            // Function declarations are instantiated when hoisted.
+            Statement::FunctionDeclaration(_) | Statement::Empty => {}
+            Statement::With(with_stmt) => self.compile_with_statement(with_stmt)?,
+            Statement::Labeled(labeled) => self.compile_labeled_statement(labeled)?,
+            Statement::Debugger => {
+                // Debugger statement - emit a nop (no-op)
+                self.emit(Instruction::simple(OpCode::Nop));
+            }
+        }
+        Ok(())
+    }
+
+    /// Records that the instructions emitted from now on belong to `line`;
+    /// a `line` of 0 (unknown) leaves the line table unchanged.
+    fn mark_line(&mut self, line: u32) {
+        if line == 0 {
+            return;
+        }
+        let pc = u32::try_from(self.bytecode.instructions.len()).expect("code too long");
+        let lines = &mut self.state.lines;
+        match lines.last_mut() {
+            Some(last) if last.1 == line => {}
+            Some(last) if last.0 == pc => last.1 = line,
+            _ => lines.push((pc, line)),
+        }
+    }
+
+    /// The hidden local that holds the completion value, declared the
+    /// first time it is needed.
+    fn completion_slot(&mut self) -> Result<u16, Error> {
+        if let Some(slot) = self.state.completion {
+            return Ok(slot);
+        }
+        let slot = self.scope.declare_hidden()? as u16;
+        self.state.completion = Some(slot);
+        Ok(slot)
+    }
+
+    /// A hidden local for a value a try statement saves: a spare one, or a
+    /// new one.
+    fn spare_slot(&mut self) -> Result<u16, Error> {
+        match self.state.spare_slots.pop() {
+            Some(slot) => Ok(slot),
+            None => Ok(self.scope.declare_hidden()? as u16),
+        }
+    }
+
+    /// Copies local `from` into local `to`.
+    fn copy_local(&mut self, from: u16, to: u16) {
+        self.emit(Instruction::with_operand(
+            OpCode::LoadLocal,
+            Operand::Local(from),
+        ));
+        self.emit(Instruction::with_operand(
+            OpCode::StoreLocal,
+            Operand::Local(to),
+        ));
+    }
+
+    /// Compiles statements in order.
+    fn compile_statement_list(&mut self, body: &[Statement]) -> Result<(), Error> {
+        body.iter()
+            .try_for_each(|stmt| self.compile_statement(stmt))
+    }
+
+    /// Compile with statement (ES3 Section 12.10).
+    ///
+    /// The body is protected by a handler whose `finally` block pops the
+    /// `with` object, so every way out of the body (normal completion,
+    /// exception, `return`, `break`, `continue`) restores the scope.
+    fn compile_with_statement(&mut self, with_stmt: &WithStatement) -> Result<(), Error> {
+        if self.state.strict {
+            // ES5 12.10.1.
+            return Err(Error::SyntaxError(
+                "Strict mode code may not include a with statement".into(),
+            ));
+        }
+        let nesting = self.scope.with_depth
+            + self
+                .enclosing
+                .iter()
+                .map(|f| f.scope.with_depth)
+                .sum::<usize>();
+        if nesting >= MAX_WITH_NESTING {
+            return Err(Error::SyntaxError("too many nested with statements".into()));
+        }
+        self.compile_expression(&with_stmt.object)?;
+        self.emit(Instruction::simple(OpCode::PushWith));
+
+        let depth = self.state.held;
+        let start = self.bytecode.instructions.len();
+        self.state.cleanups += 1;
+        self.scope.with_depth += 1;
+        let body = self.compile_statement(&with_stmt.body);
+        self.scope.with_depth -= 1;
+        self.state.cleanups -= 1;
+        body?;
+        self.emit(Instruction::simple(OpCode::NormalCompletion));
+
+        let cleanup = self.bytecode.instructions.len();
+        self.emit(Instruction::simple(OpCode::PopWith));
+        self.emit(Instruction::simple(OpCode::EndFinally));
+
+        self.bytecode.handlers.push(Handler {
+            start: start as u32,
+            end: cleanup as u32,
+            catch_target: None,
+            finally_target: Some(cleanup as u32),
+            stack_depth: depth,
+        });
+        Ok(())
+    }
+
+    /// Compile labeled statement (ES3 Section 12.12).
+    fn compile_labeled_statement(&mut self, labeled: &LabeledStatement) -> Result<(), Error> {
+        self.check_strict_reference(&labeled.label.name)?;
+        let is_iteration = matches!(
+            labeled.body.as_ref(),
+            Statement::While(_)
+                | Statement::DoWhile(_)
+                | Statement::For(_)
+                | Statement::ForIn(_)
+                | Statement::ForOf(_)
+                | Statement::Switch(_)
+        );
+        self.state.pending_label = Some(labeled.label.name.clone());
+        if is_iteration {
+            // The loop or switch picks the label up in `enter_loop`.
+            self.compile_statement(&labeled.body)?;
+        } else {
+            let held = self.state.held;
+            self.enter_loop(JumpScope::Label, held, held);
+            self.compile_statement(&labeled.body)?;
+            let end = self.bytecode.instructions.len();
+            self.exit_loop(end, None);
+        }
+        self.state.pending_label = None;
+        Ok(())
+    }
+
+    fn compile_variable_declaration(&mut self, decl: &VariableDeclaration) -> Result<(), Error> {
+        let mutable = decl.kind != VariableKind::Const;
+
+        for declarator in &decl.declarations {
+            let name = &declarator.id.name;
+            if decl.kind == VariableKind::Var {
+                // Already hoisted: only an initialiser does anything here.
+                if let Some(init) = &declarator.init {
+                    self.compile_name_assignment(name, init, false)?;
+                }
+            } else {
+                self.check_strict_binding(name)?;
+                match &declarator.init {
+                    Some(init) => self.compile_expression(init)?,
+                    None => {
+                        self.emit(Instruction::simple(OpCode::LoadUndefined));
+                    }
+                }
+                let predeclared = self
+                    .scope
+                    .resolve(name)
+                    .filter(|_| self.scope.declared_here(name))
+                    .and_then(|slot| {
+                        let at = self.state.predeclared.iter().position(|&s| s == slot)?;
+                        Some(self.state.predeclared.swap_remove(at))
+                    });
+                let slot = match predeclared {
+                    Some(slot) => slot,
+                    None => self.scope.declare(name.clone(), mutable)?,
+                };
+                self.emit(Instruction::with_operand(
+                    OpCode::StoreLocal,
+                    Operand::Local(slot as u16),
+                ));
+                self.scope.mark_initialized(slot);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn compile_if_statement(&mut self, if_stmt: &IfStatement) -> Result<(), Error> {
+        // Compile condition
+        self.compile_expression(&if_stmt.test)?;
+
+        // Jump to else/end if false
+        let jump_to_else = self.emit(Instruction::with_operand(
+            OpCode::JumpIfFalse,
+            Operand::Jump(0), // Placeholder
+        ));
+
+        // Compile then branch
+        self.compile_statement(&if_stmt.consequent)?;
+
+        if let Some(alternate) = &if_stmt.alternate {
+            // Jump over else branch
+            let jump_to_end = self.emit(Instruction::with_operand(
+                OpCode::Jump,
+                Operand::Jump(0), // Placeholder
+            ));
+            self.patch_jump_here(jump_to_else);
+            self.compile_statement(alternate)?;
+            self.patch_jump_here(jump_to_end);
+        } else {
+            self.patch_jump_here(jump_to_else);
+        }
+
+        Ok(())
+    }
+
+    fn compile_while_statement(&mut self, while_stmt: &WhileStatement) -> Result<(), Error> {
+        let held = self.state.held;
+        self.enter_loop(JumpScope::Loop, held, held);
+
+        let loop_start = self.bytecode.instructions.len();
+        self.compile_expression(&while_stmt.test)?;
+        let jump_to_end = self.emit(Instruction::with_operand(
+            OpCode::JumpIfFalse,
+            Operand::Jump(0),
+        ));
+        self.compile_statement(&while_stmt.body)?;
+        // Code after a nested body belongs to the loop statement again.
+        self.mark_line(while_stmt.line);
+        self.emit(Instruction::with_operand(
+            OpCode::Jump,
+            Operand::Jump(loop_start as i32),
+        ));
+
+        let end_pos = self.bytecode.instructions.len();
+        self.patch_jump(jump_to_end, end_pos);
+        self.exit_loop(end_pos, Some(loop_start));
+
+        Ok(())
+    }
+
+    fn compile_for_statement(&mut self, for_stmt: &ForStatement) -> Result<(), Error> {
+        let held = self.state.held;
+        self.enter_loop(JumpScope::Loop, held, held);
+
+        if let Some(init) = &for_stmt.init {
+            match init {
+                ForInit::Declaration(decl) => {
+                    self.compile_variable_declaration(decl)?;
+                }
+                ForInit::Expression(expr) => {
+                    self.compile_expression(expr)?;
+                    self.emit(Instruction::simple(OpCode::Pop));
+                }
+            }
+        }
+
+        let loop_start = self.bytecode.instructions.len();
+
+        let jump_to_end = if let Some(test) = &for_stmt.test {
+            self.compile_expression(test)?;
+            Some(self.emit(Instruction::with_operand(
+                OpCode::JumpIfFalse,
+                Operand::Jump(0),
+            )))
+        } else {
+            None
+        };
+
+        self.compile_statement(&for_stmt.body)?;
+        // The update belongs to the `for` statement, not to its body.
+        self.mark_line(for_stmt.line);
+
+        // Continue target is before the update expression
+        let continue_target = self.bytecode.instructions.len();
+        if let Some(update) = &for_stmt.update {
+            self.compile_expression(update)?;
+            self.emit(Instruction::simple(OpCode::Pop));
+        }
+        self.emit(Instruction::with_operand(
+            OpCode::Jump,
+            Operand::Jump(loop_start as i32),
+        ));
+
+        let end_pos = self.bytecode.instructions.len();
+        if let Some(jump_idx) = jump_to_end {
+            self.patch_jump(jump_idx, end_pos);
+        }
+        self.exit_loop(end_pos, Some(continue_target));
+
+        Ok(())
+    }
+
+    /// Compiles `for (left in right) body` (also used for `for`-`of`).
+    ///
+    /// The iteration state occupies two stack slots for the whole loop;
+    /// `break` targets the `ForInDone` that drops them.
+    fn compile_for_in_like(
+        &mut self,
+        left: &ForInLeft,
+        right: &Expression,
+        body: &Statement,
+        line: u32,
+    ) -> Result<(), Error> {
+        if let ForInLeft::Declaration(decl) = left {
+            if decl.declarations.len() != 1 {
+                return Err(Error::SyntaxError(
+                    "Invalid left-hand side in for-in: expected one declaration".into(),
+                ));
+            }
+            if decl.kind != VariableKind::Var && decl.declarations[0].init.is_some() {
+                return Err(Error::SyntaxError(
+                    "for-in let/const declaration may not have an initializer".into(),
+                ));
+            }
+        }
+        // `for (var k = init in o)` (ES3 12.6.4) runs the initialiser first.
+        if let ForInLeft::Declaration(decl) = left
+            && decl.kind == VariableKind::Var
+            && let Some(VariableDeclarator {
+                id,
+                init: Some(init),
+            }) = decl.declarations.first()
+        {
+            self.compile_expression(init)?;
+            self.emit_store_name(&id.name)?;
+        }
+
+        let held = self.held_plus(2)?;
+        self.enter_loop(JumpScope::Loop, held, held);
+
+        self.compile_expression(right)?;
+        self.emit(Instruction::simple(OpCode::ForInInit));
+        self.state.held = held;
+
+        let loop_start = self.bytecode.instructions.len();
+        let jump_to_end = self.emit(Instruction::with_operand(
+            OpCode::ForInNext,
+            Operand::Jump(0), // Placeholder - jumps to end if done
+        ));
+
+        // Store the key: [key] -> []
+        match left {
+            ForInLeft::Declaration(decl) => {
+                if let Some(declarator) = decl.declarations.first() {
+                    let name = &declarator.id.name;
+                    if decl.kind == VariableKind::Var {
+                        self.emit_store_name(name)?;
+                    } else {
+                        self.check_strict_binding(name)?;
+                        let slot = match self.scope.resolve(name) {
+                            Some(slot) => slot,
+                            None => self
+                                .scope
+                                .declare(name.clone(), decl.kind != VariableKind::Const)?,
+                        };
+                        self.emit(Instruction::with_operand(
+                            OpCode::StoreLocal,
+                            Operand::Local(slot as u16),
+                        ));
+                        self.scope.mark_initialized(slot);
+                    }
+                } else {
+                    self.emit(Instruction::simple(OpCode::Pop));
+                }
+            }
+            ForInLeft::Expression(Expression::Identifier(id)) => self.emit_store_name(&id.name)?,
+            ForInLeft::Expression(Expression::Member(member)) => {
+                // [key] -> [obj, key] -> SetProperty -> [key] -> []
+                self.compile_expression(&member.object)?;
+                self.emit(Instruction::simple(OpCode::Swap));
+                match &member.property {
+                    MemberProperty::Identifier(prop) => {
+                        let idx = self.string_constant(&prop.name);
+                        self.emit(Instruction::with_operand(
+                            OpCode::SetProperty,
+                            Operand::Property(idx),
+                        ));
+                    }
+                    MemberProperty::Expression(prop) => {
+                        self.compile_expression(prop)?;
+                        self.emit(Instruction::simple(OpCode::SetProperty));
+                    }
+                }
+                self.emit(Instruction::simple(OpCode::Pop));
+            }
+            ForInLeft::Expression(_) => {
+                return Err(Error::SyntaxError(
+                    "Invalid left-hand side in for-in".into(),
+                ));
+            }
+        }
+
+        self.compile_statement(body)?;
+        // The back edge and `ForInDone` belong to the loop statement.
+        self.mark_line(line);
+        self.emit(Instruction::with_operand(
+            OpCode::Jump,
+            Operand::Jump(loop_start as i32),
+        ));
+
+        let done = self.bytecode.instructions.len();
+        self.patch_jump(jump_to_end, done);
+        self.emit(Instruction::simple(OpCode::ForInDone));
+        self.state.held = held - 2;
+
+        self.exit_loop(done, Some(loop_start));
+        Ok(())
+    }
+
+    fn compile_do_while_statement(&mut self, do_while: &DoWhileStatement) -> Result<(), Error> {
+        let held = self.state.held;
+        self.enter_loop(JumpScope::Loop, held, held);
+
+        let loop_start = self.bytecode.instructions.len();
+        self.compile_statement(&do_while.body)?;
+        // The test belongs to the `do` statement, not to its body.
+        self.mark_line(do_while.line);
+
+        // Continue target is before the condition test
+        let continue_target = self.bytecode.instructions.len();
+        self.compile_expression(&do_while.test)?;
+        self.emit(Instruction::with_operand(
+            OpCode::JumpIfTrue,
+            Operand::Jump(loop_start as i32),
+        ));
+
+        let end_pos = self.bytecode.instructions.len();
+        self.exit_loop(end_pos, Some(continue_target));
+
+        Ok(())
+    }
+
+    /// Compiles `switch`. The discriminant stays on the stack until the
+    /// final `Pop`, which is also the `break` target.
+    fn compile_switch_statement(&mut self, switch_stmt: &SwitchStatement) -> Result<(), Error> {
+        let held = self.held_plus(1)?;
+        self.enter_loop(JumpScope::Switch, held, held);
+
+        self.compile_expression(&switch_stmt.discriminant)?;
+        self.state.held = held;
+
+        let mut case_jumps = Vec::new();
+        let mut default_case = None;
+
+        // First pass: Generate tests and jumps
+        for (i, case) in switch_stmt.cases.iter().enumerate() {
+            if let Some(test) = &case.test {
+                self.emit(Instruction::simple(OpCode::Dup));
+                self.compile_expression(test)?;
+                self.emit(Instruction::simple(OpCode::StrictEq));
+                case_jumps.push((
+                    i,
+                    self.emit(Instruction::with_operand(
+                        OpCode::JumpIfTrue,
+                        Operand::Jump(0),
+                    )),
+                ));
+            } else {
+                default_case = Some(i);
+            }
+        }
+
+        // Jump to default or end if no case matches
+        let jump_to_default_or_end =
+            self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
+
+        // Second pass: Generate case bodies
+        let mut case_body_starts = Vec::new();
+        for case in &switch_stmt.cases {
+            case_body_starts.push(self.bytecode.instructions.len());
+            for stmt in &case.consequent {
+                self.compile_statement(stmt)?;
+            }
+        }
+
+        // Pop discriminant; breaks land here
+        let end_pos = self.bytecode.instructions.len();
+        self.emit(Instruction::simple(OpCode::Pop));
+        self.state.held = held - 1;
+
+        for (case_idx, jump_idx) in case_jumps {
+            self.patch_jump(jump_idx, case_body_starts[case_idx]);
+        }
+        let fallback = default_case.map_or(end_pos, |idx| case_body_starts[idx]);
+        self.patch_jump(jump_to_default_or_end, fallback);
+
+        self.exit_loop(end_pos, None);
+
+        Ok(())
+    }
+
+    /// Compiles `try` (ES3 Section 12.14) into one [`Handler`] entry:
+    ///
+    /// ```text
+    /// start:          try block
+    ///                 NormalCompletion; Jump finally   (with finally and catch)
+    ///                 NormalCompletion                 (finally, no catch)
+    ///                 Jump after                       (catch, no finally)
+    /// end/catch:      ResetLocal e; LoadException; StoreLocal e
+    ///                 catch block
+    ///                 NormalCompletion | Jump after
+    /// finally:        finally block
+    ///                 EndFinally
+    /// after:
+    /// ```
+    ///
+    /// Where a completion value is kept, the statement's is that of the try
+    /// block; or, when an exception is caught, the catch block's, so the
+    /// value from before the statement is restored as the catch block
+    /// starts; or, when the `finally` block ends by `break` or `continue`,
+    /// that block's (ES5 12.14), kept apart until then. A block without an
+    /// expression statement leaves the value from before the statement.
+    fn compile_try_statement(&mut self, try_stmt: &TryStatement) -> Result<(), Error> {
+        let depth = self.state.held;
+        let has_finally = try_stmt.finalizer.is_some();
+        // The completion local, and the value it had as the statement
+        // started.
+        let saved = if self.state.wants_completion {
+            let completion = self.completion_slot()?;
+            let saved = self.spare_slot()?;
+            self.copy_local(completion, saved);
+            Some((completion, saved))
+        } else {
+            None
+        };
+        let start = self.bytecode.instructions.len();
+        let mut to_after = Vec::new();
+        let mut to_finally = None;
+
+        if has_finally {
+            self.state.cleanups += 1;
+        }
+        self.compile_statement_list(&try_stmt.block.body)?;
+        if has_finally {
+            self.emit(Instruction::simple(OpCode::NormalCompletion));
+            if try_stmt.handler.is_some() {
+                to_finally =
+                    Some(self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0))));
+            }
+        } else {
+            to_after.push(self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0))));
+        }
+        let end = self.bytecode.instructions.len();
+
+        let mut catch_target = None;
+        if let Some(handler) = &try_stmt.handler {
+            catch_target = Some(end as u32);
+            self.scope.begin_scope();
+            let result = self.compile_catch_clause(handler, saved);
+            self.scope.end_scope();
+            result?;
+            if has_finally {
+                self.emit(Instruction::simple(OpCode::NormalCompletion));
+            } else {
+                to_after.push(self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0))));
+            }
+        }
+
+        let mut finally_target = None;
+        if let Some(finalizer) = &try_stmt.finalizer {
+            self.state.cleanups -= 1;
+            finally_target = Some(self.bytecode.instructions.len() as u32);
+            if let Some(jump) = to_finally {
+                self.patch_jump_here(jump);
+            }
+            // The completion record occupies two slots during the block.
+            self.state.held = self.held_plus(2)?;
+            // A finally block that completes normally does not change the
+            // completion value.
+            // Its expression statements store to a local of its own,
+            // which starts with the value from before the statement.
+            let finally_value = match saved {
+                Some((completion, saved)) => {
+                    let value = self.spare_slot()?;
+                    self.copy_local(saved, value);
+                    self.state.finally_values.push(FinallyValue {
+                        value,
+                        outer: completion,
+                        jump_scopes: self.state.loop_stack.len(),
+                    });
+                    Some(self.state.completion.replace(value))
+                }
+                None => None,
+            };
+            let result = finalizer
+                .body
+                .iter()
+                .try_for_each(|stmt| self.compile_statement(stmt));
+            if let Some(completion) = finally_value {
+                self.state.completion = completion;
+                if let Some(finally) = self.state.finally_values.pop() {
+                    self.state.spare_slots.push(finally.value);
+                }
+            }
+            result?;
+            self.state.held -= 2;
+            self.emit(Instruction::simple(OpCode::EndFinally));
+        }
+
+        for jump in to_after {
+            self.patch_jump_here(jump);
+        }
+        self.bytecode.handlers.push(Handler {
+            start: start as u32,
+            end: end as u32,
+            catch_target,
+            finally_target,
+            stack_depth: depth,
+        });
+        if let Some((_, saved)) = saved {
+            self.state.spare_slots.push(saved);
+        }
+        Ok(())
+    }
+
+    /// Binds the catch parameter to a fresh slot and compiles the catch body.
+    ///
+    /// With `saved`, the completion local and the value it had as the try
+    /// statement started, which the catch block starts from.
+    fn compile_catch_clause(
+        &mut self,
+        handler: &CatchClause,
+        saved: Option<(u16, u16)>,
+    ) -> Result<(), Error> {
+        if let Some(param) = &handler.param {
+            self.check_strict_binding(&param.name)?;
+        }
+        // An omitted parameter gets a slot no identifier can name.
+        let name = handler
+            .param
+            .as_ref()
+            .map_or_else(String::new, |p| p.name.clone());
+        let slot = self.scope.declare(name, true)? as u16;
+        self.scope.mark_initialized(usize::from(slot));
+        self.emit(Instruction::with_operand(
+            OpCode::ResetLocal,
+            Operand::Local(slot),
+        ));
+        self.emit(Instruction::simple(OpCode::LoadException));
+        self.emit(Instruction::with_operand(
+            OpCode::StoreLocal,
+            Operand::Local(slot),
+        ));
+        if let Some((completion, saved)) = saved {
+            self.copy_local(saved, completion);
+        }
+        self.compile_statement_list(&handler.body.body)
+    }
+
+    // ========================================================================
+    // Expression Compilation
+    // ========================================================================
+
+    fn compile_expression(&mut self, expr: &Expression) -> Result<(), Error> {
+        self.guard_stack()?;
+        match expr {
+            Expression::Literal(lit) => self.compile_literal(lit),
+            Expression::Binary(bin) => self.compile_binary(bin),
+            Expression::Unary(un) => self.compile_unary(un),
+            Expression::Identifier(id) => self.emit_load_name(&id.name),
+            Expression::Assignment(assign) => self.compile_assignment(assign),
+            Expression::Call(call) => self.compile_call(call),
+            Expression::Member(member) => self.compile_member(member),
+            // An arrow function's `this` is that of the code around it.
+            Expression::This if self.state.is_arrow => {
+                let (binding, _) = self.resolve(LEXICAL_THIS)?;
+                match binding {
+                    Binding::Global => {
+                        self.emit(Instruction::simple(OpCode::LoadThis));
+                    }
+                    binding => self.emit_static_load(binding, LEXICAL_THIS),
+                }
+                Ok(())
+            }
+            Expression::This => {
+                self.emit(Instruction::simple(OpCode::LoadThis));
+                Ok(())
+            }
+            Expression::Array(arr) => self.compile_array(arr),
+            Expression::Object(obj) => self.compile_object(obj),
+            Expression::Conditional(cond) => self.compile_conditional(cond),
+            Expression::Update(update) => self.compile_update(update),
+            Expression::Sequence(seq) => self.compile_sequence(seq),
+            Expression::Function(func) => self.compile_function_expr(func),
+            Expression::Arrow(arrow) => self.compile_arrow(arrow),
+            Expression::New(new_expr) => self.compile_new(new_expr),
+        }
+    }
+
+    /// Compiles an assignment (ES3 11.13). For `=` the target's object and
+    /// key are evaluated before the right side; a compound assignment reads
+    /// and writes one reference, evaluated once (see [`Compiler::compile_modify`]).
+    fn compile_assignment(&mut self, assign: &AssignmentExpression) -> Result<(), Error> {
+        let operator = match assign.operator {
+            AssignmentOperator::Assign => None,
+            AssignmentOperator::AddAssign => Some(OpCode::Add),
+            AssignmentOperator::SubtractAssign => Some(OpCode::Sub),
+            AssignmentOperator::MultiplyAssign => Some(OpCode::Mul),
+            AssignmentOperator::DivideAssign => Some(OpCode::Div),
+            AssignmentOperator::ModuloAssign => Some(OpCode::Mod),
+            AssignmentOperator::LeftShiftAssign => Some(OpCode::Shl),
+            AssignmentOperator::RightShiftAssign => Some(OpCode::Shr),
+            AssignmentOperator::UnsignedRightShiftAssign => Some(OpCode::Ushr),
+            AssignmentOperator::BitwiseAndAssign => Some(OpCode::BitAnd),
+            AssignmentOperator::BitwiseOrAssign => Some(OpCode::BitOr),
+            AssignmentOperator::BitwiseXorAssign => Some(OpCode::BitXor),
+            AssignmentOperator::ExponentAssign
+            | AssignmentOperator::LogicalAndAssign
+            | AssignmentOperator::LogicalOrAssign
+            | AssignmentOperator::NullishCoalescingAssign => {
+                return Err(Error::SyntaxError("unsupported assignment operator".into()));
+            }
+        };
+        if let Some(op) = operator {
+            return self.compile_modify(&assign.left, Modify::Compound(op, &assign.right));
+        }
+
+        match assign.left.as_ref() {
+            Expression::Identifier(id) => {
+                self.compile_name_assignment(&id.name, &assign.right, true)?;
+            }
+            Expression::Member(member) => {
+                self.compile_expression(&member.object)?;
+                match &member.property {
+                    MemberProperty::Identifier(prop_id) => {
+                        // [obj, value] -> SetProperty -> [value]
+                        self.compile_expression(&assign.right)?;
+                        let name_idx = self.string_constant(&prop_id.name);
+                        self.emit(Instruction::with_operand(
+                            OpCode::SetProperty,
+                            Operand::Property(name_idx),
+                        ));
+                    }
+                    MemberProperty::Expression(prop_expr) => {
+                        // [obj, key, value] -> [obj, value, key] -> [value]
+                        self.compile_expression(prop_expr)?;
+                        self.compile_expression(&assign.right)?;
+                        self.emit(Instruction::simple(OpCode::Swap));
+                        self.emit(Instruction::simple(OpCode::SetProperty));
+                    }
+                }
+            }
+            _ => {
+                return Err(Error::SyntaxError("Invalid assignment target".into()));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Compiles a read-modify-write of `target` (`target op= v`, `++target`,
+    /// `target++`): `[] -> [value]`. The reference is evaluated once: the
+    /// object and key of a member once each (the key converted once with
+    /// `ToPropertyKey`), and the `with` object that may hold an identifier
+    /// is looked up once.
+    fn compile_modify(&mut self, target: &Expression, modify: Modify<'_>) -> Result<(), Error> {
+        match target {
+            Expression::Identifier(id) => {
+                let name = id.name.as_str();
+                self.check_strict_assignment(name)?;
+                let (binding, withs) = self.resolve(name)?;
+                if withs == 0 {
+                    // [old] -> [(result,) new] -> [(result,) new]
+                    self.emit_static_load(binding, name);
+                    self.emit_modify(modify, 0)?;
+                    self.emit(Instruction::simple(OpCode::Dup));
+                    self.emit_static_store(binding, name)?;
+                } else {
+                    // [base] with the `with` object that has `name`, or
+                    // undefined, under the old value.
+                    let not_found = self.emit_with_test(name, withs);
+                    self.emit(Instruction::simple(OpCode::Dup));
+                    self.emit_get_named(name);
+                    let loaded =
+                        self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
+                    self.patch_jump_here(not_found);
+                    self.emit_static_load(binding, name);
+                    self.patch_jump_here(loaded);
+                    // [(result,) base, new] -> [(result,) new]
+                    self.emit_modify(modify, 1)?;
+                    self.emit_store_to_with_base(binding, name)?;
+                }
+            }
+            Expression::Member(member) => {
+                self.compile_expression(&member.object)?;
+                match &member.property {
+                    MemberProperty::Identifier(prop) => {
+                        // [obj] -> [obj, old] -> [(result,) obj, new] -> [(result,) new]
+                        self.emit(Instruction::simple(OpCode::Dup));
+                        self.emit_get_named(&prop.name);
+                        self.emit_modify(modify, 1)?;
+                        let idx = self.string_constant(&prop.name);
+                        self.emit(Instruction::with_operand(
+                            OpCode::SetProperty,
+                            Operand::Property(idx),
+                        ));
+                    }
+                    MemberProperty::Expression(key) => {
+                        // [obj, key] -> [obj, key, old] -> [(result,) obj, key, new]
+                        //   -> [(result,) obj, new, key] -> [(result,) new]
+                        self.compile_expression(key)?;
+                        self.emit(Instruction::simple(OpCode::ToPropertyKey));
+                        self.emit(Instruction::simple(OpCode::Dup2));
+                        self.emit(Instruction::simple(OpCode::GetProperty));
+                        self.emit_modify(modify, 2)?;
+                        self.emit(Instruction::simple(OpCode::Swap));
+                        self.emit(Instruction::simple(OpCode::SetProperty));
+                    }
+                }
+            }
+            _ => {
+                return Err(Error::SyntaxError(match modify {
+                    Modify::Compound(..) => "Invalid assignment target".into(),
+                    Modify::Prefix(_) | Modify::Postfix(_) => {
+                        "Invalid update expression argument".into()
+                    }
+                }));
+            }
+        }
+        if let Modify::Postfix(_) = modify {
+            // Drop the stored value, leaving the old one.
+            self.emit(Instruction::simple(OpCode::Pop));
+        }
+        Ok(())
+    }
+
+    /// `[base.., old] -> [base.., new]`, or for a postfix update
+    /// `[base.., old] -> [ToNumber(old), base.., new]`, where `base` is the
+    /// `slots` values (0 to 2) the reference keeps on the stack.
+    fn emit_modify(&mut self, modify: Modify<'_>, slots: usize) -> Result<(), Error> {
+        match modify {
+            Modify::Compound(op, right) => {
+                self.compile_expression(right)?;
+                self.emit(Instruction::simple(op));
+            }
+            Modify::Prefix(step) => {
+                self.emit(Instruction::simple(OpCode::ToNumber));
+                self.emit_one();
+                self.emit(Instruction::simple(step));
+            }
+            Modify::Postfix(step) => {
+                self.emit(Instruction::simple(OpCode::ToNumber));
+                self.emit(Instruction::simple(OpCode::Dup));
+                match slots {
+                    0 => {}
+                    1 => {
+                        self.emit(Instruction::simple(OpCode::Rot3));
+                    }
+                    _ => {
+                        self.emit(Instruction::simple(OpCode::Rot4));
+                    }
+                }
+                self.emit_one();
+                self.emit(Instruction::simple(step));
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_arguments(&mut self, arguments: &[Expression]) -> Result<Operand, Error> {
+        for arg in arguments {
+            self.compile_expression(arg)?;
+        }
+        Ok(Operand::ArgCount(count_operand(arguments.len())?))
+    }
+
+    fn compile_call(&mut self, call: &CallExpression) -> Result<(), Error> {
+        let opcode = match call.callee.as_ref() {
+            Expression::Member(member) => {
+                // [receiver] -> [receiver, receiver] -> [receiver, callee]
+                self.compile_expression(&member.object)?;
+                self.emit(Instruction::simple(OpCode::Dup));
+                self.compile_property_get(&member.property)?;
+                OpCode::CallMethod
+            }
+            Expression::Identifier(id) => {
+                let (binding, withs) = self.resolve(&id.name)?;
+                if withs == 0 {
+                    self.emit_static_load(binding, &id.name);
+                    OpCode::Call
+                } else {
+                    self.emit_with_callee(&id.name, binding, withs);
+                    OpCode::CallMethod
+                }
+            }
+            callee => {
+                self.compile_expression(callee)?;
+                OpCode::Call
+            }
+        };
+        let argc = self.compile_arguments(&call.arguments)?;
+        if matches!(call.callee.as_ref(), Expression::Identifier(id) if id.name == "eval") {
+            // Possibly a direct eval (ES5 15.1.2.1.1).
+            let Operand::ArgCount(argc) = argc else {
+                unreachable!("compile_arguments counts arguments");
+            };
+            let scope = self.eval_scope_here()?;
+            let scope = self
+                .bytecode
+                .add_constant(Constant::EvalScope(Arc::new(scope)));
+            let opcode = match opcode {
+                OpCode::Call => OpCode::CallEval,
+                _ => OpCode::CallMethodEval,
+            };
+            self.emit(Instruction::with_operand(
+                opcode,
+                Operand::Eval { argc, scope },
+            ));
+            return Ok(());
+        }
+        self.emit(Instruction::with_operand(opcode, argc));
+        Ok(())
+    }
+
+    /// The scope a direct eval at the current position sees: every
+    /// variable visible here, each captured so the eval code's closure can
+    /// reach it.
+    fn eval_scope_here(&mut self) -> Result<EvalScope, Error> {
+        let mut names: Vec<String> = self.scope.visible_names().map(str::to_owned).collect();
+        for frame in &self.enclosing {
+            names.extend(frame.scope.visible_names().map(str::to_owned));
+        }
+        if let Some(scope) = &self.eval_scope {
+            names.extend(scope.bindings.iter().map(|b| b.name.clone()));
+        }
+        names.sort_unstable();
+        names.dedup();
+        let mut bindings = Vec::with_capacity(names.len());
+        for name in names {
+            // Unnamed slots (an omitted catch parameter) cannot be named,
+            // nor can strict code name a strict-only reserved word.
+            if name.is_empty() || (self.state.strict && is_strict_reserved_word(&name)) {
+                continue;
+            }
+            let (binding, withs) = self.resolve(&name)?;
+            let capture = match binding {
+                Binding::Local(slot) => {
+                    self.state.captured_locals.insert(slot);
+                    Capture {
+                        from_parent_local: true,
+                        index: slot,
+                    }
+                }
+                Binding::Capture(index) => Capture {
+                    from_parent_local: false,
+                    index,
+                },
+                Binding::Arguments | Binding::Global => continue,
+            };
+            bindings.push(EvalBinding {
+                name,
+                capture,
+                withs,
+            });
+        }
+        let own_withs = self.scope.with_depth;
+        let mut withs = own_withs
+            + self
+                .enclosing
+                .iter()
+                .map(|f| f.scope.with_depth)
+                .sum::<usize>();
+        let mut var_object = self.state.var_object.then_some(own_withs);
+        if self.enclosing.is_empty()
+            && let Some(scope) = &self.eval_scope
+        {
+            // Eval code inside eval code: the outer call site's `with`
+            // statements and variable object are further out.
+            withs += usize::from(scope.withs);
+            if !self.state.strict {
+                var_object = scope.var_object.map(|v| own_withs + usize::from(v));
+            }
+        }
+        Ok(EvalScope {
+            bindings,
+            withs: with_count(withs),
+            var_object: var_object.map(with_count),
+            strict: self.state.strict,
+            lexical_this: self.state.is_arrow,
+        })
+    }
+
+    /// `[obj] -> [value]` for `.name` or `[expr]`.
+    fn compile_property_get(&mut self, property: &MemberProperty) -> Result<(), Error> {
+        match property {
+            MemberProperty::Identifier(id) => self.emit_get_named(&id.name),
+            MemberProperty::Expression(expr) => {
+                self.compile_expression(expr)?;
+                self.emit(Instruction::simple(OpCode::GetProperty));
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_member(&mut self, member: &MemberExpression) -> Result<(), Error> {
+        self.compile_expression(&member.object)?;
+        self.compile_property_get(&member.property)
+    }
+
+    /// An array literal (ES5 11.1.4). `NewArray` makes the array from
+    /// every element, with `undefined` standing in for each elision; the
+    /// stand-ins are then deleted, so the holes are absent and `length`
+    /// counts them. Deleting from the fresh array runs no script, and the
+    /// elements are defined, never assigned, so nothing on
+    /// `Array.prototype` is consulted.
+    fn compile_array(&mut self, arr: &ArrayExpression) -> Result<(), Error> {
+        for elem in &arr.elements {
+            if let Some(expr) = elem {
+                self.compile_expression(expr)?;
+            } else {
+                self.emit(Instruction::simple(OpCode::LoadUndefined));
+            }
+        }
+
+        self.emit(Instruction::with_operand(
+            OpCode::NewArray,
+            Operand::ArgCount(count_operand(arr.elements.len())?),
+        ));
+
+        for (index, elem) in arr.elements.iter().enumerate() {
+            if elem.is_some() {
+                continue;
+            }
+            // [arr] -> [arr, arr, index] -> DeleteProperty -> [arr, true] -> [arr]
+            self.emit(Instruction::simple(OpCode::Dup));
+            let index = self.bytecode.add_constant(Constant::Number(index as f64));
+            self.emit(Instruction::with_operand(
+                OpCode::LoadConst,
+                Operand::Constant(index),
+            ));
+            self.emit(Instruction::simple(OpCode::DeleteProperty));
+            self.emit(Instruction::simple(OpCode::Pop));
+        }
+
+        Ok(())
+    }
+
+    /// An object literal (ES5 11.1.5): each property is defined on the
+    /// new object with `DefineField`, `DefineGetter` or `DefineSetter`,
+    /// never assigned.
+    fn compile_object(&mut self, obj: &ObjectExpression) -> Result<(), Error> {
+        self.emit(Instruction::simple(OpCode::NewObject));
+
+        for prop in &obj.properties {
+            let define = match prop.kind {
+                PropertyKind::Init => OpCode::DefineField,
+                PropertyKind::Get => OpCode::DefineGetter,
+                PropertyKind::Set => OpCode::DefineSetter,
+            };
+            let key_name = match &prop.key {
+                PropertyKey::Identifier(id) => id.name.clone(),
+                PropertyKey::Literal(Literal::StringUnits(units)) => {
+                    // Not a Rust string, so not a name operand: the key is
+                    // pushed.
+                    // [obj, value, key] -> DefineField -> [obj]
+                    self.compile_expression(&prop.value)?;
+                    let key_idx = self
+                        .bytecode
+                        .add_constant(Constant::StringUnits(units.clone()));
+                    self.emit(Instruction::with_operand(
+                        OpCode::LoadConst,
+                        Operand::Constant(key_idx),
+                    ));
+                    self.emit(Instruction::simple(define));
+                    continue;
+                }
+                PropertyKey::Literal(lit) => match lit {
+                    Literal::String(s) => s.clone(),
+                    Literal::Number(n) => crate::machine::convert::number_to_string(*n),
+                    _ => return Err(Error::SyntaxError("Invalid property key".into())),
+                },
+                PropertyKey::Computed(_) => {
+                    return Err(Error::SyntaxError(
+                        "Computed properties not yet supported".into(),
+                    ));
+                }
+            };
+
+            // [obj, value] -> DefineField(name) -> [obj]
+            self.compile_expression(&prop.value)?;
+            let key_idx = self.string_constant(&key_name);
+            self.emit(Instruction::with_operand(
+                define,
+                Operand::Property(key_idx),
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn compile_conditional(&mut self, cond: &ConditionalExpression) -> Result<(), Error> {
+        self.compile_expression(&cond.test)?;
+        let jump_to_alternate = self.emit(Instruction::with_operand(
+            OpCode::JumpIfFalse,
+            Operand::Jump(0),
+        ));
+        self.compile_expression(&cond.consequent)?;
+        let jump_to_end = self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0)));
+        self.patch_jump_here(jump_to_alternate);
+        self.compile_expression(&cond.alternate)?;
+        self.patch_jump_here(jump_to_end);
+        Ok(())
+    }
+
+    fn compile_literal(&mut self, lit: &Literal) -> Result<(), Error> {
+        let constant = match lit {
+            Literal::Number(n) => self.bytecode.add_constant(Constant::Number(*n)),
+            Literal::String(s) => self.string_constant(s),
+            Literal::StringUnits(units) => self
+                .bytecode
+                .add_constant(Constant::StringUnits(units.clone())),
+            Literal::RegExp { pattern, flags } => self.bytecode.add_constant(Constant::RegExp {
+                pattern: pattern.clone(),
+                flags: flags.clone(),
+            }),
+            Literal::BigInt(s) => self.bytecode.add_constant(Constant::BigInt(s.clone())),
+            Literal::Boolean(true) => {
+                self.emit(Instruction::simple(OpCode::LoadTrue));
+                return Ok(());
+            }
+            Literal::Boolean(false) => {
+                self.emit(Instruction::simple(OpCode::LoadFalse));
+                return Ok(());
+            }
+            Literal::Null => {
+                self.emit(Instruction::simple(OpCode::LoadNull));
+                return Ok(());
+            }
+            Literal::Undefined => {
+                self.emit(Instruction::simple(OpCode::LoadUndefined));
+                return Ok(());
+            }
+        };
+        self.emit(Instruction::with_operand(
+            OpCode::LoadConst,
+            Operand::Constant(constant),
+        ));
+        Ok(())
+    }
+
+    fn compile_binary(&mut self, bin: &BinaryExpression) -> Result<(), Error> {
+        // Handle short-circuit operators specially
+        match bin.operator {
+            BinaryOperator::LogicalAnd => {
+                return self.compile_short_circuit(bin, OpCode::JumpIfFalse);
+            }
+            BinaryOperator::LogicalOr => {
+                return self.compile_short_circuit(bin, OpCode::JumpIfTrue);
+            }
+            _ => {}
+        }
+
+        self.compile_expression(&bin.left)?;
+        self.compile_expression(&bin.right)?;
+
+        let opcode = match bin.operator {
+            BinaryOperator::Add => OpCode::Add,
+            BinaryOperator::Subtract => OpCode::Sub,
+            BinaryOperator::Multiply => OpCode::Mul,
+            BinaryOperator::Divide => OpCode::Div,
+            BinaryOperator::Modulo => OpCode::Mod,
+            BinaryOperator::LessThan => OpCode::Lt,
+            BinaryOperator::LessThanEqual => OpCode::Le,
+            BinaryOperator::GreaterThan => OpCode::Gt,
+            BinaryOperator::GreaterThanEqual => OpCode::Ge,
+            BinaryOperator::Equal => OpCode::Eq,
+            BinaryOperator::NotEqual => OpCode::Ne,
+            BinaryOperator::StrictEqual => OpCode::StrictEq,
+            BinaryOperator::StrictNotEqual => OpCode::StrictNe,
+            BinaryOperator::BitwiseAnd => OpCode::BitAnd,
+            BinaryOperator::BitwiseOr => OpCode::BitOr,
+            BinaryOperator::BitwiseXor => OpCode::BitXor,
+            BinaryOperator::LeftShift => OpCode::Shl,
+            BinaryOperator::RightShift => OpCode::Shr,
+            BinaryOperator::UnsignedRightShift => OpCode::Ushr,
+            BinaryOperator::In => OpCode::In,
+            BinaryOperator::InstanceOf => OpCode::InstanceOf,
+            // These are handled above
+            BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr => unreachable!(),
+            _ => return Err(Error::InternalError("Unsupported operator".into())),
+        };
+
+        self.emit(Instruction::simple(opcode));
+        Ok(())
+    }
+
+    /// `a && b` (`JumpIfFalse`) or `a || b` (`JumpIfTrue`):
+    /// `a; Dup; jump end; Pop; b; end:`.
+    fn compile_short_circuit(&mut self, bin: &BinaryExpression, jump: OpCode) -> Result<(), Error> {
+        self.compile_expression(&bin.left)?;
+        self.emit(Instruction::simple(OpCode::Dup));
+        let short = self.emit(Instruction::with_operand(jump, Operand::Jump(0)));
+        self.emit(Instruction::simple(OpCode::Pop));
+        self.compile_expression(&bin.right)?;
+        self.patch_jump_here(short);
+        Ok(())
+    }
+
+    fn compile_unary(&mut self, un: &UnaryExpression) -> Result<(), Error> {
+        match (un.operator, un.argument.as_ref()) {
+            (UnaryOperator::Delete, argument) => return self.compile_delete(argument),
+            (UnaryOperator::Typeof, Expression::Identifier(id)) => {
+                return self.emit_typeof_name(&id.name);
+            }
+            _ => {}
+        }
+
+        self.compile_expression(&un.argument)?;
+
+        let opcode = match un.operator {
+            UnaryOperator::Minus => OpCode::Neg,
+            UnaryOperator::LogicalNot => OpCode::Not,
+            UnaryOperator::BitwiseNot => OpCode::BitNot,
+            UnaryOperator::Typeof => OpCode::TypeOf,
+            UnaryOperator::Void => {
+                // void evaluates expression and returns undefined
+                self.emit(Instruction::simple(OpCode::Pop));
+                self.emit(Instruction::simple(OpCode::LoadUndefined));
+                return Ok(());
+            }
+            UnaryOperator::Delete => unreachable!("handled above"),
+            UnaryOperator::Plus => OpCode::ToNumber,
+        };
+
+        self.emit(Instruction::simple(opcode));
+        Ok(())
+    }
+
+    /// Compile delete expression (ES3 Section 11.4.1)
+    fn compile_delete(&mut self, argument: &Expression) -> Result<(), Error> {
+        match argument {
+            Expression::Member(member) => {
+                self.compile_expression(&member.object)?;
+                match &member.property {
+                    MemberProperty::Identifier(prop_id) => {
+                        let name_idx = self.string_constant(&prop_id.name);
+                        self.emit(Instruction::with_operand(
+                            OpCode::DeleteProperty,
+                            Operand::Property(name_idx),
+                        ));
+                    }
+                    MemberProperty::Expression(prop_expr) => {
+                        self.compile_expression(prop_expr)?;
+                        self.emit(Instruction::simple(OpCode::DeleteProperty));
+                    }
+                }
+            }
+            Expression::Identifier(id) => self.compile_delete_name(&id.name)?,
+            _ => {
+                // Not a reference: evaluated for its effects, then true.
+                self.compile_expression(argument)?;
+                self.emit(Instruction::simple(OpCode::Pop));
+                self.emit(Instruction::simple(OpCode::LoadTrue));
+            }
+        }
+        Ok(())
+    }
+
+    /// `delete name` (ES3 11.4.1): deletes the property of a `with` object
+    /// or the global object that the name resolves to, true for an
+    /// unresolvable name, and false for a variable, parameter or function
+    /// of function code (they are DontDelete).
+    fn compile_delete_name(&mut self, name: &str) -> Result<(), Error> {
+        if self.state.strict {
+            return Err(Error::SyntaxError(
+                "Delete of an unqualified identifier in strict mode".into(),
+            ));
+        }
+        let (binding, withs) = self.resolve(name)?;
+        let mut pending = None;
+        if withs > 0 {
+            let not_found = self.emit_with_test(name, withs);
+            let idx = self.string_constant(name);
+            self.emit(Instruction::with_operand(
+                OpCode::DeleteProperty,
+                Operand::Property(idx),
+            ));
+            pending = Some(self.emit(Instruction::with_operand(OpCode::Jump, Operand::Jump(0))));
+            self.patch_jump_here(not_found);
+            self.emit(Instruction::simple(OpCode::Pop));
+        }
+        if let Binding::Global = binding {
+            let idx = self.string_constant(name);
+            self.emit(Instruction::with_operand(
+                OpCode::DeleteGlobal,
+                Operand::Property(idx),
+            ));
+        } else {
+            self.emit(Instruction::simple(OpCode::LoadFalse));
+        }
+        if let Some(done) = pending {
+            self.patch_jump_here(done);
+        }
+        Ok(())
+    }
+
+    /// Compile ++/-- expressions (ES3 Section 11.4.4-5, 11.3.1-2)
+    fn compile_update(&mut self, update: &UpdateExpression) -> Result<(), Error> {
+        let step = match update.operator {
+            UpdateOperator::Increment => OpCode::Add,
+            UpdateOperator::Decrement => OpCode::Sub,
+        };
+        let modify = if update.prefix {
+            Modify::Prefix(step)
+        } else {
+            Modify::Postfix(step)
+        };
+        self.compile_modify(&update.argument, modify)
+    }
+
+    fn emit_one(&mut self) {
+        let one_idx = self.bytecode.add_constant(Constant::Number(1.0));
+        self.emit(Instruction::with_operand(
+            OpCode::LoadConst,
+            Operand::Constant(one_idx),
+        ));
+    }
+
+    /// Compile sequence (comma) expressions.
+    fn compile_sequence(&mut self, seq: &SequenceExpression) -> Result<(), Error> {
+        for (i, expr) in seq.expressions.iter().enumerate() {
+            self.compile_expression(expr)?;
+            // Pop all but the last result
+            if i < seq.expressions.len() - 1 {
+                self.emit(Instruction::simple(OpCode::Pop));
+            }
+        }
+        Ok(())
+    }
+
+    /// Compile function expressions
+    fn compile_function_expr(&mut self, func: &FunctionExpression) -> Result<(), Error> {
+        let template = self.compile_function(
+            func.id.as_ref().map(|id| id.name.as_str()),
+            &func.params,
+            FunctionBody::Statements(&func.body),
+            FunctionKind::Expression,
+            func.span,
+        )?;
+        self.emit_closure(template);
+        Ok(())
+    }
+
+    /// Compile arrow function expressions
+    fn compile_arrow(&mut self, arrow: &ArrowFunctionExpression) -> Result<(), Error> {
+        let body = match &arrow.body {
+            ArrowBody::Expression(expr) => FunctionBody::Expression(expr),
+            ArrowBody::Block(stmts) => FunctionBody::Statements(stmts),
+        };
+        let template =
+            self.compile_function(None, &arrow.params, body, FunctionKind::Arrow, arrow.span)?;
+        self.emit_closure(template);
+        Ok(())
+    }
+
+    /// Compile new expressions: `[ctor, args..] -> New(n) -> [object]`.
+    fn compile_new(&mut self, new_expr: &NewExpression) -> Result<(), Error> {
+        self.compile_expression(&new_expr.callee)?;
+        let argc = self.compile_arguments(&new_expr.arguments)?;
+        self.emit(Instruction::with_operand(OpCode::New, argc));
+        Ok(())
+    }
+
+    // ========================================================================
+    // Utilities
+    // ========================================================================
+
+    fn emit(&mut self, instruction: Instruction) -> usize {
+        self.bytecode.emit(instruction)
+    }
+}
+
+/// Adds `capture` to a function's captures (once), returning its index; a
+/// `SyntaxError` past `u16::MAX` captures.
+fn add_capture(state: &mut FunctionState, capture: Capture) -> Result<u16, Error> {
+    if let Some(idx) = state.captures.iter().position(|c| *c == capture) {
+        return Ok(idx as u16);
+    }
+    let idx = u16::try_from(state.captures.len())
+        .map_err(|_| Error::SyntaxError("too many captured variables".into()))?;
+    state.captures.push(capture);
+    Ok(idx)
+}
+
+/// How the script frame of direct eval code obtains `name`, which it does
+/// not declare: as the capture (from the calling frame) of the call site's
+/// binding, or as a global past every `with` of the call site, which include
+/// the caller's variable object holding `eval_vars`. `frame_withs` counts
+/// the frame's own `with` statements around the reference.
+fn eval_lookup(
+    scope: &EvalScope,
+    eval_vars: &FxHashSet<String>,
+    name: &str,
+    frame_withs: usize,
+) -> Lookup {
+    match scope.binding(name).filter(|_| !eval_vars.contains(name)) {
+        Some(binding) => Lookup::Capture(binding.capture, frame_withs + usize::from(binding.withs)),
+        None => Lookup::Global(frame_withs + usize::from(scope.withs)),
+    }
+}
+
+/// The `count` operand of `WithBase` for `n` enclosing `with` statements;
+/// `compile_with_statement` keeps the nesting below `u16::MAX`.
+fn with_count(n: usize) -> u16 {
+    u16::try_from(n).expect("with nesting is bounded by compile_with_statement")
+}
+
+/// The most `with` statements a reference may lie in, counting enclosing
+/// functions: `WithBase` counts are `u16` operands.
+const MAX_WITH_NESTING: usize = u16::MAX as usize;
+
+/// Whether a body's directive prologue (ES5 14.1) holds a Use Strict
+/// Directive: the prologue is the leading statements that are lone string
+/// literals, and the directive is one written exactly `"use strict"` or
+/// `'use strict'`, with no escape sequence or line continuation.
+fn has_use_strict(body: &[Statement]) -> bool {
+    body.iter()
+        .map_while(|stmt| match stmt {
+            Statement::Expression(ExpressionStatement {
+                directive: Some(raw),
+                ..
+            }) => Some(raw),
+            _ => None,
+        })
+        .any(|raw| raw == "use strict")
+}
+
+/// Whether `name` is a FutureReservedWord only in strict code (ES5
+/// 7.6.1.2).
+fn is_strict_reserved_word(name: &str) -> bool {
+    matches!(
+        name,
+        "implements"
+            | "interface"
+            | "let"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "static"
+            | "yield"
+    )
+}
+
+/// The `ArgCount` operand for `len` arguments or elements.
+fn count_operand(len: usize) -> Result<u32, Error> {
+    u32::try_from(len).map_err(|_| Error::SyntaxError("too many arguments or elements".into()))
+}
+
+impl Default for Compiler<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}

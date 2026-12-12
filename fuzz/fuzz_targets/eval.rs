@@ -19,7 +19,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use libfuzzer_sys::fuzz_target;
-use spacey_crow::Engine;
+use spacey_satellite::Engine;
 
 /// Safepoints a script may pass before it is terminated.
 const FUEL: u32 = 20_000;

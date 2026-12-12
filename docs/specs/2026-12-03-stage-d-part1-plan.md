@@ -1,5 +1,7 @@
 # Stage D, Part 1: Safe DOM Handles and Crow Setup — Implementation Plan
 
+> Written before the rename: read `spacey-crow` as `spacey-satellite` and "Crow" as Satellite.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Give `spacey_crow` the safe handles Crow's DOM model needs (`DomRoot<T>` that dereferences to `&T`, traced `Dom<T>`, safe up/downcasts), close the binding items deferred to stage D, and prepare Crow (baseline, branch, submodule) for the generator port.

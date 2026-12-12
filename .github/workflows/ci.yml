@@ -269,7 +269,7 @@ jobs:
 
       - name: Run tests under Miri
         run: >-
-          cargo +nightly miri test -p spacey-crow --lib --
+          cargo +nightly miri test -p spacey-satellite --lib --
           ${{ matrix.group.filters }}
         env:
           # Context::new seeds Math.random from the system clock, which
@@ -312,11 +312,11 @@ jobs:
         # A debug build quarantines and poisons freed cells, so a use of
         # a collected value panics naming the hazard instead of reading
         # reused memory. The engine's own tests, the scoped API's
-        # integration tests and the Crow binding layer's fake DOM.
+        # integration tests and the Satellite binding layer's fake DOM.
         run: |
-          cargo test -p spacey-crow --lib --all-features
-          cargo test -p spacey-crow --test scope_api --all-features
-          cargo test -p spacey-crow --test bindings_fake_dom --all-features
+          cargo test -p spacey-satellite --lib --all-features
+          cargo test -p spacey-satellite --test scope_api --all-features
+          cargo test -p spacey-satellite --test bindings_fake_dom --all-features
         env:
           SPACEY_GC_ZEAL: 1
           RUSTFLAGS: --cfg spacey_gc_zeal
