@@ -104,6 +104,7 @@ fn statement(stmt: &Statement, in_arrow: bool, uses: &mut ArrowUses) {
             expression(&s.right, in_arrow, uses);
             statement(&s.body, in_arrow, uses);
         }
+        Statement::ParameterDefault(s) => expression(&s.value, in_arrow, uses),
         Statement::Return(s) => optional(s.argument.as_ref(), in_arrow, uses),
         Statement::Throw(s) => expression(&s.argument, in_arrow, uses),
         Statement::Try(s) => {

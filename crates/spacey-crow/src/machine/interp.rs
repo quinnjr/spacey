@@ -78,7 +78,7 @@ use crate::compiler::{
 use crate::machine::context::is_length_key;
 use crate::machine::convert::{f64_to_int32, f64_to_uint32, number_to_string};
 use crate::machine::function::{Called, DEFAULT_STACK_LIMIT};
-use crate::machine::realm::Intrinsic;
+use crate::machine::realm::{GlobalLexical, Intrinsic};
 use crate::machine::{
     Context, ErrorData, ErrorKind, Gc, Hint, JsResult, JsString, Object, ObjectKind,
     PropertyDescriptor, PropertyKey, Realm, Thrown, Trace, Tracer, Value,
@@ -457,6 +457,19 @@ pub(crate) fn js_pow(base: f64, exponent: f64) -> f64 {
     base.powf(exponent)
 }
 
+/// What source text is compiled as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    /// Script code.
+    Script,
+    /// TypeScript script code.
+    TypeScript,
+    /// The argument of `eval`.
+    Eval,
+    /// The function expression a call of the `Function` constructor makes.
+    DynamicFunction,
+}
+
 impl Context {
     /// Parses, compiles and runs `source` as global code, returning its
     /// completion value.
@@ -486,7 +499,7 @@ impl Context {
     /// ```
     pub(crate) fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
         let source = crate::lexer::source_text::encode_str(source);
-        self.evaluate_with(&source, origin, false, false)
+        self.evaluate_with(&source, origin, SourceKind::Script)
     }
 
     /// Parses and compiles `source` as script code without running it,
@@ -502,7 +515,7 @@ impl Context {
             }
             let _scope = StackScope::enter();
             self.enter_rust_call()?;
-            let compiled = self.compile_source(&source, false, false, None);
+            let compiled = self.compile_source(&source, SourceKind::Script, None);
             self.leave_rust_call();
             compiled.map(|template| template.map(drop))
         }));
@@ -511,12 +524,12 @@ impl Context {
 
     /// [`Context::evaluate`] for source text already encoded (see
     /// [`crate::lexer::source_text`]), as `Function` builds it.
-    pub(crate) fn evaluate_source_text(
+    pub(crate) fn evaluate_dynamic_function(
         &mut self,
         source: &str,
         origin: &ScriptOrigin,
     ) -> JsResult<Value> {
-        self.evaluate_with(source, origin, false, false)
+        self.evaluate_with(source, origin, SourceKind::DynamicFunction)
     }
 
     /// [`Context::evaluate`] for the argument of `eval`, which is eval code
@@ -527,7 +540,7 @@ impl Context {
         source: &str,
         origin: &ScriptOrigin,
     ) -> JsResult<Value> {
-        self.evaluate_with(source, origin, false, true)
+        self.evaluate_with(source, origin, SourceKind::Eval)
     }
 
     /// [`Context::evaluate`] for TypeScript source: the parser strips the
@@ -538,19 +551,18 @@ impl Context {
         origin: &ScriptOrigin,
     ) -> JsResult<Value> {
         let source = crate::lexer::source_text::encode_str(source);
-        self.evaluate_with(&source, origin, true, false)
+        self.evaluate_with(&source, origin, SourceKind::TypeScript)
     }
 
     fn evaluate_with(
         &mut self,
         source: &str,
         origin: &ScriptOrigin,
-        typescript: bool,
-        eval_code: bool,
+        kind: SourceKind,
     ) -> JsResult<Value> {
         let entry = self.begin_entry();
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.evaluate_inner(source, origin, typescript, eval_code)
+            self.evaluate_inner(source, origin, kind)
         }));
         self.end_entry(entry, result)
     }
@@ -560,8 +572,7 @@ impl Context {
         &mut self,
         source: &str,
         origin: &ScriptOrigin,
-        typescript: bool,
-        eval_code: bool,
+        kind: SourceKind,
     ) -> JsResult<Value> {
         if self.interrupt.terminating {
             // A native ignored a termination and evaluates more code.
@@ -569,7 +580,7 @@ impl Context {
         }
         let _scope = StackScope::enter();
         self.enter_rust_call()?;
-        let template = match self.compile_source(source, typescript, eval_code, None) {
+        let template = match self.compile_source(source, kind, None) {
             Ok(Ok(template)) => template,
             Ok(Err(message)) => {
                 self.leave_rust_call();
@@ -592,16 +603,15 @@ impl Context {
         result
     }
 
-    /// Parses and compiles `source` as script code, or as eval code
-    /// (`eval_code`) run at the call site `eval_scope` describes, if any,
+    /// Parses and compiles `source` as `kind` says, eval code
+    /// as run at the call site `eval_scope` describes, if any,
     /// and checks its regular-expression literals (early errors, ES5 7.8.5).
     /// Returns the template, or the message of the `SyntaxError` to throw;
     /// `Err` is a termination or an exception the check threw.
     fn compile_source(
         &mut self,
         source: &str,
-        typescript: bool,
-        eval_code: bool,
+        kind: SourceKind,
         eval_scope: Option<Arc<EvalScope>>,
     ) -> JsResult<Result<Arc<FunctionTemplate>, String>> {
         let budget = self.vm.stack_budget;
@@ -610,7 +620,7 @@ impl Context {
             // they hold no heap values, so the handler may run script and
             // collect. A termination aborts them.
             let mut check = || self.poll_interrupt().is_ok();
-            let mut parser = if typescript {
+            let mut parser = if kind == SourceKind::TypeScript {
                 Parser::new_typescript(source)
             } else {
                 Parser::new(source)
@@ -625,7 +635,8 @@ impl Context {
                 let mut compiler = Compiler::new();
                 compiler.set_stack_budget(budget);
                 compiler.set_interrupt_check(&mut check);
-                compiler.set_eval_code(eval_code);
+                compiler.set_eval_code(kind == SourceKind::Eval);
+                compiler.set_dynamic_function(kind == SourceKind::DynamicFunction);
                 if let Some(scope) = eval_scope {
                     compiler.set_eval_scope(scope);
                 }
@@ -661,7 +672,7 @@ impl Context {
     fn direct_eval(&mut self, source: &str, scope: Arc<EvalScope>) -> JsResult<Value> {
         let (name, line) = crate::machine::builtins::global::caller_origin(self);
         let origin = ScriptOrigin { name: &name, line };
-        let template = match self.compile_source(source, false, true, Some(scope))? {
+        let template = match self.compile_source(source, SourceKind::Eval, Some(scope))? {
             Ok(template) => template,
             Err(message) => return Err(self.throw_syntax_error_at(&message, &origin)),
         };
@@ -721,16 +732,20 @@ impl Context {
 
     /// `DeclareEvalVar`: defines a `var` of non-strict direct eval code on
     /// the caller's variable object, unless it has the name already.
-    fn op_declare_eval_var(
+    /// The caller's variable object and the property key named by the
+    /// `With { name, count }` operand of `DeclareEvalVar` or
+    /// `StoreEvalVar` (`op`).
+    fn eval_var_object(
         &mut self,
         template: &FunctionTemplate,
         instruction: &Instruction,
-    ) -> JsResult<()> {
+        op: &str,
+    ) -> (Gc<Object>, PropertyKey) {
         let Operand::With { name, count } = *operand(instruction) else {
-            panic!("DeclareEvalVar has operand {:?}", instruction.operand);
+            panic!("{op} has operand {:?}", instruction.operand);
         };
         let Constant::String(name) = &template.code.constants[name as usize] else {
-            panic!("DeclareEvalVar names a string constant");
+            panic!("{op} names a string constant");
         };
         let key = self.key(name);
         let frame = self.current_frame();
@@ -740,8 +755,17 @@ impl Context {
             self.vm.with_stack[self.vm.with_stack.len() - 1 - at]
         } else {
             crate::machine::function::closure_with(frame, at - own)
-                .expect("DeclareEvalVar counts more with objects than exist")
+                .unwrap_or_else(|| panic!("{op} counts more with objects than exist"))
         };
+        (object, key)
+    }
+
+    fn op_declare_eval_var(
+        &mut self,
+        template: &FunctionTemplate,
+        instruction: &Instruction,
+    ) -> JsResult<()> {
+        let (object, key) = self.eval_var_object(template, instruction, "DeclareEvalVar");
         if !self.has_own_property(object, key)? {
             let desc = PropertyDescriptor::data(Value::UNDEFINED, true, true, true);
             self.define_property(object, key, desc)?;
@@ -1234,6 +1258,11 @@ impl Context {
             OpCode::LoadGlobal => {
                 let name = property_name(template, instruction);
                 let key = self.key(name);
+                if let Some(lexical) = self.realm.lexical(key) {
+                    let v = self.initialized(lexical.cell.get(), name)?;
+                    self.push(v);
+                    return Ok(Flow::Next);
+                }
                 let global = self.global();
                 if !self.has(global, key)? {
                     let message = format!("{name} is not defined");
@@ -1245,6 +1274,15 @@ impl Context {
             OpCode::StoreGlobal => {
                 let name = property_name(template, instruction);
                 let key = self.key(name);
+                if let Some(lexical) = self.realm.lexical(key) {
+                    self.initialized(lexical.cell.get(), name)?;
+                    if lexical.constant {
+                        return Err(self.throw_const_assign(name));
+                    }
+                    let v = self.pop();
+                    lexical.cell.set(v);
+                    return Ok(Flow::Next);
+                }
                 let global = self.global();
                 if template.strict && !self.has(global, key)? {
                     let message = format!("{name} is not defined");
@@ -1259,9 +1297,13 @@ impl Context {
                 self.pop();
             }
             OpCode::TypeOfGlobal => {
-                let key = self.key(property_name(template, instruction));
+                let name = property_name(template, instruction);
+                let key = self.key(name);
                 let global = self.global();
-                let type_name = if self.has(global, key)? {
+                let type_name = if let Some(lexical) = self.realm.lexical(key) {
+                    let v = self.initialized(lexical.cell.get(), name)?;
+                    self.type_of(v)
+                } else if self.has(global, key)? {
                     let v = self.get(global, key)?;
                     self.type_of(v)
                 } else {
@@ -1272,19 +1314,33 @@ impl Context {
             }
             OpCode::DeleteGlobal => {
                 let key = self.key(property_name(template, instruction));
-                let global = self.global();
-                let deleted = self.delete(global, key)?;
+                let deleted = if self.realm.lexical(key).is_some() {
+                    false
+                } else {
+                    let global = self.global();
+                    self.delete(global, key)?
+                };
                 self.push(Value::boolean(deleted));
             }
-            OpCode::DeclareGlobalVar => {
+            OpCode::StoreGlobalAnnexB => {
                 let key = self.key(property_name(template, instruction));
-                let global = self.global();
-                // A name a host global's `get` hook answers is an own
-                // property already, and the declaration leaves it alone.
-                if !self.has_own_property(global, key)? {
-                    let desc = PropertyDescriptor::data(Value::UNDEFINED, true, true, false);
-                    self.define_property(global, key, desc)?;
+                if self.realm.lexical(key).is_none() && self.can_declare_global_function(key)? {
+                    let global = self.global();
+                    // The value stays on the stack while a setter may run.
+                    self.set(global, key, self.peek(0))?;
                 }
+                self.pop();
+            }
+            OpCode::DeclareGlobals => self.op_declare_globals(template, instruction)?,
+            OpCode::InitGlobalLex => {
+                let name = property_name(template, instruction);
+                let key = self.key(name);
+                let lexical = self
+                    .realm
+                    .lexical(key)
+                    .expect("InitGlobalLex of a name DeclareGlobals declared");
+                let v = self.pop();
+                lexical.cell.set(v);
             }
 
             OpCode::GetProperty => self.op_get_property(template, instruction)?,
@@ -1388,15 +1444,36 @@ impl Context {
                 let exception = std::mem::replace(&mut frame.exception, Value::UNDEFINED);
                 self.push(exception);
             }
-            OpCode::ResetLocal => {
+            OpCode::ResetLocal | OpCode::ResetLexical => {
                 let index = self.current_frame().locals_base + index_operand(instruction);
+                let initial = if op == OpCode::ResetLexical {
+                    Value::UNINITIALIZED
+                } else {
+                    Value::UNDEFINED
+                };
                 if let LocalSlot::Cell(_) = self.vm.locals[index] {
                     // Allocation never collects; the cell is rooted at once.
-                    let cell = self.heap.alloc(VarCell::new(Value::UNDEFINED));
+                    let cell = self.heap.alloc(VarCell::new(initial));
                     self.vm.locals[index] = LocalSlot::Cell(cell);
                 } else {
-                    self.vm.locals[index] = LocalSlot::Value(Value::UNDEFINED);
+                    self.vm.locals[index] = LocalSlot::Value(initial);
                 }
+            }
+            OpCode::RenewLocal => {
+                let index = self.current_frame().locals_base + index_operand(instruction);
+                if let LocalSlot::Cell(old) = self.vm.locals[index] {
+                    // Allocation never collects; the cell is rooted at once.
+                    let cell = self.heap.alloc(VarCell::new(old.get()));
+                    self.vm.locals[index] = LocalSlot::Cell(cell);
+                }
+            }
+            OpCode::CheckInit => {
+                let name = property_name(template, instruction);
+                self.initialized(self.peek(0), name)?;
+            }
+            OpCode::ThrowConstAssign => {
+                let name = property_name(template, instruction);
+                return Err(self.throw_const_assign(name));
             }
             OpCode::DeleteProperty => self.op_delete_property(template, instruction)?,
             OpCode::DefineField => self.op_define_field(template, instruction, |v| {
@@ -1438,6 +1515,12 @@ impl Context {
                 self.vm.with_stack.push(o);
             }
             OpCode::DeclareEvalVar => self.op_declare_eval_var(template, instruction)?,
+            OpCode::StoreEvalVar => {
+                let (object, key) = self.eval_var_object(template, instruction, "StoreEvalVar");
+                // The value stays on the stack while a setter may run.
+                self.set(object, key, self.peek(0))?;
+                self.pop();
+            }
             OpCode::ForInInit => self.op_for_in_init()?,
             OpCode::ForInNext => {
                 if !self.op_for_in_next()? {
@@ -1483,6 +1566,10 @@ impl Context {
                 "InternalError",
                 "LoadConst of an eval scope; only CallEval reads one",
             )),
+            Constant::GlobalDeclarations(_) => Err(self.throw_named_error(
+                "InternalError",
+                "LoadConst of global declarations; only DeclareGlobals reads them",
+            )),
         }
     }
 
@@ -1502,6 +1589,137 @@ impl Context {
             LocalSlot::Value(v) => *v = value,
             LocalSlot::Cell(cell) => cell.set(value),
         }
+    }
+
+    /// `v`, the value of the binding `name`, or a `ReferenceError` if it is
+    /// the uninitialized marker (the binding's temporal dead zone).
+    fn initialized(&mut self, v: Value, name: &str) -> JsResult<Value> {
+        if v.is_uninitialized() {
+            let message = format!("Cannot access '{name}' before initialization");
+            return Err(self.throw_error(ErrorKind::Reference, &message));
+        }
+        Ok(v)
+    }
+
+    /// Throws the `TypeError` of an assignment to the constant `name`.
+    fn throw_const_assign(&mut self, name: &str) -> Thrown {
+        let message = format!("Assignment to constant variable '{name}'");
+        self.throw_error(ErrorKind::Type, &message)
+    }
+
+    /// Throws the `SyntaxError` of declaring `name` again in the global
+    /// environment.
+    fn throw_redeclaration(&mut self, name: &str) -> Thrown {
+        let message = format!("Identifier '{name}' has already been declared");
+        self.throw_error(ErrorKind::Syntax, &message)
+    }
+
+    /// CanDeclareGlobalFunction (ES2015 8.1.1.4.16): whether the global
+    /// object's property `key` can be made, redefined or assigned as a
+    /// global function.
+    fn can_declare_global_function(&mut self, key: PropertyKey) -> JsResult<bool> {
+        let global = self.global();
+        Ok(match self.get_own_property(global, key)? {
+            None => global.is_extensible(),
+            Some(desc) => {
+                desc.configurable == Some(true)
+                    || (desc.writable == Some(true) && desc.enumerable == Some(true))
+            }
+        })
+    }
+
+    /// Declares the global `var` `key` (CreateGlobalVarBinding, ES2015
+    /// 8.1.1.4.17), unless the global object has it.
+    fn declare_global_var(&mut self, key: PropertyKey, deletable: bool) -> JsResult<()> {
+        let global = self.global();
+        // A name a host global's `get` hook answers is an own property
+        // already, and the declaration leaves it alone.
+        if !self.has_own_property(global, key)? && global.is_extensible() {
+            let desc = PropertyDescriptor::data(Value::UNDEFINED, true, true, deletable);
+            self.define_property(global, key, desc)?;
+        }
+        Ok(())
+    }
+
+    /// `DeclareGlobals`: checks the global declarations of script or eval
+    /// code against the realm, then instantiates them (ES2015 15.1.8,
+    /// 18.2.1.2).
+    fn op_declare_globals(
+        &mut self,
+        template: &FunctionTemplate,
+        instruction: &Instruction,
+    ) -> JsResult<()> {
+        let Constant::GlobalDeclarations(decls) =
+            &template.code.constants[index_operand(instruction)]
+        else {
+            panic!("DeclareGlobals names a global declarations constant");
+        };
+        let global = self.global();
+        for (name, _) in &decls.lexicals {
+            let key = self.key(name);
+            // Global `var`s and functions are non-configurable, unless eval
+            // code made them: a lexical declaration may shadow those.
+            let restricted = self.realm.lexical(key).is_some()
+                || self
+                    .get_own_property(global, key)?
+                    .is_some_and(|desc| desc.configurable == Some(false));
+            if restricted {
+                return Err(self.throw_redeclaration(name));
+            }
+        }
+        for name in decls.functions.iter().chain(&decls.vars) {
+            let key = self.key(name);
+            if self.realm.lexical(key).is_some() {
+                return Err(self.throw_redeclaration(name));
+            }
+        }
+        for name in &decls.functions {
+            let key = self.key(name);
+            if !self.can_declare_global_function(key)? {
+                let message = format!("Cannot declare global function '{name}'");
+                return Err(self.throw_error(ErrorKind::Type, &message));
+            }
+        }
+        for name in &decls.vars {
+            let key = self.key(name);
+            if !global.is_extensible() && !self.has_own_property(global, key)? {
+                let message = format!("Cannot declare global variable '{name}'");
+                return Err(self.throw_error(ErrorKind::Type, &message));
+            }
+        }
+        for name in &decls.annex_b {
+            let key = self.key(name);
+            if self.realm.lexical(key).is_none() && self.can_declare_global_function(key)? {
+                self.declare_global_var(key, decls.deletable)?;
+            }
+        }
+        for (name, constant) in &decls.lexicals {
+            let key = self.key(name);
+            // Allocation never collects; the realm holds the cell at once.
+            let cell = self.heap.alloc(VarCell::new(Value::UNINITIALIZED));
+            let binding = GlobalLexical {
+                cell,
+                constant: *constant,
+            };
+            self.realm.add_lexical(key, binding);
+        }
+        for name in &decls.functions {
+            // CreateGlobalFunctionBinding (8.1.1.4.18), whose value the
+            // code stores next.
+            let key = self.key(name);
+            let redefine = self
+                .get_own_property(global, key)?
+                .is_none_or(|desc| desc.configurable == Some(true));
+            if redefine {
+                let desc = PropertyDescriptor::data(Value::UNDEFINED, true, true, decls.deletable);
+                self.define_property(global, key, desc)?;
+            }
+        }
+        for name in &decls.vars {
+            let key = self.key(name);
+            self.declare_global_var(key, decls.deletable)?;
+        }
+        Ok(())
     }
 
     fn push(&mut self, v: Value) {
@@ -2034,6 +2252,10 @@ mod ported_tests;
 #[cfg(test)]
 #[path = "interp_es5_tests.rs"]
 mod es5_tests;
+
+#[cfg(test)]
+#[path = "interp_es6_tests.rs"]
+mod es6_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2731,7 +2953,7 @@ pub(crate) mod tests {
     #[test]
     fn test_collect_garbage_traces_frames_and_cells() {
         let mut cx = Context::new();
-        let program = crate::parser::Parser::new("let a = 1; var f = function () { a; };")
+        let program = crate::parser::Parser::new("{ let a = 1; var f = function () { a; }; }")
             .parse_program()
             .unwrap();
         let template = crate::compiler::Compiler::new()

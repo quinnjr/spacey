@@ -1,0 +1,272 @@
+// =============================================================================
+// ES2015 Compliance Test Suite
+// =============================================================================
+// This file tests the features ES2015 (ECMA-262 6th Edition) and async
+// functions add on top of ES5, one section per slice of
+// docs/specs/2026-12-12-es2015-design.md, in slice order.
+// Run with: cargo run -- tests/es6_compliance.js
+//
+// Expected output: All tests should pass with "PASS" messages.
+// Any "FAIL" message indicates a compliance issue.
+//
+// The helpers below are ES5 so the file loads before any ES2015 syntax
+// works; each section may use the syntax of its own slice and earlier ones.
+// =============================================================================
+
+var testsPassed = 0;
+var testsFailed = 0;
+
+function pass(message) {
+    testsPassed = testsPassed + 1;
+    console.log("PASS: " + message);
+}
+
+function fail(message) {
+    testsFailed = testsFailed + 1;
+    console.log("FAIL: " + message);
+}
+
+function assert(condition, message) {
+    if (condition) {
+        pass(message);
+    } else {
+        fail(message);
+    }
+}
+
+function assertEqual(actual, expected, message) {
+    if (actual === expected) {
+        pass(message);
+    } else {
+        fail(message + " (expected: " + expected + ", got: " + actual + ")");
+    }
+}
+
+// Passes when `fn` throws an instance of `ErrorType`.
+function assertThrows(ErrorType, fn, message) {
+    try {
+        fn();
+    } catch (e) {
+        if (e instanceof ErrorType) {
+            pass(message);
+        } else {
+            fail(message + " (threw the wrong error: " + e + ")");
+        }
+        return;
+    }
+    fail(message + " (did not throw)");
+}
+
+// Passes when `source` is rejected with a SyntaxError.
+function assertSyntaxError(source, message) {
+    assertThrows(SyntaxError, function () { eval(source); }, message);
+}
+
+// Sections are added below by each slice, in slice order.
+
+// =============================================================================
+// Section 1: Lexical scoping (13.2, 13.3.1, 13.7, 13.12, 13.15, 15.1.8, B.3.3)
+// =============================================================================
+console.log("\n=== Section 1: Lexical scoping ===");
+
+let lexGlobal = 1;
+const lexConstant = 2;
+
+(function () {
+    let a = 1;
+    { let a = 2; a = 3; assertEqual(a, 3, "a block has its own let"); }
+    assertEqual(a, 1, "a block's let does not leak");
+    { let inner = 1; }
+    assertEqual(typeof inner, "undefined", "a block's let is gone after it");
+    { const b = 1; { const b = 2; } assertEqual(b, 1, "const is block scoped"); }
+    let undef;
+    assertEqual(undef, undefined, "let without an initializer is undefined");
+})();
+
+// The temporal dead zone.
+assertThrows(ReferenceError, function () { early; let early = 1; }, "reading a let early throws");
+assertThrows(ReferenceError, function () { early = 1; let early; }, "assigning a let early throws");
+assertThrows(ReferenceError, function () { typeof early; let early; }, "typeof of a let early throws");
+assertThrows(ReferenceError, function () { let self = self; }, "a let is dead in its initializer");
+assertThrows(ReferenceError, function () { let x = 1; { x; let x = 2; } }, "an inner let hides the outer one early");
+assertThrows(ReferenceError, function () { f(); let x = 1; function f() { return x; } }, "the dead zone holds in closures");
+(function () {
+    function read() { return later; }
+    let later = 5;
+    assertEqual(read(), 5, "a closure reads a let declared after it");
+})();
+
+// const.
+assertThrows(TypeError, function () { const c = 1; c = 2; }, "assigning a const throws");
+assertThrows(TypeError, function () { const c = 1; c += 1; }, "compound assignment to a const throws");
+assertThrows(TypeError, function () { const c = 1; c++; }, "incrementing a const throws");
+assertThrows(TypeError, function () { const c = 1; (function () { c = 2; })(); }, "a closure may not assign a const");
+assertThrows(TypeError, function () { for (const i = 0; i < 2; i++) { } }, "a for const may not be updated");
+assertThrows(ReferenceError, function () { c = 1; const c = 2; }, "the dead zone comes before the const error");
+(function () {
+    const c = 1;
+    try { c = 2; } catch (e) { }
+    assertEqual(c, 1, "a failed assignment leaves a const unchanged");
+})();
+
+// Loops make fresh bindings for each iteration.
+function callAll(fs) {
+    var r = [];
+    for (var i = 0; i < fs.length; i++) { r.push(fs[i]()); }
+    return r.join();
+}
+(function () {
+    var fs = [];
+    for (let i = 0; i < 3; i++) { fs.push(function () { return i; }); }
+    assertEqual(callAll(fs), "0,1,2", "for let binds per iteration");
+    fs = [];
+    for (let i = 0; i < 4; i++) { if (i === 1) { continue; } fs.push(function () { return i; }); }
+    assertEqual(callAll(fs), "0,2,3", "continue keeps per-iteration bindings");
+    fs = [];
+    for (let i = 0; i < 4; i++) { fs.push(function () { return i; }); i++; }
+    assertEqual(callAll(fs), "1,3", "the body assigns its iteration's binding");
+    fs = [];
+    for (let i = 0; fs.push(function () { return i; }), i < 2; i++) { }
+    assertEqual(callAll(fs), "0,1,2", "the test sees its iteration's binding");
+    fs = [];
+    for (let i = 0; i < 2; fs.push(function () { return i; }), i++) { }
+    assertEqual(callAll(fs), "1,2", "the update sees the next iteration's binding");
+    fs = [];
+    for (let k in { a: 1, b: 2 }) { fs.push(function () { return k; }); }
+    assertEqual(callAll(fs), "a,b", "for-in let binds per iteration");
+    fs = [];
+    for (const k in { a: 1, b: 2 }) { fs.push(function () { return k; }); }
+    assertEqual(callAll(fs), "a,b", "for-in const binds per iteration");
+    fs = [];
+    for (var v = 0; v < 2; v++) { let w = v * 2; fs.push(function () { return w; }); }
+    assertEqual(callAll(fs), "0,2", "a loop body's let is fresh each time");
+})();
+assertThrows(ReferenceError, function () { for (let x in x) { } }, "a for-in let is dead in the object");
+
+// switch: one scope for all clauses.
+assertThrows(ReferenceError, function () { switch (1) { case 0: let s = 1; case 1: s; } }, "a skipped case let is dead");
+assertEqual((function () { switch (0) { case 0: let s = 1; case 1: return s; } })(), 1, "fall through keeps a case let");
+
+// catch.
+assertEqual((function () { try { throw 1; } catch (e) { var e = 2; } return e; })(), undefined, "var may share a catch parameter's name");
+assertEqual((function () { let e = 0; try { throw 1; } catch (e) { e = 2; } return e; })(), 0, "a catch parameter is scoped to its clause");
+
+// Named function expressions: the name is immutable.
+assertEqual((function g() { g = 1; return typeof g; })(), "function", "assigning a function expression's name does nothing");
+assertThrows(TypeError, function () { "use strict"; (function g() { g = 1; })(); }, "in strict code it throws");
+
+// Block-level functions (Annex B.3.3).
+assertEqual((function () { { function f() { return 1; } } return f(); })(), 1, "a block function gets a var too");
+assertEqual((function () { var t = typeof f; { function f() { } } return t; })(), "undefined", "the var is undefined before the block");
+assertEqual((function () { { var t = typeof f; function f() { } } return t; })(), "function", "a block function is hoisted in its block");
+assertEqual((function () { let f = 1; { function f() { } } return f; })(), 1, "no var when a let would clash");
+assertEqual((function () { if (true) function f() { return 3; } return f(); })(), 3, "a function as an if branch");
+assertEqual((function () { "use strict"; { function f() { } } return typeof f; })(), "undefined", "strict block functions stay in the block");
+
+assertEqual((function () { { l: for (;;) { function f() { return 1; } break l; } } return f(); })(), 1, "a block function under a label in a block gets a var");
+(function () {
+    var fs = [];
+    for (let i = 0; i < 2; i++) { function f() { return i; } fs.push(function () { return f(); }); }
+    assertEqual(callAll(fs), "0,1", "a block function is bound afresh each time the block is entered");
+})();
+
+assertEqual((function () { return (() => { { function arguments() {} } return typeof arguments; })(); })(), "function", "a block function named arguments gets a var in an arrow function");
+assertEqual(new Function("anonymous = 7; return anonymous;")(), 7, "a Function constructor's function does not bind its name");
+
+// Eval code.
+assertEqual((function () { function f() { return 1; } try { throw 0; } catch (f) { eval("function f() { return 2; }"); } return f(); })(), 2, "a function made by eval in a catch block replaces the function's own");
+assertEqual((function (x) { try { throw 0; } catch (x) { eval("{ function x() {} }"); } return typeof x; })(1), "function", "a block function in such eval code sets the parameter");
+assertEqual((function () { var r = 0; eval("try { throw 1; } catch (r) { eval('function r() {}'); }"); return typeof r; })(), "function", "nested eval declares its functions where the outer eval does");
+assertThrows(SyntaxError, function () { let x = 1; eval("try { throw 5; } catch (x) { eval('var x = 9'); }"); }, "a catch parameter does not hide a let from a nested eval");
+assertEqual((function () { eval("let x = 1; const y = 2;"); return typeof x + typeof y; })(), "undefinedundefined", "eval let and const do not leak");
+assertThrows(SyntaxError, function () { let q = 1; eval("var q = 2;"); }, "eval var may not clash with a let");
+assertThrows(ReferenceError, function () { eval("w"); let w; }, "eval sees the dead zone");
+assertEqual((function () { eval("{ function z() { return 7; } }"); return z(); })(), 7, "a block function of eval code gets a var");
+
+// Parameters with default values have a scope of their own.
+assertThrows(ReferenceError, function () { (function (a = b, b) { })(); }, "a later parameter is dead in a default value");
+assertThrows(ReferenceError, function () { (function (a = a) { })(); }, "a parameter is dead in its own default value");
+assertEqual((function (a, b = a + 1) { return b; })(1), 2, "a default value sees earlier parameters");
+assertEqual((function () { var x = 1; return (function (a = x) { let x = 2; return a; })(); })(), 1, "a default value does not see the body's let");
+assertEqual((function (a, f = function () { return a; }) { var a = 2; return f(); })(1), 1, "a body var is apart from its parameter");
+assertEqual((function (a, b = 0) { a = 2; return arguments[0]; })(1), 1, "arguments does not alias them");
+
+// Completion values.
+assertEqual(eval("1; if (false) { 2; }"), undefined, "an if without a value completes with undefined");
+assertEqual(eval("1; do { 2; break; } while (false);"), 2, "a loop completes with its last value");
+assertEqual(eval("1; { } var x; ;"), 1, "blocks and declarations keep the value");
+
+// Global lexical bindings.
+assertEqual(lexGlobal, 1, "a script's let is visible everywhere");
+assertEqual((0, eval)("lexGlobal + lexConstant"), 3, "a script's let and const are visible to global eval");
+assertEqual(this.lexGlobal, undefined, "a script's let is not a property of the global object");
+assertEqual(delete this.lexGlobal && lexGlobal, 1, "deleting the property leaves the let");
+assertThrows(TypeError, function () { lexConstant = 3; }, "a script's const may not be assigned");
+assertThrows(SyntaxError, function () { (0, eval)("var lexGlobal;"); }, "a global var may not clash with a let");
+
+// Early errors.
+(function () {
+    var bad = [
+        "let a; let a;", "let a; const a = 1;", "let a; var a;", "var a; let a;",
+        "{ let a; var a; }", "{ let a; { var a; } }", "{ function f() {} let f; }",
+        "for (let a;;) { var a; }", "switch (1) { case 1: let a; case 2: let a; }",
+        "(function (a) { let a; })", "try {} catch (e) { let e; }", "const c;",
+        "for (const c;;) {}", "if (1) let a = 1;", "while (0) let a = 1;",
+        "for (;false;) const a = 1;", "l: let a = 1;", "while (0) function f() {}",
+        "'use strict'; if (1) function f() {}", "'use strict'; l: function f() {}",
+        "'use strict'; { function f() {} function f() {} }"
+    ];
+    for (let i = 0; i < bad.length; i++) { assertSyntaxError(bad[i], "SyntaxError: " + bad[i]); }
+})();
+
+// Names no binding may have: reserved words, also with escapes, and `let`
+// for let and const.
+(function () {
+    var reserved = ["break", "case", "catch", "class", "const", "continue", "debugger", "default",
+        "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for",
+        "function", "if", "import", "in", "instanceof", "new", "null", "return", "super", "switch",
+        "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "v\\u0061r"];
+    var strictOnly = ["implements", "interface", "let", "package", "private", "protected", "public",
+        "static", "yield", "eval", "arguments"];
+    var forms = ["var NAME;", "let NAME;", "const NAME = 1;", "function NAME() {}", "(function NAME() {});",
+        "(function (NAME) {});", "try {} catch (NAME) {}", "for (var NAME in {}) {}", "for (let NAME in {}) {}"];
+    // The forms that accept `name` where they must not.
+    function accepted(name, prefix) {
+        var found = [];
+        for (let i = 0; i < forms.length; i++) {
+            let source = prefix + forms[i].replace("NAME", name);
+            try { new Function(source); found.push(source); } catch (e) {
+                if (!(e instanceof SyntaxError)) { found.push(source + " threw " + e); }
+            }
+        }
+        return found.join(" ");
+    }
+    for (let i = 0; i < reserved.length; i++) {
+        assertEqual(accepted(reserved[i], ""), "", "no binding may be named " + reserved[i]);
+    }
+    for (let i = 0; i < strictOnly.length; i++) {
+        assertEqual(accepted(strictOnly[i], "'use strict'; "), "", "no strict binding may be named " + strictOnly[i]);
+    }
+    assertSyntaxError("let let = 1;", "let may not bind let");
+    assertSyntaxError("const let = 1;", "const may not bind let");
+    assertSyntaxError("for (let let in {}) {}", "for let may not bind let");
+    assertEqual(new Function("var let = 1, yield = 2, static = 3, await = 4; return let + yield + static + await;")(),
+        10, "sloppy code may name a var let, yield, static or await");
+})();
+
+// =============================================================================
+// Final Summary
+// =============================================================================
+console.log("\n============================================================");
+console.log("Test Summary");
+console.log("============================================================");
+console.log("Tests Passed: " + testsPassed);
+console.log("Tests Failed: " + testsFailed);
+console.log("Total Tests:  " + (testsPassed + testsFailed));
+console.log("============================================================");
+
+if (testsFailed === 0) {
+    console.log("\nSUCCESS: All ES2015 compliance tests passed!");
+} else {
+    console.log("\nFAILURE: Some tests failed. Please review the failures above.");
+}

@@ -1200,6 +1200,116 @@ mod eval_tests {
     }
 
     #[test]
+    fn test_block_function_shadows_namespace_export_as_it_is_scoped() {
+        let body = "export let v = 1; { function v() {} } export const w = typeof v;";
+        // Strict code keeps the function in its block; otherwise Annex
+        // B.3.3 also gives the body a `var` of its name, unless a `let`
+        // between them forbids it.
+        for (source, expected) in [
+            (
+                format!("'use strict'; namespace N {{ {body} }} N.w"),
+                "number",
+            ),
+            (
+                format!("namespace N {{ 'use strict'; {body} }} N.w"),
+                "number",
+            ),
+            (format!("namespace N {{ {body} }} N.w"), "function"),
+            (
+                "namespace N { export let v = 1; { let v; { function v() {} } } \
+                 export const w = typeof v; } N.w"
+                    .to_owned(),
+                "number",
+            ),
+            (
+                "namespace N { export let v = 1; export function f() { 'use strict'; \
+                 { function v() {} } return typeof v; } } N.f()"
+                    .to_owned(),
+                "number",
+            ),
+            (
+                "namespace N { export let v = 1; export let w = ''; \
+                 { function v() {} w = typeof v; } } N.w"
+                    .to_owned(),
+                "function",
+            ),
+            (
+                "'use strict'; namespace N { export let v = 1; export let w = ''; \
+                 switch (1) { case 1: function v() {} w = typeof v; } } N.w"
+                    .to_owned(),
+                "function",
+            ),
+        ] {
+            assert_eq!(
+                eval_ts(&source).unwrap(),
+                OwnedValue::String(expected.into()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_namespace_in_a_block_is_the_blocks_own() {
+        for (source, expected) in [
+            // It merges with a function of the block, in either order.
+            (
+                "{ function M() { return 1; } namespace M { export let q = 4; } M.q + M(); }",
+                5.0,
+            ),
+            (
+                "'use strict'; { namespace M { export let q = 4; } function M() { return 1; } \
+                 M.q + M(); }",
+                5.0,
+            ),
+            (
+                "(function () { if (1) { function M() { return 1; } \
+                 namespace M { export let q = 4; } return M.q + M(); } })()",
+                5.0,
+            ),
+            (
+                "switch (1) { case 1: function M() { return 1; } \
+                 namespace M { export let q = 4; } M.q + M(); }",
+                5.0,
+            ),
+            // An outer name is another variable.
+            (
+                "{ let M = 1; { namespace M { export let q = 4; } M.q + typeof M.q.length; } M; }",
+                1.0,
+            ),
+            (
+                "{ function M() { return 1; } { namespace M { export let q = 4; } M.q; } M(); }",
+                1.0,
+            ),
+            (
+                "let M = 1; let r; { namespace M { export let q = 4; } r = M.q; } r + M",
+                5.0,
+            ),
+            // Declarations of one block merge, and see themselves.
+            (
+                "{ namespace M { export let q = 4; } namespace M { export let r = M.q + q; } \
+                 M.r; }",
+                8.0,
+            ),
+            (
+                "{ namespace A.B { export let q = 4; } namespace A { export let r = B.q; } \
+                 A.r + A.B.q; }",
+                8.0,
+            ),
+            (
+                "{ enum E { A = 3 } namespace E { export let q = 4; } E.A + E.q; }",
+                7.0,
+            ),
+            (
+                "namespace N { { namespace M { export let q = 4; } q(M.q); } \
+                 function q(v) { r = v; } export let r; } N.r",
+                4.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+    }
+
+    #[test]
     fn test_many_declarations_of_one_enum_stay_linear() {
         let source: String = (0..20_000)
             .map(|i| format!("enum E {{ A{i} = {i} }}\n"))

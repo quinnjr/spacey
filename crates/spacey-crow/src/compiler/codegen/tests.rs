@@ -458,17 +458,18 @@ fn test_typeof_expression_emits_typeof() {
 }
 
 #[test]
-fn test_top_level_var_emits_declare_global_var() {
+fn test_top_level_vars_are_declared_by_declare_globals() {
     let bytecode = compile_ok("var a = 1; var b;");
-    let a = string_index(&bytecode, "a");
-    let b = string_index(&bytecode, "b");
     assert_eq!(
-        &bytecode.instructions[..2],
-        &[
-            Instruction::with_operand(OpCode::DeclareGlobalVar, Operand::Property(a)),
-            Instruction::with_operand(OpCode::DeclareGlobalVar, Operand::Property(b)),
-        ]
+        bytecode.instructions[0],
+        Instruction::with_operand(OpCode::DeclareGlobals, Operand::Constant(0))
     );
+    let Constant::GlobalDeclarations(decls) = &bytecode.constants[0] else {
+        panic!("DeclareGlobals names global declarations");
+    };
+    assert_eq!(decls.vars, ["a", "b"]);
+    assert!(decls.lexicals.is_empty() && decls.functions.is_empty());
+    assert!(!decls.deletable);
     // `var b;` has no initialiser and so stores nothing.
     let stores = bytecode
         .instructions
@@ -482,10 +483,11 @@ fn test_top_level_var_emits_declare_global_var() {
 fn test_top_level_function_declaration_is_hoisted_to_global() {
     let bytecode = compile_ok("f(); function f() { return 1; }");
     let f = string_index(&bytecode, "f");
-    assert_eq!(
-        bytecode.instructions[0],
-        Instruction::with_operand(OpCode::DeclareGlobalVar, Operand::Property(f))
-    );
+    assert_eq!(bytecode.instructions[0].opcode, OpCode::DeclareGlobals);
+    let Constant::GlobalDeclarations(decls) = &bytecode.constants[0] else {
+        panic!("DeclareGlobals names global declarations");
+    };
+    assert_eq!(decls.functions, ["f"]);
     assert_eq!(bytecode.instructions[1].opcode, OpCode::Closure);
     assert_eq!(
         bytecode.instructions[2],
@@ -587,7 +589,9 @@ fn test_top_level_function_does_not_capture_globals() {
 
 #[test]
 fn test_script_local_captured_by_function() {
-    let script = compile_script_ok("let x = 1; var f = function(){ return x; };");
+    // A block's `let` is a local of the script frame; a top-level one
+    // would be global.
+    let script = compile_script_ok("{ let x = 1; var f = function(){ return x; }; }");
     assert_eq!(script.captured_locals, vec![0]);
     assert_eq!(script.local_count, 1);
     let f = only_template(&script.code);
@@ -795,12 +799,16 @@ fn test_catch_parameter_does_not_leak() {
 }
 
 #[test]
-fn test_catch_parameter_slots_are_not_reused() {
-    let bytecode =
-        compile_ok("function f(){ try {} catch (a) { g = function(){ return a; }; } let b = 2; }");
+fn test_captured_slots_are_not_shared() {
+    let bytecode = compile_ok(
+        "function f(){ try {} catch (a) { g = function(){ return a; }; } { let b = 2; } }",
+    );
     let f = only_template(&bytecode);
     assert_eq!(f.captured_locals, vec![0]);
     assert_eq!(f.local_count, 2);
+    // Otherwise the locals of separate blocks use the same slots.
+    let bytecode = compile_ok("function f(){ try {} catch (a) {} { let b, c; } { let d; } }");
+    assert_eq!(only_template(&bytecode).local_count, 2);
 }
 
 #[test]
@@ -1059,9 +1067,9 @@ fn test_for_in_member_target_stores_property() {
 
 #[test]
 fn test_for_in_let_declares_local() {
-    // No expression statement: no hidden completion-value local either.
+    // `k`, and the hidden completion value the loop makes `undefined`.
     let script = compile_script_ok("for (let k in o) {}");
-    assert_eq!(script.local_count, 1);
+    assert_eq!(script.local_count, 2);
 }
 
 #[test]
@@ -1125,9 +1133,8 @@ fn test_catch_without_parameter_binds_hidden_slot() {
             })],
         })
         .expect("should compile");
-    // The catch slot, and in script code the completion value and its
-    // value as the try statement starts.
-    assert_eq!(script.local_count, 3);
+    // The catch slot, and in script code the completion value.
+    assert_eq!(script.local_count, 2);
     let catch = script.code.handlers[0].catch_target.unwrap() as usize;
     assert_eq!(
         script.code.instructions[catch + 1].opcode,
@@ -1328,8 +1335,8 @@ fn test_hoisted_function_nesting_respects_stack_budget() {
 
 #[test]
 fn test_too_many_local_slots_is_syntax_error() {
-    // Every catch parameter takes a new slot; slots are never reused.
-    let body = "try {} catch (e) {}".repeat(70_000);
+    let vars = |n: usize| (0..n).map(|i| format!("var v{i};")).collect::<String>();
+    let body = vars(70_000);
     let Err(err) = compile_source(&format!("function f() {{ {body} }}")) else {
         panic!("70,000 slots compiled");
     };
@@ -1338,7 +1345,7 @@ fn test_too_many_local_slots_is_syntax_error() {
         "{err:?}"
     );
     // The limit itself still compiles.
-    let body = "try {} catch (e) {}".repeat(usize::from(u16::MAX));
+    let body = vars(usize::from(u16::MAX));
     let script = compile_source(&format!("function f() {{ {body} }}")).unwrap();
     let Some(f) = script.constants.iter().find_map(|c| match c {
         Constant::Function(f) => Some(f),
@@ -1347,6 +1354,31 @@ fn test_too_many_local_slots_is_syntax_error() {
         panic!("a function constant");
     };
     assert_eq!(f.local_count, u16::MAX);
+    // It limits the locals in scope together, not those of a whole script.
+    for block in [
+        "{ function a() {} }",
+        "{ let a = 1; }",
+        "{ let a; (() => a); }",
+        "for (let i; 0; ) { const a = 1; }",
+        "try {} catch (e) {}",
+    ] {
+        assert!(compile_source(&block.repeat(66_000)).is_ok(), "{block}");
+    }
+}
+
+#[test]
+fn test_many_default_parameters_compile_in_linear_time() {
+    // `b` first, so that each default value that names it is looked into.
+    for value in ["1", "b", "() => b"] {
+        let params: String = (0..30_000).map(|i| format!(", a{i} = {value}")).collect();
+        let start = std::time::Instant::now();
+        assert!(compile_source(&format!("function f(b{params}) {{}}")).is_ok());
+        let took = start.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "30,000 default values `{value}` took {took:?}"
+        );
+    }
 }
 
 /// `n` `var` statements, at the top level or in a function body.
@@ -1392,19 +1424,11 @@ fn test_hoisting_keeps_declaration_order_and_slots() {
         .parse_program()
         .unwrap();
     let code = Compiler::new().compile(&program).unwrap();
-    let declared: Vec<&str> = code
-        .instructions
-        .iter()
-        .filter(|i| i.opcode == OpCode::DeclareGlobalVar)
-        .map(|i| match i.operand {
-            Some(Operand::Property(idx)) => match &code.constants[idx as usize] {
-                Constant::String(s) => s.as_str(),
-                other => panic!("{other:?}"),
-            },
-            ref other => panic!("{other:?}"),
-        })
-        .collect();
-    assert_eq!(declared, ["x", "y", "z"]);
+    let Some(Constant::GlobalDeclarations(decls)) = code.constants.first() else {
+        panic!("DeclareGlobals names global declarations");
+    };
+    assert_eq!(decls.vars, ["x", "z"]);
+    assert_eq!(decls.functions, ["y"]);
 }
 
 #[test]
@@ -1452,4 +1476,122 @@ fn test_return_outside_a_function_is_a_syntax_error() {
     }
     compile_ok("function f() { return 1; }");
     compile_ok("var f = function () { if (true) { return; } };");
+}
+
+/// The opcodes of the first function of `src`.
+fn function_opcodes(src: &str) -> Vec<OpCode> {
+    opcodes(&only_template(&compile_ok(src)).code)
+}
+
+fn count(opcodes: &[OpCode], opcode: OpCode) -> usize {
+    opcodes.iter().filter(|&&o| o == opcode).count()
+}
+
+#[test]
+fn test_check_init_is_left_out_after_the_declaration() {
+    let checks = |src| count(&function_opcodes(src), OpCode::CheckInit);
+    assert_eq!(checks("function f() { let x = 1; x; x = 2; { x; } }"), 0);
+    assert_eq!(checks("function f() { x; let x; }"), 1);
+    assert_eq!(checks("function f() { x = 1; let x; }"), 1);
+    assert_eq!(checks("function f() { let x = x; }"), 1);
+    assert_eq!(
+        checks("function f() { for (let i = 0; i < 3; i++) { i; } }"),
+        0
+    );
+    // A jump to a later case skips the declaration.
+    assert_eq!(
+        checks("function f(a) { switch (a) { case 0: let x; case 1: x; } }"),
+        1
+    );
+    assert_eq!(checks("function f(a) { var v; v; a; }"), 0);
+}
+
+#[test]
+fn test_for_let_renews_its_bindings_and_for_const_does_not() {
+    let renewals = |src| count(&function_opcodes(src), OpCode::RenewLocal);
+    // After the initializer, and before the update.
+    assert_eq!(renewals("function f() { for (let i = 0; ; i++) {} }"), 2);
+    assert_eq!(
+        renewals("function f() { for (let i = 0, j = 0; ; i++) {} }"),
+        4
+    );
+    assert_eq!(renewals("function f() { for (const i = 0; ;) {} }"), 0);
+    assert_eq!(renewals("function f() { for (var i = 0; ; i++) {} }"), 0);
+}
+
+#[test]
+fn test_assignments_to_constants_throw_instead_of_storing() {
+    let ops = function_opcodes("function f() { const c = 1; c = 2; }");
+    assert_eq!(count(&ops, OpCode::ThrowConstAssign), 1);
+    assert_eq!(count(&ops, OpCode::StoreLocal), 1);
+    // The name of a function expression: ignored, or an error if strict.
+    let ops = |src| opcodes(&only_template(&compile_ok(src)).code);
+    let sloppy = ops("(function g() { g = 1; });");
+    assert_eq!(count(&sloppy, OpCode::ThrowConstAssign), 0);
+    assert_eq!(count(&sloppy, OpCode::StoreLocal), 1);
+    let strict = ops("(function g() { 'use strict'; g = 1; });");
+    assert_eq!(count(&strict, OpCode::ThrowConstAssign), 1);
+}
+
+#[test]
+fn test_script_declarations_are_split_by_kind() {
+    let bytecode = compile_ok(
+        "let a; const b = 1; var c, d; function d() {} { function e() {} function a() {} }",
+    );
+    let Constant::GlobalDeclarations(decls) = &bytecode.constants[0] else {
+        panic!("DeclareGlobals names global declarations");
+    };
+    assert_eq!(decls.lexicals, [("a".into(), false), ("b".into(), true)]);
+    assert_eq!(decls.functions, ["d"]);
+    assert_eq!(decls.vars, ["c"]);
+    assert_eq!(decls.annex_b, ["e"]);
+    assert_eq!(count(&opcodes(&bytecode), OpCode::InitGlobalLex), 2);
+}
+
+#[test]
+fn test_simple_default_values_need_no_dead_zone() {
+    let ops = function_opcodes("function f(a, b = 1, c = a + 2) {}");
+    assert_eq!(count(&ops, OpCode::ResetLexical), 0);
+    let bytecode = compile_ok("function f(a, b = 1) { return arguments; }");
+    assert!(!only_template(&bytecode).simple_parameters);
+    let ops = function_opcodes("function f(a, b = c, c) {}");
+    assert_eq!(count(&ops, OpCode::ResetLexical), 2);
+}
+
+#[test]
+fn test_early_errors_of_bodies_of_statements() {
+    for src in [
+        "while (0) function f() {}",
+        "do function f() {} while (0);",
+        "for (;;) function f() {}",
+        "for (var k in {}) function f() {}",
+        "with ({}) function f() {}",
+        "if (1) l: function f() {}",
+        "while (0) l: m: function f() {}",
+        "'use strict'; l: function f() {}",
+        "'use strict'; { l: function f() {} }",
+        "if (1) const c = 1;",
+        "{ function f() {} var f; }",
+        "try {} catch (e) { function e() {} }",
+        "function f() { { let x; { var x; } } }",
+        "let x; { var x; }",
+        "let x; for (var x;;) {}",
+        "let x; for (var x in {}) {}",
+    ] {
+        assert!(
+            matches!(compile_source(src), Err(Error::SyntaxError(_))),
+            "{src:?} compiled"
+        );
+    }
+    for src in [
+        "l: function f() {}",
+        "if (1) function f() {} else function g() {}",
+        "{ function f() {} function f() {} }",
+        "try {} catch (e) { var e; }",
+        "function f() { var x; { let x; } var x; }",
+        "function f(arguments) { }",
+        "function f() { let arguments; }",
+    ] {
+        compile_ok(src);
+    }
 }
