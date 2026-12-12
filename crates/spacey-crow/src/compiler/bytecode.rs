@@ -11,8 +11,10 @@
 //! Every template runs in a frame with `local_count` local slots. Parameters
 //! occupy slots `0..params.len()` in order; other slots hold `var`s, nested
 //! function declarations, `let`/`const` bindings, catch parameters and the
-//! self-binding of a named function expression. Slot numbers are never reused
-//! within one template.
+//! self-binding of a named function expression. Bindings of blocks
+//! that do not overlap may use the same slot, so each is reset where its block
+//! is entered (`ResetLocal`, `ResetLexical`), which also gives a captured slot
+//! a new cell.
 //!
 //! A slot listed in [`FunctionTemplate::captured_locals`] is read by at least
 //! one inner function. The interpreter keeps such a slot in a heap cell that is
