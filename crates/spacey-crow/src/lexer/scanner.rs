@@ -581,6 +581,8 @@ impl<'a> Scanner<'a> {
                             }
                         }
                         '\n' | '\u{2028}' | '\u{2029}' => {}
+                        // An escaped lone surrogate or mark stands for itself.
+                        MARK => units.push(self.decode_mark()),
                         // Any other character stands for itself.
                         _ => {
                             let mut buf = [0u16; 2];
@@ -588,17 +590,7 @@ impl<'a> Scanner<'a> {
                         }
                     }
                 }
-                // An encoded lone surrogate or mark (see `source_text`).
-                Some((_, MARK)) => match source_text::decode_escape(self.peek()) {
-                    Some(escape) => {
-                        self.advance();
-                        units.push(match escape {
-                            Escape::Mark => MARK as u16,
-                            Escape::Surrogate(unit) => unit,
-                        });
-                    }
-                    None => units.push(MARK as u16),
-                },
+                Some((_, MARK)) => units.push(self.decode_mark()),
                 Some((_, ch)) => {
                     let mut buf = [0u16; 2];
                     units.extend_from_slice(ch.encode_utf16(&mut buf));
@@ -642,6 +634,28 @@ impl<'a> Scanner<'a> {
         value
     }
 
+    /// The code unit that a [`MARK`] just read stands for in encoded source
+    /// text (see `source_text`): it consumes the character after the mark
+    /// when the two form an escape.
+    fn decode_mark(&mut self) -> u16 {
+        match source_text::decode_escape(self.peek()) {
+            Some(escape) => {
+                self.advance();
+                match escape {
+                    Escape::Mark => MARK as u16,
+                    Escape::Surrogate(unit) => unit,
+                }
+            }
+            None => MARK as u16,
+        }
+    }
+
+    /// [`Scanner::decode_mark`] for a Rust string: a lone surrogate becomes
+    /// U+FFFD.
+    fn decode_mark_lossy(&mut self) -> char {
+        char::from_u32(u32::from(self.decode_mark())).unwrap_or(char::REPLACEMENT_CHARACTER)
+    }
+
     fn scan_template(&mut self) -> TokenKind {
         let mut value = String::new();
 
@@ -663,22 +677,12 @@ impl<'a> Scanner<'a> {
                             '\\' => value.push('\\'),
                             '`' => value.push('`'),
                             '$' => value.push('$'),
+                            MARK => value.push(self.decode_mark_lossy()),
                             _ => value.push(escaped),
                         }
                     }
                 }
-                // Template values are Rust strings: an encoded lone
-                // surrogate becomes U+FFFD (see `source_text`).
-                Some((_, MARK)) => match source_text::decode_escape(self.peek()) {
-                    Some(escape) => {
-                        self.advance();
-                        value.push(match escape {
-                            Escape::Mark => MARK,
-                            Escape::Surrogate(_) => char::REPLACEMENT_CHARACTER,
-                        });
-                    }
-                    None => value.push(MARK),
-                },
+                Some((_, MARK)) => value.push(self.decode_mark_lossy()),
                 Some((_, ch)) => value.push(ch),
             }
         }
@@ -1862,6 +1866,28 @@ mod tests {
         assert_eq!(
             Scanner::new(&lone_mark).next_token().kind,
             TokenKind::String(format!("{}a", super::MARK))
+        );
+    }
+
+    #[test]
+    fn test_escaped_encoded_surrogate_stands_for_itself() {
+        // `'\` + lone surrogate + `'`, as eval builds it from a JS string.
+        let source = source_text::encode_units(&[0x27, 0x5C, 0xD800, 0x27]);
+        assert_eq!(
+            Scanner::new(&source).next_token().kind,
+            TokenKind::StringUnits(vec![0xD800])
+        );
+        let mark = super::MARK as u16;
+        let source = source_text::encode_units(&[0x27, 0x5C, mark, 0x27]);
+        assert_eq!(
+            Scanner::new(&source).next_token().kind,
+            TokenKind::String(super::MARK.to_string())
+        );
+        // In a template the surrogate cannot be kept.
+        let source = source_text::encode_units(&[0x60, 0x5C, 0xD800, mark, 0x60]);
+        assert_eq!(
+            Scanner::new(&source).next_token().kind,
+            TokenKind::Template(format!("\u{FFFD}{}", super::MARK))
         );
     }
 }

@@ -239,7 +239,8 @@ fn compile(
 ) -> JsResult<Result<Regex, PatternError>> {
     let mut used = 0;
     let mut stopped: Option<Thrown> = None;
-    let result = Regex::compile(pattern, flags, &mut |steps| match regexp_step_hook(
+    let budget = cx.vm.stack_budget;
+    let result = Regex::compile(pattern, flags, budget, &mut |steps| match regexp_step_hook(
         cx, &mut used, steps,
     ) {
         Ok(()) => true,
