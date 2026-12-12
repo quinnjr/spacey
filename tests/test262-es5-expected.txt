@@ -1,6 +1,7 @@
-# Known failures of `spacey --test262 --es5 tests/test262/test` (release build)
-# at the Test262 commit pinned in scripts/fetch-test262.sh. Regenerate with
-# --failures after a fix, and remove lines the runner reports as NOW PASSING.
+# Known failures of `spacey --test262 --es5 tests/test262/test/built-ins
+# tests/test262/test/language` (release build) at the Test262 commit pinned in
+# scripts/fetch-test262.sh. Regenerate with --failures after a fix, and remove
+# lines the runner reports as NOW PASSING.
 # A debug build also fails test/language/statements/function/S13.2.1_A1_T1.js,
 # whose 32 nested functions exceed the debug build's parser stack budget.
 #

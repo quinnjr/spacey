@@ -5,6 +5,9 @@
 gated by `test_es5_compliance_full`). Test262 ES5 subset: 14994/15221 (98.51%),
 gated in CI against `tests/test262-es5-expected.txt`; see
 [Remaining ES5 Gaps](#remaining-es5-gaps-test262).  
+**Next**: ES2015 (Stage E), see [Stage E: ES2015](#stage-e-es2015). Test262
+ES2015 subset: 27547/49152 (56.04%), gated in CI against
+`tests/test262-es2015-expected.txt`.  
 **Reference**: [ECMA-262 5.1 Edition](https://262.ecma-international.org/5.1/)
 
 ---
@@ -290,10 +293,12 @@ cargo nextest run -p spacey-crow --test es3_compliance_test --test es5_complianc
 # Fetch the pinned Test262 checkout, then run its ES5 tests against the
 # known failures (CI does the same)
 scripts/fetch-test262.sh
-cargo run --release -- --test262 --es5 --expect tests/test262-es5-expected.txt tests/test262/test
+cargo run --release -- --test262 --es5 --expect tests/test262-es5-expected.txt \
+    tests/test262/test/built-ins tests/test262/test/language
 
 # After a fix, rewrite the known-failures list
-cargo run --release -- --test262 --es5 -q --failures /tmp/failures.txt tests/test262/test
+cargo run --release -- --test262 --es5 -q --failures /tmp/failures.txt \
+    tests/test262/test/built-ins tests/test262/test/language
 ```
 
 ---
@@ -332,6 +337,39 @@ Found while reviewing the embedding core; not yet scheduled in a phase.
 - [ ] `const` reassignment is allowed (`const c = 1; c = 2;` succeeds)
 - [ ] BigInt literals (`10n`) are a `SyntaxError`
 - [ ] Computed keys in object literals (`{ [k]: v }`) are a `SyntaxError`
+
+## Stage E: ES2015
+
+ES2015 in full plus async functions, in the slices of
+[the ES2015 design](docs/specs/2026-12-12-es2015-design.md). Each slice has its
+own spec and pull request, shrinks `tests/test262-es2015-expected.txt` and adds
+a section to `tests/es6_compliance.js` (gated by `test_es6_compliance_full`).
+
+- [x] 0. Measurement: `--test262 --es2015`, native `$262`, the expected list,
+  `tests/es6_compliance.js` ([spec](docs/specs/2026-12-12-es2015-slice0-measurement.md))
+- [ ] 1. Lexical scoping: block scopes, `let`/`const`, TDZ, global lexical
+  environment, Annex B.3.3
+- [ ] 2. Syntax: object literal extensions, templates, rest and spread,
+  `new.target`, function names
+- [ ] 3. Iteration: iterator protocol, `for`-`of`, destructuring
+- [ ] 4. Generators
+- [ ] 5. Classes
+- [ ] 6. Standard library: `Map`, `Set`, weak collections, ES2015 methods,
+  RegExp `u`/`y`, well-known symbol hooks
+- [ ] 7. Promises and the job queue
+- [ ] 8. `Proxy` and `Reflect`
+- [ ] 9. `ArrayBuffer`, typed arrays, `DataView`
+- [ ] 10. Modules
+- [ ] 11. Async functions
+
+```bash
+# Run the ES2015 Test262 subset against its known failures (CI does the same)
+cargo run --release -- --test262 --es2015 --expect tests/test262-es2015-expected.txt \
+    tests/test262/test/built-ins tests/test262/test/language tests/test262/test/annexB
+
+# Run the gated ES2015 compliance test
+cargo nextest run -p spacey-crow --test es6_compliance_test
+```
 
 ## Embedding API (Stage B, done)
 

@@ -133,7 +133,7 @@ jobs:
         run: cargo test --workspace --all-features
 
   test262:
-    name: Test262 (ES5)
+    name: Test262 (ES5, ES2015)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -162,7 +162,19 @@ jobs:
         # failures that now pass so the list can shrink.
         run: >-
           cargo run --release -- --test262 --es5 --quiet
-          --expect tests/test262-es5-expected.txt tests/test262/test
+          --expect tests/test262-es5-expected.txt
+          tests/test262/test/built-ins tests/test262/test/language
+
+      - name: Run the ES2015 tests against the known failures
+        # The ratchet for the ES2015 slices: fails on any failure not in the
+        # list, and names the listed failures that now pass. Runs even when
+        # the ES5 step failed, so both lists' news is reported.
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo run --release -- --test262 --es2015 --quiet
+          --expect tests/test262-es2015-expected.txt
+          tests/test262/test/built-ins tests/test262/test/language
+          tests/test262/test/annexB
 
   docs:
     name: Documentation
