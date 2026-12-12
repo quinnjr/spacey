@@ -285,6 +285,23 @@ impl Scope {
         Some(&self.locals[at])
     }
 
+    /// The innermost declaration of `name` among the function's variables:
+    /// its `var`s, parameters and functions, even if a declaration of
+    /// another kind, such as a catch parameter, hides it.
+    pub fn function_variable(&self, name: &str) -> Option<&Local> {
+        self.by_name
+            .get(name)?
+            .iter()
+            .rev()
+            .map(|&at| &self.locals[at])
+            .find(|local| {
+                matches!(
+                    local.kind,
+                    LocalKind::Var | LocalKind::Param | LocalKind::Function | LocalKind::Implicit
+                )
+            })
+    }
+
     /// Check if a variable is a local (vs global).
     pub fn is_local(&self, name: &str) -> bool {
         self.resolve(name).is_some()

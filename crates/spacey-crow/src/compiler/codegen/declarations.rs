@@ -13,7 +13,7 @@ use crate::ast::*;
 /// each once, in source order: `var` statements and `var` heads of `for`
 /// and `for`-`in`/`of`. Function declarations are not included (see
 /// [`top_level_functions`] and [`annex_b_functions`]).
-pub(super) fn var_names(body: &[Statement]) -> Vec<String> {
+pub(crate) fn var_names(body: &[Statement]) -> Vec<String> {
     let mut names = VarNames::default();
     for stmt in body {
         collect_vars(stmt, &mut names);
@@ -102,18 +102,18 @@ fn collect_vars(stmt: &Statement, names: &mut VarNames) {
 /// The function declarations directly in `body`, also through labels, in
 /// source order. At the top level of a function body or script they are
 /// `var`-scoped; in a block they are lexical (see [`block_functions`]).
-pub(super) fn top_level_functions(body: &[Statement]) -> Vec<&FunctionDeclaration> {
+pub(crate) fn top_level_functions(body: &[Statement]) -> Vec<&FunctionDeclaration> {
     body.iter().filter_map(labelled_function).collect()
 }
 
 /// The function declarations directly in a block's `body` (also through
 /// labels): lexical to the block.
-pub(super) fn block_functions(body: &[Statement]) -> Vec<&FunctionDeclaration> {
+pub(crate) fn block_functions(body: &[Statement]) -> Vec<&FunctionDeclaration> {
     top_level_functions(body)
 }
 
 /// The function declaration `stmt` is, through any labels.
-pub(super) fn labelled_function(stmt: &Statement) -> Option<&FunctionDeclaration> {
+pub(crate) fn labelled_function(stmt: &Statement) -> Option<&FunctionDeclaration> {
     match stmt {
         Statement::FunctionDeclaration(f) => Some(f),
         Statement::Labeled(labeled) => labelled_function(&labeled.body),
@@ -122,7 +122,7 @@ pub(super) fn labelled_function(stmt: &Statement) -> Option<&FunctionDeclaration
 }
 
 /// The `let` and `const` declarations directly in `body`.
-pub(super) fn lexical_declarations(body: &[Statement]) -> Vec<&VariableDeclaration> {
+pub(crate) fn lexical_declarations(body: &[Statement]) -> Vec<&VariableDeclaration> {
     body.iter()
         .filter_map(|stmt| match stmt {
             Statement::VariableDeclaration(decl) if decl.kind != VariableKind::Var => Some(decl),
@@ -155,7 +155,7 @@ fn lexical_names(body: &[Statement], with_functions: bool) -> FxHashSet<&str> {
 /// lexically (the body's own `let`/`const` included), and for which
 /// `excluded` is false. Includes a function that is the branch of an `if`
 /// (Annex B.3.4), which is treated as if in a block.
-pub(super) fn annex_b_functions<'a>(
+pub(crate) fn annex_b_functions<'a>(
     body: &'a [Statement],
     excluded: &dyn Fn(&str) -> bool,
 ) -> Vec<&'a FunctionDeclaration> {

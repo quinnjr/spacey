@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::Error;
 use crate::ast::*;
+use crate::compiler::codegen::{declarations, has_use_strict};
 use crate::stack_budget::{self, InterruptPoll};
 
 use super::parser::NESTING_TOO_DEEP;
@@ -34,6 +35,9 @@ pub(super) struct ExportQualifier<'a, 'i> {
     /// Names to rewrite as other names, rather than as members: each name
     /// and the variable that stands for it.
     renames: Option<&'a HashMap<String, Identifier>>,
+    /// Whether the code being rewritten is strict, where a block's
+    /// functions are its own.
+    strict: bool,
 }
 
 impl<'a, 'i> ExportQualifier<'a, 'i> {
@@ -41,6 +45,7 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
         namespace: &'a Identifier,
         exports: &'a [&'a HashSet<String>],
         stack_budget: usize,
+        strict: bool,
         interrupt: &'a mut InterruptPoll<'i>,
     ) -> Self {
         Self {
@@ -49,6 +54,7 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
             stack_budget,
             interrupt,
             renames: None,
+            strict,
         }
     }
 
@@ -58,6 +64,7 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
     pub(super) fn renaming(
         renames: &'a HashMap<String, Identifier>,
         stack_budget: usize,
+        strict: bool,
         interrupt: &'a mut InterruptPoll<'i>,
     ) -> Self {
         Self {
@@ -66,6 +73,7 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
             stack_budget,
             interrupt,
             renames: Some(renames),
+            strict,
         }
     }
 
@@ -125,8 +133,7 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
         let namespace = self.layers[0].0.clone();
         let mut scope: HashSet<String> = locals.clone();
         scope.insert(namespace.name.clone());
-        hoisted_names(body, &mut scope);
-        lexical_names(body, &mut scope);
+        body_names(body, self.strict, &mut scope);
         self.scoped(scope, |this| this.statements(body))
     }
 
@@ -158,16 +165,19 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
                     this.expression(&mut default.value)?;
                 }
             }
+            let outer_strict = this.strict;
+            this.strict |= has_use_strict(body);
             let mut scope = HashSet::new();
-            hoisted_names(body, &mut scope);
-            lexical_names(body, &mut scope);
-            this.scoped(scope, |this| this.statements(body))
+            body_names(body, this.strict, &mut scope);
+            let result = this.scoped(scope, |this| this.statements(body));
+            this.strict = outer_strict;
+            result
         })
     }
 
     fn block(&mut self, body: &mut [Statement]) -> Result<(), Error> {
         let mut scope = HashSet::new();
-        lexical_names(body, &mut scope);
+        block_names(body, &mut scope);
         self.scoped(scope, |this| this.statements(body))
     }
 
@@ -224,9 +234,9 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
             Statement::Block(block) => self.block(&mut block.body),
             Statement::If(statement) => {
                 self.expression(&mut statement.test)?;
-                self.statement(&mut statement.consequent)?;
+                self.branch(&mut statement.consequent)?;
                 if let Some(alternate) = &mut statement.alternate {
-                    self.statement(alternate)?;
+                    self.branch(alternate)?;
                 }
                 Ok(())
             }
@@ -235,7 +245,7 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
                 // The cases share one block scope.
                 let mut scope = HashSet::new();
                 for case in &statement.cases {
-                    lexical_names(&case.consequent, &mut scope);
+                    block_names(&case.consequent, &mut scope);
                 }
                 self.scoped(scope, |this| {
                     for case in &mut statement.cases {
@@ -319,6 +329,16 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
             | Statement::ContinueLabel(_)
             | Statement::Debugger
             | Statement::Empty => Ok(()),
+        }
+    }
+
+    /// The branch of an `if`: a function declaration there is in a block
+    /// of its own (Annex B.3.4).
+    fn branch(&mut self, statement: &mut Statement) -> Result<(), Error> {
+        if matches!(statement, Statement::FunctionDeclaration(_)) {
+            self.block(std::slice::from_mut(statement))
+        } else {
+            self.statement(statement)
         }
     }
 
@@ -465,89 +485,26 @@ fn declared_names(declaration: &VariableDeclaration, names: &mut HashSet<String>
     names.extend(declaration.declarations.iter().map(|d| d.id.name.clone()));
 }
 
-/// Adds the names that `var` and function declarations in `body`, outside
-/// nested functions, declare in the enclosing function scope.
-fn hoisted_names(body: &[Statement], names: &mut HashSet<String>) {
-    for statement in body {
-        hoisted_names_of(statement, names);
+/// Adds the names declared in the scope of the function body `body`,
+/// which is strict code if `strict`: its `let`, `const`, `var` and function
+/// declarations, and the block functions Annex B.3.3 gives a `var`.
+fn body_names(body: &[Statement], strict: bool, names: &mut HashSet<String>) {
+    names.extend(declarations::var_names(body));
+    block_names(body, names);
+    if !strict {
+        let functions = declarations::annex_b_functions(body, &|_| false);
+        names.extend(functions.into_iter().map(|f| f.id.name.clone()));
     }
 }
 
-fn hoisted_names_of(statement: &Statement, names: &mut HashSet<String>) {
-    match statement {
-        Statement::VariableDeclaration(declaration) => {
-            if declaration.kind == VariableKind::Var {
-                declared_names(declaration, names);
-            }
-        }
-        Statement::FunctionDeclaration(function) => {
-            names.insert(function.id.name.clone());
-        }
-        Statement::Block(block) => hoisted_names(&block.body, names),
-        Statement::If(statement) => {
-            hoisted_names_of(&statement.consequent, names);
-            if let Some(alternate) = &statement.alternate {
-                hoisted_names_of(alternate, names);
-            }
-        }
-        Statement::Switch(statement) => {
-            for case in &statement.cases {
-                hoisted_names(&case.consequent, names);
-            }
-        }
-        Statement::While(statement) => hoisted_names_of(&statement.body, names),
-        Statement::DoWhile(statement) => hoisted_names_of(&statement.body, names),
-        Statement::For(statement) => {
-            if let Some(ForInit::Declaration(declaration)) = &statement.init
-                && declaration.kind == VariableKind::Var
-            {
-                declared_names(declaration, names);
-            }
-            hoisted_names_of(&statement.body, names);
-        }
-        Statement::ForIn(ForInStatement { left, body, .. })
-        | Statement::ForOf(ForOfStatement { left, body, .. }) => {
-            if let ForInLeft::Declaration(declaration) = left
-                && declaration.kind == VariableKind::Var
-            {
-                declared_names(declaration, names);
-            }
-            hoisted_names_of(body, names);
-        }
-        Statement::Try(statement) => {
-            hoisted_names(&statement.block.body, names);
-            if let Some(handler) = &statement.handler {
-                hoisted_names(&handler.body.body, names);
-            }
-            if let Some(finalizer) = &statement.finalizer {
-                hoisted_names(&finalizer.body, names);
-            }
-        }
-        Statement::With(statement) => hoisted_names_of(&statement.body, names),
-        Statement::Labeled(statement) => hoisted_names_of(&statement.body, names),
-        Statement::Expression(_)
-        | Statement::ParameterDefault(_)
-        | Statement::Return(_)
-        | Statement::Break
-        | Statement::BreakLabel(_)
-        | Statement::Continue
-        | Statement::ContinueLabel(_)
-        | Statement::Throw(_)
-        | Statement::Debugger
-        | Statement::Empty => {}
+/// Adds the names that the `let`, `const` and function declarations
+/// directly in `body` declare in its block scope.
+fn block_names(body: &[Statement], names: &mut HashSet<String>) {
+    for declaration in declarations::lexical_declarations(body) {
+        declared_names(declaration, names);
     }
-}
-
-/// Adds the names that `let` and `const` declarations directly in `body`
-/// declare in its block scope.
-fn lexical_names(body: &[Statement], names: &mut HashSet<String>) {
-    for statement in body {
-        if let Statement::VariableDeclaration(declaration) = statement
-            && declaration.kind != VariableKind::Var
-        {
-            declared_names(declaration, names);
-        }
-    }
+    let functions = declarations::block_functions(body);
+    names.extend(functions.into_iter().map(|f| f.id.name.clone()));
 }
 
 #[cfg(test)]
@@ -560,7 +517,7 @@ mod tests {
         let namespace = Identifier { name: "N".into() };
         let exports: HashSet<String> = exports.iter().map(|name| (*name).to_owned()).collect();
         let mut interrupt = InterruptPoll::default();
-        ExportQualifier::new(&namespace, &[&exports], usize::MAX, &mut interrupt)
+        ExportQualifier::new(&namespace, &[&exports], usize::MAX, false, &mut interrupt)
             .qualify_body(&mut body)
             .unwrap();
         body

@@ -147,9 +147,6 @@ pub struct BindingFlags {
     /// (and, where a parameter's default value calls `eval`, its
     /// parameters) lies between it and the function's variables.
     pub lexical: bool,
-    /// A `var` of the same name in non-strict eval code here is this
-    /// binding: a `var`, parameter or function of the calling function.
-    pub var_scoped: bool,
 }
 
 /// The names a direct `eval` call site can see, for compiling the eval code
@@ -171,6 +168,7 @@ pub struct BindingFlags {
 ///         capture: Capture { from_parent_local: true, index: 0 },
 ///         withs: 0,
 ///         flags: Default::default(),
+///         var_target: None,
 ///     }],
 ///     withs: 0,
 ///     var_object: None,
@@ -222,6 +220,11 @@ pub struct EvalBinding {
     pub withs: u16,
     /// How the eval code must access it.
     pub flags: BindingFlags,
+    /// The variable a `var` or function declaration of the same name in
+    /// non-strict eval code here declares again: a `var`, parameter or
+    /// function of the calling function. It is `capture` itself unless a
+    /// catch parameter hides it.
+    pub var_target: Option<Capture>,
 }
 
 /// How a closure obtains one captured variable when it is created.

@@ -170,7 +170,14 @@ assertEqual((function () { { l: for (;;) { function f() { return 1; } break l; }
     assertEqual(callAll(fs), "0,1", "a block function is bound afresh each time the block is entered");
 })();
 
+assertEqual((function () { return (() => { { function arguments() {} } return typeof arguments; })(); })(), "function", "a block function named arguments gets a var in an arrow function");
+assertEqual(new Function("anonymous = 7; return anonymous;")(), 7, "a Function constructor's function does not bind its name");
+
 // Eval code.
+assertEqual((function () { function f() { return 1; } try { throw 0; } catch (f) { eval("function f() { return 2; }"); } return f(); })(), 2, "a function made by eval in a catch block replaces the function's own");
+assertEqual((function (x) { try { throw 0; } catch (x) { eval("{ function x() {} }"); } return typeof x; })(1), "function", "a block function in such eval code sets the parameter");
+assertEqual((function () { var r = 0; eval("try { throw 1; } catch (r) { eval('function r() {}'); }"); return typeof r; })(), "function", "nested eval declares its functions where the outer eval does");
+assertThrows(SyntaxError, function () { let x = 1; eval("try { throw 5; } catch (x) { eval('var x = 9'); }"); }, "a catch parameter does not hide a let from a nested eval");
 assertEqual((function () { eval("let x = 1; const y = 2;"); return typeof x + typeof y; })(), "undefinedundefined", "eval let and const do not leak");
 assertThrows(SyntaxError, function () { let q = 1; eval("var q = 2;"); }, "eval var may not clash with a let");
 assertThrows(ReferenceError, function () { eval("w"); let w; }, "eval sees the dead zone");

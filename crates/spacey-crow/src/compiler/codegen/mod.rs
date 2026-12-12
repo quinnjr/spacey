@@ -34,7 +34,7 @@
 //! `WithBase`, which searches only those `with` objects.
 
 mod arrow_scan;
-mod declarations;
+pub(crate) mod declarations;
 mod eval_scan;
 mod scope;
 
@@ -211,7 +211,6 @@ fn local_flags(local: &Local) -> BindingFlags {
         callee: local.kind == LocalKind::Callee,
         // Only for eval code of this frame: see `eval_scope_here`.
         lexical: false,
-        var_scoped: false,
     }
 }
 
@@ -279,6 +278,9 @@ pub struct Compiler<'i> {
     /// Whether the program is eval code (ES5 10.1, 10.4.2), whose `var`
     /// and function declarations are local when it is strict.
     eval_code: bool,
+    /// Whether the program is a `Function` constructor's source (see
+    /// [`Compiler::set_dynamic_function`]).
+    dynamic_function: bool,
     /// For direct eval code, the call site's scope: the script frame then
     /// compiles as a closure of the calling function.
     eval_scope: Option<Arc<EvalScope>>,
@@ -304,6 +306,7 @@ impl<'i> Compiler<'i> {
             stack_budget: DEFAULT_STACK_BUDGET,
             interrupt: InterruptPoll::default(),
             eval_code: false,
+            dynamic_function: false,
             eval_scope: None,
         }
     }
@@ -322,6 +325,13 @@ impl<'i> Compiler<'i> {
     /// locals, instead of on the global object (ES5 10.4.2 step 3).
     pub(crate) fn set_eval_code(&mut self, eval_code: bool) {
         self.eval_code = eval_code;
+    }
+
+    /// Compiles the program as the source of a `Function` constructor
+    /// call: a lone function expression named `anonymous`, whose name is
+    /// not a binding inside it (ES2015 19.2.1.1.1).
+    pub(crate) fn set_dynamic_function(&mut self, dynamic_function: bool) {
+        self.dynamic_function = dynamic_function;
     }
 
     /// Makes the compiler call `check` now and then while it works (see
@@ -645,7 +655,7 @@ impl<'i> Compiler<'i> {
 
     /// The block-level functions of the body `statements` that Annex B.3.3
     /// gives a `var` binding: none in strict code; in function code, none
-    /// named like a parameter or `arguments`; in direct eval code, none
+    /// named like a parameter or the function's arguments object; in direct eval code, none
     /// named like a lexical binding of the caller (EvalDeclarationInstantiation
     /// would reject the `var`).
     fn annex_b_functions<'a>(&self, statements: &'a [Statement]) -> Vec<&'a FunctionDeclaration> {
@@ -653,10 +663,18 @@ impl<'i> Compiler<'i> {
             return Vec::new();
         }
         let is_function = self.state.is_function;
+        // An arrow function has no arguments object, nor does a function
+        // without default values that declares a function of that name
+        // (ES2015 9.2.12 steps 15-18).
+        let has_arguments = !self.state.is_arrow
+            && (self.state.has_defaults
+                || !declarations::top_level_functions(statements)
+                    .iter()
+                    .any(|f| f.id.name == "arguments"));
         let eval_scope = self.eval_scope.clone();
         declarations::annex_b_functions(statements, &|name| {
             if is_function {
-                return self.is_parameter(name) || name == "arguments";
+                return self.is_parameter(name) || (has_arguments && name == "arguments");
             }
             eval_scope
                 .as_deref()
@@ -788,7 +806,7 @@ impl<'i> Compiler<'i> {
         };
         let mut declared: FxHashSet<&str> = FxHashSet::default();
         for name in names().chain(annex_b_names.iter().copied()) {
-            if binding(name).is_some_and(|b| b.flags.var_scoped) || !declared.insert(name) {
+            if binding(name).is_some_and(|b| b.var_target.is_some()) || !declared.insert(name) {
                 continue;
             }
             let idx = self.string_constant(name);
@@ -1456,7 +1474,6 @@ impl<'i> Compiler<'i> {
                         // the child's variables, not the caller's.
                         BindingFlags {
                             lexical: false,
-                            var_scoped: false,
                             ..flags
                         },
                     ),
@@ -2089,11 +2106,11 @@ impl<'i> Compiler<'i> {
     fn emit_eval_var_store(&mut self, name: &str, store_global: OpCode) -> Result<(), Error> {
         let scope = self.eval_scope.clone();
         let scope = scope.as_deref();
-        if let Some(binding) = scope
+        if let Some(target) = scope
             .and_then(|scope| scope.binding(name))
-            .filter(|binding| binding.flags.var_scoped)
+            .and_then(|binding| binding.var_target)
         {
-            let index = add_capture(&mut self.state, binding.capture)?;
+            let index = add_capture(&mut self.state, target)?;
             self.emit(Instruction::with_operand(
                 OpCode::StoreUpvalue,
                 Operand::Capture(index),
@@ -3001,6 +3018,7 @@ impl<'i> Compiler<'i> {
         }
         names.sort_unstable();
         names.dedup();
+        let eval_scope = self.eval_scope.clone();
         let mut bindings = Vec::with_capacity(names.len());
         for name in names {
             // Unnamed slots (an omitted catch parameter) cannot be named,
@@ -3009,29 +3027,9 @@ impl<'i> Compiler<'i> {
                 continue;
             }
             let (binding, withs) = self.resolve(&name)?;
-            let (capture, flags) = match binding {
-                Binding::Local(slot, mut flags) => {
+            let (capture, mut flags) = match binding {
+                Binding::Local(slot, flags) => {
                     self.state.captured_locals.insert(slot);
-                    let function_level = self.scope.resolve_local(&name).is_some_and(|local| {
-                        matches!(
-                            local.kind,
-                            LocalKind::Var
-                                | LocalKind::Param
-                                | LocalKind::Function
-                                | LocalKind::Implicit
-                        )
-                    });
-                    // Eval code in a parameter's default value declares its
-                    // `var`s inside the parameters' scope.
-                    // Where there are default values, the parameters are in a
-                    // scope outside the body's variables.
-                    let outside = self.state.has_defaults
-                        && self.scope.resolve_local(&name).is_some_and(|local| {
-                            matches!(local.kind, LocalKind::Param | LocalKind::Implicit)
-                        });
-                    flags.var_scoped = function_level && !outside;
-                    flags.lexical = self.scope.lexically_declared(&name)
-                        || (function_level && self.state.in_parameters);
                     (
                         Capture {
                             from_parent_local: true,
@@ -3049,11 +3047,46 @@ impl<'i> Compiler<'i> {
                 ),
                 Binding::Arguments | Binding::Global => continue,
             };
+            let variable = self
+                .scope
+                .function_variable(&name)
+                .map(|l| (l.slot, l.kind));
+            flags.lexical = self.scope.lexically_declared(&name)
+                || (variable.is_some() && self.state.in_parameters);
+            let mut var_target = None;
+            if let Some((slot, kind)) = variable {
+                // Where there are default values, the parameters are in a
+                // scope outside the body's variables; eval code in a
+                // default value declares its `var`s inside theirs.
+                let outside = self.state.has_defaults
+                    && matches!(kind, LocalKind::Param | LocalKind::Implicit);
+                if !outside {
+                    let index = slot as u16;
+                    self.state.captured_locals.insert(index);
+                    var_target = Some(Capture {
+                        from_parent_local: true,
+                        index,
+                    });
+                }
+            } else if self.enclosing.is_empty()
+                && let Some(outer) = eval_scope.as_deref().and_then(|s| s.binding(&name))
+            {
+                // Eval code inside eval code declares its variables where
+                // the outer eval code does.
+                flags.lexical |= outer.flags.lexical;
+                if let Some(target) = outer.var_target {
+                    var_target = Some(Capture {
+                        from_parent_local: false,
+                        index: add_capture(&mut self.state, target)?,
+                    });
+                }
+            }
             bindings.push(EvalBinding {
                 name,
                 capture,
                 withs,
                 flags,
+                var_target,
             });
         }
         let own_withs = self.scope.with_depth;
@@ -3433,11 +3466,18 @@ impl<'i> Compiler<'i> {
 
     /// Compile function expressions
     fn compile_function_expr(&mut self, func: &FunctionExpression) -> Result<(), Error> {
+        // The function a `Function` constructor makes has a name but no
+        // binding of it, as a declaration has none inside itself.
+        let kind = if self.dynamic_function && self.enclosing.is_empty() {
+            FunctionKind::Declaration
+        } else {
+            FunctionKind::Expression
+        };
         let template = self.compile_function(
             func.id.as_ref().map(|id| id.name.as_str()),
             &func.params,
             FunctionBody::Statements(&func.body),
-            FunctionKind::Expression,
+            kind,
             func.span,
         )?;
         self.emit_closure(template);
@@ -3543,7 +3583,7 @@ const MAX_WITH_NESTING: usize = u16::MAX as usize;
 /// Directive: the prologue is the leading statements that are lone string
 /// literals, and the directive is one written exactly `"use strict"` or
 /// `'use strict'`, with no escape sequence or line continuation.
-fn has_use_strict(body: &[Statement]) -> bool {
+pub(crate) fn has_use_strict(body: &[Statement]) -> bool {
     body.iter()
         .map_while(|stmt| match stmt {
             Statement::Expression(ExpressionStatement {

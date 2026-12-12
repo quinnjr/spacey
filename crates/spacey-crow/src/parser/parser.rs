@@ -1523,8 +1523,13 @@ impl<'a> Parser<'a> {
             discriminant: Expression::Literal(Literal::Undefined),
             cases,
         })];
-        ExportQualifier::renaming(&scope.renamed, self.stack_budget, &mut self.interrupt)
-            .qualify_block(&mut body)?;
+        ExportQualifier::renaming(
+            &scope.renamed,
+            self.stack_budget,
+            self.strict,
+            &mut self.interrupt,
+        )
+        .qualify_block(&mut body)?;
         let [Statement::Switch(switch)] = body else {
             unreachable!("the body is the switch statement built above");
         };
@@ -1845,8 +1850,13 @@ impl<'a> Parser<'a> {
         if let Some(scope) = scope
             && !scope.renamed.is_empty()
         {
-            ExportQualifier::renaming(&scope.renamed, self.stack_budget, &mut self.interrupt)
-                .qualify_block(&mut body)?;
+            ExportQualifier::renaming(
+                &scope.renamed,
+                self.stack_budget,
+                self.strict,
+                &mut self.interrupt,
+            )
+            .qualify_block(&mut body)?;
         }
         Ok(body)
     }
@@ -4647,7 +4657,7 @@ impl<'a> Parser<'a> {
         let result = self.parse_namespace_body_statements(name);
         self.enum_scopes
             .truncate(self.enum_scopes.len() - 1 - outer.len());
-        self.strict = outer_strict;
+        let strict = std::mem::replace(&mut self.strict, outer_strict);
         let (mut body, exported, declared, instantiated) = result?;
 
         if !self.first_pass {
@@ -4665,8 +4675,13 @@ impl<'a> Parser<'a> {
                         .collect()
                 })
                 .collect();
-            let mut qualifier =
-                ExportQualifier::new(name, &exports, self.stack_budget, &mut self.interrupt);
+            let mut qualifier = ExportQualifier::new(
+                name,
+                &exports,
+                self.stack_budget,
+                strict,
+                &mut self.interrupt,
+            );
             for ((parameter, _), exports) in outer.iter().zip(&outer_exports) {
                 qualifier.add_outer(parameter, exports);
             }
@@ -4999,8 +5014,13 @@ impl<'a> Parser<'a> {
                 (path, member, dotted),
             )
         };
-        let mut qualifier =
-            ExportQualifier::new(&object, &sets, self.stack_budget, &mut self.interrupt);
+        let mut qualifier = ExportQualifier::new(
+            &object,
+            &sets,
+            self.stack_budget,
+            self.strict,
+            &mut self.interrupt,
+        );
         let entry = |name: &str| {
             Expression::Member(MemberExpression {
                 object: Box::new(ident(&object)),

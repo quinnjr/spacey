@@ -143,7 +143,7 @@ fn function_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     }
     let source = format!("(function anonymous({params}\n) {{\n{body}\n}})");
     let (name, line) = caller_origin(cx);
-    cx.evaluate_source_text(&source, &ScriptOrigin { name: &name, line })
+    cx.evaluate_dynamic_function(&source, &ScriptOrigin { name: &name, line })
 }
 
 /// `Function.prototype.toString` (ES5 15.3.4.2): a script function's source

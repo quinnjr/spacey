@@ -457,6 +457,19 @@ pub(crate) fn js_pow(base: f64, exponent: f64) -> f64 {
     base.powf(exponent)
 }
 
+/// What source text is compiled as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    /// Script code.
+    Script,
+    /// TypeScript script code.
+    TypeScript,
+    /// The argument of `eval`.
+    Eval,
+    /// The function expression a call of the `Function` constructor makes.
+    DynamicFunction,
+}
+
 impl Context {
     /// Parses, compiles and runs `source` as global code, returning its
     /// completion value.
@@ -486,7 +499,7 @@ impl Context {
     /// ```
     pub(crate) fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Value> {
         let source = crate::lexer::source_text::encode_str(source);
-        self.evaluate_with(&source, origin, false, false)
+        self.evaluate_with(&source, origin, SourceKind::Script)
     }
 
     /// Parses and compiles `source` as script code without running it,
@@ -502,7 +515,7 @@ impl Context {
             }
             let _scope = StackScope::enter();
             self.enter_rust_call()?;
-            let compiled = self.compile_source(&source, false, false, None);
+            let compiled = self.compile_source(&source, SourceKind::Script, None);
             self.leave_rust_call();
             compiled.map(|template| template.map(drop))
         }));
@@ -511,12 +524,12 @@ impl Context {
 
     /// [`Context::evaluate`] for source text already encoded (see
     /// [`crate::lexer::source_text`]), as `Function` builds it.
-    pub(crate) fn evaluate_source_text(
+    pub(crate) fn evaluate_dynamic_function(
         &mut self,
         source: &str,
         origin: &ScriptOrigin,
     ) -> JsResult<Value> {
-        self.evaluate_with(source, origin, false, false)
+        self.evaluate_with(source, origin, SourceKind::DynamicFunction)
     }
 
     /// [`Context::evaluate`] for the argument of `eval`, which is eval code
@@ -527,7 +540,7 @@ impl Context {
         source: &str,
         origin: &ScriptOrigin,
     ) -> JsResult<Value> {
-        self.evaluate_with(source, origin, false, true)
+        self.evaluate_with(source, origin, SourceKind::Eval)
     }
 
     /// [`Context::evaluate`] for TypeScript source: the parser strips the
@@ -538,19 +551,18 @@ impl Context {
         origin: &ScriptOrigin,
     ) -> JsResult<Value> {
         let source = crate::lexer::source_text::encode_str(source);
-        self.evaluate_with(&source, origin, true, false)
+        self.evaluate_with(&source, origin, SourceKind::TypeScript)
     }
 
     fn evaluate_with(
         &mut self,
         source: &str,
         origin: &ScriptOrigin,
-        typescript: bool,
-        eval_code: bool,
+        kind: SourceKind,
     ) -> JsResult<Value> {
         let entry = self.begin_entry();
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.evaluate_inner(source, origin, typescript, eval_code)
+            self.evaluate_inner(source, origin, kind)
         }));
         self.end_entry(entry, result)
     }
@@ -560,8 +572,7 @@ impl Context {
         &mut self,
         source: &str,
         origin: &ScriptOrigin,
-        typescript: bool,
-        eval_code: bool,
+        kind: SourceKind,
     ) -> JsResult<Value> {
         if self.interrupt.terminating {
             // A native ignored a termination and evaluates more code.
@@ -569,7 +580,7 @@ impl Context {
         }
         let _scope = StackScope::enter();
         self.enter_rust_call()?;
-        let template = match self.compile_source(source, typescript, eval_code, None) {
+        let template = match self.compile_source(source, kind, None) {
             Ok(Ok(template)) => template,
             Ok(Err(message)) => {
                 self.leave_rust_call();
@@ -592,16 +603,15 @@ impl Context {
         result
     }
 
-    /// Parses and compiles `source` as script code, or as eval code
-    /// (`eval_code`) run at the call site `eval_scope` describes, if any,
+    /// Parses and compiles `source` as `kind` says, eval code
+    /// as run at the call site `eval_scope` describes, if any,
     /// and checks its regular-expression literals (early errors, ES5 7.8.5).
     /// Returns the template, or the message of the `SyntaxError` to throw;
     /// `Err` is a termination or an exception the check threw.
     fn compile_source(
         &mut self,
         source: &str,
-        typescript: bool,
-        eval_code: bool,
+        kind: SourceKind,
         eval_scope: Option<Arc<EvalScope>>,
     ) -> JsResult<Result<Arc<FunctionTemplate>, String>> {
         let budget = self.vm.stack_budget;
@@ -610,7 +620,7 @@ impl Context {
             // they hold no heap values, so the handler may run script and
             // collect. A termination aborts them.
             let mut check = || self.poll_interrupt().is_ok();
-            let mut parser = if typescript {
+            let mut parser = if kind == SourceKind::TypeScript {
                 Parser::new_typescript(source)
             } else {
                 Parser::new(source)
@@ -625,7 +635,8 @@ impl Context {
                 let mut compiler = Compiler::new();
                 compiler.set_stack_budget(budget);
                 compiler.set_interrupt_check(&mut check);
-                compiler.set_eval_code(eval_code);
+                compiler.set_eval_code(kind == SourceKind::Eval);
+                compiler.set_dynamic_function(kind == SourceKind::DynamicFunction);
                 if let Some(scope) = eval_scope {
                     compiler.set_eval_scope(scope);
                 }
@@ -661,7 +672,7 @@ impl Context {
     fn direct_eval(&mut self, source: &str, scope: Arc<EvalScope>) -> JsResult<Value> {
         let (name, line) = crate::machine::builtins::global::caller_origin(self);
         let origin = ScriptOrigin { name: &name, line };
-        let template = match self.compile_source(source, false, true, Some(scope))? {
+        let template = match self.compile_source(source, SourceKind::Eval, Some(scope))? {
             Ok(template) => template,
             Err(message) => return Err(self.throw_syntax_error_at(&message, &origin)),
         };
