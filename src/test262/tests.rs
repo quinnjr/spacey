@@ -316,7 +316,7 @@ fn test_find_root_and_discover() {
             p.strip_prefix(&root)
                 .unwrap()
                 .to_string_lossy()
-                .into_owned()
+                .replace('\\', "/")
         })
         .collect();
     assert_eq!(names, ["test/a/first.js", "test/b/second.js"]);
