@@ -163,6 +163,13 @@ assertEqual((function () { let f = 1; { function f() { } } return f; })(), 1, "n
 assertEqual((function () { if (true) function f() { return 3; } return f(); })(), 3, "a function as an if branch");
 assertEqual((function () { "use strict"; { function f() { } } return typeof f; })(), "undefined", "strict block functions stay in the block");
 
+assertEqual((function () { { l: for (;;) { function f() { return 1; } break l; } } return f(); })(), 1, "a block function under a label in a block gets a var");
+(function () {
+    var fs = [];
+    for (let i = 0; i < 2; i++) { function f() { return i; } fs.push(function () { return f(); }); }
+    assertEqual(callAll(fs), "0,1", "a block function is bound afresh each time the block is entered");
+})();
+
 // Eval code.
 assertEqual((function () { eval("let x = 1; const y = 2;"); return typeof x + typeof y; })(), "undefinedundefined", "eval let and const do not leak");
 assertThrows(SyntaxError, function () { let q = 1; eval("var q = 2;"); }, "eval var may not clash with a let");

@@ -717,7 +717,7 @@ pub enum OpCode {
     /// `i` is captured, a new cell holding `undefined` replaces the frame's
     /// cell (closures created earlier keep the old one); otherwise the slot
     /// is set to `undefined`. Emitted at the start of every catch block for
-    /// the catch parameter.
+    /// the catch parameter, and of every other block for its functions.
     ResetLocal,
     /// Give a `let` or `const` slot a fresh, uninitialized binding:
     /// `Local(i)`, `[] -> []`. As `ResetLocal`, but the binding holds the

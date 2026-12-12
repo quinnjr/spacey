@@ -840,7 +840,16 @@ impl<'i> Compiler<'i> {
                 Some(local) if local.kind == LocalKind::BlockFunction && !self.state.strict => {
                     local.slot
                 }
-                _ => self.scope.declare(name.clone(), LocalKind::BlockFunction)?,
+                _ => {
+                    let slot = self.scope.declare(name.clone(), LocalKind::BlockFunction)?;
+                    // A fresh binding each time the block is entered, so
+                    // closures made before keep theirs.
+                    self.emit(Instruction::with_operand(
+                        OpCode::ResetLocal,
+                        Operand::Local(slot as u16),
+                    ));
+                    slot
+                }
             };
             self.scope.mark_initialized(slot);
             made.push((f, slot));

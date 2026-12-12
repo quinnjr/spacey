@@ -18,7 +18,7 @@ const ES6_COMPLIANCE_FILE: &str = "../../tests/es6_compliance.js";
 
 /// The number of assertions in `tests/es6_compliance.js`. Update it when the
 /// JS file gains (or loses) tests.
-const ES6_COMPLIANCE_TESTS: f64 = 132.0;
+const ES6_COMPLIANCE_TESTS: f64 = 134.0;
 
 #[test]
 fn test_es6_compliance_full() {

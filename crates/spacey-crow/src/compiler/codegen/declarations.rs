@@ -165,7 +165,7 @@ pub(super) fn annex_b_functions<'a>(
         found: Vec::new(),
     };
     for stmt in body {
-        walk.statement(stmt, false);
+        walk.statement(stmt);
     }
     walk.found
 }
@@ -189,14 +189,14 @@ impl<'a> AnnexB<'a, '_> {
         }
         self.enclosing.push(lexical_names(body, true));
         for stmt in body {
-            self.statement(stmt, true);
+            self.statement(stmt);
         }
         self.enclosing.pop();
     }
 
-    /// Visits a statement; `in_block` when it is directly in a block, where
-    /// its function declarations were seen already.
-    fn statement(&mut self, stmt: &'a Statement, in_block: bool) {
+    /// Visits a statement other than as a function declaration: those are
+    /// found where they are directly in a block (see `block`).
+    fn statement(&mut self, stmt: &'a Statement) {
         match stmt {
             Statement::Block(block) => self.block(&block.body),
             Statement::If(if_stmt) => {
@@ -205,8 +205,8 @@ impl<'a> AnnexB<'a, '_> {
                     self.branch(alt);
                 }
             }
-            Statement::While(while_stmt) => self.statement(&while_stmt.body, false),
-            Statement::DoWhile(do_while) => self.statement(&do_while.body, false),
+            Statement::While(while_stmt) => self.statement(&while_stmt.body),
+            Statement::DoWhile(do_while) => self.statement(&do_while.body),
             Statement::For(for_stmt) => {
                 let head = match &for_stmt.init {
                     Some(ForInit::Declaration(decl)) if decl.kind != VariableKind::Var => {
@@ -215,7 +215,7 @@ impl<'a> AnnexB<'a, '_> {
                     _ => FxHashSet::default(),
                 };
                 self.enclosing.push(head);
-                self.statement(&for_stmt.body, false);
+                self.statement(&for_stmt.body);
                 self.enclosing.pop();
             }
             Statement::ForIn(ForInStatement { left, body, .. })
@@ -227,7 +227,7 @@ impl<'a> AnnexB<'a, '_> {
                     _ => FxHashSet::default(),
                 };
                 self.enclosing.push(head);
-                self.statement(body, false);
+                self.statement(body);
                 self.enclosing.pop();
             }
             Statement::Switch(switch_stmt) => {
@@ -249,8 +249,8 @@ impl<'a> AnnexB<'a, '_> {
                     self.block(&finalizer.body);
                 }
             }
-            Statement::With(with_stmt) => self.statement(&with_stmt.body, false),
-            Statement::Labeled(labeled) if !in_block => self.statement(&labeled.body, false),
+            Statement::With(with_stmt) => self.statement(&with_stmt.body),
+            Statement::Labeled(labeled) => self.statement(&labeled.body),
             _ => {}
         }
     }
@@ -261,7 +261,7 @@ impl<'a> AnnexB<'a, '_> {
         if matches!(stmt, Statement::FunctionDeclaration(_)) {
             self.block(std::slice::from_ref(stmt));
         } else {
-            self.statement(stmt, false);
+            self.statement(stmt);
         }
     }
 
@@ -284,7 +284,7 @@ impl<'a> AnnexB<'a, '_> {
         }
         self.enclosing.push(names);
         for &stmt in body {
-            self.statement(stmt, true);
+            self.statement(stmt);
         }
         self.enclosing.pop();
     }
@@ -348,9 +348,11 @@ mod tests {
              try {} catch (e) { function e() {} } \
              if (1) function f() {} \
              switch (1) { case 1: function g() {} } \
+             { l: for (;;) { function h() {} } } { l: m: { function i() {} } } \
+             { l: function j() {} } \
              { function p() {} }",
         );
         let found = annex_b_functions(&program.body, &|name| name == "p");
-        assert_eq!(names(&found), ["a", "e", "f", "g"]);
+        assert_eq!(names(&found), ["a", "e", "f", "g", "h", "i", "j"]);
     }
 }
