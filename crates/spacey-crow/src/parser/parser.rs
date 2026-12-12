@@ -7206,4 +7206,23 @@ mod tests {
         sloppy.set_strict(false);
         assert!(sloppy.parse_program().is_ok());
     }
+
+    #[test]
+    fn test_escaped_reserved_word_is_only_a_property_name() {
+        for src in [
+            r"o.\u0069f = 1;",
+            r"({ d\u0065fault: 1, get \u0069n() { return 1; } });",
+            r"o.cl\u0061ss;",
+        ] {
+            assert!(Parser::new(src).parse_program().is_ok(), "{src}");
+        }
+        for src in [
+            r"var \u0069f = 1;",
+            r"\u0069f (x) {}",
+            r"v\u0061r x;",
+            r"x = \u0074rue;",
+        ] {
+            assert!(Parser::new(src).parse_program().is_err(), "{src}");
+        }
+    }
 }

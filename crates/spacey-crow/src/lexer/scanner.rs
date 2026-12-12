@@ -916,7 +916,7 @@ impl<'a> Scanner<'a> {
 
         if escaped {
             return if is_reserved_word(&name) {
-                TokenKind::Invalid
+                TokenKind::EscapedReservedWord(name)
             } else {
                 TokenKind::Identifier(name)
             };
@@ -1801,17 +1801,20 @@ mod tests {
 
     #[test]
     fn test_identifier_escapes_must_name_identifier_characters() {
-        // An escaped reserved word is not the keyword, and is not an
-        // identifier either (ES5 7.6.1).
-        for source in [
-            r"v\u0061r",
-            r"\u0074rue",
-            r"\u0031a",
-            r"a\u002Db",
-            r"\u00",
-            r"\x61",
-            r"a\",
+        // An escaped reserved word is neither the keyword nor an identifier
+        // (ES5 7.6.1), only a property name.
+        for (source, word) in [
+            (r"v\u0061r", "var"),
+            (r"\u0074rue", "true"),
+            (r"cl\u{61}ss", "class"),
         ] {
+            assert_eq!(
+                Scanner::new(source).next_token().kind,
+                TokenKind::EscapedReservedWord(word.to_owned()),
+                "{source}"
+            );
+        }
+        for source in [r"\u0031a", r"a\u002Db", r"\u00", r"\x61", r"a\"] {
             assert_eq!(
                 Scanner::new(source).next_token().kind,
                 TokenKind::Invalid,

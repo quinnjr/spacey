@@ -1,7 +1,7 @@
 # Spacey Roadmap
 
 **Status**: ES3 ✅ Complete (`tests/es3_compliance.js`: 191/191, gated by
-`test_es3_compliance_full`) → ES5 ✅ Complete (`tests/es5_compliance.js`: 380/380,
+`test_es3_compliance_full`) → ES5 ✅ Complete (`tests/es5_compliance.js`: 382/382,
 gated by `test_es5_compliance_full`). Test262 ES5 subset: 14994/15221 (98.51%),
 gated in CI against `tests/test262-es5-expected.txt`; see
 [Remaining ES5 Gaps](#remaining-es5-gaps-test262).  
@@ -271,7 +271,7 @@ All paths are under `crates/spacey-crow/src/`.
 | 5 | Strict Mode (Runtime) | ✅ Done | Section 1.4 |
 | 6 | Function.bind | ✅ Done | Section 5 |
 | 7 | Remaining Features | ✅ Done | Sections 6–9 |
-| 8 | Testing & Compliance | 🚧 Test262 at 98.51% | 380/380; Test262 14994/15221 |
+| 8 | Testing & Compliance | 🚧 Test262 at 98.51% | 382/382; Test262 14994/15221 |
 
 **Overall ES5 Progress**: every ES5 item except the strict-mode duplicate-key rule (not
 adopted); Test262 failures remain, see below

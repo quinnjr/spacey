@@ -18,7 +18,7 @@ const ES5_COMPLIANCE_FILE: &str = "../../tests/es5_compliance.js";
 
 /// The number of assertions in `tests/es5_compliance.js`. Update it when the
 /// JS file gains (or loses) tests.
-const ES5_COMPLIANCE_TESTS: f64 = 380.0;
+const ES5_COMPLIANCE_TESTS: f64 = 382.0;
 
 /// Runs `source` with a console sink and returns the engine and every line
 /// the script logged.

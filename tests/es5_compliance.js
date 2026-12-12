@@ -891,6 +891,12 @@ eval("var \\u0065s5Esc = 1; es5Escaped.a = es5Esc; es5Escaped.b = impl\\u0065men
 assertEqual(es5Escaped.a, 1, "unicode escape in an identifier");
 assertEqual(es5Escaped.b, 2, "escaped future reserved word is an identifier in sloppy code");
 assertSyntaxError("var v\\u0061r = 1;", "escaped keyword is not an identifier");
+(function () {
+    var o = eval("({ \\u0069f: 1, d\\u0065fault: 2 })");
+    assertEqual(o["if"] + o["default"], 3, "escaped reserved words as property keys");
+    eval("o.\\u0069f = 4;");
+    assertEqual(o["if"], 4, "escaped reserved word after a dot");
+})();
 assertSyntaxError("return 1;", "return outside a function");
 assertSyntaxError("switch (1) { default: default: }", "two default clauses");
 assertSyntaxError("1 /* unterminated", "unterminated block comment");
