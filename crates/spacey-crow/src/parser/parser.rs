@@ -1515,7 +1515,7 @@ impl<'a> Parser<'a> {
         let Some(scope) = scope.filter(|scope| !scope.renamed.is_empty()) else {
             return Ok(cases);
         };
-        // The enums declared in the cases (see `block_enum_variable`),
+        // The enums declared in the cases (see `block_variable_for`),
         // renamed in the cases alone, which the qualifier scopes as one
         // block.
         let mut body = [Statement::Switch(SwitchStatement {
@@ -1846,7 +1846,7 @@ impl<'a> Parser<'a> {
         self.declaration_scope = outer_scope;
         let mut body = body?;
         // The enums declared in the block are its own, held in variables
-        // of their own (see `block_enum_variable`).
+        // of their own (see `block_variable_for`).
         if let Some(scope) = scope
             && !scope.renamed.is_empty()
         {
@@ -4173,7 +4173,7 @@ impl<'a> Parser<'a> {
         let names = self.parse_dotted_name()?;
         let innermost = names.last().expect("a namespace has a name").clone();
         let own_key = self.declaration_key(&names[0], parent.is_some());
-        self.note_namespace_name(&names[0], own_key);
+        self.note_namespace_name(&names[0], own_key.clone());
 
         // The namespace's key in `namespace_exports`: its dotted path (see
         // `Parser::declaration_key`), and one for each name of a dotted
@@ -4219,6 +4219,24 @@ impl<'a> Parser<'a> {
             return Ok(Statement::Empty);
         }
 
+        // Like an enum, a namespace declared in a block is the block's own:
+        // it is held in a variable of its own, to which the block's
+        // references, those below included, are renamed. Not where the
+        // block declares a function of the name, which the namespace then
+        // merges with: the function shadows the variable.
+        let mut block_variable = None;
+        if parent.is_none()
+            && let Some(scope) = self.enum_scopes.last_mut()
+            && scope.hoisting.is_none()
+        {
+            let variable = block_variable_for(&names[0], &own_key);
+            scope
+                .renamed
+                .entry(names[0].name.clone())
+                .or_insert_with(|| variable.clone());
+            block_variable = Some(variable);
+        }
+
         for depth in (0..names.len()).rev() {
             let name = &names[depth];
             // `A || (A = {})`, or `B = A.B || (A.B = {})` when nested in a
@@ -4250,7 +4268,11 @@ impl<'a> Parser<'a> {
                 callee: Box::new(function),
                 arguments: vec![argument],
             });
-            body = vec![var_declaration(name), expression_statement(call)];
+            let variable = match &block_variable {
+                Some(variable) if depth == 0 => variable,
+                _ => name,
+            };
+            body = vec![var_declaration(variable), expression_statement(call)];
         }
         Ok(Statement::Block(BlockStatement { body }))
     }
@@ -4968,7 +4990,7 @@ impl<'a> Parser<'a> {
             .last()
             .is_some_and(|scope| scope.hoisting.is_none());
         let variable = if in_block && !ambient {
-            let variable = block_enum_variable(&enum_name, &key);
+            let variable = block_variable_for(&enum_name, &key);
             if let Some(scope) = self.enum_scopes.last_mut() {
                 scope
                     .renamed
@@ -5382,8 +5404,8 @@ struct EnumScope {
     /// The scope's key in [`Parser::lexical_names`]; `None` for the outer
     /// names of a namespace.
     lexical: Option<ScopeKey>,
-    /// For a block, the enums declared in it, each with the variable that
-    /// holds it in place of its name (see [`block_enum_variable`]).
+    /// For a block, the enums and namespaces declared in it, each with the
+    /// variable that holds it in place of its name (see [`block_variable_for`]).
     renamed: HashMap<String, Identifier>,
 }
 
@@ -6161,10 +6183,10 @@ fn namespace_parameter(name: &Identifier, start: usize, depth: usize) -> Identif
     }
 }
 
-/// The variable that holds an enum `name` declared in a block, whose key
-/// is `key`: its name cannot be written in source code, so it is the
+/// The variable that holds an enum or namespace `name` declared in a
+/// block, whose key is `key`: its name cannot be written in source code, so it is the
 /// block's own.
-fn block_enum_variable(name: &Identifier, key: &str) -> Identifier {
+fn block_variable_for(name: &Identifier, key: &str) -> Identifier {
     Identifier {
         name: format!("{}#block:{key}", name.name),
     }

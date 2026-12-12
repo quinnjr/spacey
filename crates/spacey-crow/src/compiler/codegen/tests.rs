@@ -799,13 +799,16 @@ fn test_catch_parameter_does_not_leak() {
 }
 
 #[test]
-fn test_catch_parameter_slots_are_not_reused() {
+fn test_captured_slots_are_not_shared() {
     let bytecode = compile_ok(
         "function f(){ try {} catch (a) { g = function(){ return a; }; } { let b = 2; } }",
     );
     let f = only_template(&bytecode);
     assert_eq!(f.captured_locals, vec![0]);
     assert_eq!(f.local_count, 2);
+    // Otherwise the locals of separate blocks use the same slots.
+    let bytecode = compile_ok("function f(){ try {} catch (a) {} { let b, c; } { let d; } }");
+    assert_eq!(only_template(&bytecode).local_count, 2);
 }
 
 #[test]
@@ -1332,8 +1335,8 @@ fn test_hoisted_function_nesting_respects_stack_budget() {
 
 #[test]
 fn test_too_many_local_slots_is_syntax_error() {
-    // Every catch parameter takes a new slot; slots are never reused.
-    let body = "try {} catch (e) {}".repeat(70_000);
+    let vars = |n: usize| (0..n).map(|i| format!("var v{i};")).collect::<String>();
+    let body = vars(70_000);
     let Err(err) = compile_source(&format!("function f() {{ {body} }}")) else {
         panic!("70,000 slots compiled");
     };
@@ -1342,7 +1345,7 @@ fn test_too_many_local_slots_is_syntax_error() {
         "{err:?}"
     );
     // The limit itself still compiles.
-    let body = "try {} catch (e) {}".repeat(usize::from(u16::MAX));
+    let body = vars(usize::from(u16::MAX));
     let script = compile_source(&format!("function f() {{ {body} }}")).unwrap();
     let Some(f) = script.constants.iter().find_map(|c| match c {
         Constant::Function(f) => Some(f),
@@ -1351,6 +1354,31 @@ fn test_too_many_local_slots_is_syntax_error() {
         panic!("a function constant");
     };
     assert_eq!(f.local_count, u16::MAX);
+    // It limits the locals in scope together, not those of a whole script.
+    for block in [
+        "{ function a() {} }",
+        "{ let a = 1; }",
+        "{ let a; (() => a); }",
+        "for (let i; 0; ) { const a = 1; }",
+        "try {} catch (e) {}",
+    ] {
+        assert!(compile_source(&block.repeat(66_000)).is_ok(), "{block}");
+    }
+}
+
+#[test]
+fn test_many_default_parameters_compile_in_linear_time() {
+    // `b` first, so that each default value that names it is looked into.
+    for value in ["1", "b", "() => b"] {
+        let params: String = (0..30_000).map(|i| format!(", a{i} = {value}")).collect();
+        let start = std::time::Instant::now();
+        assert!(compile_source(&format!("function f(b{params}) {{}}")).is_ok());
+        let took = start.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "30,000 default values `{value}` took {took:?}"
+        );
+    }
 }
 
 /// `n` `var` statements, at the top level or in a function body.

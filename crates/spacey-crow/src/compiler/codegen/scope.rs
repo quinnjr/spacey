@@ -83,10 +83,19 @@ pub struct Scope {
     locals: Vec<Local>,
     /// The positions in `locals` of each name's declarations, ascending.
     by_name: FxHashMap<String, Vec<usize>>,
+    /// For each slot, the position in `locals` of the local it holds, valid
+    /// while that local is in scope.
+    by_slot: Vec<usize>,
+    /// The slots of locals whose scope has ended, for later ones to use.
+    free_slots: Vec<usize>,
+    /// Those of them that closures captured. Such a slot holds a heap cell,
+    /// which would make a local that nothing captures slower, so they are
+    /// used again only when there are no new slots left.
+    free_captured_slots: Vec<usize>,
     /// Current scope depth (0 = global)
     pub depth: usize,
-    /// Number of slots handed out so far; slots are never reused, so this is
-    /// the number of local slots a frame needs.
+    /// Number of slots handed out so far, not counting reuse: the number
+    /// of local slots a frame needs.
     pub slot_count: usize,
     /// Number of `with` statements of this function enclosing the current
     /// position; maintained by the compiler.
@@ -99,6 +108,9 @@ impl Scope {
         Self {
             locals: Vec::new(),
             by_name: FxHashMap::default(),
+            by_slot: Vec::new(),
+            free_slots: Vec::new(),
+            free_captured_slots: Vec::new(),
             depth: 0,
             slot_count: 0,
             with_depth: 0,
@@ -110,8 +122,11 @@ impl Scope {
         self.depth += 1;
     }
 
-    /// End the current scope and return the number of locals to pop.
-    pub fn end_scope(&mut self) -> usize {
+    /// End the current scope and return the number of locals to pop. Their
+    /// slots may be used again by locals declared later, whose code must
+    /// not count on finding `undefined` there (see `OpCode::ResetLocal`).
+    /// `captured` tells whether a closure captured the local in a slot.
+    pub fn end_scope(&mut self, captured: impl Fn(usize) -> bool) -> usize {
         let mut count = 0;
         while self
             .locals
@@ -120,6 +135,11 @@ impl Scope {
         {
             let local = self.locals.pop().expect("checked above");
             self.unindex(&local.name);
+            if captured(local.slot) {
+                self.free_captured_slots.push(local.slot);
+            } else {
+                self.free_slots.push(local.slot);
+            }
             count += 1;
         }
         self.depth -= 1;
@@ -170,7 +190,7 @@ impl Scope {
     /// Requires every access to the local in `slot` to check for the
     /// temporal dead zone (see [`Local::always_check`]).
     pub fn set_always_check(&mut self, slot: usize) {
-        if let Some(local) = self.locals.iter_mut().rev().find(|l| l.slot == slot) {
+        if let Some(local) = self.local_in(slot) {
             local.always_check = true;
         }
     }
@@ -179,7 +199,22 @@ impl Scope {
     fn push(&mut self, local: Local) {
         let at = self.locals.len();
         self.by_name.entry(local.name.clone()).or_default().push(at);
+        self.index_slot(local.slot, at);
         self.locals.push(local);
+    }
+
+    /// Records that `slot` holds the local at position `at`.
+    fn index_slot(&mut self, slot: usize, at: usize) {
+        if self.by_slot.len() <= slot {
+            self.by_slot.resize(slot + 1, usize::MAX);
+        }
+        self.by_slot[slot] = at;
+    }
+
+    /// The local in scope that `slot` holds, if any.
+    fn local_in(&mut self, slot: usize) -> Option<&mut Local> {
+        let at = *self.by_slot.get(slot)?;
+        self.locals.get_mut(at).filter(|local| local.slot == slot)
     }
 
     /// Forgets the innermost declaration of `name`, just popped.
@@ -220,20 +255,38 @@ impl Scope {
             // rebuild the index, whose later positions all shift.
             self.locals.insert(at, local);
             self.by_name.clear();
-            for (i, local) in self.locals.iter().enumerate() {
-                self.by_name.entry(local.name.clone()).or_default().push(i);
+            for i in 0..self.locals.len() {
+                let (name, slot) = (self.locals[i].name.clone(), self.locals[i].slot);
+                self.by_name.entry(name).or_default().push(i);
+                self.index_slot(slot, i);
             }
         }
         Ok(slot)
     }
 
-    /// Allocates a slot that no name refers to, for the compiler's own use.
+    /// Allocates a slot that no name refers to, for the compiler's own use:
+    /// always a new one, as its value may have to outlast code compiled
+    /// before it was allocated.
     pub fn declare_hidden(&mut self) -> Result<usize, Error> {
-        self.next_slot()
+        self.new_slot()
     }
 
-    /// Hands out the next slot, failing past [`MAX_LOCAL_SLOTS`].
+    /// Hands out a slot: one whose local is out of scope, or a new one.
     fn next_slot(&mut self) -> Result<usize, Error> {
+        let free = self.free_slots.pop().or_else(|| {
+            if self.slot_count < MAX_LOCAL_SLOTS {
+                return None;
+            }
+            self.free_captured_slots.pop()
+        });
+        match free {
+            Some(slot) => Ok(slot),
+            None => self.new_slot(),
+        }
+    }
+
+    /// Hands out a new slot, failing past [`MAX_LOCAL_SLOTS`].
+    fn new_slot(&mut self) -> Result<usize, Error> {
         if self.slot_count >= MAX_LOCAL_SLOTS {
             return Err(Error::SyntaxError("too many local variables".into()));
         }
@@ -256,14 +309,14 @@ impl Scope {
 
     /// Mark the variable in `slot` as initialized.
     pub fn mark_initialized(&mut self, slot: usize) {
-        if let Some(local) = self.locals.iter_mut().rev().find(|l| l.slot == slot) {
+        if let Some(local) = self.local_in(slot) {
             local.initialized = true;
         }
     }
 
     /// Mark the variable in `slot` as not initialized yet.
     pub fn mark_uninitialized(&mut self, slot: usize) {
-        if let Some(local) = self.locals.iter_mut().rev().find(|l| l.slot == slot) {
+        if let Some(local) = self.local_in(slot) {
             local.initialized = false;
         }
     }
@@ -324,7 +377,7 @@ mod tests {
         let mut scope = Scope::new();
         scope.begin_scope();
         assert_eq!(scope.depth, 1);
-        scope.end_scope();
+        scope.end_scope(|_| false);
         assert_eq!(scope.depth, 0);
     }
 
@@ -347,18 +400,29 @@ mod tests {
     }
 
     #[test]
-    fn test_scope_slots_are_not_reused_after_end_scope() {
+    fn test_scope_reuses_slots_no_closure_captured() {
         let mut scope = Scope::new();
         scope.begin_scope();
         scope.begin_scope();
         assert_eq!(scope.declare("a".to_string(), LocalKind::Var).unwrap(), 0);
         scope.mark_initialized(0);
         assert!(scope.locals[0].initialized);
-        assert_eq!(scope.end_scope(), 1);
+        assert_eq!(scope.end_scope(|_| false), 1);
         assert_eq!(scope.resolve("a"), None);
-        assert_eq!(scope.declare("b".to_string(), LocalKind::Var).unwrap(), 1);
-        assert_eq!(scope.resolve("b"), Some(1));
-        assert_eq!(scope.slot_count, 2);
+        // The compiler's own slots are always new.
+        assert_eq!(scope.declare_hidden().unwrap(), 1);
+        scope.begin_scope();
+        assert_eq!(scope.declare("b".to_string(), LocalKind::Var).unwrap(), 0);
+        assert!(!scope.resolve_local("b").unwrap().initialized);
+        scope.mark_initialized(0);
+        assert!(scope.resolve_local("b").unwrap().initialized);
+        scope.end_scope(|slot| slot == 0);
+        assert_eq!(scope.declare("c".to_string(), LocalKind::Var).unwrap(), 2);
+        assert_eq!(scope.slot_count, 3);
+        // Captured slots are used again when there is nothing else.
+        scope.slot_count = MAX_LOCAL_SLOTS;
+        assert_eq!(scope.declare("d".to_string(), LocalKind::Var).unwrap(), 0);
+        assert!(scope.declare("e".to_string(), LocalKind::Var).is_err());
     }
 
     #[test]

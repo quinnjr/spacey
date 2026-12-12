@@ -1249,14 +1249,25 @@ impl<'i> Compiler<'i> {
         params: &[Identifier],
         defaults: &[&ParameterDefault],
     ) -> Result<(), Error> {
-        let default_of = |param: &Identifier| defaults.iter().find(|d| d.name.name == param.name);
+        // By name, as there may be thousands; a parameter list with default
+        // values has no name twice.
+        let by_name: FxHashMap<&str, &ParameterDefault> = defaults
+            .iter()
+            .map(|&default| (default.name.name.as_str(), default))
+            .collect();
+        let positions: FxHashMap<&str, usize> = params
+            .iter()
+            .enumerate()
+            .map(|(i, param)| (param.name.as_str(), i))
+            .collect();
+        let default_of = |param: &Identifier| by_name.get(param.name.as_str()).copied();
         let Some(first) = params.iter().position(|param| default_of(param).is_some()) else {
             return Ok(());
         };
         // Slot `i` holds argument `i`. The dead zones are only needed if a
         // default value may look at a parameter that is not bound yet.
         let dead_zones = (first..params.len())
-            .any(|i| default_of(&params[i]).is_some_and(|d| may_observe(&d.value, &params[i..])));
+            .any(|i| default_of(&params[i]).is_some_and(|d| may_observe(&d.value, &positions, i)));
         let mut arguments: Vec<u16> = Vec::new();
         for slot in first..params.len() {
             let slot = slot as u16;
@@ -1873,6 +1884,13 @@ impl<'i> Compiler<'i> {
         }
     }
 
+    /// Ends the current scope, whose locals' slots later ones may use.
+    fn end_scope(&mut self) {
+        let captured = &self.state.captured_locals;
+        self.scope
+            .end_scope(|slot| captured.contains(&(slot as u16)));
+    }
+
     /// The hidden local that holds the completion value, declared the
     /// first time it is needed.
     fn completion_slot(&mut self) -> Result<u16, Error> {
@@ -2138,7 +2156,7 @@ impl<'i> Compiler<'i> {
             self.declare_scope_bindings(&stmts, true, false)?;
             self.compile_statement_list(body)
         })();
-        self.scope.end_scope();
+        self.end_scope();
         result
     }
 
@@ -2260,7 +2278,7 @@ impl<'i> Compiler<'i> {
             };
             self.compile_for_loop(for_stmt, &per_iteration)
         })();
-        self.scope.end_scope();
+        self.end_scope();
         result
     }
 
@@ -2357,7 +2375,7 @@ impl<'i> Compiler<'i> {
         }
         self.scope.begin_scope();
         let result = self.compile_for_in_loop(left, right, body, line);
-        self.scope.end_scope();
+        self.end_scope();
         result
     }
 
@@ -2521,7 +2539,7 @@ impl<'i> Compiler<'i> {
         // its `let` and `const` bindings are always checked.
         self.scope.begin_scope();
         let result = self.compile_case_block(switch_stmt, held);
-        self.scope.end_scope();
+        self.end_scope();
         result
     }
 
@@ -2636,7 +2654,7 @@ impl<'i> Compiler<'i> {
             catch_target = Some(end as u32);
             self.scope.begin_scope();
             let result = self.compile_catch_clause(handler);
-            self.scope.end_scope();
+            self.end_scope();
             result?;
             if has_finally {
                 self.emit(Instruction::simple(OpCode::NormalCompletion));
@@ -3544,12 +3562,16 @@ fn eval_lookup(scope: &EvalScope, name: &str, frame_withs: usize) -> Lookup {
 
 /// Whether evaluating the default value `expr` might read or write one of
 /// the parameters `unbound`: it names one, or is code not looked into.
-fn may_observe(expr: &Expression, unbound: &[Identifier]) -> bool {
+fn may_observe(expr: &Expression, params: &FxHashMap<&str, usize>, bound: usize) -> bool {
     match expr {
         Expression::Literal(_) | Expression::This => false,
-        Expression::Identifier(id) => unbound.iter().any(|param| param.name == id.name),
-        Expression::Unary(e) => may_observe(&e.argument, unbound),
-        Expression::Binary(e) => may_observe(&e.left, unbound) || may_observe(&e.right, unbound),
+        Expression::Identifier(id) => params
+            .get(id.name.as_str())
+            .is_some_and(|&position| position >= bound),
+        Expression::Unary(e) => may_observe(&e.argument, params, bound),
+        Expression::Binary(e) => {
+            may_observe(&e.left, params, bound) || may_observe(&e.right, params, bound)
+        }
         _ => true,
     }
 }

@@ -1249,6 +1249,67 @@ mod eval_tests {
     }
 
     #[test]
+    fn test_namespace_in_a_block_is_the_blocks_own() {
+        for (source, expected) in [
+            // It merges with a function of the block, in either order.
+            (
+                "{ function M() { return 1; } namespace M { export let q = 4; } M.q + M(); }",
+                5.0,
+            ),
+            (
+                "'use strict'; { namespace M { export let q = 4; } function M() { return 1; } \
+                 M.q + M(); }",
+                5.0,
+            ),
+            (
+                "(function () { if (1) { function M() { return 1; } \
+                 namespace M { export let q = 4; } return M.q + M(); } })()",
+                5.0,
+            ),
+            (
+                "switch (1) { case 1: function M() { return 1; } \
+                 namespace M { export let q = 4; } M.q + M(); }",
+                5.0,
+            ),
+            // An outer name is another variable.
+            (
+                "{ let M = 1; { namespace M { export let q = 4; } M.q + typeof M.q.length; } M; }",
+                1.0,
+            ),
+            (
+                "{ function M() { return 1; } { namespace M { export let q = 4; } M.q; } M(); }",
+                1.0,
+            ),
+            (
+                "let M = 1; let r; { namespace M { export let q = 4; } r = M.q; } r + M",
+                5.0,
+            ),
+            // Declarations of one block merge, and see themselves.
+            (
+                "{ namespace M { export let q = 4; } namespace M { export let r = M.q + q; } \
+                 M.r; }",
+                8.0,
+            ),
+            (
+                "{ namespace A.B { export let q = 4; } namespace A { export let r = B.q; } \
+                 A.r + A.B.q; }",
+                8.0,
+            ),
+            (
+                "{ enum E { A = 3 } namespace E { export let q = 4; } E.A + E.q; }",
+                7.0,
+            ),
+            (
+                "namespace N { { namespace M { export let q = 4; } q(M.q); } \
+                 function q(v) { r = v; } export let r; } N.r",
+                4.0,
+            ),
+        ] {
+            assert_eq!(number(source), expected, "{source}");
+        }
+    }
+
+    #[test]
     fn test_many_declarations_of_one_enum_stay_linear() {
         let source: String = (0..20_000)
             .map(|i| format!("enum E {{ A{i} = {i} }}\n"))
