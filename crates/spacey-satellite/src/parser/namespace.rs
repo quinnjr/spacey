@@ -548,6 +548,10 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
                 self.pattern_of(&mut assignment.pattern, false)?;
                 self.expression(&mut assignment.value)
             }
+            Expression::Yield(y) => match &mut y.argument {
+                Some(argument) => self.expression(argument),
+                None => Ok(()),
+            },
         }
     }
 

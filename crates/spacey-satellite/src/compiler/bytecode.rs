@@ -144,6 +144,9 @@ pub enum TemplateKind {
     /// A method, getter or setter of an object literal (ES2015 14.3): no
     /// constructor, and no `prototype` property.
     Method,
+    /// A generator function, expression or method (ES2015 14.4): no
+    /// constructor; its `prototype` inherits from %GeneratorPrototype%.
+    Generator,
 }
 
 impl TemplateKind {
@@ -1124,6 +1127,21 @@ pub enum OpCode {
     CallEvalSpread,
     /// `CallMethodEval` with the arguments in an array.
     CallMethodEvalSpread,
+
+    // Generators (ES2015 14.4, 25.3)
+    /// The first instruction of a generator's body, after its prologue:
+    /// creates the generator object, suspends the frame into it and
+    /// returns the object from the call.
+    GeneratorStart,
+    /// `yield`: `[value] -> suspended`, and `[received]` once resumed with
+    /// `next(received)`. Suspends with `{value, done: false}`; `throw(e)`
+    /// and `return(v)` complete abruptly here instead.
+    Yield,
+    /// One step of `yield*`: `[iterator, next, received] -> [value]` when
+    /// the delegate is done; otherwise suspends with the delegate's result
+    /// and runs again when resumed, the resumption's kind recorded in the
+    /// frame (ES2015 14.4.14).
+    YieldDelegate,
 
     // Logical short-circuit
     /// Logical AND (short-circuit)

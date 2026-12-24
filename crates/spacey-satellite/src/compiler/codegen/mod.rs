@@ -36,6 +36,7 @@
 mod arrow_scan;
 pub(crate) mod declarations;
 mod eval_scan;
+mod generators;
 mod patterns;
 mod scope;
 
@@ -261,6 +262,29 @@ enum Substatement {
     Loop,
     /// The body of a labelled statement.
     Label,
+}
+
+/// The SyntaxError for a function declaration as the body of an `if`,
+/// a loop or a label where none may be.
+#[inline(never)]
+fn substatement_function_error(strict: bool, generator: bool) -> Error {
+    Error::SyntaxError(if generator {
+        "Generator declarations are not allowed in a single-statement context".into()
+    } else if strict {
+        "In strict mode code, functions can only be declared at top level or inside a block".into()
+    } else {
+        "Function declarations are not allowed in a single-statement context".into()
+    })
+}
+
+/// Where a function literal is in the source, and whether it is a
+/// generator.
+#[derive(Debug, Clone, Copy)]
+struct FunctionSource {
+    /// Its source text, for `Function.prototype.toString`.
+    span: Span,
+    /// Whether it is a generator (ES2015 14.4).
+    generator: bool,
 }
 
 /// How a function literal appears in the source.
@@ -714,7 +738,10 @@ impl<'i> Compiler<'i> {
             &func_decl.params,
             FunctionBody::Statements(&func_decl.body),
             FunctionKind::Declaration,
-            func_decl.span,
+            FunctionSource {
+                span: func_decl.span,
+                generator: func_decl.is_generator,
+            },
         )
     }
 
@@ -926,9 +953,13 @@ impl<'i> Compiler<'i> {
             let name = &f.id.name;
             self.check_strict_binding(name)?;
             // Non-strict code may declare a block function twice (Annex
-            // B.3.3.4); the last one wins.
+            // B.3.3.4); the last one wins. Not a generator.
             let slot = match self.scope.declared_here_local(name) {
-                Some(local) if local.kind == LocalKind::BlockFunction && !self.state.strict => {
+                Some(local)
+                    if local.kind == LocalKind::BlockFunction
+                        && !self.state.strict
+                        && !declarations::block_generator_named(body, name) =>
+                {
                     local.slot
                 }
                 _ => {
@@ -1151,8 +1182,9 @@ impl<'i> Compiler<'i> {
         params: &[Identifier],
         body: FunctionBody<'_>,
         kind: FunctionKind,
-        span: Span,
+        source: FunctionSource,
     ) -> Result<Arc<FunctionTemplate>, Error> {
+        let FunctionSource { span, generator } = source;
         self.guard_stack()?;
         let strict = self.state.strict;
         self.enclosing.push(EnclosingFrame {
@@ -1162,7 +1194,11 @@ impl<'i> Compiler<'i> {
         });
         self.state.is_function = true;
         self.state.is_arrow = kind == FunctionKind::Arrow;
-        self.state.kind = kind.template_kind();
+        self.state.kind = if generator {
+            TemplateKind::Generator
+        } else {
+            kind.template_kind()
+        };
         self.state.strict = strict;
 
         let result = self.compile_function_body(name, params, body, kind);
@@ -1356,6 +1392,12 @@ impl<'i> Compiler<'i> {
         match body {
             FunctionBody::Statements(statements) => {
                 self.hoist_declarations(statements)?;
+                if self.state.kind == TemplateKind::Generator {
+                    // The prologue has run; the call returns the generator,
+                    // whose first `next` runs the body (ES2015 9.2.1,
+                    // 14.4.11).
+                    self.emit(Instruction::simple(OpCode::GeneratorStart));
+                }
                 for stmt in statements {
                     self.compile_statement(stmt)?;
                 }
@@ -2418,20 +2460,19 @@ impl<'i> Compiler<'i> {
                     "Lexical declaration cannot appear in a single-statement context".into(),
                 ))
             }
-            Statement::FunctionDeclaration(_)
-                if !self.state.strict && kind != Substatement::Loop =>
+            // Annex B.3.2 and B.3.4 cover plain functions, not generators.
+            Statement::FunctionDeclaration(f)
+                if !self.state.strict && kind != Substatement::Loop && !f.is_generator =>
             {
                 match kind {
                     Substatement::IfBranch => self.compile_block(std::slice::from_ref(stmt)),
                     _ => self.compile_statement(stmt),
                 }
             }
-            Statement::FunctionDeclaration(_) => Err(Error::SyntaxError(if self.state.strict {
-                "In strict mode code, functions can only be declared at top level or inside a block"
-                    .into()
-            } else {
-                "Function declarations are not allowed in a single-statement context".into()
-            })),
+            Statement::FunctionDeclaration(f) => Err(substatement_function_error(
+                self.state.strict,
+                f.is_generator,
+            )),
             Statement::Labeled(_)
                 if kind != Substatement::Label
                     && declarations::labelled_function(stmt).is_some() =>
@@ -3026,9 +3067,9 @@ impl<'i> Compiler<'i> {
                 Ok(())
             }
             Expression::New(new_expr) => self.compile_new(new_expr),
-            Expression::Spread(_) | Expression::DestructuringAssignment(_) => {
-                self.compile_pattern_expression(expr)
-            }
+            Expression::Spread(_)
+            | Expression::DestructuringAssignment(_)
+            | Expression::Yield(_) => self.compile_pattern_expression(expr),
         }
     }
 
@@ -3830,7 +3871,10 @@ impl<'i> Compiler<'i> {
             &func.params,
             FunctionBody::Statements(&func.body),
             kind,
-            func.span,
+            FunctionSource {
+                span: func.span,
+                generator: func.is_generator,
+            },
         )?;
         self.emit_closure(template);
         Ok(())
@@ -3852,7 +3896,10 @@ impl<'i> Compiler<'i> {
             &arrow.params,
             body,
             FunctionKind::Arrow,
-            arrow.span,
+            FunctionSource {
+                span: arrow.span,
+                generator: false,
+            },
         )?;
         self.emit_closure(template);
         Ok(())
@@ -3866,7 +3913,9 @@ impl<'i> Compiler<'i> {
             .chain(self.enclosing.iter().rev().map(|frame| frame.state.kind));
         for kind in kinds {
             match kind {
-                TemplateKind::Normal | TemplateKind::Method => return true,
+                TemplateKind::Normal | TemplateKind::Method | TemplateKind::Generator => {
+                    return true;
+                }
                 TemplateKind::Arrow => {}
                 TemplateKind::Script => {
                     return self

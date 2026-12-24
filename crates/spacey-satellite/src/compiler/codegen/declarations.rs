@@ -112,6 +112,15 @@ pub(crate) fn block_functions(body: &[Statement]) -> Vec<&FunctionDeclaration> {
     top_level_functions(body)
 }
 
+/// Whether a generator declaration of the block `body` is named `name`,
+/// which no other declaration of the block may share, even in non-strict
+/// code (Annex B.3.3.4 covers only plain functions).
+pub(crate) fn block_generator_named(body: &[&Statement], name: &str) -> bool {
+    body.iter()
+        .filter_map(|stmt| labelled_function(stmt))
+        .any(|f| f.is_generator && f.id.name == name)
+}
+
 /// The function declaration `stmt` is, through any labels.
 pub(crate) fn labelled_function(stmt: &Statement) -> Option<&FunctionDeclaration> {
     match stmt {
@@ -189,7 +198,10 @@ impl<'a> AnnexB<'a, '_> {
                 continue;
             };
             let name = f.id.name.as_str();
-            if !(self.excluded)(name) && !self.enclosing.iter().any(|names| names.contains(name)) {
+            if !f.is_generator
+                && !(self.excluded)(name)
+                && !self.enclosing.iter().any(|names| names.contains(name))
+            {
                 self.found.push(f);
             }
         }
@@ -284,6 +296,7 @@ impl<'a> AnnexB<'a, '_> {
                 let name = f.id.name.as_str();
                 let direct = matches!(stmt, Statement::FunctionDeclaration(_));
                 if direct
+                    && !f.is_generator
                     && !(self.excluded)(name)
                     && !self.enclosing.iter().any(|n| n.contains(name))
                 {

@@ -150,11 +150,26 @@ pub(crate) enum Intrinsic {
     /// %ArrayProto_values%, `Array.prototype.values`, also the
     /// `@@iterator` of arguments objects (ES2015 9.4.4.6).
     ArrayProtoValues,
+    /// %GeneratorFunction% (ES2015 25.2.1), the constructor.
+    GeneratorFunction,
+    /// %Generator% (%GeneratorFunction.prototype%, ES2015 25.2.3): the
+    /// prototype of every generator function.
+    GeneratorFunctionPrototype,
+    /// %GeneratorPrototype% (ES2015 25.3.1): the prototype of generator
+    /// functions' `prototype` objects.
+    GeneratorPrototype,
+    /// %GeneratorPrototype%.next, which `yield*` runs inline when a
+    /// delegate generator's `next` is still it.
+    GeneratorNext,
+    /// %GeneratorPrototype%.throw.
+    GeneratorThrow,
+    /// %GeneratorPrototype%.return.
+    GeneratorReturn,
 }
 
 impl Intrinsic {
     /// The last variant; the table has one entry per variant up to it.
-    const LAST: Intrinsic = Intrinsic::ArrayProtoValues;
+    const LAST: Intrinsic = Intrinsic::GeneratorReturn;
     /// The number of intrinsics.
     const COUNT: usize = Intrinsic::LAST as usize + 1;
 

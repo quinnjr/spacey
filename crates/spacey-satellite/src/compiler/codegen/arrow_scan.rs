@@ -242,6 +242,7 @@ fn expression(expr: &Expression, in_arrow: bool, uses: &mut ArrowUses) {
             assignment_pattern(&d.pattern, in_arrow, uses);
             expression(&d.value, in_arrow, uses);
         }
+        Expression::Yield(y) => optional(y.argument.as_ref(), in_arrow, uses),
     }
 }
 

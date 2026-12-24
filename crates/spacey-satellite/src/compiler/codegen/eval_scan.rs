@@ -136,6 +136,7 @@ fn expression(expr: &Expression) -> bool {
         Expression::DestructuringAssignment(d) => {
             d.pattern.any_expression(expression) || expression(&d.value)
         }
+        Expression::Yield(y) => y.argument.as_ref().is_some_and(expression),
     }
 }
 

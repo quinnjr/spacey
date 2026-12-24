@@ -124,6 +124,17 @@ fn is_lone_function(cx: &Context, source: &str) -> bool {
 /// list, the body a function body; the function is compiled as global code,
 /// so it sees only the global scope.
 fn function_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    create_dynamic_function(cx, args, false)
+}
+
+/// CreateDynamicFunction (ES2015 19.2.1.1.1) for `Function` and, if
+/// `generator`, %GeneratorFunction% (25.2.1.1).
+pub(crate) fn create_dynamic_function(
+    cx: &mut Context,
+    args: &CallArgs,
+    generator: bool,
+) -> JsResult<Value> {
+    let keyword = if generator { "function*" } else { "function" };
     // Converted to Rust strings at once, so nothing needs rooting. The
     // source is the parts, a comma between parameters, and a few units more.
     let mut length = 32usize;
@@ -144,13 +155,13 @@ fn function_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             (params.join(","), encode_units(body.code_units()))
         }
     };
-    if !is_lone_function(cx, &format!("(function ({params}\n) {{}})")) {
+    if !is_lone_function(cx, &format!("({keyword} ({params}\n) {{}})")) {
         return Err(cx.throw_error(ErrorKind::Syntax, "malformed formal parameter list"));
     }
-    if !is_lone_function(cx, &format!("(function () {{\n{body}\n}})")) {
+    if !is_lone_function(cx, &format!("({keyword} () {{\n{body}\n}})")) {
         return Err(cx.throw_error(ErrorKind::Syntax, "malformed function body"));
     }
-    let source = format!("(function anonymous({params}\n) {{\n{body}\n}})");
+    let source = format!("({keyword} anonymous({params}\n) {{\n{body}\n}})");
     let (name, line) = caller_origin(cx);
     cx.evaluate_dynamic_function(&source, &ScriptOrigin { name: &name, line })
 }

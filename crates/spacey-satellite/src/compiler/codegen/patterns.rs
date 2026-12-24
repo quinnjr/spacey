@@ -338,15 +338,17 @@ impl Compiler<'_> {
         Ok(slot)
     }
 
-    /// A spread element, which is an error where `compile_expression`
-    /// meets one, or a destructuring assignment. Out of line, keeping
-    /// `compile_expression`'s frame small.
+    /// The rarer expressions, out of line, keeping `compile_expression`'s
+    /// frame small: a spread element, which is an error where
+    /// `compile_expression` meets one, a destructuring assignment and a
+    /// YieldExpression.
     #[inline(never)]
     pub(super) fn compile_pattern_expression(&mut self, expr: &Expression) -> Result<(), Error> {
         match expr {
             Expression::DestructuringAssignment(assignment) => {
                 self.compile_destructuring_assignment(assignment)
             }
+            Expression::Yield(y) => self.compile_yield(y),
             _ => Err(Error::SyntaxError("Unexpected token '...'".into())),
         }
     }

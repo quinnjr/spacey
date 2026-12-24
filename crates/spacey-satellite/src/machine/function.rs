@@ -69,7 +69,7 @@ use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::compiler::FunctionTemplate;
+use crate::compiler::{FunctionTemplate, TemplateKind};
 use crate::machine::interp::{Frame, LocalSlot, ScriptSource, VarCell};
 use crate::machine::realm::Intrinsic;
 use crate::machine::scope::{HostFn, call_host};
@@ -504,6 +504,25 @@ impl Context {
             template.name.as_deref().unwrap_or(""),
             template.length,
         );
+        if template.kind == TemplateKind::Generator {
+            // ES2015 14.4.13: a %Generator% function, not a constructor,
+            // whose `prototype` inherits from %GeneratorPrototype% and has
+            // no `constructor`.
+            function.set_prototype(Some(
+                self.realm.intrinsic(Intrinsic::GeneratorFunctionPrototype),
+            ));
+            let prototype = self.heap.alloc(Object::new(
+                Some(self.realm.intrinsic(Intrinsic::GeneratorPrototype)),
+                ObjectKind::Ordinary,
+            ));
+            let key = self.key("prototype");
+            let defined = function.define_own_property(
+                key,
+                PropertyDescriptor::data(Value::object(prototype), true, false, false),
+            );
+            debug_assert!(defined, "a fresh function accepts new properties");
+            return function;
+        }
         if !template.kind.is_constructor() {
             // Arrows and methods have no `prototype` (ES2015 9.2.8), nor
             // the poisoned `caller` and `arguments` of ES5 strict
@@ -1102,6 +1121,9 @@ impl Context {
             caller_realm: self.realm,
             refused_annex_b: None,
             new_target: Value::UNDEFINED,
+            generator: None,
+            resume: crate::machine::generator::ResumeMode::Next,
+            delegating: None,
         });
         // The function runs in its own realm until its frame is popped.
         self.realm = realm;

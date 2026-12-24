@@ -342,10 +342,15 @@ fn string_iterator_next(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 /// CreateIterResultObject (ES2015 7.4.7): `{value, done}` for `step`,
 /// `undefined` and `true` when it is `None`.
 pub(crate) fn create_iter_result(cx: &mut Context, step: Option<Value>) -> Gc<Object> {
-    let (value, done) = match step {
-        Some(value) => (value, false),
-        None => (Value::UNDEFINED, true),
-    };
+    match step {
+        Some(value) => iter_result(cx, value, false),
+        None => iter_result(cx, Value::UNDEFINED, true),
+    }
+}
+
+/// CreateIterResultObject(`value`, `done`) (ES2015 7.4.7). The caller keeps
+/// `value` rooted, or makes no allocation that may collect before.
+pub(crate) fn iter_result(cx: &mut Context, value: Value, done: bool) -> Gc<Object> {
     let result = cx.new_object();
     for (name, v) in [("value", value), ("done", Value::boolean(done))] {
         let key = cx.key(name);
