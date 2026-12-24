@@ -31,6 +31,7 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
+use crate::machine::builtins::iterator::{ArrayIteratorData, StringIteratorData};
 use crate::machine::heap::report_external_growth;
 use crate::machine::regex::Regex;
 use crate::machine::{
@@ -93,6 +94,10 @@ pub(crate) enum ObjectKind {
     /// A realm's global object, an ordinary object that keeps its realm
     /// alive (see [`Realm`]).
     Global(Gc<Realm>),
+    /// An array iterator (ES2015 22.1.5).
+    ArrayIterator(ArrayIteratorData),
+    /// A string iterator (ES2015 21.1.5).
+    StringIterator(StringIteratorData),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -879,6 +884,16 @@ impl Trace for Object {
             ObjectKind::Arguments(a) => a.trace(tracer),
             ObjectKind::Host(h) => h.trace(tracer),
             ObjectKind::Global(realm) => tracer.mark(*realm),
+            ObjectKind::ArrayIterator(data) => {
+                if let Some(o) = data.object {
+                    tracer.mark(o);
+                }
+            }
+            ObjectKind::StringIterator(data) => {
+                if let Some(s) = data.string {
+                    tracer.mark(s);
+                }
+            }
             ObjectKind::Ordinary
             | ObjectKind::Array
             | ObjectKind::Error(_)

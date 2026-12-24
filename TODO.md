@@ -6,7 +6,7 @@ gated by `test_es5_compliance_full`). Test262 ES5 subset: 15095/15221 (99.17%),
 gated in CI against `tests/test262-es5-expected.txt`; see
 [Remaining ES5 Gaps](#remaining-es5-gaps-test262).  
 **Next**: ES2015 (Stage E), see [Stage E: ES2015](#stage-e-es2015). Test262
-ES2015 subset: 29667/49152 (60.36%), gated in CI against
+ES2015 subset: 33443/49152 (68.04%), gated in CI against
 `tests/test262-es2015-expected.txt`.  
 **Reference**: [ECMA-262 5.1 Edition](https://262.ecma-international.org/5.1/)
 
@@ -352,7 +352,8 @@ a section to `tests/es6_compliance.js` (gated by `test_es6_compliance_full`).
 - [x] 2. Syntax: object literal extensions, templates, rest parameters,
   `new.target`, function names and kinds
   ([spec](docs/specs/2026-12-14-es2015-slice2-syntax.md))
-- [ ] 3. Iteration: iterator protocol, `for`-`of`, destructuring, spread
+- [x] 3. Iteration: iterator protocol, `for`-`of`, destructuring, spread
+  ([spec](docs/specs/2026-12-24-es2015-slice3-iteration.md))
 - [ ] 4. Generators
 - [ ] 5. Classes
 - [ ] 6. Standard library: `Map`, `Set`, weak collections, ES2015 methods,

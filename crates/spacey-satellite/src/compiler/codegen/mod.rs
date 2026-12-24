@@ -36,6 +36,7 @@
 mod arrow_scan;
 pub(crate) mod declarations;
 mod eval_scan;
+mod patterns;
 mod scope;
 
 #[cfg(test)]
@@ -59,6 +60,7 @@ use crate::compiler::bytecode::{
     GlobalDeclarations, Handler, Instruction, OpCode, Operand, TemplateKind, TemplateStrings,
 };
 use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, InterruptPoll, StackScope};
+use patterns::PatternMode;
 
 /// What a `break`/`continue` context belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +107,11 @@ struct FinallyValue {
 struct FunctionState {
     /// Stack of loop/switch/label contexts for break/continue
     loop_stack: Vec<LoopContext>,
+    /// How many array patterns enclose the code being compiled
+    pattern_nesting: usize,
+    /// The hidden locals that hold the stack heights of array patterns,
+    /// one per level of nesting (see `patterns`)
+    pattern_depth_slots: Vec<u16>,
     /// Pending label to apply to the next loop/switch
     pending_label: Option<String>,
     /// The function's captures
@@ -584,7 +591,8 @@ impl<'i> Compiler<'i> {
             let lexical: FxHashSet<&str> = declarations::lexical_declarations(statements)
                 .into_iter()
                 .flat_map(|decl| decl.declarations.iter())
-                .map(|declarator| declarator.id.name.as_str())
+                .flat_map(|declarator| declarator.id.bound_names())
+                .map(|name| name.name.as_str())
                 .collect();
             let names = var_names
                 .iter()
@@ -670,10 +678,11 @@ impl<'i> Compiler<'i> {
             // A parameter may lie in the scope outside this one.
             let names = declarations::lexical_declarations(statements)
                 .into_iter()
-                .flat_map(|decl| decl.declarations.iter());
-            for declarator in names {
-                if self.is_parameter(&declarator.id.name) {
-                    return Err(redeclaration(&declarator.id.name));
+                .flat_map(|decl| decl.declarations.iter())
+                .flat_map(|declarator| declarator.id.bound_names());
+            for name in names {
+                if self.is_parameter(&name.name) {
+                    return Err(redeclaration(&name.name));
                 }
             }
             let body: Vec<&Statement> = statements.iter().collect();
@@ -772,15 +781,17 @@ impl<'i> Compiler<'i> {
         for decl in declarations::lexical_declarations(statements) {
             let constant = decl.kind == VariableKind::Const;
             for declarator in &decl.declarations {
-                let name = &declarator.id.name;
-                self.check_lexical_binding(name)?;
-                if constant && declarator.init.is_none() {
-                    return Err(missing_const_initializer(name));
+                for id in declarator.id.bound_names() {
+                    let name = &id.name;
+                    self.check_lexical_binding(name)?;
+                    if constant && declarator.init.is_none() {
+                        return Err(missing_const_initializer(name));
+                    }
+                    if !declared.insert(name) {
+                        return Err(redeclaration(name));
+                    }
+                    lexicals.push((name.clone(), constant));
                 }
-                if !declared.insert(name) {
-                    return Err(redeclaration(name));
-                }
-                lexicals.push((name.clone(), constant));
             }
         }
         let functions: Vec<&str> = func_decls.iter().map(|f| f.id.name.as_str()).collect();
@@ -959,17 +970,19 @@ impl<'i> Compiler<'i> {
         };
         let mut slots = Vec::with_capacity(decl.declarations.len());
         for declarator in &decl.declarations {
-            let name = &declarator.id.name;
-            self.check_lexical_binding(name)?;
-            if needs_init && kind == LocalKind::Const && declarator.init.is_none() {
-                return Err(missing_const_initializer(name));
+            for id in declarator.id.bound_names() {
+                let name = &id.name;
+                self.check_lexical_binding(name)?;
+                if needs_init && kind == LocalKind::Const && declarator.init.is_none() {
+                    return Err(missing_const_initializer(name));
+                }
+                let slot = self.scope.declare(name.clone(), kind)?;
+                self.emit(Instruction::with_operand(
+                    OpCode::ResetLexical,
+                    Operand::Local(slot as u16),
+                ));
+                slots.push(slot);
             }
-            let slot = self.scope.declare(name.clone(), kind)?;
-            self.emit(Instruction::with_operand(
-                OpCode::ResetLexical,
-                Operand::Local(slot as u16),
-            ));
-            slots.push(slot);
         }
         Ok(slots)
     }
@@ -1190,7 +1203,18 @@ impl<'i> Compiler<'i> {
                 .collect(),
             FunctionBody::Expression(_) => Vec::new(),
         };
-        self.state.has_defaults = !defaults.is_empty();
+        let patterns: Vec<&ParameterPattern> = match body {
+            FunctionBody::Statements(statements) => statements
+                .iter()
+                .filter_map(|stmt| match stmt {
+                    Statement::ParameterPattern(pattern) => Some(pattern),
+                    _ => None,
+                })
+                .collect(),
+            FunctionBody::Expression(_) => Vec::new(),
+        };
+        // Destructuring makes the list non-simple, as default values do.
+        self.state.has_defaults = !defaults.is_empty() || !patterns.is_empty();
         let rest = match body {
             FunctionBody::Statements(statements) => statements.iter().find_map(|stmt| match stmt {
                 Statement::ParameterRest(id) => Some(id),
@@ -1214,14 +1238,22 @@ impl<'i> Compiler<'i> {
         let body_calls_eval = match body {
             FunctionBody::Statements(statements) => statements
                 .iter()
-                .filter(|stmt| !matches!(stmt, Statement::ParameterDefault(_)))
+                .filter(|stmt| {
+                    !matches!(
+                        stmt,
+                        Statement::ParameterDefault(_) | Statement::ParameterPattern(_)
+                    )
+                })
                 .any(|stmt| eval_scan::body_calls_eval(std::slice::from_ref(stmt))),
             FunctionBody::Expression(expr) => eval_scan::expression_calls_eval(expr),
         };
         let calls_eval = body_calls_eval
             || defaults
                 .iter()
-                .any(|default| eval_scan::expression_calls_eval(&default.value));
+                .any(|default| eval_scan::expression_calls_eval(&default.value))
+            || patterns
+                .iter()
+                .any(|p| p.pattern.any_expression(eval_scan::expression_calls_eval));
         // Non-strict direct eval code may declare variables: they go on a
         // variable object outside every other binding of the function but
         // its own name, searched like a `with` object. Default values have
@@ -1247,6 +1279,21 @@ impl<'i> Compiler<'i> {
             }
             let slot = self.scope.declare_param(param.name.clone())?;
             self.scope.mark_initialized(slot);
+        }
+        // The names of destructuring parameters, in their dead zones until
+        // their patterns are bound (see `compile_parameter_defaults`).
+        for pattern in &patterns {
+            for id in pattern.pattern.bound_names() {
+                self.check_strict_binding(&id.name)?;
+                if self.scope.declared_here(&id.name) {
+                    return Err(Error::SyntaxError(format!(
+                        "Duplicate parameter name '{}' not allowed in this context",
+                        id.name
+                    )));
+                }
+                let slot = self.scope.declare_param(id.name.clone())?;
+                self.scope.mark_uninitialized(slot);
+            }
         }
         // The arrow functions in the body use its `this` and `arguments`.
         let arrow_uses = match body {
@@ -1294,12 +1341,12 @@ impl<'i> Compiler<'i> {
             ));
         }
 
-        if defaults.is_empty() && rest.is_some() {
+        if !self.state.has_defaults && rest.is_some() {
             // Gathered at once: no default value can observe it.
             self.emit_rest_parameter(params.len() - 1);
         }
-        if !defaults.is_empty() {
-            self.compile_parameter_defaults(params, &defaults)?;
+        if self.state.has_defaults {
+            self.compile_parameter_defaults(params, &defaults, &patterns)?;
             if body_calls_eval && !self.state.strict {
                 self.push_var_object();
             }
@@ -1341,7 +1388,27 @@ impl<'i> Compiler<'i> {
         &mut self,
         params: &[Identifier],
         defaults: &[&ParameterDefault],
+        patterns: &[&ParameterPattern],
     ) -> Result<(), Error> {
+        let pattern_by_name: FxHashMap<&str, &Pattern> = patterns
+            .iter()
+            .map(|p| (p.name.name.as_str(), &p.pattern))
+            .collect();
+        // A destructuring parameter's names exist uninitialized from the
+        // start (ES2015 9.2.12 step 25).
+        for pattern in patterns {
+            for id in pattern.pattern.bound_names() {
+                let slot = self
+                    .scope
+                    .declared_here_local(&id.name)
+                    .map(|local| local.slot)
+                    .ok_or_else(|| Error::InternalError("pattern parameter not declared".into()))?;
+                self.emit(Instruction::with_operand(
+                    OpCode::ResetLexical,
+                    Operand::Local(slot as u16),
+                ));
+            }
+        }
         // By name, as there may be thousands; a parameter list with default
         // values has no name twice.
         let by_name: FxHashMap<&str, &ParameterDefault> = defaults
@@ -1356,13 +1423,20 @@ impl<'i> Compiler<'i> {
         // The rest parameter, the last, is bound in turn after the others.
         let rest = self.state.has_rest.then(|| params.len() - 1);
         let default_of = |param: &Identifier| by_name.get(param.name.as_str()).copied();
-        let Some(first) = params.iter().position(|param| default_of(param).is_some()) else {
+        let pattern_of = |param: &Identifier| pattern_by_name.get(param.name.as_str()).copied();
+        let Some(first) = params
+            .iter()
+            .position(|param| default_of(param).is_some() || pattern_of(param).is_some())
+        else {
             return Ok(());
         };
         // Slot `i` holds argument `i`. The dead zones are only needed if a
-        // default value may look at a parameter that is not bound yet.
-        let dead_zones = (first..params.len())
-            .any(|i| default_of(&params[i]).is_some_and(|d| may_observe(&d.value, &positions, i)));
+        // default value may look at a parameter that is not bound yet; a
+        // pattern's default values and getters may look at any.
+        let dead_zones = !patterns.is_empty()
+            || (first..params.len()).any(|i| {
+                default_of(&params[i]).is_some_and(|d| may_observe(&d.value, &positions, i))
+            });
         if dead_zones {
             // The arguments wait on the operand stack, the first on top,
             // until their parameters are bound.
@@ -1387,11 +1461,11 @@ impl<'i> Compiler<'i> {
                     self.emit(Instruction::simple(OpCode::Pop));
                 }
                 self.emit_rest_parameter(i);
-                return Ok(());
+                return self.bind_parameter_pattern(i, pattern_of(&params[i]));
             }
             if !dead_zones {
                 if default.is_none() {
-                    return Ok(());
+                    return self.bind_parameter_pattern(i, pattern_of(&params[i]));
                 }
                 self.emit(Instruction::with_operand(
                     OpCode::LoadLocal,
@@ -1415,10 +1489,27 @@ impl<'i> Compiler<'i> {
                 Operand::Local(i as u16),
             ));
             self.scope.mark_initialized(i);
-            Ok(())
+            self.bind_parameter_pattern(i, pattern_of(&params[i]))
         });
         self.state.in_parameters = false;
         result
+    }
+
+    /// Binds the pattern of destructuring parameter `slot`, if it is one,
+    /// from the slot's value.
+    fn bind_parameter_pattern(
+        &mut self,
+        slot: usize,
+        pattern: Option<&Pattern>,
+    ) -> Result<(), Error> {
+        let Some(pattern) = pattern else {
+            return Ok(());
+        };
+        self.emit(Instruction::with_operand(
+            OpCode::LoadLocal,
+            Operand::Local(slot as u16),
+        ));
+        self.compile_pattern(pattern, PatternMode::Init)
     }
 
     /// Binds the rest parameter in slot `slot`, the last, to an array of the
@@ -1986,18 +2077,14 @@ impl<'i> Compiler<'i> {
             Statement::VariableDeclaration(decl) => self.compile_variable_declaration(decl)?,
             Statement::While(while_stmt) => self.compile_while_statement(while_stmt)?,
             Statement::For(for_stmt) => self.compile_for_statement(for_stmt)?,
-            Statement::ForIn(for_in) => {
-                self.compile_for_in_like(&for_in.left, &for_in.right, &for_in.body, for_in.line)?
-            }
-            Statement::ForOf(_) => {
-                // Compiling it as for-in would silently iterate keys.
-                return Err(Error::SyntaxError("for-of is not supported".into()));
-            }
+            Statement::ForIn(_) | Statement::ForOf(_) => self.compile_for_in_or_of(stmt)?,
             Statement::DoWhile(do_while) => self.compile_do_while_statement(do_while)?,
             Statement::Switch(switch_stmt) => self.compile_switch_statement(switch_stmt)?,
             Statement::Try(try_stmt) => self.compile_try_statement(try_stmt)?,
             // Applied before the body (see `compile_parameter_defaults`).
-            Statement::ParameterDefault(_) | Statement::ParameterRest(_) => {}
+            Statement::ParameterDefault(_)
+            | Statement::ParameterRest(_)
+            | Statement::ParameterPattern(_) => {}
             // Function declarations are instantiated when their scope is
             // entered; a block-level one Annex B.3.3 gives a `var` binding
             // is copied to it here.
@@ -2125,6 +2212,7 @@ impl<'i> Compiler<'i> {
             catch_target: None,
             finally_target: Some(cleanup as u32),
             stack_depth: depth,
+            depth_local: None,
         });
         Ok(())
     }
@@ -2163,7 +2251,21 @@ impl<'i> Compiler<'i> {
     /// its name lexically (ES2015 13.2.1.1, 14.1.2).
     fn compile_variable_declaration(&mut self, decl: &VariableDeclaration) -> Result<(), Error> {
         for declarator in &decl.declarations {
-            let name = &declarator.id.name;
+            let Pattern::Identifier(id) = &declarator.id else {
+                // A destructuring declaration (ES2015 13.3.2.4, 13.3.3).
+                let init = declarator.init.as_ref().ok_or_else(|| {
+                    Error::SyntaxError("Missing initializer in destructuring declaration".into())
+                })?;
+                self.compile_expression(init)?;
+                let mode = if decl.kind == VariableKind::Var {
+                    PatternMode::Var
+                } else {
+                    PatternMode::Init
+                };
+                self.compile_pattern(&declarator.id, mode)?;
+                continue;
+            };
+            let name = &id.name;
             if decl.kind == VariableKind::Var {
                 self.check_var_hoisting(name)?;
                 if let Some(init) = &declarator.init {
@@ -2525,22 +2627,13 @@ impl<'i> Compiler<'i> {
         line: u32,
     ) -> Result<(), Error> {
         if let ForInLeft::Declaration(decl) = left {
-            if decl.declarations.len() != 1 {
-                return Err(Error::SyntaxError(
-                    "Invalid left-hand side in for-in: expected one declaration".into(),
-                ));
-            }
-            if decl.kind != VariableKind::Var && decl.declarations[0].init.is_some() {
-                return Err(Error::SyntaxError(
-                    "for-in let/const declaration may not have an initializer".into(),
-                ));
-            }
+            self.check_for_declaration(decl, false)?;
         }
-        // `for (var k = init in o)` (ES3 12.6.4) runs the initialiser first.
+        // `for (var k = init in o)` (Annex B.3.6) runs the initialiser first.
         if let ForInLeft::Declaration(decl) = left
             && decl.kind == VariableKind::Var
             && let Some(VariableDeclarator {
-                id,
+                id: Pattern::Identifier(id),
                 init: Some(init),
             }) = decl.declarations.first()
         {
@@ -2548,11 +2641,11 @@ impl<'i> Compiler<'i> {
             self.compile_expression(init)?;
             self.emit_store_name(&id.name)?;
         }
-        let lexical_slot = match left {
+        let lexical_slots = match left {
             ForInLeft::Declaration(decl) if decl.kind != VariableKind::Var => {
-                Some(self.declare_lexical(decl, false)?[0] as u16)
+                self.declare_lexical(decl, false)?
             }
-            _ => None,
+            _ => Vec::new(),
         };
 
         let held = self.held_plus(2)?;
@@ -2569,58 +2662,7 @@ impl<'i> Compiler<'i> {
         ));
 
         // Store the key: [key] -> []
-        match left {
-            ForInLeft::Declaration(decl) => {
-                if let Some(declarator) = decl.declarations.first() {
-                    let name = &declarator.id.name;
-                    match lexical_slot {
-                        None => {
-                            self.check_var_hoisting(name)?;
-                            self.emit_store_name(name)?;
-                        }
-                        Some(slot) => {
-                            // A fresh binding for this iteration.
-                            self.emit(Instruction::with_operand(
-                                OpCode::ResetLexical,
-                                Operand::Local(slot),
-                            ));
-                            self.emit(Instruction::with_operand(
-                                OpCode::StoreLocal,
-                                Operand::Local(slot),
-                            ));
-                            self.scope.mark_initialized(usize::from(slot));
-                        }
-                    }
-                } else {
-                    self.emit(Instruction::simple(OpCode::Pop));
-                }
-            }
-            ForInLeft::Expression(Expression::Identifier(id)) => self.emit_store_name(&id.name)?,
-            ForInLeft::Expression(Expression::Member(member)) => {
-                // [key] -> [obj, key] -> SetProperty -> [key] -> []
-                self.compile_expression(&member.object)?;
-                self.emit(Instruction::simple(OpCode::Swap));
-                match &member.property {
-                    MemberProperty::Identifier(prop) => {
-                        let idx = self.string_constant(&prop.name);
-                        self.emit(Instruction::with_operand(
-                            OpCode::SetProperty,
-                            Operand::Property(idx),
-                        ));
-                    }
-                    MemberProperty::Expression(prop) => {
-                        self.compile_expression(prop)?;
-                        self.emit(Instruction::simple(OpCode::SetProperty));
-                    }
-                }
-                self.emit(Instruction::simple(OpCode::Pop));
-            }
-            ForInLeft::Expression(_) => {
-                return Err(Error::SyntaxError(
-                    "Invalid left-hand side in for-in".into(),
-                ));
-            }
-        }
+        self.compile_for_binding(left, &lexical_slots)?;
 
         self.compile_substatement(body, Substatement::Loop)?;
         // The back edge and `ForInDone` belong to the loop statement.
@@ -2847,6 +2889,7 @@ impl<'i> Compiler<'i> {
             catch_target,
             finally_target,
             stack_depth: depth,
+            depth_local: None,
         });
         Ok(())
     }
@@ -2854,14 +2897,15 @@ impl<'i> Compiler<'i> {
     /// Binds the catch parameter to a fresh slot and compiles the catch
     /// body, a block scope of its own.
     fn compile_catch_clause(&mut self, handler: &CatchClause) -> Result<(), Error> {
-        if let Some(param) = &handler.param {
+        if let Some(pattern @ (Pattern::Object(_) | Pattern::Array(_))) = &handler.param {
+            return self.compile_catch_pattern(pattern, handler);
+        }
+        let param = handler.param.as_ref().and_then(Pattern::as_identifier);
+        if let Some(param) = param {
             self.check_strict_binding(&param.name)?;
         }
         // An omitted parameter gets a slot no identifier can name.
-        let name = handler
-            .param
-            .as_ref()
-            .map_or_else(String::new, |p| p.name.clone());
+        let name = param.map_or_else(String::new, |p| p.name.clone());
         let slot = self.scope.declare(name, LocalKind::Catch)? as u16;
         self.scope.mark_initialized(usize::from(slot));
         self.emit(Instruction::with_operand(
@@ -2876,22 +2920,53 @@ impl<'i> Compiler<'i> {
         self.reset_completion()?;
         // The block may not declare the parameter's name lexically (ES2015
         // 13.15.1); a `var` may (Annex B.3.5).
-        if let Some(param) = &handler.param {
-            let body = &handler.body.body;
-            let clash = declarations::lexical_declarations(body)
-                .into_iter()
-                .flat_map(|decl| decl.declarations.iter())
-                .map(|declarator| &declarator.id.name)
-                .chain(
-                    declarations::block_functions(body)
-                        .into_iter()
-                        .map(|f| &f.id.name),
-                )
-                .any(|name| *name == param.name);
-            if clash {
-                return Err(redeclaration(&param.name));
-            }
+        if let Some(param) = param {
+            Self::check_catch_clash(&param.name, &handler.body.body)?;
         }
+        self.compile_block(&handler.body.body)
+    }
+
+    /// A `SyntaxError` if the catch block `body` declares the parameter
+    /// name `name` with `let`, `const` or a function (ES2015 13.15.1).
+    fn check_catch_clash(name: &str, body: &[Statement]) -> Result<(), Error> {
+        let clash = declarations::lexical_declarations(body)
+            .into_iter()
+            .flat_map(|decl| decl.declarations.iter())
+            .flat_map(|declarator| declarator.id.bound_names())
+            .map(|id| &id.name)
+            .chain(
+                declarations::block_functions(body)
+                    .into_iter()
+                    .map(|f| &f.id.name),
+            )
+            .any(|declared| declared == name);
+        if clash {
+            return Err(redeclaration(name));
+        }
+        Ok(())
+    }
+
+    /// A catch clause whose parameter is a destructuring pattern (ES2015
+    /// 13.15.7): its names are bound like `let` names, in their dead zone
+    /// until bound, and no `var` of the block may share one (Annex B.3.5
+    /// covers only a simple parameter).
+    fn compile_catch_pattern(
+        &mut self,
+        pattern: &Pattern,
+        handler: &CatchClause,
+    ) -> Result<(), Error> {
+        for id in pattern.bound_names() {
+            self.check_lexical_binding(&id.name)?;
+            Self::check_catch_clash(&id.name, &handler.body.body)?;
+            let slot = self.scope.declare(id.name.clone(), LocalKind::Let)?;
+            self.emit(Instruction::with_operand(
+                OpCode::ResetLexical,
+                Operand::Local(slot as u16),
+            ));
+        }
+        self.emit(Instruction::simple(OpCode::LoadException));
+        self.compile_pattern(pattern, PatternMode::Init)?;
+        self.reset_completion()?;
         self.compile_block(&handler.body.body)
     }
 
@@ -2945,6 +3020,9 @@ impl<'i> Compiler<'i> {
                 Ok(())
             }
             Expression::New(new_expr) => self.compile_new(new_expr),
+            Expression::Spread(_) | Expression::DestructuringAssignment(_) => {
+                self.compile_pattern_expression(expr)
+            }
         }
     }
 
@@ -3157,6 +3235,9 @@ impl<'i> Compiler<'i> {
 
     fn compile_call(&mut self, call: &CallExpression) -> Result<(), Error> {
         let opcode = self.compile_callee(&call.callee)?;
+        if Self::has_spread(&call.arguments) {
+            return self.compile_spread_call(call, opcode);
+        }
         let argc = self.compile_arguments(&call.arguments)?;
         if matches!(call.callee.as_ref(), Expression::Identifier(id) if id.name == "eval") {
             // Possibly a direct eval (ES5 15.1.2.1.1).
@@ -3178,6 +3259,35 @@ impl<'i> Compiler<'i> {
             return Ok(());
         }
         self.emit(Instruction::with_operand(opcode, argc));
+        Ok(())
+    }
+
+    /// The rest of a call whose arguments have a spread element, after its
+    /// callee (`opcode` says how): the arguments array, then the call. A
+    /// spread call of `eval` may still be a direct eval (ES2015 12.3.4.1).
+    #[inline(never)]
+    fn compile_spread_call(&mut self, call: &CallExpression, opcode: OpCode) -> Result<(), Error> {
+        self.compile_spread_arguments(&call.arguments)?;
+        if matches!(call.callee.as_ref(), Expression::Identifier(id) if id.name == "eval") {
+            let scope = self.eval_scope_here()?;
+            let scope = self
+                .bytecode
+                .add_constant(Constant::EvalScope(Arc::new(scope)));
+            let opcode = match opcode {
+                OpCode::Call => OpCode::CallEvalSpread,
+                _ => OpCode::CallMethodEvalSpread,
+            };
+            self.emit(Instruction::with_operand(
+                opcode,
+                Operand::Eval { argc: 0, scope },
+            ));
+            return Ok(());
+        }
+        let opcode = match opcode {
+            OpCode::Call => OpCode::CallSpread,
+            _ => OpCode::CallMethodSpread,
+        };
+        self.emit(Instruction::simple(opcode));
         Ok(())
     }
 
@@ -3317,6 +3427,9 @@ impl<'i> Compiler<'i> {
     /// elements are defined, never assigned, so nothing on
     /// `Array.prototype` is consulted.
     fn compile_array(&mut self, arr: &ArrayExpression) -> Result<(), Error> {
+        if has_spread_element(arr) {
+            return self.compile_spread_array(arr);
+        }
         for elem in &arr.elements {
             if let Some(expr) = elem {
                 self.compile_expression(expr)?;
@@ -3354,6 +3467,9 @@ impl<'i> Compiler<'i> {
     /// instead (B.3.1). A computed key is evaluated and converted to a
     /// property key before its value.
     fn compile_object(&mut self, obj: &ObjectExpression) -> Result<(), Error> {
+        if obj.duplicate_proto || obj.has_cover_initialized_name() {
+            return Err(object_literal_error(obj));
+        }
         self.emit(Instruction::simple(OpCode::NewObject));
 
         for prop in &obj.properties {
@@ -3830,6 +3946,9 @@ impl<'i> Compiler<'i> {
     /// Compile new expressions: `[ctor, args..] -> New(n) -> [object]`.
     fn compile_new(&mut self, new_expr: &NewExpression) -> Result<(), Error> {
         self.compile_expression(&new_expr.callee)?;
+        if Self::has_spread(&new_expr.arguments) {
+            return self.compile_spread_new(&new_expr.arguments);
+        }
         let argc = self.compile_arguments(&new_expr.arguments)?;
         self.emit(Instruction::with_operand(OpCode::New, argc));
         Ok(())
@@ -3842,6 +3961,27 @@ impl<'i> Compiler<'i> {
     fn emit(&mut self, instruction: Instruction) -> usize {
         self.bytecode.emit(instruction)
     }
+}
+
+/// Whether the array literal `arr` has a spread element.
+#[inline(never)]
+fn has_spread_element(arr: &ArrayExpression) -> bool {
+    arr.elements
+        .iter()
+        .any(|e| matches!(e, Some(Expression::Spread(_))))
+}
+
+/// The early error of an object literal that is not a destructuring
+/// pattern: a second `__proto__: v` (ES2015 B.3.1), or a
+/// CoverInitializedName, `{a = 1}` (12.2.6.1).
+#[inline(never)]
+fn object_literal_error(obj: &ObjectExpression) -> Error {
+    if obj.duplicate_proto {
+        return Error::SyntaxError(
+            "Duplicate __proto__ fields are not allowed in object literals".into(),
+        );
+    }
+    Error::SyntaxError("Invalid shorthand property initializer".into())
 }
 
 /// Adds `capture` to a function's captures (once), returning its index; a

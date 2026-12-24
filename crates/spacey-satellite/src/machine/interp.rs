@@ -705,7 +705,19 @@ impl Context {
         let Operand::Eval { argc, scope } = *operand(instruction) else {
             panic!("CallEval has operand {:?}", instruction.operand);
         };
-        let argc = argc as usize;
+        self.call_eval(template, argc as usize, scope, method)
+    }
+
+    /// A call that is a direct eval if its callee, under `argc` arguments
+    /// (and over the `this` value if `method`), is the realm's `eval`
+    /// (ES5 15.1.2.1.1); `scope` names its [`Constant::EvalScope`].
+    fn call_eval(
+        &mut self,
+        template: &FunctionTemplate,
+        argc: usize,
+        scope: u32,
+        method: bool,
+    ) -> JsResult<Flow> {
         let callee_at = self.vm.stack.len() - argc - 1;
         let eval = self.realm.intrinsic(Intrinsic::Eval);
         if self.vm.stack[callee_at].as_object() != Some(eval) {
@@ -930,7 +942,7 @@ impl Context {
                     .find(|h| in_protected_regions(h, pc))
                     .copied();
                 if let Some(handler) = handler {
-                    let depth = frame.stack_base + usize::from(handler.stack_depth);
+                    let depth = frame.stack_base + self.handler_depth(&handler);
                     self.vm.stack.truncate(depth);
                     // The value moves from the pending exception (a root)
                     // to the register or the stack (roots) without a
@@ -959,6 +971,115 @@ impl Context {
             self.pop_frame();
         }
         None
+    }
+
+    /// The operand-stack height (from the running frame's base) to which
+    /// `handler` truncates the stack: its static depth, or the one
+    /// `SaveDepth` stored in its local.
+    fn handler_depth(&self, handler: &Handler) -> usize {
+        let Some(slot) = handler.depth_local else {
+            return usize::from(handler.stack_depth);
+        };
+        let index = self.current_frame().locals_base + usize::from(slot);
+        let depth = match self.vm.locals[index] {
+            LocalSlot::Value(v) => v,
+            LocalSlot::Cell(cell) => cell.get(),
+        };
+        depth.as_number().expect("SaveDepth stored a height") as usize
+    }
+
+    /// The iterator record `[iterator, next]` under the top `above` slots.
+    fn iterator_record(&self, above: usize) -> (Gc<Object>, Value) {
+        let at = self.vm.stack.len() - above - 2;
+        let iterator = self.vm.stack[at].as_object().expect("an iterator record");
+        (iterator, self.vm.stack[at + 1])
+    }
+
+    /// Marks the iterator record under the top `above` slots done: its
+    /// `next` slot holds the hole value, which no script value is.
+    fn mark_iterator_done(&mut self, above: usize) {
+        let at = self.vm.stack.len() - above - 2;
+        self.vm.stack[at + 1] = Value::UNINITIALIZED;
+    }
+
+    /// `IteratorValue`: the next value of the record under the top `above`
+    /// slots for an array pattern (ES2015 12.14.5.3, 13.3.3.6), or
+    /// `undefined` once it is done.
+    fn op_iterator_value(&mut self, above: usize) -> JsResult<()> {
+        let (iterator, next) = self.iterator_record(above);
+        if next.is_uninitialized() {
+            self.push(Value::UNDEFINED);
+            return Ok(());
+        }
+        match self.iterator_step(iterator, next) {
+            Ok(Some(value)) => self.push(value),
+            Ok(None) => {
+                self.mark_iterator_done(above);
+                self.push(Value::UNDEFINED);
+            }
+            Err(e) => {
+                // An iterator whose `next` threw is not closed.
+                self.mark_iterator_done(above);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// `IteratorRest`: a new array of the values left in the record under
+    /// the top `above` slots (ES2015 12.14.5.3 step 4, 13.3.3.6).
+    fn op_iterator_rest(&mut self, above: usize) -> JsResult<()> {
+        let (iterator, next) = self.iterator_record(above);
+        let array = self.new_array(&[]);
+        self.push(Value::object(array));
+        if next.is_uninitialized() {
+            return Ok(());
+        }
+        let mut index = 0u64;
+        loop {
+            match self.iterator_step(iterator, next) {
+                Ok(Some(value)) => {
+                    let key = crate::machine::builtins::iterator::index_key_unrooted(self, index);
+                    let element = PropertyDescriptor::data(value, true, true, true);
+                    if !self.define_property(array, key, element)? {
+                        return Err(self.throw_error(ErrorKind::Range, "Invalid array length"));
+                    }
+                    index += 1;
+                }
+                Ok(None) => {
+                    self.mark_iterator_done(above + 1);
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.mark_iterator_done(above + 1);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// The length of an array that bytecode is building, which no script
+    /// has seen: its own `length`.
+    fn array_length_of(&mut self, array: Gc<Object>) -> JsResult<u64> {
+        let key = self.key("length");
+        let length = self.get(array, key)?;
+        Ok(length.as_number().expect("an array length") as u64)
+    }
+
+    /// Replaces the arguments array on top of the stack, which bytecode
+    /// built, by its elements, returning their count.
+    fn spread_arguments(&mut self) -> JsResult<usize> {
+        let array = self.peek(0).as_object().expect("an arguments array");
+        let length = self.array_length_of(array)?;
+        let mut elements = Vec::with_capacity(length as usize);
+        for i in 0..length {
+            let index = u32::try_from(i).expect("spread arguments fit an array");
+            elements.push(self.get(array, PropertyKey::Index(index))?);
+        }
+        // Nothing allocates between dropping the array and pushing them.
+        self.pop_n(1);
+        self.vm.stack.extend_from_slice(&elements);
+        Ok(elements.len())
     }
 
     fn push_completion(&mut self, completion: Completion) {
@@ -991,7 +1112,7 @@ impl Context {
         let Some(handler) = Self::finally_handler(template, frame.pc, None) else {
             return Flow::Return;
         };
-        let depth = frame.stack_base + usize::from(handler.stack_depth);
+        let depth = frame.stack_base + self.handler_depth(&handler);
         let value = self.pop();
         self.vm.stack.truncate(depth);
         self.push_completion(Completion::Return(value));
@@ -1004,9 +1125,8 @@ impl Context {
         let base = frame.stack_base;
         match Self::finally_handler(template, frame.pc, Some(target as usize)) {
             Some(handler) => {
-                self.vm
-                    .stack
-                    .truncate(base + usize::from(handler.stack_depth));
+                let handler_depth = self.handler_depth(&handler);
+                self.vm.stack.truncate(base + handler_depth);
                 self.push_completion(Completion::Jump { target, depth });
                 Flow::Jump(handler.finally_target.expect("a finally handler") as usize)
             }
@@ -1547,6 +1667,105 @@ impl Context {
                 }
             }
             OpCode::ForInDone => self.pop_n(2),
+            OpCode::GetIterator => {
+                let (iterator, next) = self.get_iterator(self.peek(0))?;
+                // Nothing allocates before both are on the stack.
+                let top = self.vm.stack.len() - 1;
+                self.vm.stack[top] = Value::object(iterator);
+                self.push(next);
+            }
+            OpCode::IteratorNext => {
+                let (iterator, next) = self.iterator_record(0);
+                match self.iterator_step(iterator, next)? {
+                    Some(value) => self.push(value),
+                    None => return Ok(Flow::Jump(jump_operand(instruction))),
+                }
+            }
+            OpCode::IteratorValue => self.op_iterator_value(count_operand(instruction))?,
+            OpCode::IteratorRest => self.op_iterator_rest(count_operand(instruction))?,
+            OpCode::IteratorClose => {
+                let (iterator, next) = self.iterator_record(0);
+                // Done first: a `return` that throws is not called again by
+                // the handler around the loop or pattern.
+                self.mark_iterator_done(0);
+                if !next.is_uninitialized() {
+                    self.iterator_close(iterator, false)?;
+                }
+                self.pop_n(2);
+            }
+            OpCode::IteratorCloseCompletion => {
+                let (iterator, next) = self.iterator_record(2);
+                let throwing = self.peek(1).as_number() == Some(1.0);
+                self.mark_iterator_done(2);
+                if !next.is_uninitialized() {
+                    self.iterator_close(iterator, throwing)?;
+                }
+                let len = self.vm.stack.len();
+                self.vm.stack.drain(len - 4..len - 2);
+            }
+            OpCode::SaveDepth => {
+                let height = self.vm.stack.len() - self.current_frame().stack_base;
+                self.store_local(
+                    index_operand(instruction) as u16,
+                    Value::number(height as f64),
+                );
+            }
+            OpCode::Pick => self.push(self.peek(count_operand(instruction))),
+            OpCode::RequireObjectCoercible => {
+                let v = self.peek(0);
+                if v.is_nullish() {
+                    let what = if v.is_undefined() {
+                        "undefined"
+                    } else {
+                        "null"
+                    };
+                    return Err(
+                        self.throw_error(ErrorKind::Type, &format!("Cannot destructure {what}"))
+                    );
+                }
+            }
+            OpCode::AppendElement => {
+                let array = self.peek(1).as_object().expect("an array being built");
+                let length = self.array_length_of(array)?;
+                let key = crate::machine::builtins::iterator::index_key_unrooted(self, length);
+                let element = PropertyDescriptor::data(self.peek(0), true, true, true);
+                if !self.define_property(array, key, element)? {
+                    return Err(self.throw_error(ErrorKind::Range, "Invalid array length"));
+                }
+                self.pop_n(1);
+            }
+            OpCode::AppendHole => {
+                let array = self.peek(0).as_object().expect("an array being built");
+                let length = self.array_length_of(array)?;
+                let key = self.key("length");
+                if !self.set(array, key, Value::number((length + 1) as f64))? {
+                    return Err(self.throw_error(ErrorKind::Range, "Invalid array length"));
+                }
+            }
+            OpCode::AppendSpread => {
+                let array = self.peek(1).as_object().expect("an array being built");
+                let length = self.array_length_of(array)?;
+                self.append_iterable(array, length, self.peek(0))?;
+                self.pop_n(1);
+            }
+            OpCode::CallSpread | OpCode::NewSpread => {
+                let argc = self.spread_arguments()?;
+                let base = self.vm.stack.len() - argc - 1;
+                self.vm.stack.insert(base, Value::UNDEFINED);
+                return self.invoke(base, op == OpCode::NewSpread);
+            }
+            OpCode::CallMethodSpread => {
+                let argc = self.spread_arguments()?;
+                let base = self.vm.stack.len() - argc - 2;
+                return self.invoke(base, false);
+            }
+            OpCode::CallEvalSpread | OpCode::CallMethodEvalSpread => {
+                let Operand::Eval { scope, .. } = *operand(instruction) else {
+                    panic!("CallEvalSpread has operand {:?}", instruction.operand);
+                };
+                let argc = self.spread_arguments()?;
+                return self.call_eval(template, argc, scope, op == OpCode::CallMethodEvalSpread);
+            }
         }
         Ok(Flow::Next)
     }
@@ -2190,7 +2409,7 @@ impl Context {
     /// looked up on its wrapper prototype without making a wrapper, and a
     /// getter found there gets the primitive as `this`. Other primitives go
     /// through a wrapper object.
-    fn get_value(&mut self, base: Value, key: PropertyKey) -> JsResult<Value> {
+    pub(crate) fn get_value(&mut self, base: Value, key: PropertyKey) -> JsResult<Value> {
         if let Some(o) = base.as_object() {
             return self.get(o, key);
         }

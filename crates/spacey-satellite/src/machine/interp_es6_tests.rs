@@ -1,6 +1,7 @@
-//! Script-level tests of ES2015 syntax and semantics: lexical scoping and
-//! the syntax of slice 2 (templates, object literals, rest parameters,
-//! `new.target`, function names and kinds). The
+//! Script-level tests of ES2015 syntax and semantics: lexical scoping, the
+//! syntax of slice 2 (templates, object literals, rest parameters,
+//! `new.target`, function names and kinds) and the iteration of slice 3
+//! (`for`-`of`, destructuring, spread). The
 //! behaviours script can check for itself are in `tests/es6_compliance.js`;
 //! these need several scripts of one realm, garbage collection or the
 //! completion value.
@@ -579,5 +580,148 @@ fn test_unmapped_arguments_of_non_simple_parameters_are_poisoned() {
     assert_eq!(
         ok("function s(a) { return arguments.callee === s; } s();"),
         "true"
+    );
+}
+
+/// An iterable whose iterator logs `return` calls to `log`, yields 1, 2, …
+/// up to `n`, and whose `return` throws when `throws` is set.
+const LOGGING_ITERABLE: &str = "
+    var log = [];
+    function iterable(n, throws) {
+        return { [Symbol.iterator]() {
+            var i = 0;
+            return {
+                next() { i++; return { value: i, done: i > n }; },
+                return() { log.push('return'); if (throws) { throw 'from return'; } return {}; },
+            };
+        } };
+    }
+";
+
+fn with_iterable(src: &str) -> String {
+    ok(&format!("{LOGGING_ITERABLE}{src}"))
+}
+
+#[test]
+fn test_for_of_completion_value() {
+    assert_eq!(ok("for (var x of [1, 2]) { x * 10; }"), "20");
+    assert_eq!(ok("1; for (var x of []) { x; }"), "undefined");
+    // `break` takes the value before it in its statement list; an `if`
+    // around it makes that `undefined` (ES2015 13.6.7).
+    assert_eq!(ok("for (var x of [1, 2, 3]) { x; break; }"), "1");
+    assert_eq!(
+        ok("for (var x of [1, 2, 3]) { if (x == 2) { break; } x; }"),
+        "undefined"
+    );
+}
+
+#[test]
+fn test_for_of_closes_the_iterator_on_abrupt_exits_only() {
+    for (body, expected) in [
+        ("for (var x of iterable(5)) { break; }", "return"),
+        ("for (var x of iterable(3)) { continue; }", ""),
+        ("for (var x of iterable(3)) {}", ""),
+        (
+            "(function () { for (var x of iterable(5)) { return; } })();",
+            "return",
+        ),
+        (
+            "try { for (var x of iterable(5)) { throw 1; } } catch (e) {}",
+            "return",
+        ),
+        (
+            "l: for (var y of [1]) { for (var x of iterable(5)) { continue l; } }",
+            "return",
+        ),
+        (
+            "for (var y of iterable(2)) { for (var x of iterable(5)) { break; } }",
+            "return,return",
+        ),
+    ] {
+        assert_eq!(
+            with_iterable(&format!("{body} log.join();")),
+            expected,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn test_a_throwing_return_is_called_once() {
+    // On `break` its error is the loop's; on a throw the body's error wins.
+    assert_eq!(
+        with_iterable(
+            "var e; try { for (var x of iterable(5, true)) { break; } } catch (err) { e = err; } \
+             e + ':' + log.join();"
+        ),
+        "from return:return"
+    );
+    assert_eq!(
+        with_iterable(
+            "var e; try { for (var x of iterable(5, true)) { throw 'body'; } } catch (err) { e = err; } \
+             e + ':' + log.join();"
+        ),
+        "body:return"
+    );
+    assert_eq!(
+        with_iterable(
+            "var e; try { var [a] = iterable(5, true); } catch (err) { e = err; } e + ':' + log.join();"
+        ),
+        "from return:return"
+    );
+}
+
+#[test]
+fn test_patterns_in_expressions_unwind_cleanly() {
+    // A pattern's handler depth is saved when it starts, so a throw in an
+    // expression with values under it leaves nothing behind.
+    assert_eq!(
+        with_iterable(
+            "var a, r = []; \
+             try { r.push(1, 2, [a, (void 0).p] = iterable(5)); } catch (e) { r.push(e.name); } \
+             r.join() + ':' + log.join();"
+        ),
+        "TypeError:return"
+    );
+    assert_eq!(
+        ok("var a, b, c; var r = 1 + ([a, [b, c]] = [1, [2, 3]]).length + a + b + c; r;"),
+        "9"
+    );
+    assert_eq!(
+        ok("function f(v) { var x, y; return 10 * ([x, y] = v, x + y); } f([1, 2]) + f([3, 4]);"),
+        "100"
+    );
+}
+
+#[test]
+fn test_iterators_survive_garbage_collection() {
+    assert_eq!(
+        crate::machine::interp::tests::ok_gc(
+            "var it = [1, 2, 3][Symbol.iterator](); it.next(); \
+             var s = 'a\\u{1F600}b'[Symbol.iterator](); s.next(); \
+             gc(); [...it].join() + ':' + [...s].length;"
+        ),
+        "2,3:2"
+    );
+}
+
+#[test]
+fn test_destructuring_errors() {
+    assert_eq!(err("var [a] = 1;"), "TypeError: number 1 is not iterable");
+    assert_eq!(
+        err("var {a} = undefined;"),
+        "TypeError: Cannot destructure undefined"
+    );
+    assert_eq!(
+        err("[a, b] = null;"),
+        "TypeError: object null is not iterable"
+    );
+    assert_eq!(
+        err("let [x = y, y] = [];"),
+        "ReferenceError: Cannot access 'y' before initialization"
+    );
+    assert_eq!(
+        err("f(...1); function f() {}"),
+        "TypeError: number 1 is not iterable"
     );
 }

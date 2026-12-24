@@ -33,9 +33,9 @@ impl VarNames {
         if decl.kind != VariableKind::Var {
             return;
         }
-        for declarator in &decl.declarations {
-            if self.seen.insert(declarator.id.name.clone()) {
-                self.order.push(declarator.id.name.clone());
+        for name in decl.declarations.iter().flat_map(|d| d.id.bound_names()) {
+            if self.seen.insert(name.name.clone()) {
+                self.order.push(name.name.clone());
             }
         }
     }
@@ -137,7 +137,8 @@ fn lexical_names(body: &[Statement], with_functions: bool) -> FxHashSet<&str> {
     let mut names: FxHashSet<&str> = lexical_declarations(body)
         .into_iter()
         .flat_map(|decl| decl.declarations.iter())
-        .map(|declarator| declarator.id.name.as_str())
+        .flat_map(|declarator| declarator.id.bound_names())
+        .map(|name| name.name.as_str())
         .collect();
     if with_functions {
         names.extend(
@@ -303,7 +304,8 @@ impl<'a> AnnexB<'a, '_> {
 fn declarator_names(decl: &VariableDeclaration) -> FxHashSet<&str> {
     decl.declarations
         .iter()
-        .map(|declarator| declarator.id.name.as_str())
+        .flat_map(|declarator| declarator.id.bound_names())
+        .map(|name| name.name.as_str())
         .collect()
 }
 
@@ -342,7 +344,8 @@ mod tests {
         assert_eq!(names(&top_level_functions(&program.body)), ["f", "g"]);
         let lexical: Vec<_> = lexical_declarations(&program.body)
             .iter()
-            .flat_map(|d| d.declarations.iter().map(|d| d.id.name.clone()))
+            .flat_map(|d| d.declarations.iter().flat_map(|d| d.id.bound_names()))
+            .map(|n| n.name.clone())
             .collect();
         assert_eq!(lexical, ["x", "y", "z"]);
     }

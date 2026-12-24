@@ -341,6 +341,93 @@ line2`, "line1\nline2", "templates may span lines");
 })();
 
 // =============================================================================
+// Section 3: Iteration (7.4, 12.2.5, 12.3.6, 12.14.5, 13.3.3, 13.7.5, 22.1.2.1,
+// 22.1.5, 21.1.5)
+// =============================================================================
+
+(function () {
+    // The iteration protocol.
+    var proto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+    assertEqual(proto[Symbol.iterator].call(proto), proto, "%IteratorPrototype% is its own iterator");
+    assertEqual(Array.prototype[Symbol.iterator], Array.prototype.values,
+        "Array.prototype[@@iterator] is values");
+    assertEqual(Object.prototype.toString.call([].keys()), "[object Array Iterator]",
+        "array iterators are tagged");
+    var it = [7].entries();
+    var first = it.next();
+    assertEqual(first.value.join() + ":" + first.done, "0,7:false", "entries yields index and value");
+    assertEqual(it.next().done, true, "an exhausted iterator is done");
+    var codePoints = [];
+    for (var c of "a\u{1F600}") {
+        codePoints.push(c.length);
+    }
+    assertEqual(codePoints.join(), "1,2", "strings iterate by code point");
+    assertEqual(Array.from({ length: 2, 0: "x", 1: "y" }).join(), "x,y", "Array.from reads array-likes");
+    assertEqual(Array.from([1, 2], function (v) { return v * 2; }).join(), "2,4",
+        "Array.from maps through iterables");
+    assertEqual((function () { return [...arguments].length; })(1, 2, 3), 3, "arguments is iterable");
+
+    // for-of.
+    var sum = 0;
+    for (let n of [1, 2, 3]) {
+        sum += n;
+    }
+    assertEqual(sum, 6, "for-of visits each value");
+    var closures = [];
+    for (let n of [1, 2]) {
+        closures.push(function () { return n; });
+    }
+    assertEqual(closures[0]() + closures[1](), 3, "for-of let makes a binding per iteration");
+    var closed = 0;
+    var iterable = { [Symbol.iterator]() {
+        return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } };
+    } };
+    for (var v of iterable) {
+        break;
+    }
+    assertEqual(closed, 1, "break closes the iterator");
+    assertThrows(TypeError, function () { for (var x of {}) {} }, "for-of needs an iterable");
+    assertSyntaxError("for (let a, b of c) {}", "for-of takes one binding");
+    assertSyntaxError("for (var x = 1 of []) {}", "for-of bindings take no initializer");
+
+    // Destructuring.
+    var [a, , b = 3, ...rest] = [1, 2, undefined, 4, 5];
+    assertEqual([a, b, rest.join()].join("|"), "1|3|4,5", "array patterns skip, default and gather");
+    var { p, q: { r }, s = 7, ["t" + 1]: t } = { p: 1, q: { r: 2 }, t1: 5 };
+    assertEqual([p, r, s, t].join(), "1,2,7,5", "object patterns nest, default and compute keys");
+    var x1 = 1, x2 = 2;
+    [x1, x2] = [x2, x1];
+    assertEqual(x1 + "," + x2, "2,1", "destructuring assignment swaps");
+    var o = {};
+    ({ a: o.first, b: o["second"] } = { a: 1, b: 2 });
+    assertEqual(o.first + o.second, 3, "assignment patterns store to members");
+    function params([m, n] = [1, 2], { k } = { k: 3 }, ...[last]) {
+        return m + n + k + (last || 0);
+    }
+    assertEqual(params() + ":" + params([10, 20], { k: 30 }, 40), "6:100", "parameters destructure");
+    assertEqual(params.length, 0, "a defaulted pattern parameter ends length");
+    try {
+        throw { code: 42 };
+    } catch ({ code }) {
+        assertEqual(code, 42, "catch parameters destructure");
+    }
+    var [f = function () {}] = [];
+    assertEqual(f.name, "f", "pattern defaults are named");
+    assertThrows(TypeError, function () { var { z } = null; }, "null cannot be destructured");
+    assertThrows(TypeError, function () { var [z] = 1; }, "an array pattern needs an iterable");
+    assertSyntaxError("({a = 1});", "a shorthand initializer needs a pattern");
+    assertSyntaxError("[...a, b] = c;", "a rest element is last");
+
+    // Spread.
+    assertEqual([0, ...[1, 2], ..."ab"].join(), "0,1,2,a,b", "array literals spread iterables");
+    assertEqual(Math.max(...[1, 5, 3]), 5, "calls spread arguments");
+    function Pair(x, y) { this.sum = x + y; }
+    assertEqual(new Pair(...[1, 2]).sum, 3, "new spreads arguments");
+    var obj = { v: 1, m(x, y) { return this.v + x + y; } };
+    assertEqual(obj.m(...[2, 3]), 6, "method calls keep this with spread");
+})();
+
+// =============================================================================
 // Final Summary
 // =============================================================================
 console.log("\n============================================================");

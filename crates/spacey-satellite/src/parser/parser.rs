@@ -211,8 +211,10 @@ struct Parameters {
     defaults: Vec<Statement>,
     /// Whether the last parameter is a rest parameter, `...name`.
     rest: bool,
-    /// Whether a parameter is a destructuring pattern.
-    pattern: bool,
+    /// The [`Statement::ParameterPattern`] of a destructuring rest
+    /// parameter, `...[a, b]`, which comes after the rest is gathered
+    /// (empty for a plain one).
+    rest_pattern: Vec<Statement>,
 }
 
 impl Parameters {
@@ -220,20 +222,17 @@ impl Parameters {
     /// statements for the start of its body: a [`Statement::ParameterDefault`]
     /// for each default value, then a [`Statement::ParameterRest`] for the
     /// rest parameter.
+    #[inline(never)]
     fn into_parts(self) -> Result<FunctionParts, Error> {
-        if self.pattern {
-            return Err(Error::SyntaxError(
-                "Destructuring parameters are not supported".into(),
-            ));
-        }
         let mut statements = self.defaults;
         if self.rest {
             let rest = self.names.last().expect("a rest parameter has a name");
             statements.push(Statement::ParameterRest(rest.clone()));
         }
+        statements.extend(self.rest_pattern);
         // A list that is not simple may not repeat a name (ES2015 14.1.2).
         if !statements.is_empty() {
-            reject_duplicate_parameters(&self.names)?;
+            reject_duplicate_names(&self.names, &statements)?;
         }
         Ok((self.names, statements))
     }
@@ -905,57 +904,121 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_variable_declaration(&mut self) -> Result<Statement, Error> {
-        let kind = match &self.current.kind {
-            TokenKind::Var => VariableKind::Var,
-            TokenKind::Let => VariableKind::Let,
-            TokenKind::Const => VariableKind::Const,
-            _ => return Err(Error::SyntaxError("Expected variable keyword".into())),
-        };
-        self.advance();
+        let decl = self.parse_variable_declaration_no_semi()?;
+        require_pattern_initializers(&decl)?;
+        self.consume_semicolon()?;
+        Ok(Statement::VariableDeclaration(decl))
+    }
 
-        let mut declarations = Vec::new();
-
-        loop {
-            let id = self.expect_identifier()?;
-            if self.is_typescript_mode() {
-                self.note_declared_name(&id, kind == VariableKind::Var);
-            }
-
-            // TypeScript: Skip type annotation (e.g., let x: number)
-            self.skip_definite_assignment();
-            let typed = self.check(&TokenKind::Colon);
-            self.skip_type_annotation()?;
-
-            let assertions = self.type_assertions;
-            let init = if self.check(&TokenKind::Equal) {
+    /// A binding target (ES2015 13.3.3): a name, or an object or array
+    /// binding pattern, whose names the code that binds them checks.
+    #[inline(never)]
+    fn parse_binding_target(&mut self) -> Result<Pattern, Error> {
+        self.guard_stack()?;
+        match self.current.kind {
+            TokenKind::LeftBracket => self.parse_array_binding_pattern(),
+            TokenKind::LeftBrace => self.parse_object_binding_pattern(),
+            // `var let of x`: `let` before a name reads as the keyword
+            // (see `next_token`), but is a name here; the compiler rejects
+            // it where it may not be one.
+            TokenKind::Let => {
                 self.advance();
-                Some(self.parse_assignment()?)
-            } else {
-                None
-            };
-            if kind == VariableKind::Const
-                && !typed
-                && assertions == self.type_assertions
-                && let Some(init) = &init
-            {
-                self.note_constant(&id, init, false);
+                Ok(Pattern::Identifier(Identifier { name: "let".into() }))
             }
+            _ => Ok(Pattern::Identifier(self.expect_identifier()?)),
+        }
+    }
 
-            declarations.push(VariableDeclarator { id, init });
+    /// A binding target and its default value, `target = value` (ES2015
+    /// 13.3.3 BindingElement).
+    fn parse_binding_element(&mut self) -> Result<PatternElement, Error> {
+        let target = self.parse_binding_target()?;
+        let default = if self.check(&TokenKind::Equal) {
+            self.advance();
+            Some(self.with_in_allowed(true, Self::parse_assignment)?)
+        } else {
+            None
+        };
+        Ok(PatternElement { target, default })
+    }
 
-            if !self.check(&TokenKind::Comma) {
+    /// `[a, , b = 1, ...rest]` (ES2015 13.3.3 ArrayBindingPattern).
+    fn parse_array_binding_pattern(&mut self) -> Result<Pattern, Error> {
+        self.advance(); // `[`
+        let mut elements = Vec::new();
+        let mut rest = None;
+        while !self.check(&TokenKind::RightBracket) {
+            if self.check(&TokenKind::Comma) {
+                self.advance();
+                elements.push(None);
+                continue;
+            }
+            if self.check(&TokenKind::Ellipsis) {
+                self.advance();
+                rest = Some(Box::new(self.parse_binding_target()?));
+                if !self.check(&TokenKind::RightBracket) {
+                    return Err(Error::SyntaxError(
+                        "Rest element must be last element".into(),
+                    ));
+                }
                 break;
             }
-            self.advance();
+            elements.push(Some(self.parse_binding_element()?));
+            if !self.check(&TokenKind::RightBracket) {
+                self.expect(&TokenKind::Comma)?;
+            }
         }
+        self.expect(&TokenKind::RightBracket)?;
+        Ok(Pattern::Array(ArrayPattern { elements, rest }))
+    }
 
-        self.consume_semicolon()?;
-
-        Ok(Statement::VariableDeclaration(VariableDeclaration {
-            line: 0,
-            kind,
-            declarations,
-        }))
+    /// `{a, b: c, d = 1}` (ES2015 13.3.3 ObjectBindingPattern).
+    fn parse_object_binding_pattern(&mut self) -> Result<Pattern, Error> {
+        self.advance(); // `{`
+        let mut properties = Vec::new();
+        while !self.check(&TokenKind::RightBrace) {
+            if self.is_typescript_mode() {
+                self.ts_keyword_as_identifier();
+            }
+            // Only an identifier may stand for itself.
+            let identifier = matches!(self.current.kind, TokenKind::Identifier(_));
+            let key = self.parse_property_name()?;
+            let (value, shorthand) = if self.check(&TokenKind::Colon) {
+                self.advance();
+                (self.parse_binding_element()?, false)
+            } else {
+                let PropertyKey::Identifier(id) = &key else {
+                    return Err(Error::SyntaxError(format!(
+                        "Expected Colon, found {:?}",
+                        self.current.kind
+                    )));
+                };
+                if !identifier {
+                    return Err(Error::SyntaxError(format!(
+                        "Unexpected keyword '{}'",
+                        id.name
+                    )));
+                }
+                let target = Pattern::Identifier(id.clone());
+                let default = if self.check(&TokenKind::Equal) {
+                    self.advance();
+                    Some(self.with_in_allowed(true, Self::parse_assignment)?)
+                } else {
+                    None
+                };
+                (PatternElement { target, default }, true)
+            };
+            properties.push(PatternProperty {
+                key,
+                value,
+                shorthand,
+            });
+            if !self.check(&TokenKind::RightBrace) {
+                self.expect(&TokenKind::Comma)?;
+            }
+        }
+        self.expect(&TokenKind::RightBrace)?;
+        Ok(Pattern::Object(ObjectPattern { properties }))
     }
 
     fn parse_function_declaration(&mut self) -> Result<Statement, Error> {
@@ -1100,14 +1163,12 @@ impl<'a> Parser<'a> {
         let mut params = Vec::new();
         let mut defaults = Vec::new();
         let mut rest = false;
-        let mut pattern = false;
+        // The pattern statement of the parameter being read, if it
+        // destructures, which follows its default value's.
+        let mut pattern = Vec::new();
 
         if !self.check(&TokenKind::RightParen) {
             loop {
-                if rest {
-                    // A destructuring rest parameter, which is refused.
-                    break;
-                }
                 // TypeScript: a `this: Type` parameter only types `this`.
                 if self.is_typescript_mode() && self.check(&TokenKind::This) {
                     self.advance();
@@ -1128,28 +1189,7 @@ impl<'a> Parser<'a> {
                     rest = true;
                 }
 
-                // TypeScript: a destructuring parameter, which only a
-                // signature without a body may have here (ES5 has none).
-                if self.is_typescript_mode()
-                    && matches!(
-                        self.current.kind,
-                        TokenKind::LeftBrace | TokenKind::LeftBracket
-                    )
-                {
-                    self.skip_balanced()?;
-                    self.skip_optional_type_annotation()?;
-                    pattern = true;
-                    if !self.check(&TokenKind::Comma) {
-                        break;
-                    }
-                    self.advance();
-                    if self.check(&TokenKind::RightParen) {
-                        break;
-                    }
-                    continue;
-                }
-
-                let name = self.expect_identifier()?;
+                let name = self.parse_parameter_target(params.len(), &mut pattern)?;
 
                 // TypeScript: skip optional marker and type annotation
                 self.skip_optional_type_annotation()?;
@@ -1177,6 +1217,7 @@ impl<'a> Parser<'a> {
                         value,
                     }));
                 }
+                defaults.append(&mut pattern);
                 params.push(name);
 
                 if !self.check(&TokenKind::Comma) {
@@ -1194,8 +1235,28 @@ impl<'a> Parser<'a> {
             names: params,
             defaults,
             rest,
-            pattern,
+            rest_pattern: pattern,
         })
+    }
+
+    /// The target of parameter `index`: its name, or for a destructuring
+    /// parameter, which binds its pattern from a hidden slot, the slot's
+    /// name, with its [`Statement::ParameterPattern`] pushed to `pattern`.
+    /// Out of line, keeping [`Parser::parse_parameters`]' frame small.
+    #[inline(never)]
+    fn parse_parameter_target(
+        &mut self,
+        index: usize,
+        pattern: &mut Vec<Statement>,
+    ) -> Result<Identifier, Error> {
+        if !matches!(
+            self.current.kind,
+            TokenKind::LeftBrace | TokenKind::LeftBracket
+        ) {
+            return self.expect_identifier();
+        }
+        let target = self.parse_binding_target()?;
+        Ok(parameter_pattern(index, target, pattern))
     }
 
     fn parse_function_body(&mut self) -> Result<Vec<Statement>, Error> {
@@ -1683,9 +1744,9 @@ impl<'a> Parser<'a> {
                     right,
                     body,
                 }));
-            } else if self.check_identifier("of") {
+            } else if self.check_contextual("of") {
                 self.advance();
-                let right = self.parse_expression()?;
+                let right = self.with_in_allowed(true, Self::parse_assignment)?;
                 self.expect(&TokenKind::RightParen)?;
                 let body = Box::new(self.parse_substatement()?);
                 return Ok(Statement::ForOf(ForOfStatement {
@@ -1697,6 +1758,7 @@ impl<'a> Parser<'a> {
             }
 
             // Regular for loop with declaration
+            require_pattern_initializers(&decl)?;
             self.expect(&TokenKind::Semicolon)?;
             let test = if self.check(&TokenKind::Semicolon) {
                 None
@@ -1725,27 +1787,40 @@ impl<'a> Parser<'a> {
         let init = if self.check(&TokenKind::Semicolon) {
             None
         } else {
+            let starts_async = self.check_contextual("async");
             let expr = self.with_in_allowed(false, Self::parse_expression)?;
+            // `for (async of x)` would read as an async arrow head (ES2017
+            // 13.7.5's lookahead ∉ {async of}); `for ((async) of x)` is fine.
+            if starts_async
+                && matches!(&expr, Expression::Identifier(id) if id.name == "async")
+                && self.check_contextual("of")
+            {
+                return Err(Error::SyntaxError(
+                    "The left-hand side of a for-of loop may not be 'async'".into(),
+                ));
+            }
 
             // Check if this is for-in or for-of with expression
             if self.check(&TokenKind::In) {
                 self.advance();
+                let left = for_in_left(expr)?;
                 let right = self.parse_expression()?;
                 self.expect(&TokenKind::RightParen)?;
                 let body = Box::new(self.parse_substatement()?);
                 return Ok(Statement::ForIn(ForInStatement {
                     line: 0,
-                    left: ForInLeft::Expression(expr),
+                    left,
                     right,
                     body,
                 }));
-            } else if self.check_identifier("of") {
+            } else if self.check_contextual("of") {
                 self.advance();
-                let right = self.parse_expression()?;
+                let left = for_in_left(expr)?;
+                let right = self.with_in_allowed(true, Self::parse_assignment)?;
                 self.expect(&TokenKind::RightParen)?;
                 let body = Box::new(self.parse_substatement()?);
                 return Ok(Statement::ForOf(ForOfStatement {
-                    left: ForInLeft::Expression(expr),
+                    left,
                     right,
                     body,
                     is_await: false,
@@ -1803,12 +1878,15 @@ impl<'a> Parser<'a> {
             self.advance();
             let param = if self.check(&TokenKind::LeftParen) {
                 self.advance();
-                let id = self.expect_identifier()?;
+                let param = self.parse_binding_target()?;
                 // TypeScript: `catch (e: unknown)`.
                 self.skip_type_annotation()?;
                 self.expect(&TokenKind::RightParen)?;
-                self.note_parameters(std::slice::from_ref(&id));
-                Some(id)
+                let names: Vec<Identifier> = param.bound_names().into_iter().cloned().collect();
+                // ES2015 13.15.1: the names may not repeat.
+                reject_duplicate_parameters(&names)?;
+                self.note_parameters(&names);
+                Some(param)
             } else {
                 None
             };
@@ -1895,6 +1973,12 @@ impl<'a> Parser<'a> {
         matches!(&self.current.kind, TokenKind::Identifier(s) if s == name)
     }
 
+    /// Whether the current token is the contextual keyword `name` spelled
+    /// without escapes, which a keyword may not have (ES2015 11.6.2).
+    fn check_contextual(&self, name: &str) -> bool {
+        self.check_identifier(name) && self.current.span.end - self.current.span.start == name.len()
+    }
+
     fn parse_variable_declaration_no_semi(&mut self) -> Result<VariableDeclaration, Error> {
         let kind = match &self.current.kind {
             TokenKind::Var => VariableKind::Var,
@@ -1907,9 +1991,11 @@ impl<'a> Parser<'a> {
         let mut declarations = Vec::new();
 
         loop {
-            let id = self.expect_identifier()?;
+            let id = self.parse_binding_target()?;
             if self.is_typescript_mode() {
-                self.note_declared_name(&id, kind == VariableKind::Var);
+                for name in id.bound_names() {
+                    self.note_declared_name(name, kind == VariableKind::Var);
+                }
             }
 
             // TypeScript: Skip type annotation
@@ -1928,8 +2014,9 @@ impl<'a> Parser<'a> {
                 && !typed
                 && assertions == self.type_assertions
                 && let Some(init) = &init
+                && let Pattern::Identifier(name) = &id
             {
-                self.note_constant(&id, init, false);
+                self.note_constant(name, init, false);
             }
 
             declarations.push(VariableDeclarator { id, init });
@@ -2031,8 +2118,13 @@ impl<'a> Parser<'a> {
         self.guard_stack()?;
         // A name that starts with `(` is in parentheses.
         let opens_paren = self.check(&TokenKind::LeftParen);
-        let expr = self.parse_conditional()?;
+        let mut expr = self.parse_conditional()?;
 
+        if self.check(&TokenKind::Equal) && is_pattern_literal(&expr) {
+            // Out of line, and through the one exit below, keeping this
+            // frame, which every nested expression repeats, small.
+            return self.parse_destructuring_assignment(&mut expr);
+        }
         if let Some(operator) = assignment_operator(&self.current.kind) {
             self.advance();
             let value = self.parse_assignment()?;
@@ -2041,10 +2133,49 @@ impl<'a> Parser<'a> {
                 parenthesized: opens_paren && matches!(expr, Expression::Identifier(_)),
                 left: Box::new(expr),
                 right: Box::new(value),
+                in_parens: false,
             }));
         }
 
         Ok(expr)
+    }
+
+    /// An element of an array literal or an argument list: an assignment
+    /// expression or a spread element, `...xs`.
+    #[inline(always)]
+    fn parse_element(&mut self) -> Result<Expression, Error> {
+        if self.check(&TokenKind::Ellipsis) {
+            return self.parse_spread();
+        }
+        self.parse_assignment()
+    }
+
+    /// `...xs` (ES2015 12.2.5 SpreadElement, 12.3 arguments).
+    #[inline(never)]
+    fn parse_spread(&mut self) -> Result<Expression, Error> {
+        self.advance(); // `...`
+        Ok(Expression::Spread(Box::new(self.parse_assignment()?)))
+    }
+
+    /// `pattern = value` where the object or array literal `target` (which
+    /// is taken) is the pattern, at the `=` (ES2015 12.14.1). Out of line,
+    /// and taking `target` by reference, keeping
+    /// [`Parser::parse_assignment`]'s frame small.
+    #[inline(never)]
+    fn parse_destructuring_assignment(
+        &mut self,
+        target: &mut Expression,
+    ) -> Result<Expression, Error> {
+        self.advance(); // `=`
+        let pattern = assignment_pattern(std::mem::replace(target, Expression::This))?;
+        let value = self.parse_assignment()?;
+        Ok(Expression::DestructuringAssignment(Box::new(
+            DestructuringAssignment {
+                pattern,
+                value,
+                in_parens: false,
+            },
+        )))
     }
 
     /// Parse conditional (ternary) expression: test ? consequent : alternate
@@ -2284,7 +2415,7 @@ impl<'a> Parser<'a> {
 
         if !self.check(&TokenKind::RightParen) {
             loop {
-                args.push(self.parse_assignment()?);
+                args.push(self.parse_element()?);
                 if !self.check(&TokenKind::Comma) {
                     break;
                 }
@@ -2473,6 +2604,7 @@ impl<'a> Parser<'a> {
                 if !self.check(&TokenKind::Ellipsis) {
                     self.expect(&TokenKind::RightParen)?;
                     if !self.check(&TokenKind::Arrow) {
+                        mark_parenthesized(&mut expr);
                         return Ok(Parenthesized::Expression(expr));
                     }
                 }
@@ -2514,7 +2646,7 @@ impl<'a> Parser<'a> {
         mut defaults: Vec<Statement>,
     ) -> Result<FunctionParts, Error> {
         self.advance(); // `...`
-        let rest = self.expect_identifier()?;
+        let target = self.parse_binding_target()?;
         if self.check(&TokenKind::Equal) {
             return Err(Error::SyntaxError(
                 "Rest parameter may not have a default initializer".into(),
@@ -2529,8 +2661,14 @@ impl<'a> Parser<'a> {
         if !self.check(&TokenKind::Arrow) {
             return Err(Error::SyntaxError("Expected '=>'".into()));
         }
+        let mut pattern = Vec::new();
+        let rest = match target {
+            Pattern::Identifier(id) => id,
+            target => parameter_pattern(params.len(), target, &mut pattern),
+        };
         params.push(rest.clone());
         defaults.push(Statement::ParameterRest(rest));
+        defaults.append(&mut pattern);
         Ok((params, defaults))
     }
 
@@ -2841,7 +2979,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Expression, Error> {
         // TypeScript: skip return type annotation before '=>'
         self.skip_return_type()?;
-        reject_duplicate_parameters(&params)?;
+        reject_duplicate_names(&params, &defaults)?;
         // ArrowParameters [no LineTerminator here] => (ES2015 14.2).
         if self.newline_before() {
             return Err(Error::SyntaxError(
@@ -3055,42 +3193,48 @@ impl<'a> Parser<'a> {
     fn parse_array_literal(&mut self) -> Result<Expression, Error> {
         self.advance(); // consume '['
         let mut elements = Vec::new();
+        let mut trailing_comma = false;
 
         while !self.check(&TokenKind::RightBracket) && !self.is_at_end() {
             if self.check(&TokenKind::Comma) {
                 elements.push(None); // Hole in array
             } else {
-                elements.push(Some(self.parse_assignment()?));
+                elements.push(Some(self.parse_element()?));
             }
 
+            trailing_comma = false;
             if !self.check(&TokenKind::RightBracket) {
                 self.expect(&TokenKind::Comma)?;
+                trailing_comma = true;
             }
         }
 
         self.expect(&TokenKind::RightBracket)?;
 
-        Ok(Expression::Array(ArrayExpression { elements }))
+        Ok(Expression::Array(ArrayExpression {
+            elements,
+            parenthesized: false,
+            trailing_comma,
+        }))
     }
 
     fn parse_object_literal(&mut self) -> Result<Expression, Error> {
         self.advance(); // consume '{'
         let mut properties = Vec::new();
         let mut has_proto = false;
+        let mut duplicate_proto = false;
 
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
             let property = self.parse_property_definition()?;
-            // `__proto__: v` sets the prototype, once (ES2015 B.3.1).
+            // `__proto__: v` sets the prototype, once (ES2015 B.3.1); the
+            // compiler reports a second one unless the literal turns out
+            // to be a destructuring pattern.
             if property.kind == PropertyKind::Init
                 && !property.shorthand
                 && !property.method
                 && is_proto_key(&property.key)
             {
-                if has_proto {
-                    return Err(Error::SyntaxError(
-                        "Duplicate __proto__ fields are not allowed in object literals".into(),
-                    ));
-                }
+                duplicate_proto |= has_proto;
                 has_proto = true;
             }
             properties.push(property);
@@ -3102,7 +3246,11 @@ impl<'a> Parser<'a> {
 
         self.expect(&TokenKind::RightBrace)?;
 
-        Ok(Expression::Object(ObjectExpression { properties }))
+        Ok(Expression::Object(ObjectExpression {
+            properties,
+            parenthesized: false,
+            duplicate_proto,
+        }))
     }
 
     /// A PropertyDefinition of an object literal (ES2015 12.2.6): `name:
@@ -3173,11 +3321,7 @@ impl<'a> Parser<'a> {
         match key {
             PropertyKey::Identifier(id) if identifier => {
                 if self.check(&TokenKind::Equal) {
-                    // CoverInitializedName: only a destructuring pattern
-                    // may have one.
-                    return Err(Error::SyntaxError(
-                        "Invalid shorthand property initializer".into(),
-                    ));
+                    return self.parse_cover_initialized_name(id);
                 }
                 Ok(Property {
                     key: PropertyKey::Identifier(id.clone()),
@@ -3192,6 +3336,29 @@ impl<'a> Parser<'a> {
                 self.current.kind
             ))),
         }
+    }
+
+    /// CoverInitializedName, `{a = 1}`, at the `=` after the name `id`:
+    /// only a destructuring pattern may have one, which the compiler checks
+    /// once the literal is known not to be one. Out of line, keeping
+    /// [`Parser::parse_property_definition`]'s frame small.
+    #[inline(never)]
+    fn parse_cover_initialized_name(&mut self, id: Identifier) -> Result<Property, Error> {
+        self.advance(); // `=`
+        let value = self.with_in_allowed(true, Self::parse_assignment)?;
+        Ok(Property {
+            key: PropertyKey::Identifier(id.clone()),
+            value: Expression::Assignment(AssignmentExpression {
+                operator: AssignmentOperator::Assign,
+                left: Box::new(Expression::Identifier(id)),
+                right: Box::new(value),
+                parenthesized: false,
+                in_parens: false,
+            }),
+            shorthand: true,
+            method: false,
+            kind: PropertyKind::Init,
+        })
     }
 
     /// A PropertyName (ES2015 12.2.6): an IdentifierName (reserved words
@@ -3235,7 +3402,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LeftParen)?;
         let (params, defaults) = self.parse_parameters()?.into_parts()?;
         self.expect(&TokenKind::RightParen)?;
-        reject_duplicate_parameters(&params)?;
+        reject_duplicate_names(&params, &defaults)?;
         self.parse_method_body(params, defaults, start)
     }
 
@@ -4906,7 +5073,7 @@ impl<'a> Parser<'a> {
         Ok(Statement::VariableDeclaration(VariableDeclaration {
             kind: VariableKind::Var,
             declarations: vec![VariableDeclarator {
-                id,
+                id: Pattern::Identifier(id),
                 init: Some(init),
             }],
             line,
@@ -5102,25 +5269,44 @@ impl<'a> Parser<'a> {
             match statement {
                 Statement::VariableDeclaration(declaration) => {
                     for declarator in declaration.declarations {
+                        let Pattern::Identifier(id) = declarator.id else {
+                            // `export const {a, b} = o`: each name is a
+                            // property of the namespace object.
+                            for id in declarator.id.bound_names() {
+                                exported.insert(id.name.clone());
+                            }
+                            if let Some(init) = declarator.init {
+                                let pattern = qualify_pattern(declarator.id, name);
+                                body.push(expression_statement(
+                                    Expression::DestructuringAssignment(Box::new(
+                                        DestructuringAssignment {
+                                            pattern,
+                                            value: init,
+                                            in_parens: false,
+                                        },
+                                    )),
+                                ));
+                            }
+                            continue;
+                        };
                         // An exported `const` of a constant value.
                         let constant = match self
                             .enum_scopes
                             .last()
-                            .and_then(|scope| scope.names.get(&declarator.id.name))
+                            .and_then(|scope| scope.names.get(&id.name))
                         {
                             Some(Binding::Const(value)) => Some(value.clone()),
                             _ => None,
                         };
                         if let Some(value) = constant {
-                            let key =
-                                format!("{}.{}", self.namespace_path.join("."), declarator.id.name);
+                            let key = format!("{}.{}", self.namespace_path.join("."), id.name);
                             self.namespace_consts.insert(key, value);
                         }
                         if let Some(init) = declarator.init {
-                            let property = member(ident(name), &declarator.id);
+                            let property = member(ident(name), &id);
                             body.push(expression_statement(assign(property, init)));
                         }
-                        exported.insert(declarator.id.name);
+                        exported.insert(id.name);
                     }
                 }
                 Statement::FunctionDeclaration(ref function) => {
@@ -6238,7 +6424,7 @@ fn exported_names(statement: &Statement) -> Vec<Identifier> {
         Statement::VariableDeclaration(declaration) => declaration
             .declarations
             .iter()
-            .map(|declarator| declarator.id.clone())
+            .flat_map(|declarator| declarator.id.bound_names().into_iter().cloned())
             .collect(),
         Statement::FunctionDeclaration(function) => vec![function.id.clone()],
         // An enum or a namespace becomes a block that starts with its `var`.
@@ -6278,6 +6464,52 @@ fn is_proto_key(key: &PropertyKey) -> bool {
     }
 }
 
+/// The hidden name of the slot of destructuring parameter `index` (see
+/// [`ParameterPattern`]): no identifier starts with `#`.
+fn hidden_parameter(index: usize) -> Identifier {
+    Identifier {
+        name: format!("#p{index}"),
+    }
+}
+
+/// Destructuring parameter `index`: the hidden name of its slot, with the
+/// [`Statement::ParameterPattern`] that binds `target` from it pushed to
+/// `statements`.
+#[inline(never)]
+fn parameter_pattern(index: usize, target: Pattern, statements: &mut Vec<Statement>) -> Identifier {
+    let name = hidden_parameter(index);
+    statements.push(Statement::ParameterPattern(ParameterPattern {
+        name: name.clone(),
+        pattern: target,
+    }));
+    name
+}
+
+/// The names a parameter list binds: its parameters' names but the hidden
+/// ones of destructuring parameters, whose patterns' names take their
+/// places, from the `statements` for the start of the body.
+fn parameter_names(params: &[Identifier], statements: &[Statement]) -> Vec<Identifier> {
+    let mut names: Vec<Identifier> = params
+        .iter()
+        .filter(|p| !p.name.starts_with('#'))
+        .cloned()
+        .collect();
+    for statement in statements {
+        if let Statement::ParameterPattern(p) = statement {
+            names.extend(p.pattern.bound_names().into_iter().cloned());
+        }
+    }
+    names
+}
+
+/// [`reject_duplicate_parameters`] of the names the parameters `params`
+/// and the statements for the start of the body `statements` bind (see
+/// [`parameter_names`]). Out of line, keeping its callers' frames small.
+#[inline(never)]
+fn reject_duplicate_names(params: &[Identifier], statements: &[Statement]) -> Result<(), Error> {
+    reject_duplicate_parameters(&parameter_names(params, statements))
+}
+
 /// Arrow functions, and functions with parameter defaults, may not repeat
 /// a parameter name, even outside strict code (ES2015 14.1.2, 14.2.1).
 #[inline(never)]
@@ -6289,6 +6521,205 @@ fn reject_duplicate_parameters(params: &[Identifier]) -> Result<(), Error> {
     Err(Error::SyntaxError(
         "Duplicate parameter name not allowed in this context".into(),
     ))
+}
+
+/// Whether `expr` is an object or array literal not in parentheses, which
+/// becomes a destructuring pattern when `=` follows (ES2015 12.14.1).
+fn is_pattern_literal(expr: &Expression) -> bool {
+    matches!(
+        expr,
+        Expression::Array(ArrayExpression {
+            parenthesized: false,
+            ..
+        }) | Expression::Object(ObjectExpression {
+            parenthesized: false,
+            ..
+        })
+    )
+}
+
+/// Notes that `expr` was written in parentheses where that rules it out
+/// as a destructuring pattern or element: `[({a})] = xs`, `[(a = 1)] = xs`.
+#[inline(never)]
+fn mark_parenthesized(expr: &mut Expression) {
+    match expr {
+        Expression::Array(a) => a.parenthesized = true,
+        Expression::Object(o) => o.parenthesized = true,
+        Expression::Assignment(a) => a.in_parens = true,
+        Expression::DestructuringAssignment(d) => d.in_parens = true,
+        _ => {}
+    }
+}
+
+/// Whether a pattern converted from an expression is an assignment
+/// pattern, whose targets may be members, or a binding pattern (of an
+/// arrow function's parameters), whose targets are names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatternKind {
+    Assignment,
+    Binding,
+}
+
+/// The assignment pattern that the object or array literal `expr` stands
+/// for (ES2015 12.14.5 AssignmentPattern).
+fn assignment_pattern(expr: Expression) -> Result<Pattern, Error> {
+    expression_pattern(expr, PatternKind::Assignment)
+}
+
+/// The binding pattern that the object or array literal `expr`, in an
+/// arrow function's parameters, stands for (ES2015 14.2.9).
+fn binding_pattern(expr: Expression) -> Result<Pattern, Error> {
+    expression_pattern(expr, PatternKind::Binding)
+}
+
+/// A `SyntaxError` unless every target of `pattern` is a name.
+fn require_binding_pattern(pattern: &Pattern) -> Result<(), Error> {
+    let member = match pattern {
+        Pattern::Identifier(_) => false,
+        Pattern::Expression(_) => true,
+        Pattern::Object(object) => {
+            for property in &object.properties {
+                require_binding_pattern(&property.value.target)?;
+            }
+            false
+        }
+        Pattern::Array(array) => {
+            for element in array.elements.iter().flatten() {
+                require_binding_pattern(&element.target)?;
+            }
+            if let Some(rest) = &array.rest {
+                require_binding_pattern(rest)?;
+            }
+            false
+        }
+    };
+    if member {
+        return Err(invalid_destructuring_target());
+    }
+    Ok(())
+}
+
+fn invalid_destructuring_target() -> Error {
+    Error::SyntaxError("Invalid destructuring assignment target".into())
+}
+
+/// The pattern that `expr` stands for as a destructuring target.
+#[inline(never)]
+fn expression_pattern(expr: Expression, kind: PatternKind) -> Result<Pattern, Error> {
+    match expr {
+        Expression::Array(array) if !array.parenthesized => array_pattern(array, kind),
+        Expression::Object(object) if !object.parenthesized => object_pattern(object, kind),
+        Expression::Identifier(id) => Ok(Pattern::Identifier(id)),
+        Expression::Member(_) if kind == PatternKind::Assignment => {
+            Ok(Pattern::Expression(Box::new(expr)))
+        }
+        _ => Err(invalid_destructuring_target()),
+    }
+}
+
+/// The element (target and default value) that `expr` stands for in a
+/// destructuring pattern: `target = default` or a bare target.
+fn pattern_element(expr: Expression, kind: PatternKind) -> Result<PatternElement, Error> {
+    match expr {
+        Expression::Assignment(assignment)
+            if assignment.operator == AssignmentOperator::Assign && !assignment.in_parens =>
+        {
+            // `[(a) = 1]` assigns to a parenthesized name, which only an
+            // assignment pattern may do.
+            if assignment.parenthesized && kind == PatternKind::Binding {
+                return Err(invalid_destructuring_target());
+            }
+            Ok(PatternElement {
+                target: expression_pattern(*assignment.left, kind)?,
+                default: Some(*assignment.right),
+            })
+        }
+        Expression::DestructuringAssignment(assignment) if !assignment.in_parens => {
+            let DestructuringAssignment { pattern, value, .. } = *assignment;
+            if kind == PatternKind::Binding {
+                require_binding_pattern(&pattern)?;
+            }
+            Ok(PatternElement {
+                target: pattern,
+                default: Some(value),
+            })
+        }
+        other => Ok(PatternElement {
+            target: expression_pattern(other, kind)?,
+            default: None,
+        }),
+    }
+}
+
+/// The array pattern that the literal `array` stands for.
+fn array_pattern(array: ArrayExpression, kind: PatternKind) -> Result<Pattern, Error> {
+    let count = array.elements.len();
+    let mut elements = Vec::with_capacity(count);
+    let mut rest = None;
+    for (i, element) in array.elements.into_iter().enumerate() {
+        match element {
+            None => elements.push(None),
+            Some(Expression::Spread(target)) => {
+                if i + 1 != count || array.trailing_comma {
+                    return Err(Error::SyntaxError(
+                        "Rest element must be last element".into(),
+                    ));
+                }
+                rest = Some(Box::new(expression_pattern(*target, kind)?));
+            }
+            Some(element) => elements.push(Some(pattern_element(element, kind)?)),
+        }
+    }
+    Ok(Pattern::Array(ArrayPattern { elements, rest }))
+}
+
+/// The object pattern that the literal `object` stands for.
+fn object_pattern(object: ObjectExpression, kind: PatternKind) -> Result<Pattern, Error> {
+    let mut properties = Vec::with_capacity(object.properties.len());
+    for property in object.properties {
+        if property.method || property.kind != PropertyKind::Init {
+            return Err(invalid_destructuring_target());
+        }
+        properties.push(PatternProperty {
+            key: property.key,
+            value: pattern_element(property.value, kind)?,
+            shorthand: property.shorthand,
+        });
+    }
+    Ok(Pattern::Object(ObjectPattern { properties }))
+}
+
+/// The left-hand side of a `for`-`in`/`of` statement written as the
+/// expression `expr`: an object or array literal is an assignment pattern
+/// (ES2015 13.7.5.1).
+fn for_in_left(expr: Expression) -> Result<ForInLeft, Error> {
+    match expr {
+        Expression::Array(ArrayExpression {
+            parenthesized: false,
+            ..
+        })
+        | Expression::Object(ObjectExpression {
+            parenthesized: false,
+            ..
+        }) => Ok(ForInLeft::Pattern(assignment_pattern(expr)?)),
+        other => Ok(ForInLeft::Expression(other)),
+    }
+}
+
+/// A `SyntaxError` for a declarator of `decl` with a destructuring
+/// pattern and no initializer, which only a `for`-`in`/`of` head may have
+/// (ES2015 13.3.2.1, 13.3.3).
+fn require_pattern_initializers(decl: &VariableDeclaration) -> Result<(), Error> {
+    if decl
+        .declarations
+        .iter()
+        .any(|d| d.init.is_none() && !matches!(d.id, Pattern::Identifier(_)))
+    {
+        return Err(Error::SyntaxError(
+            "Missing initializer in destructuring declaration".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The block body of an arrow function, with its parameter defaults.
@@ -6395,6 +6826,38 @@ fn arrow_parameters(expr: Expression) -> Result<(Vec<Identifier>, Vec<Statement>
     for expression in expressions {
         match expression {
             Expression::Identifier(id) => params.push(id),
+            // A destructuring parameter, `([a, b]) => a`.
+            Expression::Array(ArrayExpression {
+                parenthesized: false,
+                ..
+            })
+            | Expression::Object(ObjectExpression {
+                parenthesized: false,
+                ..
+            }) => {
+                let pattern = binding_pattern(expression)?;
+                let name = hidden_parameter(params.len());
+                defaults.push(Statement::ParameterPattern(ParameterPattern {
+                    name: name.clone(),
+                    pattern,
+                }));
+                params.push(name);
+            }
+            // With a default value, `([a] = []) => a`.
+            Expression::DestructuringAssignment(assignment) if !assignment.in_parens => {
+                let DestructuringAssignment { pattern, value, .. } = *assignment;
+                require_binding_pattern(&pattern)?;
+                let name = hidden_parameter(params.len());
+                defaults.push(Statement::ParameterDefault(ParameterDefault {
+                    name: name.clone(),
+                    value,
+                }));
+                defaults.push(Statement::ParameterPattern(ParameterPattern {
+                    name: name.clone(),
+                    pattern,
+                }));
+                params.push(name);
+            }
             Expression::Assignment(AssignmentExpression {
                 operator: AssignmentOperator::Assign,
                 left,
@@ -6566,7 +7029,38 @@ fn assign(left: Expression, right: Expression) -> Expression {
         left: Box::new(left),
         right: Box::new(right),
         parenthesized: false,
+        in_parens: false,
     })
+}
+
+/// TypeScript: `pattern` with each name it binds replaced by the property
+/// of that name of the namespace object `namespace`.
+fn qualify_pattern(pattern: Pattern, namespace: &Identifier) -> Pattern {
+    let element = |element: PatternElement| PatternElement {
+        target: qualify_pattern(element.target, namespace),
+        default: element.default,
+    };
+    match pattern {
+        Pattern::Identifier(id) => Pattern::Expression(Box::new(member(ident(namespace), &id))),
+        Pattern::Expression(e) => Pattern::Expression(e),
+        Pattern::Object(object) => Pattern::Object(ObjectPattern {
+            properties: object
+                .properties
+                .into_iter()
+                .map(|property| PatternProperty {
+                    key: property.key,
+                    value: element(property.value),
+                    shorthand: false,
+                })
+                .collect(),
+        }),
+        Pattern::Array(array) => Pattern::Array(ArrayPattern {
+            elements: array.elements.into_iter().map(|e| e.map(element)).collect(),
+            rest: array
+                .rest
+                .map(|rest| Box::new(qualify_pattern(*rest, namespace))),
+        }),
+    }
 }
 
 fn logical_or(left: Expression, right: Expression) -> Expression {
@@ -6578,7 +7072,11 @@ fn logical_or(left: Expression, right: Expression) -> Expression {
 }
 
 fn empty_object() -> Expression {
-    Expression::Object(ObjectExpression { properties: vec![] })
+    Expression::Object(ObjectExpression {
+        properties: vec![],
+        parenthesized: false,
+        duplicate_proto: false,
+    })
 }
 
 fn var_declaration(name: &Identifier) -> Statement {
@@ -6586,7 +7084,7 @@ fn var_declaration(name: &Identifier) -> Statement {
         line: 0,
         kind: VariableKind::Var,
         declarations: vec![VariableDeclarator {
-            id: name.clone(),
+            id: Pattern::Identifier(name.clone()),
             init: None,
         }],
     })
@@ -7433,11 +7931,27 @@ mod tests {
     }
 
     #[test]
+    fn test_for_of_head_contextual_keywords() {
+        for src in [
+            "for (var x o\\u0066 []) ;",
+            "for (x o\\u0066 []) ;",
+            "var async; for (async of [1]) ;",
+        ] {
+            assert!(Parser::new(src).parse_program().is_err(), "{src}");
+        }
+        for src in [
+            "var async; for ((async) of [1]) ;",
+            "var async; for (async.x of [1]) ;",
+            "var async; for (async in {}) ;",
+            "var of; for (of of [1]) ;",
+        ] {
+            assert!(Parser::new(src).parse_program().is_ok(), "{src}");
+        }
+    }
+
+    #[test]
     fn test_object_literal_early_errors() {
         for src in [
-            "({a = 1});",
-            "({__proto__: 1, __proto__: 2});",
-            "({__proto__: 1, '__proto__': 2});",
             "({m(a, a) {}});",
             "({get g(a) {}});",
             "({set s() {}});",
@@ -7447,7 +7961,11 @@ mod tests {
         ] {
             assert!(Parser::new(src).parse_program().is_err(), "{src}");
         }
+        // Early errors of a literal that is not a pattern, which the
+        // compiler reports once that is known (see the codegen tests).
         for src in [
+            "({a = 1});",
+            "({__proto__: 1, __proto__: 2});",
             "({__proto__: 1, __proto__() {}});",
             "({__proto__: 1, ['__proto__']: 2});",
             "({__proto__, __proto__: 1});",

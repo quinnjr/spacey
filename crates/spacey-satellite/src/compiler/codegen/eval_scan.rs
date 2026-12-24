@@ -25,7 +25,7 @@ pub(super) fn expression_calls_eval(expr: &Expression) -> bool {
 fn declaration(decl: &VariableDeclaration) -> bool {
     decl.declarations
         .iter()
-        .any(|d| d.init.as_ref().is_some_and(expression))
+        .any(|d| d.id.any_expression(expression) || d.init.as_ref().is_some_and(expression))
 }
 
 fn optional(expr: Option<&Expression>) -> bool {
@@ -69,13 +69,17 @@ fn statement(stmt: &Statement) -> bool {
         Statement::ForIn(s) => for_left(&s.left) || expression(&s.right) || statement(&s.body),
         Statement::ForOf(s) => for_left(&s.left) || expression(&s.right) || statement(&s.body),
         Statement::ParameterDefault(s) => expression(&s.value),
+        Statement::ParameterPattern(s) => s.pattern.any_expression(expression),
         Statement::Return(s) => optional(s.argument.as_ref()),
         Statement::Throw(s) => expression(&s.argument),
         Statement::Try(s) => {
             body_calls_eval(&s.block.body)
-                || s.handler
-                    .as_ref()
-                    .is_some_and(|h| body_calls_eval(&h.body.body))
+                || s.handler.as_ref().is_some_and(|h| {
+                    h.param
+                        .as_ref()
+                        .is_some_and(|p| p.any_expression(expression))
+                        || body_calls_eval(&h.body.body)
+                })
                 || s.finalizer
                     .as_ref()
                     .is_some_and(|f| body_calls_eval(&f.body))
@@ -89,6 +93,7 @@ fn for_left(left: &ForInLeft) -> bool {
     match left {
         ForInLeft::Declaration(decl) => declaration(decl),
         ForInLeft::Expression(e) => expression(e),
+        ForInLeft::Pattern(p) => p.any_expression(expression),
     }
 }
 
@@ -126,6 +131,10 @@ fn expression(expr: &Expression) -> bool {
         // A tag named `eval` is no direct eval (ES2015 12.3.4.1).
         Expression::TaggedTemplate(t) => {
             expression(&t.tag) || t.quasi.expressions.iter().any(expression)
+        }
+        Expression::Spread(e) => expression(e),
+        Expression::DestructuringAssignment(d) => {
+            d.pattern.any_expression(expression) || expression(&d.value)
         }
     }
 }

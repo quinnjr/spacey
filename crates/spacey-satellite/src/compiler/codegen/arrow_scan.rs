@@ -8,7 +8,7 @@
 //! locals that the arrows capture (see `Compiler::compile_function_body`).
 
 use crate::ast::{
-    ArrowBody, Expression, ForInLeft, ForInit, MemberProperty, PropertyKey, Statement,
+    ArrowBody, Expression, ForInLeft, ForInit, MemberProperty, Pattern, PropertyKey, Statement,
     VariableDeclaration,
 };
 
@@ -40,8 +40,20 @@ fn statements(body: &[Statement], in_arrow: bool, uses: &mut ArrowUses) {
 
 fn declaration(decl: &VariableDeclaration, in_arrow: bool, uses: &mut ArrowUses) {
     for declarator in &decl.declarations {
+        pattern(&declarator.id, in_arrow, uses);
         optional(declarator.init.as_ref(), in_arrow, uses);
     }
+}
+
+/// The expressions of a pattern; an assignment pattern may assign to
+/// `arguments`.
+fn pattern(target: &Pattern, in_arrow: bool, uses: &mut ArrowUses) {
+    target.for_each_expression(&mut |e| expression(e, in_arrow, uses));
+}
+
+fn assignment_pattern(target: &Pattern, in_arrow: bool, uses: &mut ArrowUses) {
+    uses.assigns_arguments |= target.bound_names().iter().any(|n| n.name == "arguments");
+    pattern(target, in_arrow, uses);
 }
 
 fn optional(expr: Option<&Expression>, in_arrow: bool, uses: &mut ArrowUses) {
@@ -106,11 +118,15 @@ fn statement(stmt: &Statement, in_arrow: bool, uses: &mut ArrowUses) {
             statement(&s.body, in_arrow, uses);
         }
         Statement::ParameterDefault(s) => expression(&s.value, in_arrow, uses),
+        Statement::ParameterPattern(s) => pattern(&s.pattern, in_arrow, uses),
         Statement::Return(s) => optional(s.argument.as_ref(), in_arrow, uses),
         Statement::Throw(s) => expression(&s.argument, in_arrow, uses),
         Statement::Try(s) => {
             statements(&s.block.body, in_arrow, uses);
             if let Some(handler) = &s.handler {
+                if let Some(param) = &handler.param {
+                    pattern(param, in_arrow, uses);
+                }
                 statements(&handler.body.body, in_arrow, uses);
             }
             if let Some(finalizer) = &s.finalizer {
@@ -133,6 +149,7 @@ fn for_left(left: &ForInLeft, in_arrow: bool, uses: &mut ArrowUses) {
             uses.assigns_arguments |= is_arguments(e);
             expression(e, in_arrow, uses);
         }
+        ForInLeft::Pattern(p) => assignment_pattern(p, in_arrow, uses),
     }
 }
 
@@ -219,6 +236,11 @@ fn expression(expr: &Expression, in_arrow: bool, uses: &mut ArrowUses) {
             for expression_ in &t.quasi.expressions {
                 expression(expression_, in_arrow, uses);
             }
+        }
+        Expression::Spread(e) => expression(e, in_arrow, uses),
+        Expression::DestructuringAssignment(d) => {
+            assignment_pattern(&d.pattern, in_arrow, uses);
+            expression(&d.value, in_arrow, uses);
         }
     }
 }

@@ -96,7 +96,7 @@ pub(crate) fn install(cx: &mut Context) {
 
 /// The property key of index `i` (up to 2^53): an index key below
 /// `2^32 - 1`, a string key (rooted in the caller's scope) above.
-fn index_key(cx: &mut Context, i: u64) -> PropertyKey {
+pub(crate) fn index_key(cx: &mut Context, i: u64) -> PropertyKey {
     match u32::try_from(i) {
         Ok(i) if i != u32::MAX => PropertyKey::Index(i),
         _ => {

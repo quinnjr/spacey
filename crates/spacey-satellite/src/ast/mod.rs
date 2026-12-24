@@ -68,6 +68,10 @@ pub enum Statement {
     /// statements, after the defaults, binding the last parameter to an
     /// array of the arguments from its position on
     ParameterRest(Identifier),
+    /// A destructuring parameter (ES2015 14.1.19): among a function
+    /// body's statements, in parameter order with the defaults, binding
+    /// the names of a pattern from the parameter's hidden slot
+    ParameterPattern(ParameterPattern),
     /// Debugger statement
     Debugger,
     /// Empty statement (;)
@@ -112,6 +116,7 @@ impl Statement {
             | Statement::Labeled(_)
             | Statement::ParameterDefault(_)
             | Statement::ParameterRest(_)
+            | Statement::ParameterPattern(_)
             | Statement::Debugger
             | Statement::Empty => 0,
         }
@@ -164,8 +169,8 @@ pub struct VariableDeclaration {
 /// A single variable declarator.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VariableDeclarator {
-    /// The identifier being declared
-    pub id: Identifier,
+    /// The name or destructuring pattern being declared
+    pub id: Pattern,
     /// Optional initializer expression
     pub init: Option<Expression>,
 }
@@ -328,6 +333,8 @@ pub enum ForInLeft {
     Declaration(Box<VariableDeclaration>),
     /// Expression (identifier or member)
     Expression(Expression),
+    /// A destructuring assignment pattern, `for ([a, b] of xs)`
+    Pattern(Pattern),
 }
 
 /// A return statement.
@@ -364,8 +371,8 @@ pub struct TryStatement {
 /// A catch clause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatchClause {
-    /// The error parameter
-    pub param: Option<Identifier>,
+    /// The error parameter: a name or a destructuring pattern
+    pub param: Option<Pattern>,
     /// The catch body
     pub body: BlockStatement,
 }
@@ -391,6 +398,161 @@ pub struct ParameterDefault {
     pub name: Identifier,
     /// The value
     pub value: Expression,
+}
+
+/// A destructuring parameter (ES2015 14.1.19): the parameter's slot is
+/// the hidden `name`, and `pattern` is bound from it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParameterPattern {
+    /// The hidden name of the parameter's slot
+    pub name: Identifier,
+    /// The pattern
+    pub pattern: Pattern,
+}
+
+/// A destructuring target (ES2015 12.14.5, 13.3.3): a name, a member
+/// expression (in assignment patterns only), or an object or array
+/// pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    /// A name
+    Identifier(Identifier),
+    /// An assignment target that is not a name, `[o.p] = xs`
+    Expression(Box<Expression>),
+    /// `{a, b: c = 1}`
+    Object(ObjectPattern),
+    /// `[a, , b = 1, ...rest]`
+    Array(ArrayPattern),
+}
+
+/// An object pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectPattern {
+    /// The properties, in order
+    pub properties: Vec<PatternProperty>,
+}
+
+/// A property of an object pattern, `key: target = default`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatternProperty {
+    /// The property read
+    pub key: PropertyKey,
+    /// Where its value goes
+    pub value: PatternElement,
+    /// Whether the property was written as a bare name, `{a}`
+    pub shorthand: bool,
+}
+
+/// An array pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrayPattern {
+    /// The elements; `None` is an elision
+    pub elements: Vec<Option<PatternElement>>,
+    /// The rest element, `...target`
+    pub rest: Option<Box<Pattern>>,
+}
+
+/// A target with an optional default value, used when the value read is
+/// `undefined`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatternElement {
+    /// The target
+    pub target: Pattern,
+    /// The default value
+    pub default: Option<Expression>,
+}
+
+impl Pattern {
+    /// The names the pattern binds, in source order (ES2015 13.3.3.1
+    /// BoundNames).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::ast::Statement;
+    /// use spacey_satellite::parser::Parser;
+    ///
+    /// let program = Parser::new("var [a, {b, c: [d]}, ...e] = x;").parse_program().unwrap();
+    /// let Statement::VariableDeclaration(decl) = &program.body[0] else { panic!() };
+    /// let names: Vec<&str> =
+    ///     decl.declarations[0].id.bound_names().iter().map(|n| n.name.as_str()).collect();
+    /// assert_eq!(names, ["a", "b", "d", "e"]);
+    /// ```
+    pub fn bound_names(&self) -> Vec<&Identifier> {
+        let mut names = Vec::new();
+        self.collect_names(&mut names);
+        names
+    }
+
+    fn collect_names<'a>(&'a self, names: &mut Vec<&'a Identifier>) {
+        match self {
+            Pattern::Identifier(id) => names.push(id),
+            Pattern::Expression(_) => {}
+            Pattern::Object(object) => {
+                for property in &object.properties {
+                    property.value.target.collect_names(names);
+                }
+            }
+            Pattern::Array(array) => {
+                for element in array.elements.iter().flatten() {
+                    element.target.collect_names(names);
+                }
+                if let Some(rest) = &array.rest {
+                    rest.collect_names(names);
+                }
+            }
+        }
+    }
+
+    /// The name, if the pattern is a lone name.
+    pub fn as_identifier(&self) -> Option<&Identifier> {
+        match self {
+            Pattern::Identifier(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Calls `f` on each expression in the pattern, in source order: the
+    /// computed keys, the default values and the member targets.
+    pub fn for_each_expression<'a>(&'a self, f: &mut impl FnMut(&'a Expression)) {
+        match self {
+            Pattern::Identifier(_) => {}
+            Pattern::Expression(e) => f(e),
+            Pattern::Object(object) => {
+                for property in &object.properties {
+                    if let PropertyKey::Computed(key) = &property.key {
+                        f(key);
+                    }
+                    property.value.for_each_expression(f);
+                }
+            }
+            Pattern::Array(array) => {
+                for element in array.elements.iter().flatten() {
+                    element.for_each_expression(f);
+                }
+                if let Some(rest) = &array.rest {
+                    rest.for_each_expression(f);
+                }
+            }
+        }
+    }
+
+    /// Whether `f` holds for any expression in the pattern (see
+    /// [`Pattern::for_each_expression`]).
+    pub fn any_expression(&self, mut f: impl FnMut(&Expression) -> bool) -> bool {
+        let mut found = false;
+        self.for_each_expression(&mut |e| found = found || f(e));
+        found
+    }
+}
+
+impl PatternElement {
+    fn for_each_expression<'a>(&'a self, f: &mut impl FnMut(&'a Expression)) {
+        self.target.for_each_expression(f);
+        if let Some(default) = &self.default {
+            f(default);
+        }
+    }
 }
 
 /// A labeled statement (ES3 Section 12.12).
@@ -443,6 +605,22 @@ pub enum Expression {
     TaggedTemplate(TaggedTemplateExpression),
     /// `new.target`
     NewTarget,
+    /// A spread element, `...xs`, in an array literal or an argument list
+    Spread(Box<Expression>),
+    /// A destructuring assignment, `[a, b] = xs` (ES2015 12.14.5)
+    DestructuringAssignment(Box<DestructuringAssignment>),
+}
+
+/// A destructuring assignment, whose value is the value assigned.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DestructuringAssignment {
+    /// The pattern
+    pub pattern: Pattern,
+    /// The value destructured
+    pub value: Expression,
+    /// Whether the assignment was written in parentheses (see
+    /// [`AssignmentExpression::in_parens`])
+    pub in_parens: bool,
 }
 
 /// A literal value.
@@ -473,6 +651,12 @@ pub enum Literal {
 pub struct ArrayExpression {
     /// The elements (None represents a hole)
     pub elements: Vec<Option<Expression>>,
+    /// Whether the literal was written in parentheses, which rules it out
+    /// as a nested destructuring pattern
+    pub parenthesized: bool,
+    /// Whether a comma follows the last element, which a destructuring
+    /// pattern ending in a rest element may not have, `[...a,] = xs`
+    pub trailing_comma: bool,
 }
 
 /// An object expression.
@@ -480,6 +664,22 @@ pub struct ArrayExpression {
 pub struct ObjectExpression {
     /// The properties
     pub properties: Vec<Property>,
+    /// Whether the literal was written in parentheses, which rules it out
+    /// as a nested destructuring pattern
+    pub parenthesized: bool,
+    /// Whether `__proto__: v` appears twice, an early error for an object
+    /// literal (ES2015 B.3.1) but not for a destructuring pattern
+    pub duplicate_proto: bool,
+}
+
+impl ObjectExpression {
+    /// Whether a property is a CoverInitializedName, `{a = 1}`, which only
+    /// a destructuring pattern may have (ES2015 12.2.6.1).
+    pub fn has_cover_initialized_name(&self) -> bool {
+        self.properties
+            .iter()
+            .any(|p| p.shorthand && matches!(p.value, Expression::Assignment(_)))
+    }
 }
 
 /// An object property.
@@ -609,6 +809,10 @@ pub struct AssignmentExpression {
     /// (ES2015 12.14.4 step 1.e: IsIdentifierRef of a parenthesized
     /// expression is false).
     pub parenthesized: bool,
+    /// Whether the whole assignment was written in parentheses, `[(a =
+    /// 1)] = xs`, which rules it out as a destructuring element with a
+    /// default
+    pub in_parens: bool,
 }
 
 /// Assignment operators.
