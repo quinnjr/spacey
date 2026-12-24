@@ -211,6 +211,10 @@ pub(crate) enum FunctionImpl {
         /// [`TemplateKind::has_lexical_new_target`]), the `new.target` of
         /// the frame that made it; `undefined` otherwise.
         new_target: Value,
+        /// The `[[HomeObject]]` of a method or class constructor whose
+        /// `super` references look up from its prototype (ES2015 9.2,
+        /// 14.3.8); set only where the code may use `super`.
+        home: Option<Gc<Object>>,
     },
     /// A Rust function and its slots. `constructor` is false for the
     /// built-in functions that are not constructors, which `new` rejects
@@ -264,6 +268,7 @@ impl FunctionData {
                 captures,
                 withs,
                 new_target,
+                home,
                 ..
             } => {
                 for &cell in captures.iter() {
@@ -273,6 +278,9 @@ impl FunctionData {
                     tracer.mark(o);
                 }
                 tracer.mark_value(*new_target);
+                if let Some(home) = home {
+                    tracer.mark(*home);
+                }
             }
             FunctionImpl::Native { slots, .. } => {
                 for &v in slots.iter() {
@@ -495,6 +503,7 @@ impl Context {
             withs: withs.into(),
             script: script.unwrap_or_else(|| Rc::clone(&frame.script)),
             new_target,
+            home: None,
         };
         // Allocation never collects: the cells and `with` objects stay
         // reachable from the frame until the function object holds them.
@@ -523,7 +532,9 @@ impl Context {
             debug_assert!(defined, "a fresh function accepts new properties");
             return function;
         }
-        if !template.kind.is_constructor() {
+        // A class definition makes its constructor's `prototype`
+        // (`OpCode::CreateClass`).
+        if !template.kind.is_constructor() || template.kind.is_class_constructor() {
             // Arrows and methods have no `prototype` (ES2015 9.2.8), nor
             // the poisoned `caller` and `arguments` of ES5 strict
             // functions, which later editions dropped.
@@ -852,6 +863,13 @@ impl Context {
                         {
                             None
                         }
+                        // A class constructor needs `new` (ES2015 9.2.1
+                        // step 2).
+                        FunctionImpl::Script { template, .. }
+                            if !construct && template.kind.is_class_constructor() =>
+                        {
+                            return Err(self.throw_class_call(template.name.as_deref()));
+                        }
                         FunctionImpl::Script {
                             template,
                             script,
@@ -913,9 +931,16 @@ impl Context {
                         .splice(base + 2..base + 2, bound_args.iter().copied());
                 }
                 Target::Native(f, realm) => {
+                    // For a subclass `new.target`, the prototype a built-in
+                    // constructor's own object takes (see below).
+                    let mut subclass_proto = None;
                     if construct {
-                        let this = self.construct_this(new_target.unwrap_or(callee), realm)?;
+                        let target = new_target.unwrap_or(callee);
+                        let (this, proto) = self.construct_this_proto(target, realm)?;
                         self.vm.stack[base] = this;
+                        if target != callee {
+                            subclass_proto = proto;
+                        }
                     }
                     // The arguments stay on the stack; this is only a view
                     // that does not borrow the context.
@@ -933,6 +958,17 @@ impl Context {
                     }
                     if construct && !result.is_object() {
                         result = self.vm.stack[base];
+                    }
+                    // A built-in constructor makes its own object, not the
+                    // `this` above; a subclass's `super()` gives it the
+                    // subclass's prototype (ES2015 9.1.14
+                    // GetPrototypeFromConstructor), read once, before the
+                    // arguments are converted. The `this` keeps it rooted.
+                    if let Some(proto) = subclass_proto
+                        && result != self.vm.stack[base]
+                        && let Some(object) = result.as_object()
+                    {
+                        object.set_prototype(Some(proto));
                     }
                     self.vm.stack.truncate(base);
                     return Ok(Called::Returned(result));
@@ -961,8 +997,11 @@ impl Context {
                 Target::Script(template, script, realm, lexical) => {
                     let frame_new_target = if construct {
                         let target = new_target.unwrap_or(callee);
-                        let this = self.construct_this(target, realm)?;
-                        self.vm.stack[base] = this;
+                        // A derived constructor's `this` waits for `super()`.
+                        if template.kind != TemplateKind::DerivedConstructor {
+                            let this = self.construct_this(target, realm)?;
+                            self.vm.stack[base] = this;
+                        }
                         Value::object(target)
                     } else if template.kind.has_lexical_new_target() {
                         lexical
@@ -1010,7 +1049,7 @@ impl Context {
 
     /// A short description of a value that cannot be called (or, for a
     /// function, constructed), for messages.
-    fn describe_callee(&self, v: Value) -> &'static str {
+    pub(crate) fn describe_callee(&self, v: Value) -> &'static str {
         if v.is_null() {
             "null"
         } else if v
@@ -1028,15 +1067,38 @@ impl Context {
 
     /// The fresh object `new` passes as `this` (ES5 13.2.2 steps 1-7); its
     /// prototype defaults to `Object.prototype` of the callee's `realm`.
+    /// The `TypeError` of calling the class constructor `name` without
+    /// `new`.
+    #[inline(never)]
+    fn throw_class_call(&mut self, name: Option<&str>) -> Thrown {
+        let message = match name {
+            Some(name) if !name.is_empty() => {
+                format!("Class constructor {name} cannot be invoked without 'new'")
+            }
+            _ => "Class constructor cannot be invoked without 'new'".to_owned(),
+        };
+        self.throw_error(ErrorKind::Type, &message)
+    }
+
     fn construct_this(&mut self, callee: Gc<Object>, realm: Gc<Realm>) -> JsResult<Value> {
+        Ok(self.construct_this_proto(callee, realm)?.0)
+    }
+
+    /// [`Context::construct_this`], and `callee.prototype` if that is an
+    /// object.
+    fn construct_this_proto(
+        &mut self,
+        callee: Gc<Object>,
+        realm: Gc<Realm>,
+    ) -> JsResult<(Value, Option<Gc<Object>>)> {
         // The getter, if any, may run script; the callee is on the stack.
         let key = self.key("prototype");
-        let proto = self.get(callee, key)?;
-        let proto = proto.as_object().unwrap_or(realm.object_prototype());
+        let found = self.get(callee, key)?.as_object();
+        let proto = found.unwrap_or(realm.object_prototype());
         let this = self
             .heap
             .alloc(Object::new(Some(proto), ObjectKind::Ordinary));
-        Ok(Value::object(this))
+        Ok((Value::object(this), found))
     }
 
     /// The `this` a script function of `realm` sees (ES5 10.4.3): the

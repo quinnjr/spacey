@@ -6,7 +6,7 @@ gated by `test_es5_compliance_full`). Test262 ES5 subset: 15095/15221 (99.17%),
 gated in CI against `tests/test262-es5-expected.txt`; see
 [Remaining ES5 Gaps](#remaining-es5-gaps-test262).  
 **Next**: ES2015 (Stage E), see [Stage E: ES2015](#stage-e-es2015). Test262
-ES2015 subset: 35831/49152 (72.90%), gated in CI against
+ES2015 subset: 40301/49152 (81.99%), gated in CI against
 `tests/test262-es2015-expected.txt`.  
 **Reference**: [ECMA-262 5.1 Edition](https://262.ecma-international.org/5.1/)
 
@@ -357,7 +357,9 @@ a section to `tests/es6_compliance.js` (gated by `test_es6_compliance_full`).
 - [x] 4. Generators: `function*`, generator methods, `yield`, `yield*`,
   %GeneratorFunction% and %GeneratorPrototype%
   ([spec](docs/specs/2026-12-24-es2015-slice4-generators.md))
-- [ ] 5. Classes
+- [x] 5. Classes: declarations and expressions, `extends`, `super` calls
+  and properties, subclassable built-ins, `Symbol.species`
+  ([spec](docs/specs/2026-12-24-es2015-slice5-classes.md))
 - [ ] 6. Standard library: `Map`, `Set`, weak collections, ES2015 methods,
   RegExp `u`/`y`, well-known symbol hooks
 - [ ] 7. Promises and the job queue

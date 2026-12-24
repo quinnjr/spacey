@@ -269,7 +269,7 @@ fn compile_or_throw(cx: &mut Context, pattern: &[u16], flags: &[u16]) -> JsResul
 
 /// Defines `RegExp` and the methods and properties of `RegExp.prototype`.
 pub(crate) fn install(cx: &mut Context) {
-    define_constructor(
+    let constructor = define_constructor(
         cx,
         "RegExp",
         2,
@@ -278,6 +278,7 @@ pub(crate) fn install(cx: &mut Context) {
         Intrinsic::RegExpPrototype,
         Intrinsic::RegExp,
     );
+    crate::machine::builtins::define_species(cx, constructor);
     let proto = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
     let regex = regexp_of(Value::object(proto)).expect("RegExp.prototype is a RegExp");
     define_regexp_properties(cx, proto, &regex);

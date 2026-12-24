@@ -445,7 +445,7 @@ fn capture_operand(instruction: &Instruction) -> usize {
     }
 }
 
-fn count_operand(instruction: &Instruction) -> usize {
+pub(crate) fn count_operand(instruction: &Instruction) -> usize {
     match *operand(instruction) {
         Operand::ArgCount(n) => usize::try_from(n).expect("counts fit in usize"),
         ref other => panic!("{:?} has operand {other:?}", instruction.opcode),
@@ -453,7 +453,10 @@ fn count_operand(instruction: &Instruction) -> usize {
 }
 
 /// The name a `Property` operand refers to.
-fn property_name<'t>(template: &'t FunctionTemplate, instruction: &Instruction) -> &'t str {
+pub(crate) fn property_name<'t>(
+    template: &'t FunctionTemplate,
+    instruction: &Instruction,
+) -> &'t str {
     match &template.code.constants[index_operand(instruction)] {
         Constant::String(s) => s,
         other => panic!("property operand names {other:?}"),
@@ -470,7 +473,7 @@ fn describe_key(key: PropertyKey) -> String {
 }
 
 /// A computed key value for an error message, without converting it.
-fn describe_key_value(v: Value) -> String {
+pub(crate) fn describe_key_value(v: Value) -> String {
     if let Some(s) = v.as_string() {
         s.to_rust_string_lossy()
     } else if let Some(n) = v.as_number() {
@@ -871,7 +874,7 @@ impl Context {
         frame
     }
 
-    fn current_frame(&self) -> &Frame {
+    pub(crate) fn current_frame(&self) -> &Frame {
         self.vm.frames.last().expect("a running frame")
     }
 
@@ -985,6 +988,10 @@ impl Context {
                         self, value, true,
                     ));
                 }
+                if self.current_frame().template.this_slot.is_some() {
+                    // A derived constructor, whose `this` is a local.
+                    return self.return_derived(entry, value, template, pc);
+                }
                 let frame = self.pop_frame();
                 let value = if frame.construct && !value.is_object() {
                     frame.this
@@ -1023,6 +1030,22 @@ impl Context {
             }
         }
         None
+    }
+
+    /// The return of a derived constructor's frame with `value` (see
+    /// [`Context::pop_derived_frame`]), out of line.
+    #[inline(never)]
+    fn return_derived(
+        &mut self,
+        entry: usize,
+        value: Value,
+        template: &mut Arc<FunctionTemplate>,
+        pc: &mut usize,
+    ) -> Option<JsResult<Value>> {
+        match self.pop_derived_frame(value) {
+            Ok(value) => self.return_to_caller(entry, value, template, pc),
+            Err(thrown) => self.continue_slow(entry, Err(thrown), template, pc),
+        }
     }
 
     /// Gives `value`, the result of the frame just popped or suspended, to
@@ -1199,7 +1222,7 @@ impl Context {
 
     /// Replaces the arguments array on top of the stack, which bytecode
     /// built, by its elements, returning their count.
-    fn spread_arguments(&mut self) -> JsResult<usize> {
+    pub(crate) fn spread_arguments(&mut self) -> JsResult<usize> {
         let array = self.peek(0).as_object().expect("an arguments array");
         let length = self.array_length_of(array)?;
         let mut elements = Vec::with_capacity(length as usize);
@@ -1615,6 +1638,24 @@ impl Context {
             OpCode::GeneratorStart => return self.op_generator_start(),
             OpCode::Yield => return Ok(self.op_yield()),
             OpCode::YieldDelegate => return self.op_yield_delegate(template),
+            OpCode::CreateClass
+            | OpCode::CreateDerivedClass
+            | OpCode::SetHomeObject
+            | OpCode::DefineMethod
+            | OpCode::DefineMethodGetter
+            | OpCode::DefineMethodSetter
+            | OpCode::LoadHomeObject
+            | OpCode::GetSuperConstructor
+            | OpCode::SuperCall
+            | OpCode::SuperCallSpread
+            | OpCode::SuperCallForward
+            | OpCode::ThrowIfInitialized
+            | OpCode::SuperBase
+            | OpCode::SuperGet
+            | OpCode::SuperSet
+            | OpCode::DeleteSuper
+            | OpCode::Dup3
+            | OpCode::Rot5 => return self.step_class(template, instruction),
 
             OpCode::Call | OpCode::New => {
                 // Insert the `this` slot under the callee: `undefined` for a
@@ -2064,6 +2105,11 @@ impl Context {
     /// the uninitialized marker (the binding's temporal dead zone).
     fn initialized(&mut self, v: Value, name: &str) -> JsResult<Value> {
         if v.is_uninitialized() {
+            if name == crate::compiler::codegen::LEXICAL_THIS {
+                return Err(
+                    self.throw_error(ErrorKind::Reference, crate::machine::class::UNBOUND_THIS)
+                );
+            }
             let message = format!("Cannot access '{name}' before initialization");
             return Err(self.throw_error(ErrorKind::Reference, &message));
         }
@@ -2299,7 +2345,7 @@ impl Context {
         self.vm.stack[self.vm.stack.len() - 1 - depth]
     }
 
-    fn set_peek(&mut self, depth: usize, v: Value) {
+    pub(crate) fn set_peek(&mut self, depth: usize, v: Value) {
         let len = self.vm.stack.len();
         self.vm.stack[len - 1 - depth] = v;
     }
@@ -2328,7 +2374,7 @@ impl Context {
 
     /// The property key of the operand at `depth`, which a string key
     /// replaces so that it stays rooted.
-    fn key_operand(&mut self, depth: usize) -> JsResult<PropertyKey> {
+    pub(crate) fn key_operand(&mut self, depth: usize) -> JsResult<PropertyKey> {
         let v = self.peek(depth);
         if let Some(n) = v.as_number()
             && n >= 0.0

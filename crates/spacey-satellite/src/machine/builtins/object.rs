@@ -94,6 +94,11 @@ pub(crate) fn class_of(o: Gc<Object>) -> &'static str {
 /// `Object(value)` and `new Object(value)` (ES5 15.2.1.1, 15.2.2.1): a new
 /// object for `null` or `undefined`, otherwise ToObject(value).
 fn object_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    // A subclass's `super(value)` makes a fresh object of the subclass
+    // (ES2015 19.1.1.1 step 1): the `this` made for the call.
+    if args.new_target.is_some_and(|target| target != args.callee) {
+        return Ok(args.this);
+    }
     let value = args.get(0);
     if value.is_nullish() {
         return Ok(Value::object(cx.new_object()));

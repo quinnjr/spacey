@@ -62,6 +62,7 @@ pub(crate) fn install(cx: &mut Context) {
         Intrinsic::Array,
     );
     define_method(cx, array, "isArray", 1, is_array);
+    crate::machine::builtins::define_species(cx, array);
     let proto = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
     let methods: [(&str, u32, NativeFn); 21] = [
         ("toString", 0, to_string),
@@ -157,8 +158,62 @@ fn put_length(cx: &mut Context, o: Gc<Object>, len: f64) -> JsResult<()> {
 /// called).
 fn define_element(cx: &mut Context, a: Gc<Object>, i: u64, v: Value) -> JsResult<()> {
     let key = index_key(cx, i);
-    cx.define_property(a, key, PropertyDescriptor::data(v, true, true, true))?;
+    // A species constructor's object may refuse it (ES2015 7.3.6
+    // CreateDataPropertyOrThrow).
+    if !cx.define_property(a, key, PropertyDescriptor::data(v, true, true, true))? {
+        return Err(type_error(cx, &format!("Cannot add property {i}")));
+    }
     Ok(())
+}
+
+/// The array an `Array.prototype` method makes from `o` (ES2015 9.4.2.3
+/// ArraySpeciesCreate): `new C(length)` for the `Symbol.species` of an
+/// array's constructor, or a fresh array of that `length`. Rooted in the
+/// caller's scope.
+#[inline(never)]
+fn array_species_create(cx: &mut Context, o: Gc<Object>, length: u64) -> JsResult<Gc<Object>> {
+    let mut c = Value::UNDEFINED;
+    if matches!(*o.kind(), ObjectKind::Array) {
+        let key = cx.key("constructor");
+        c = cx.get(o, key)?;
+        if let Some(constructor) = c.as_object()
+            && crate::machine::context::is_constructor(c)
+        {
+            // Another realm's `Array` stands for this one's.
+            let realm = cx.realm_of(constructor);
+            if realm != cx.realm && constructor == realm.intrinsic(Intrinsic::Array) {
+                c = Value::UNDEFINED;
+            }
+        }
+        if let Some(constructor) = c.as_object() {
+            cx.root(c);
+            let key = PropertyKey::Symbol(cx.well_known(crate::machine::WellKnown::Species));
+            c = cx.get(constructor, key)?;
+            if c.is_null() {
+                c = Value::UNDEFINED;
+            }
+        }
+    }
+    if c.is_undefined() {
+        if length > u64::from(u32::MAX) {
+            return Err(range_error(cx, "Invalid array length"));
+        }
+        let a = new_result_array(cx);
+        if length > 0 {
+            put_length(cx, a, length as f64)?;
+        }
+        return Ok(a);
+    }
+    if !crate::machine::context::is_constructor(c) {
+        return Err(type_error(
+            cx,
+            "object.constructor[Symbol.species] is not a constructor",
+        ));
+    }
+    cx.root(c);
+    let a = cx.construct(c, &[Value::number(length as f64)])?;
+    cx.root(a);
+    Ok(a.as_object().expect("a constructor makes an object"))
 }
 
 /// A fresh array, rooted in the caller's scope.
@@ -608,7 +663,7 @@ fn splice(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             1 => len - start,
             _ => to_integer(cx, args.get(1))?.clamp(0.0, f64::from(len - start)) as u32,
         };
-        let removed = new_result_array(cx);
+        let removed = array_species_create(cx, o, u64::from(delete_count))?;
         let (start64, end) = (u64::from(start), u64::from(start) + u64::from(delete_count));
         let mut k = start64;
         while let Some(i) = next_present(cx, o, k, end)? {
@@ -772,7 +827,7 @@ fn sort(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 fn concat(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
         let o = this_object(cx, args)?;
-        let a = new_result_array(cx);
+        let a = array_species_create(cx, o, 0)?;
         let mut n: u64 = 0;
         let items = std::iter::once(Value::object(o)).chain(args.args.iter().copied());
         for item in items {
@@ -805,7 +860,7 @@ fn slice(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let len = length_of(cx, o)?;
         let start = relative_index(cx, args.get(0), len, 0)?;
         let end = relative_index(cx, args.get(1), len, len)?;
-        let a = new_result_array(cx);
+        let a = array_species_create(cx, o, u64::from(end.saturating_sub(start)))?;
         let mut k = u64::from(start);
         while let Some(i) = next_present(cx, o, k, u64::from(end))? {
             let v = cx.get(o, PropertyKey::Index(i))?;
@@ -909,7 +964,7 @@ fn iterate(
     cx: &mut Context,
     args: &CallArgs,
     method: &str,
-    start: impl FnOnce(&mut Context, u32) -> JsResult<()>,
+    start: impl FnOnce(&mut Context, Gc<Object>, u32) -> JsResult<()>,
     mut each: impl FnMut(&mut Context, u32, Value, Value) -> JsResult<Step>,
     done: impl FnOnce(&mut Context) -> JsResult<Value>,
 ) -> JsResult<Value> {
@@ -918,7 +973,7 @@ fn iterate(
         let len = length_of(cx, o)?;
         let f = callback(cx, args, method)?;
         let this_arg = args.get(1);
-        start(cx, len)?;
+        start(cx, o, len)?;
         let mut k = 0;
         while let Some(i) = next_present(cx, o, k, u64::from(len))? {
             let v = cx.get(o, PropertyKey::Index(i))?;
@@ -947,7 +1002,7 @@ fn every(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         cx,
         args,
         "every",
-        |_, _| Ok(()),
+        |_, _, _| Ok(()),
         |cx, _, _, r| {
             Ok(if cx.to_boolean(r) {
                 Step::Continue
@@ -965,7 +1020,7 @@ fn some(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         cx,
         args,
         "some",
-        |_, _| Ok(()),
+        |_, _, _| Ok(()),
         |cx, _, _, r| {
             Ok(if cx.to_boolean(r) {
                 Step::Return(Value::TRUE)
@@ -983,7 +1038,7 @@ fn for_each(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         cx,
         args,
         "forEach",
-        |_, _| Ok(()),
+        |_, _, _| Ok(()),
         |_, _, _, _| Ok(Step::Continue),
         |_| Ok(Value::UNDEFINED),
     )
@@ -993,18 +1048,21 @@ fn for_each(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 /// has the initial length, with holes where the source had them.
 fn map(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
-        let a = new_result_array(cx);
+        let a = std::cell::Cell::new(None);
         iterate(
             cx,
             args,
             "map",
-            // `new Array(len)`.
-            |cx, len| put_length(cx, a, f64::from(len)),
+            |cx, o, len| {
+                a.set(Some(array_species_create(cx, o, u64::from(len))?));
+                Ok(())
+            },
             |cx, i, _, r| {
+                let a = a.get().expect("made at the start");
                 define_element(cx, a, u64::from(i), r)?;
                 Ok(Step::Continue)
             },
-            |_| Ok(Value::object(a)),
+            |_| Ok(Value::object(a.get().expect("made at the start"))),
         )
     })
 }
@@ -1012,21 +1070,25 @@ fn map(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 /// `Array.prototype.filter(callbackfn, thisArg)` (ES5 15.4.4.20).
 fn filter(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
-        let a = new_result_array(cx);
+        let a = std::cell::Cell::new(None);
         let mut to = 0u64;
         iterate(
             cx,
             args,
             "filter",
-            |_, _| Ok(()),
+            |cx, o, _| {
+                a.set(Some(array_species_create(cx, o, 0)?));
+                Ok(())
+            },
             |cx, _, v, r| {
                 if cx.to_boolean(r) {
+                    let a = a.get().expect("made at the start");
                     define_element(cx, a, to, v)?;
                     to += 1;
                 }
                 Ok(Step::Continue)
             },
-            |_| Ok(Value::object(a)),
+            |_| Ok(Value::object(a.get().expect("made at the start"))),
         )
     })
 }

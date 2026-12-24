@@ -177,6 +177,21 @@ struct ParserSnapshot<'a> {
     generator: (bool, bool, usize),
 }
 
+/// The `SyntaxError` of `super` where no `super` form may be.
+#[cold]
+#[inline(never)]
+fn super_unexpected() -> Error {
+    Error::SyntaxError("'super' keyword unexpected here".into())
+}
+
+/// What [`Parser::parse_class_element`] read.
+enum ClassElement {
+    /// The class's `constructor`
+    Constructor(FunctionExpression),
+    /// Any other method, getter or setter
+    Member(ClassMember),
+}
+
 /// A function's parameter names, and the statements that apply their
 /// default values and bind the rest parameter (see [`Parameters`]).
 type FunctionParts = (Vec<Identifier>, Vec<Statement>);
@@ -291,6 +306,9 @@ pub struct Parser<'a> {
     /// (0 for none), so that arrow parameters can tell whether they hold
     /// one (ES2015 14.2.1): one ends after their `(`.
     last_yield_end: usize,
+    /// Where the callee of the innermost `new` being read starts, which may
+    /// not be `super(...)` (ES2015 12.3.3).
+    new_callee_start: usize,
     /// TypeScript: the names of the namespaces being parsed, outermost
     /// first.
     namespace_path: Vec<String>,
@@ -414,6 +432,7 @@ impl<'a> Parser<'a> {
             in_generator: false,
             in_generator_parameters: false,
             last_yield_end: 0,
+            new_callee_start: usize::MAX,
             namespace_path: Vec::new(),
             namespace_exports: HashMap::new(),
             declaration_scope: None,
@@ -468,6 +487,7 @@ impl<'a> Parser<'a> {
             in_generator: false,
             in_generator_parameters: false,
             last_yield_end: 0,
+            new_callee_start: usize::MAX,
             namespace_path: Vec::new(),
             namespace_exports: HashMap::new(),
             declaration_scope: None,
@@ -804,6 +824,7 @@ impl<'a> Parser<'a> {
         match &self.current.kind {
             TokenKind::Var | TokenKind::Let | TokenKind::Const => self.parse_variable_declaration(),
             TokenKind::Function => self.parse_function_declaration(),
+            TokenKind::Class => self.parse_class_declaration(),
             TokenKind::If => self.parse_if_statement(),
             TokenKind::Switch => self.parse_switch_statement(),
             TokenKind::While => self.parse_while_statement(),
@@ -2664,6 +2685,8 @@ impl<'a> Parser<'a> {
             }
             // `in` is allowed again inside brackets and functions.
             TokenKind::Function => self.with_in_allowed(true, Self::parse_function_expression),
+            TokenKind::Class => self.with_in_allowed(true, Self::parse_class_expression),
+            TokenKind::Super => self.parse_super(),
             TokenKind::LeftParen => self.parse_parenthesized(),
             TokenKind::LeftBracket => self.with_in_allowed(true, Self::parse_array_literal),
             TokenKind::LeftBrace => self.with_in_allowed(true, Self::parse_object_literal),
@@ -3264,7 +3287,10 @@ impl<'a> Parser<'a> {
         let saved = self.chain_start();
         let mut expr = match new_target {
             Some(new_target) => new_target,
-            None => self.parse_primary()?,
+            None => {
+                self.new_callee_start = self.current.span.start;
+                self.parse_primary()?
+            }
         };
 
         // Allow member access but not function calls
@@ -3609,6 +3635,202 @@ impl<'a> Parser<'a> {
             reject_duplicate_names(&params, &defaults)?;
             this.parse_method_body(params, defaults, start, generator)
         })
+    }
+
+    /// `class C ... { ... }` as a statement, read as `let C = class C ...
+    /// { ... };`, which binds the same way (ES2015 14.5.15).
+    #[inline(never)]
+    fn parse_class_declaration(&mut self) -> Result<Statement, Error> {
+        let class = self.with_in_allowed(true, |this| this.parse_class(true))?;
+        let id = class.id.clone().expect("a class declaration has a name");
+        Ok(Statement::VariableDeclaration(VariableDeclaration {
+            kind: VariableKind::Let,
+            declarations: vec![VariableDeclarator {
+                id: Pattern::Identifier(id),
+                init: Some(Expression::Class(Box::new(class))),
+            }],
+            line: 0,
+        }))
+    }
+
+    /// A class expression (ES2015 14.5).
+    #[inline(never)]
+    fn parse_class_expression(&mut self) -> Result<Expression, Error> {
+        Ok(Expression::Class(Box::new(self.parse_class(false)?)))
+    }
+
+    /// A class, at `class`; a declaration's must have a name. All of it is
+    /// strict code (ES2015 10.2.1).
+    fn parse_class(&mut self, declaration: bool) -> Result<Class, Error> {
+        let strict = std::mem::replace(&mut self.strict, true);
+        let class = self.parse_class_strict(declaration);
+        self.strict = strict;
+        class
+    }
+
+    fn parse_class_strict(&mut self, declaration: bool) -> Result<Class, Error> {
+        let start = self.current.span.start;
+        self.advance(); // `class`
+        let named = matches!(self.current.kind, TokenKind::Identifier(_))
+            && !(self.is_typescript_mode() && self.check_contextual("implements"));
+        let id = if named {
+            Some(self.expect_identifier()?)
+        } else if declaration {
+            return Err(Error::SyntaxError(
+                "A class declaration needs a name".into(),
+            ));
+        } else {
+            None
+        };
+        // TypeScript: `class C<T> extends B<T> implements I, J`.
+        self.skip_type_parameters()?;
+        let super_class = if self.check(&TokenKind::Extends) {
+            self.advance();
+            // ClassHeritage: a LeftHandSideExpression, which an arrow
+            // function is only in parentheses.
+            let heritage_start = self.current.span.start;
+            let heritage = self.parse_call()?;
+            let bare_arrow =
+                matches!(&heritage, Expression::Arrow(arrow) if arrow.span.start == heritage_start);
+            if bare_arrow || matches!(heritage, Expression::Update(_)) {
+                return Err(Error::SyntaxError(
+                    "Unexpected token after class heritage".into(),
+                ));
+            }
+            Some(Box::new(heritage))
+        } else {
+            None
+        };
+        if self.is_typescript_mode() && self.check_contextual("implements") {
+            self.advance();
+            loop {
+                self.skip_type()?;
+                if !self.check(&TokenKind::Comma) {
+                    break;
+                }
+                self.advance();
+            }
+        }
+        self.expect(&TokenKind::LeftBrace)?;
+        let mut constructor = None;
+        let mut members = Vec::new();
+        while !self.check(&TokenKind::RightBrace) {
+            if self.check(&TokenKind::Semicolon) {
+                self.advance();
+                continue;
+            }
+            if self.is_at_end() {
+                return Err(Error::SyntaxError(
+                    "Expected '}' to end the class body".into(),
+                ));
+            }
+            match self.parse_class_element()? {
+                ClassElement::Constructor(function) => {
+                    if constructor.is_some() {
+                        return Err(Error::SyntaxError(
+                            "A class may only have one constructor".into(),
+                        ));
+                    }
+                    constructor = Some(function);
+                }
+                ClassElement::Member(member) => members.push(member),
+            }
+        }
+        self.advance(); // `}`
+        Ok(Class {
+            id,
+            super_class,
+            constructor,
+            members,
+            span: self.span_from(start),
+        })
+    }
+
+    /// A method, getter, setter or the constructor of a class body
+    /// (ES2015 14.5 ClassElement), after any `;` before it.
+    #[inline(never)]
+    fn parse_class_element(&mut self) -> Result<ClassElement, Error> {
+        // `static` is a method's name when `(` follows.
+        let is_static = self.check_contextual("static")
+            && self.scanner.peek_token().kind != TokenKind::LeftParen;
+        if is_static {
+            self.advance();
+        }
+        // A method's source text starts after `static` (ES2019 toString).
+        let start = self.current.span.start;
+        let generator = self.eat_star();
+        let mut kind = PropertyKind::Init;
+        if !generator
+            && (self.check_contextual("get") || self.check_contextual("set"))
+            && !matches!(
+                self.scanner.peek_token().kind,
+                TokenKind::LeftParen | TokenKind::Semicolon | TokenKind::RightBrace
+            )
+        {
+            kind = if self.check_contextual("get") {
+                PropertyKind::Get
+            } else {
+                PropertyKind::Set
+            };
+            self.advance();
+        }
+        let key = self.parse_property_name()?;
+        // The early errors of 14.5.1 look at the key's string value; a
+        // computed key never counts.
+        let name = match &key {
+            PropertyKey::Identifier(id) => Some(id.name.as_str()),
+            PropertyKey::Literal(Literal::String(s)) => Some(s.as_str()),
+            _ => None,
+        };
+        if is_static && name == Some("prototype") {
+            return Err(Error::SyntaxError(
+                "Classes may not have a static property named 'prototype'".into(),
+            ));
+        }
+        if !is_static && name == Some("constructor") {
+            if kind != PropertyKind::Init || generator {
+                return Err(Error::SyntaxError(
+                    "Class constructor may not be an accessor or a generator".into(),
+                ));
+            }
+            let Expression::Function(function) = self.parse_method_function(start, false)? else {
+                unreachable!("a method is a function expression")
+            };
+            return Ok(ClassElement::Constructor(function));
+        }
+        let value = match kind {
+            PropertyKind::Init => self.parse_method_function(start, generator)?,
+            _ => self.parse_accessor_function(kind, start)?,
+        };
+        let Expression::Function(value) = value else {
+            unreachable!("a method is a function expression")
+        };
+        Ok(ClassElement::Member(ClassMember {
+            key,
+            value,
+            kind,
+            is_static,
+        }))
+    }
+
+    /// `super(arguments)`, `super.name` or `super[key]`, at `super`; where
+    /// each is allowed is the compiler's to check, as for `new.target`.
+    #[inline(never)]
+    fn parse_super(&mut self) -> Result<Expression, Error> {
+        // `new super()` is no SuperCall (ES2015 12.3.3).
+        let new_callee = self.current.span.start == self.new_callee_start;
+        self.advance(); // `super`
+        match self.current.kind {
+            TokenKind::LeftParen if !new_callee => {
+                self.advance();
+                let arguments = self.parse_arguments()?;
+                self.expect(&TokenKind::RightParen)?;
+                Ok(Expression::SuperCall(arguments))
+            }
+            // The member is read by the caller's chain.
+            TokenKind::Dot | TokenKind::LeftBracket => Ok(Expression::Super),
+            _ => Err(super_unexpected()),
+        }
     }
 
     /// A generator method, `*name(params) { body }` (ES2015 14.4), at the
@@ -8241,6 +8463,78 @@ mod tests {
         // A yield in a nested generator's body is no yield of the arrow's
         // parameters.
         assert!(parsed("function* g() { (a = function* () { yield; }) => 0; }").is_ok());
+    }
+
+    #[test]
+    fn test_class_syntax() {
+        let parsed = |src: &str| Parser::new(src).parse_program();
+        // A declaration is `let C = class C ...`.
+        let Statement::VariableDeclaration(decl) =
+            &parsed("class C extends B { constructor(a) {} static s() {} get g() {} *m() {} }")
+                .unwrap()
+                .body[0]
+        else {
+            panic!("a lexical declaration");
+        };
+        assert_eq!(decl.kind, VariableKind::Let);
+        let Some(Expression::Class(class)) = &decl.declarations[0].init else {
+            panic!("a class");
+        };
+        assert_eq!(class.id.as_ref().map(|id| id.name.as_str()), Some("C"));
+        assert!(class.super_class.is_some());
+        assert_eq!(class.constructor.as_ref().map(|c| c.params.len()), Some(1));
+        let shapes: Vec<_> = class
+            .members
+            .iter()
+            .map(|m| (m.kind, m.is_static, m.value.is_generator))
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                (PropertyKind::Init, true, false),
+                (PropertyKind::Get, false, false),
+                (PropertyKind::Init, false, true),
+            ]
+        );
+        for src in [
+            "var C = class {};",
+            "var C = class extends (a, b) {};",
+            "var C = class extends f().g[h] {};",
+            "var C = class extends (() => {}) {};",
+            "class C { ; m() {} ; ; static() {} get() {} set() {} static static() {} }",
+            "class C { 'constructor'() {} static constructor() {} static get constructor() {} }",
+            "class C { [a]() {} static [b]() {} get [c]() {} *[d]() {} 1() {} 'x'() {} }",
+            "class C { prototype() {} static ['prototype']() {} }",
+            "class C { m() { super.x; super[y](); } constructor() { super.z = 1; } }",
+            "class C extends B { constructor() { super(); () => super(...a); } }",
+            "var o = { m() { return super.x; }, get g() { return super['y']; } };",
+            "function f() { super.x; }",
+            "new super.x();",
+            "class C { get \\u0067et() {} }",
+            "(a = class { m() { super.x; } }) => 0;",
+            "class C { static *gen() {} }",
+        ] {
+            assert!(parsed(src).is_ok(), "{src}");
+        }
+        for src in [
+            "class {}",
+            "class C { constructor() {} constructor() {} }",
+            "class C { get constructor() {} }",
+            "class C { *constructor() {} }",
+            "class C { static prototype() {} }",
+            "class C { static get 'prototype'() {} }",
+            "class C extends a = b {}",
+            "class C extends a++ {}",
+            "class C extends () => {} {}",
+            "class C { m() {}, n() {} }",
+            "class C { x = 1 }",
+            "super;",
+            "x = super;",
+            "new super();",
+            "class C extends B { constructor() { new super(); } }",
+        ] {
+            assert!(parsed(src).is_err(), "{src}");
+        }
     }
 
     #[test]
