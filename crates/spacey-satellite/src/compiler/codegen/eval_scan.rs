@@ -36,6 +36,7 @@ fn statement(stmt: &Statement) -> bool {
     match stmt {
         Statement::VariableDeclaration(decl) => declaration(decl),
         Statement::FunctionDeclaration(_)
+        | Statement::ParameterRest(_)
         | Statement::Break
         | Statement::BreakLabel(_)
         | Statement::Continue
@@ -96,6 +97,7 @@ fn expression(expr: &Expression) -> bool {
         Expression::Literal(_)
         | Expression::Identifier(_)
         | Expression::This
+        | Expression::NewTarget
         | Expression::Function(_)
         | Expression::Arrow(_) => false,
         Expression::Array(a) => a.elements.iter().any(|e| optional(e.as_ref())),
@@ -120,6 +122,11 @@ fn expression(expr: &Expression) -> bool {
         Expression::New(n) => expression(&n.callee) || n.arguments.iter().any(expression),
         Expression::Update(u) => expression(&u.argument),
         Expression::Sequence(s) => s.expressions.iter().any(expression),
+        Expression::TemplateLiteral(t) => t.expressions.iter().any(expression),
+        // A tag named `eval` is no direct eval (ES2015 12.3.4.1).
+        Expression::TaggedTemplate(t) => {
+            expression(&t.tag) || t.quasi.expressions.iter().any(expression)
+        }
     }
 }
 

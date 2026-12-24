@@ -824,10 +824,11 @@ assertEqual(parseInt("010", 8), 8, "explicit radix 8 is octal");
 assertEqual(parseInt("0x1F"), 31, "0x is still hex");
 assertEqual(parseInt("  -077"), -77, "signed leading zeros are decimal");
 
-// 9.3 Built-in attributes
+// 9.3 Built-in attributes. ES2015 9.2.4 makes `length` configurable, which
+// the engine follows (docs/specs/2026-12-12-es2015-design.md).
 var lengthDesc = Object.getOwnPropertyDescriptor(function (a, b) {}, "length");
 assert(lengthDesc.value === 2 && !lengthDesc.writable && !lengthDesc.enumerable &&
-    !lengthDesc.configurable, "function length is read-only");
+    lengthDesc.configurable, "function length is read-only and configurable");
 var protoDesc = Object.getOwnPropertyDescriptor(function () {}, "prototype");
 assert(protoDesc.writable && !protoDesc.enumerable && !protoDesc.configurable,
     "function prototype attributes");

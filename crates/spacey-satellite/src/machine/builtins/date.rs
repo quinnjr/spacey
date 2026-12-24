@@ -239,7 +239,9 @@ fn fields(t: f64) -> [f64; 8] {
     ]
 }
 
-fn to_integer(n: f64) -> f64 {
+/// ToInteger of the number `n` (ES2015 7.1.4): 0 for NaN, else `n`
+/// truncated toward zero; the infinities stay.
+pub(crate) fn to_integer(n: f64) -> f64 {
     if n.is_nan() { 0.0 } else { n.trunc() }
 }
 

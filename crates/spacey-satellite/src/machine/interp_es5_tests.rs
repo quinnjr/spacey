@@ -602,24 +602,26 @@ fn test_strict_arguments_callee_and_caller_throw() {
 
 #[test]
 fn test_strict_function_caller_and_arguments_throw() {
-    // ES5 13.2 steps 19-20: strict functions get poisoned accessors.
+    // Strict functions reach the poisoned accessors of Function.prototype
+    // (ES2015 16.1; ES5 13.2 gave them their own); sloppy ones have their
+    // own `null`.
     for prop in ["caller", "arguments"] {
         let get = format!("function f() {{ 'use strict'; }} f.{prop};");
         assert!(err(&get).starts_with("TypeError"), "{get}");
         let set = format!("'use strict'; function f() {{}} f.{prop} = 1;");
         assert!(err(&set).starts_with("TypeError"), "{set}");
-        let sloppy = format!("function f() {{}} typeof f.{prop};");
-        assert_eq!(ok(&sloppy), "undefined");
+        let sloppy = format!("function f() {{}} String(f.{prop});");
+        assert_eq!(ok(&sloppy), "null");
+        let own = format!("(function () {{ 'use strict'; }}).hasOwnProperty('{prop}');");
+        assert_eq!(ok(&own), "false");
     }
-    // Every poisoned accessor is the one %ThrowTypeError% (ES5 13.2.3).
+    // Every poisoned accessor is the one %ThrowTypeError% (ES2015 9.2.7.1).
     assert_eq!(
-        ok(
-            "'use strict'; function f() { return arguments; } function g() {}
+        ok("'use strict'; function f() { return arguments; }
             var gd = Object.getOwnPropertyDescriptor;
-            var t = gd(f, 'caller').get;
-            [t === gd(g, 'arguments').set, t === gd(f(), 'callee').get,
-             t.length, Object.isExtensible(t)].join();"
-        ),
+            var t = gd(Function.prototype, 'caller').get;
+            [t === gd(Function.prototype, 'arguments').set, t === gd(f(), 'callee').get,
+             t.length, Object.isExtensible(t)].join();"),
         "true,true,0,false"
     );
 }

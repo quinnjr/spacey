@@ -207,6 +207,10 @@ pub(crate) enum FunctionImpl {
         withs: Box<[Gc<Object>]>,
         /// The script the function was defined in, for error locations.
         script: Rc<ScriptSource>,
+        /// For an arrow function or direct eval code (see
+        /// [`TemplateKind::has_lexical_new_target`]), the `new.target` of
+        /// the frame that made it; `undefined` otherwise.
+        new_target: Value,
     },
     /// A Rust function and its slots. `constructor` is false for the
     /// built-in functions that are not constructors, which `new` rejects
@@ -257,7 +261,10 @@ impl FunctionData {
         tracer.mark(self.realm);
         match &self.imp {
             FunctionImpl::Script {
-                captures, withs, ..
+                captures,
+                withs,
+                new_target,
+                ..
             } => {
                 for &cell in captures.iter() {
                     tracer.mark(cell);
@@ -265,6 +272,7 @@ impl FunctionData {
                 for &o in withs.iter() {
                     tracer.mark(o);
                 }
+                tracer.mark_value(*new_target);
             }
             FunctionImpl::Native { slots, .. } => {
                 for &v in slots.iter() {
@@ -349,7 +357,9 @@ pub(crate) enum Called {
 /// What [`Context::begin_call`] needs of a callee, copied out of its kind so
 /// that no borrow is held across the call.
 enum Target {
-    Script(Arc<FunctionTemplate>, Rc<ScriptSource>, Gc<Realm>),
+    /// A script function: its code, script and realm, and the `new.target`
+    /// it recorded (see `FunctionImpl::Script`).
+    Script(Arc<FunctionTemplate>, Rc<ScriptSource>, Gc<Realm>, Value),
     Native(NativeCode, Gc<Realm>),
     Bound(Gc<Object>, Value, Box<[Value]>),
     /// A host object's `call` or `construct` hook, the class name and the
@@ -474,17 +484,32 @@ impl Context {
         if frame.callee.is_some() {
             withs.extend_from_slice(&closure_withs(frame));
         }
+        let new_target = if template.kind.has_lexical_new_target() {
+            frame.new_target
+        } else {
+            Value::UNDEFINED
+        };
         let imp = FunctionImpl::Script {
             template: Arc::clone(template),
             captures,
             withs: withs.into(),
             script: script.unwrap_or_else(|| Rc::clone(&frame.script)),
+            new_target,
         };
         // Allocation never collects: the cells and `with` objects stay
         // reachable from the frame until the function object holds them.
         let function = self.new_function_object(imp);
-        let arity = u32::try_from(template.params.len()).expect("too many parameters");
-        self.define_function_properties(function, template.name.as_deref().unwrap_or(""), arity);
+        self.define_function_properties(
+            function,
+            template.name.as_deref().unwrap_or(""),
+            template.length,
+        );
+        if !template.kind.is_constructor() {
+            // Arrows and methods have no `prototype` (ES2015 9.2.8), nor
+            // the poisoned `caller` and `arguments` of ES5 strict
+            // functions, which later editions dropped.
+            return function;
+        }
         let prototype = self.new_object();
         let constructor = self.key("constructor");
         let defined = prototype.define_own_property(
@@ -498,23 +523,39 @@ impl Context {
             PropertyDescriptor::data(Value::object(prototype), true, false, false),
         );
         debug_assert!(defined, "a fresh function accepts new properties");
-        if template.strict {
-            // ES5 13.2 steps 19-20.
-            self.define_poisoned(function, ["caller", "arguments"]);
+        // ES2015 drops the poisoned own `caller` and `arguments` of ES5 13.2
+        // steps 19-20: strict functions inherit the throwing accessors of
+        // `Function.prototype` (16.1 AddRestrictedFunctionProperties).
+        // Sloppy ones may have their own (16.1 leaves them to the
+        // implementation), which old scripts read: `null`, as in V8.
+        if !template.strict {
+            for name in ["caller", "arguments"] {
+                let key = self.key(name);
+                let defined = function.define_own_property(
+                    key,
+                    PropertyDescriptor::data(Value::NULL, false, false, false),
+                );
+                debug_assert!(defined, "a fresh function accepts new properties");
+            }
         }
         function
     }
 
     /// Defines each of `names` on the fresh object `object` as an accessor
-    /// whose getter and setter are both %ThrowTypeError%, neither
-    /// enumerable nor configurable (ES5 10.6 step 14, 13.2 steps 19-20).
-    fn define_poisoned(&mut self, object: Gc<Object>, names: [&str; 2]) {
+    /// whose getter and setter are both %ThrowTypeError%, not enumerable,
+    /// and configurable if `configurable` (ES2015 9.4.4.6 step 23, 16.1).
+    pub(crate) fn define_poisoned(
+        &mut self,
+        object: Gc<Object>,
+        names: [&str; 2],
+        configurable: bool,
+    ) {
         let thrower = Value::object(self.realm.intrinsic(Intrinsic::ThrowTypeError));
         for name in names {
             let key = self.key(name);
             let defined = object.define_own_property(
                 key,
-                PropertyDescriptor::accessor(thrower, thrower, false, false),
+                PropertyDescriptor::accessor(thrower, thrower, false, configurable),
             );
             debug_assert!(defined, "a fresh object accepts new properties");
         }
@@ -544,7 +585,8 @@ impl Context {
         for (key, desc) in [
             (
                 length,
-                PropertyDescriptor::data(Value::number(f64::from(arity)), false, false, false),
+                // Configurable since ES2015 (9.2.4, 17).
+                PropertyDescriptor::data(Value::number(f64::from(arity)), false, false, true),
             ),
             (name_key, PropertyDescriptor::data(name, false, false, true)),
         ] {
@@ -785,12 +827,22 @@ impl Context {
             let target = match callee_value.as_object() {
                 Some(callee) => match &*callee.kind() {
                     ObjectKind::Function(data) => match &data.imp {
+                        // Only ordinary functions are constructors.
+                        FunctionImpl::Script { template, .. }
+                            if construct && !template.kind.is_constructor() =>
+                        {
+                            None
+                        }
                         FunctionImpl::Script {
-                            template, script, ..
+                            template,
+                            script,
+                            new_target: lexical,
+                            ..
                         } => Some(Target::Script(
                             Arc::clone(template),
                             Rc::clone(script),
                             data.realm,
+                            *lexical,
                         )),
                         FunctionImpl::Native {
                             constructor: false, ..
@@ -887,12 +939,23 @@ impl Context {
                     self.vm.stack.truncate(base);
                     return Ok(Called::Returned(result));
                 }
-                Target::Script(template, script, realm) => {
-                    if construct {
-                        let this = self.construct_this(new_target.unwrap_or(callee), realm)?;
+                Target::Script(template, script, realm, lexical) => {
+                    let frame_new_target = if construct {
+                        let target = new_target.unwrap_or(callee);
+                        let this = self.construct_this(target, realm)?;
                         self.vm.stack[base] = this;
-                    }
+                        Value::object(target)
+                    } else if template.kind.has_lexical_new_target() {
+                        lexical
+                    } else {
+                        Value::UNDEFINED
+                    };
                     self.enter_function(base, callee, template, script, construct, realm)?;
+                    self.vm
+                        .frames
+                        .last_mut()
+                        .expect("the frame just pushed")
+                        .new_target = frame_new_target;
                     return Ok(Called::Entered);
                 }
             }
@@ -1038,6 +1101,7 @@ impl Context {
             with_base: self.vm.with_stack.len(),
             caller_realm: self.realm,
             refused_annex_b: None,
+            new_target: Value::UNDEFINED,
         });
         // The function runs in its own realm until its frame is popped.
         self.realm = realm;
@@ -1088,7 +1152,7 @@ impl Context {
         }
         if strict {
             // ES5 10.6 step 14.
-            self.define_poisoned(arguments, ["callee", "caller"]);
+            self.define_poisoned(arguments, ["callee", "caller"], false);
         }
         arguments
     }

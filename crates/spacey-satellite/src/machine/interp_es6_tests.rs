@@ -1,4 +1,6 @@
-//! Script-level tests of ES2015 syntax and semantics: lexical scoping. The
+//! Script-level tests of ES2015 syntax and semantics: lexical scoping and
+//! the syntax of slice 2 (templates, object literals, rest parameters,
+//! `new.target`, function names and kinds). The
 //! behaviours script can check for itself are in `tests/es6_compliance.js`;
 //! these need several scripts of one realm, garbage collection or the
 //! completion value.
@@ -281,4 +283,238 @@ fn test_messages_name_the_binding() {
         err("const c = 1; c = 2;"),
         "TypeError: Assignment to constant variable 'c'"
     );
+}
+
+#[test]
+fn test_template_objects_are_cached_per_site_and_survive_collection() {
+    assert_eq!(
+        scripts(&[
+            "function tag(s) { return s; }
+             function site() { return tag`a${0}b`; }
+             var first = site();
+             for (var n = 0; n < 100000; n++) { ({}); }
+             first === site();",
+            // Another script of the realm reuses the site of the same code.
+            "site() === first && tag`a${0}b` !== first && first.raw.join() === 'a,b';",
+        ]),
+        ["true", "true"]
+    );
+}
+
+#[test]
+fn test_template_object_shape() {
+    assert_eq!(
+        ok("function tag(s) { return s; } var t = tag`x${1}\\u{41}`;
+            var d = Object.getOwnPropertyDescriptor(t, 'raw');
+            [t.length, t[1], t.raw[1], d.writable, d.enumerable, d.configurable,
+             Array.isArray(t.raw), Object.isFrozen(t)].join();"),
+        "2,A,\\u{41},false,false,false,true,true"
+    );
+    assert_eq!(ok("String((s => s)`\\xg`[0]);"), "undefined");
+    assert_eq!(ok("(s => s.raw[0])`\\xg`;"), "\\xg");
+}
+
+#[test]
+fn test_template_literal_values() {
+    assert_eq!(ok("`${1}`;"), "1");
+    assert_eq!(ok("``;"), "");
+    assert_eq!(ok("`${''}${''}`.length;"), "0");
+    assert_eq!(
+        ok("var o = {toString() { return 'T'; }, valueOf() { return 'V'; }}; `${o}`;"),
+        "T"
+    );
+    assert_eq!(ok("`a\r\nb`.length;"), "3");
+    assert!(err("`${Symbol()}`;").contains("TypeError"));
+    assert!(err("`\\08`;").contains("SyntaxError"));
+}
+
+#[test]
+fn test_tagged_template_callee_and_this() {
+    assert_eq!(
+        ok("var o = {v: 7, t(s, a, b) { return this.v + a + b + s.length; }}; o.t`${1}${2}`;"),
+        "13"
+    );
+    assert_eq!(
+        ok("var o = {v: 1, t() { return this.v; }}; with (o) { t``; }"),
+        "1"
+    );
+    assert_eq!(ok("function f() { return () => 9; } f()``;"), "9");
+    assert!(err("var x = 1; x``;").contains("TypeError"));
+}
+
+#[test]
+fn test_new_target_in_nested_code() {
+    assert_eq!(
+        ok("function C() { return eval('(() => new.target)()'); } new C() === C;"),
+        "true"
+    );
+    assert_eq!(
+        ok("function C() { return eval('new.target'); } String(C());"),
+        "undefined"
+    );
+    assert_eq!(
+        ok("function C() { var f = () => () => new.target; return f; } new C()()() === C;"),
+        "true"
+    );
+    assert_eq!(
+        ok("function F() { this.t = new.target; } function G() {} \
+            var B = F.bind(null); new B().t === F;"),
+        "true"
+    );
+    assert_eq!(
+        ok("var o = {m() { return new.target; }}; String(o.m());"),
+        "undefined"
+    );
+    assert!(err("(0, eval)('new.target');").contains("SyntaxError"));
+    assert!(err("function f() { return (0, eval)('new.target'); } f();").contains("SyntaxError"));
+}
+
+#[test]
+fn test_rest_parameters_with_defaults_and_arguments() {
+    assert_eq!(
+        ok("function f(a, b = a + 1, ...r) { return [a, b, r.length].join(); } f(1);"),
+        "1,2,0"
+    );
+    assert_eq!(
+        ok("function f(a, b = 5, ...r) { return r.join(); } f(1, 2, 3, 4);"),
+        "3,4"
+    );
+    assert_eq!(
+        ok("function f(...r) { r.push(1); return arguments.length; } f();"),
+        "0"
+    );
+    assert_eq!(
+        ok("function f(a, ...r) { a = 9; return arguments[0]; } f(1, 2);"),
+        "1"
+    );
+    assert_eq!(
+        ok("function f(a = r, ...r) {} try { f(); } catch (e) { e.name; }"),
+        "ReferenceError"
+    );
+    assert_eq!(
+        ok("function f(...r) { return r; } Object.getPrototypeOf(f()) === Array.prototype;"),
+        "true"
+    );
+    assert_eq!(
+        ok("var f = (a, ...r) => r.length; f.length + ':' + f(1, 2, 3);"),
+        "1:2"
+    );
+}
+
+#[test]
+fn test_function_names_inferred_from_their_place() {
+    assert_eq!(
+        ok(
+            "var o = {1: function () {}, 'a b': () => {}, get [1 + 1]() {}, set c(v) {}};
+            [o[1].name, o['a b'].name, Object.getOwnPropertyDescriptor(o, 2).get.name,
+             Object.getOwnPropertyDescriptor(o, 'c').set.name].join('|');"
+        ),
+        "1|a b|get 2|set c"
+    );
+    assert_eq!(ok("var f; f = function () {}; f.name;"), "f");
+    assert_eq!(
+        ok("var f; (f) = function () {}; JSON.stringify(f.name);"),
+        "\"\""
+    );
+    assert_eq!(ok("let g = function h() {}; g.name;"), "h");
+    assert_eq!(ok("const k = () => {}; k.name;"), "k");
+    assert_eq!(
+        ok(
+            "var o = {[Symbol()]: function () {}}; JSON.stringify(o[Object.getOwnPropertySymbols(o)[0]].name);"
+        ),
+        "\"\""
+    );
+    assert_eq!(
+        ok("var o = {f: function () { return typeof f; }}; o.f();"),
+        "undefined"
+    );
+    assert_eq!(
+        ok("var x = {}; with (x) { var w = function () {}; } w.name;"),
+        "w"
+    );
+}
+
+#[test]
+fn test_function_kinds_and_properties() {
+    assert_eq!(
+        ok("Object.getOwnPropertyNames(() => 1).join();"),
+        "length,name"
+    );
+    assert_eq!(
+        ok("Object.getOwnPropertyNames({m() {}}.m).join();"),
+        "length,name"
+    );
+    assert_eq!(
+        ok("Object.getOwnPropertyNames(function () { 'use strict'; }).join();"),
+        "length,name,prototype"
+    );
+    assert_eq!(
+        ok("var f = function () {}; delete f.length && f.length === 0;"),
+        "true"
+    );
+    assert!(
+        err("var g = Object.getOwnPropertyDescriptor({get g() { return 1; }}, 'g').get; new g();")
+            .contains("not a constructor")
+    );
+    assert!(err("var o = {m() {}}; new o.m();").contains("not a constructor"));
+    assert_eq!(
+        ok(
+            "var d = Object.getOwnPropertyDescriptor(Function.prototype, 'caller'); \
+            [d.configurable, d.enumerable, d.get === d.set].join();"
+        ),
+        "true,false,true"
+    );
+}
+
+#[test]
+fn test_bind_length_and_name() {
+    assert_eq!(
+        ok("function f(a, b, c) {} var b = f.bind(null, 1); b.length + b.name;"),
+        "2bound f"
+    );
+    assert_eq!(
+        ok(
+            "function f() {} Object.defineProperty(f, 'length', {value: Infinity}); f.bind().length;"
+        ),
+        "Infinity"
+    );
+    assert_eq!(
+        ok("function f() {} Object.defineProperty(f, 'length', {value: '3'}); f.bind().length;"),
+        "0"
+    );
+    assert_eq!(ok("function f() {} delete f.length; f.bind().length;"), "0");
+    assert_eq!(
+        ok("function f() {} Object.defineProperty(f, 'name', {value: 1}); f.bind().name;"),
+        "bound "
+    );
+    assert_eq!(ok("function f() {} f.bind().bind().name;"), "bound bound f");
+    assert_eq!(
+        ok("function f(a) {} Object.defineProperty(f, 'length', {value: -2.5}); f.bind().length;"),
+        "0"
+    );
+}
+
+#[test]
+fn test_object_literal_prototype_setter() {
+    assert_eq!(
+        ok("Object.getPrototypeOf({__proto__: null}) === null;"),
+        "true"
+    );
+    assert_eq!(
+        ok("Object.getPrototypeOf({__proto__: 1}) === Object.prototype;"),
+        "true"
+    );
+    assert_eq!(
+        ok("var __proto__ = []; Object.getPrototypeOf({__proto__}) === Object.prototype;"),
+        "true"
+    );
+    assert_eq!(
+        ok("({'__proto__': Array.prototype}) instanceof Array;"),
+        "true"
+    );
+    assert_eq!(
+        ok("({__proto__() {}}).hasOwnProperty('__proto__');"),
+        "true"
+    );
+    assert!(err("({__proto__: 1, '__proto__': 2});").contains("SyntaxError"));
 }

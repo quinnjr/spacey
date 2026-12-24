@@ -258,7 +258,7 @@ fn own_names(cx: &mut Context, o: Gc<Object>, only_enumerable: bool) -> JsResult
 /// data property read-only if `frozen`), then `o` non-extensible (ES5
 /// 15.2.3.8, 15.2.3.9). The properties a host object's hooks provide are
 /// left to the hooks.
-fn set_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> JsResult<Value> {
+pub(crate) fn set_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> JsResult<Value> {
     for key in cx.ordinary_own_keys(o) {
         let Some(current) = cx.ordinary_own_property(o, key) else {
             continue;

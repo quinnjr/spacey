@@ -54,6 +54,7 @@ fn statement(stmt: &Statement, in_arrow: bool, uses: &mut ArrowUses) {
     match stmt {
         Statement::VariableDeclaration(decl) => declaration(decl, in_arrow, uses),
         Statement::FunctionDeclaration(_)
+        | Statement::ParameterRest(_)
         | Statement::Break
         | Statement::BreakLabel(_)
         | Statement::Continue
@@ -137,7 +138,7 @@ fn for_left(left: &ForInLeft, in_arrow: bool, uses: &mut ArrowUses) {
 
 fn expression(expr: &Expression, in_arrow: bool, uses: &mut ArrowUses) {
     match expr {
-        Expression::Literal(_) | Expression::Function(_) => {}
+        Expression::Literal(_) | Expression::Function(_) | Expression::NewTarget => {}
         Expression::This => uses.this |= in_arrow,
         Expression::Identifier(id) => uses.arguments |= in_arrow && id.name == "arguments",
         // An arrow's body, and those of the arrows in it, use the code
@@ -205,6 +206,17 @@ fn expression(expr: &Expression, in_arrow: bool, uses: &mut ArrowUses) {
         }
         Expression::Sequence(s) => {
             for expression_ in &s.expressions {
+                expression(expression_, in_arrow, uses);
+            }
+        }
+        Expression::TemplateLiteral(t) => {
+            for expression_ in &t.expressions {
+                expression(expression_, in_arrow, uses);
+            }
+        }
+        Expression::TaggedTemplate(t) => {
+            expression(&t.tag, in_arrow, uses);
+            for expression_ in &t.quasi.expressions {
                 expression(expression_, in_arrow, uses);
             }
         }

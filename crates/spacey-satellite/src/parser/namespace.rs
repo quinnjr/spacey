@@ -304,7 +304,7 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
             },
             Statement::Throw(statement) => self.expression(&mut statement.argument),
             // Visited before the body (see `function`).
-            Statement::ParameterDefault(_) => Ok(()),
+            Statement::ParameterDefault(_) | Statement::ParameterRest(_) => Ok(()),
             Statement::Try(statement) => {
                 self.block(&mut statement.block.body)?;
                 if let Some(handler) = &mut statement.handler {
@@ -421,7 +421,7 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
             | Expression::Binary(_)
             | Expression::Member(_)
             | Expression::Call(_) => self.expression(expression),
-            Expression::Literal(_) | Expression::This => Ok(()),
+            Expression::Literal(_) | Expression::This | Expression::NewTarget => Ok(()),
             Expression::Array(array) => {
                 for element in array.elements.iter_mut().flatten() {
                     self.expression(element)?;
@@ -470,6 +470,11 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
             },
             Expression::Update(update) => self.expression(&mut update.argument),
             Expression::Sequence(sequence) => self.expressions(&mut sequence.expressions),
+            Expression::TemplateLiteral(template) => self.expressions(&mut template.expressions),
+            Expression::TaggedTemplate(tagged) => {
+                self.expression(&mut tagged.tag)?;
+                self.expressions(&mut tagged.quasi.expressions)
+            }
         }
     }
 

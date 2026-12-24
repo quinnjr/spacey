@@ -2,11 +2,11 @@
 
 **Status**: ES3 ✅ Complete (`tests/es3_compliance.js`: 191/191, gated by
 `test_es3_compliance_full`) → ES5 ✅ Complete (`tests/es5_compliance.js`: 382/382,
-gated by `test_es5_compliance_full`). Test262 ES5 subset: 15005/15221 (98.58%),
+gated by `test_es5_compliance_full`). Test262 ES5 subset: 15095/15221 (99.17%),
 gated in CI against `tests/test262-es5-expected.txt`; see
 [Remaining ES5 Gaps](#remaining-es5-gaps-test262).  
 **Next**: ES2015 (Stage E), see [Stage E: ES2015](#stage-e-es2015). Test262
-ES2015 subset: 28544/49152 (58.07%), gated in CI against
+ES2015 subset: 29666/49152 (60.36%), gated in CI against
 `tests/test262-es2015-expected.txt`.  
 **Reference**: [ECMA-262 5.1 Edition](https://262.ecma-international.org/5.1/)
 
@@ -349,9 +349,10 @@ a section to `tests/es6_compliance.js` (gated by `test_es6_compliance_full`).
 - [x] 1. Lexical scoping: block scopes, `let`/`const`, TDZ, global lexical
   environment, Annex B.3.3, parameter scopes, completion values
   ([spec](docs/specs/2026-12-12-es2015-slice1-lexical-scoping.md))
-- [ ] 2. Syntax: object literal extensions, templates, rest and spread,
-  `new.target`, function names
-- [ ] 3. Iteration: iterator protocol, `for`-`of`, destructuring
+- [x] 2. Syntax: object literal extensions, templates, rest parameters,
+  `new.target`, function names and kinds
+  ([spec](docs/specs/2026-12-14-es2015-slice2-syntax.md))
+- [ ] 3. Iteration: iterator protocol, `for`-`of`, destructuring, spread
 - [ ] 4. Generators
 - [ ] 5. Classes
 - [ ] 6. Standard library: `Map`, `Set`, weak collections, ES2015 methods,
@@ -553,10 +554,6 @@ Later:
   - `maplike_set` and `setlike_add` (`bindings/iterable.rs`) store a `-0`
     key as `-0` instead of normalizing it to `+0` as `Map.prototype.set`
     and `Set.prototype.add` do
-  - Stage E: `is_constructor` treats every `Function` as a constructor
-    (arrow functions and methods included)
-  - Stage E: script constructors do not receive an explicit new target
-    (`begin_call` with `Target::Script`)
   - Stage E: `prototype_from_new_target` takes the fallback prototype's
     realm with `realm_of_object` instead of `GetFunctionRealm` (which
     unwraps bound functions and proxies)

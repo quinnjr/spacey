@@ -65,10 +65,19 @@ pub(crate) fn install(cx: &mut Context) {
     );
     cx.realm
         .set_intrinsic(Intrinsic::FunctionHasInstance, has_instance);
-    // ES5 13.2.3: `length` 0 and not extensible.
+    // ES2015 9.2.7.1: `length` 0, which unlike other functions' is not
+    // configurable, and not extensible.
     let thrower = cx.new_native_method("", 0, throw_type_error, &[]);
+    let key = cx.key("length");
+    let defined = thrower.define_own_property(
+        key,
+        PropertyDescriptor::data(Value::number(0.0), false, false, false),
+    );
+    debug_assert!(defined, "a fresh function's `length` is configurable");
     thrower.prevent_extensions();
     cx.realm.set_intrinsic(Intrinsic::ThrowTypeError, thrower);
+    // ES2015 16.1 AddRestrictedFunctionProperties.
+    cx.define_poisoned(proto, ["caller", "arguments"], true);
     define_constructor(
         cx,
         "Function",
@@ -184,9 +193,16 @@ fn function_to_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             return Ok(Value::string(cx.heap.alloc(JsString::from_vec(units))));
         }
         None => {
+            // A bound function's name, "bound f", is no PropertyName of the
+            // NativeFunction syntax (ES2019 19.2.3.5), so it shows none.
+            let bound = matches!(
+                &*function.kind(),
+                ObjectKind::Function(data) if matches!(data.imp, FunctionImpl::Bound { .. })
+            );
             let key = cx.key("name");
             let name = function
                 .get_own_property(key)
+                .filter(|_| !bound)
                 .and_then(|desc| desc.value)
                 .and_then(Value::as_string)
                 .map(|s| s.to_rust_string_lossy())
@@ -271,19 +287,36 @@ fn function_bind(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         ));
     };
     let bound_args = args.args.get(1..).unwrap_or_default();
-    // Every function object has an own, non-configurable data `length`; a
-    // callable host object may run script for it, but `this` and the
-    // arguments stay rooted on the stack.
+    // ES2015 19.2.3.2 steps 4-7: the length is the target's, if it has an
+    // own number `length`, less the bound arguments. The getters and host
+    // hooks this may run see `this` and the arguments rooted on the stack.
     let key = cx.key("length");
-    let target_length = cx.get(target, key)?.as_number().unwrap_or(0.0);
-    let length = (target_length - bound_args.len() as f64).max(0.0);
+    let length = if cx.has_own_property(target, key)? {
+        match cx.get(target, key)?.as_number() {
+            Some(n) => (super::date::to_integer(n) - bound_args.len() as f64).max(0.0),
+            None => 0.0,
+        }
+    } else {
+        0.0
+    };
+    // Steps 8-11: named `bound ` and the target's name, if a string.
+    let key = cx.key("name");
+    let target_name = cx.get(target, key)?;
     let bound = cx.new_bound_function(target, args.get(0), bound_args);
-    let key = cx.key("length");
-    let defined = bound.define_own_property(
-        key,
-        PropertyDescriptor::data(Value::number(length), false, false, false),
-    );
-    debug_assert!(defined, "a fresh function accepts new properties");
+    let name = {
+        let mut units: Vec<u16> = "bound ".encode_utf16().collect();
+        if let Some(s) = target_name.as_string() {
+            units.extend_from_slice(s.code_units());
+        }
+        // Not interned: a chain of bindings makes long, one-off names.
+        Value::string(cx.heap.alloc(JsString::from_units(&units)))
+    };
+    for (key, value) in [("length", Value::number(length)), ("name", name)] {
+        let key = cx.key(key);
+        let defined =
+            bound.define_own_property(key, PropertyDescriptor::data(value, false, false, true));
+        debug_assert!(defined, "a fresh function accepts new properties");
+    }
     Ok(Value::object(bound))
 }
 
@@ -474,9 +507,10 @@ mod tests {
         assert_eq!(ok(src), "15:truetrue");
         let src = "function f() { return this; } var o = {}; f.bind(o).call({}) === o;";
         assert_eq!(ok(src), "true");
+        // Configurable since ES2015 (19.2.3.2 step 7).
         let src = "var d = Object.getOwnPropertyDescriptor(function (a) {}.bind(null), \"length\"); \
                    d.writable + \",\" + d.enumerable + \",\" + d.configurable;";
-        assert_eq!(ok(src), "false,false,false");
+        assert_eq!(ok(src), "false,false,true");
         assert_eq!(error_name("Function.prototype.bind.call(42);"), "TypeError");
         assert_eq!(ok("Function.prototype.bind.length;"), "1");
     }

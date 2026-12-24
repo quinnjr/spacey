@@ -1,7 +1,7 @@
 //! The scanner that produces tokens from source text.
 
 use super::source_text::{self, Escape, MARK};
-use super::{Span, Token, TokenKind};
+use super::{Span, TemplatePart, Token, TokenKind};
 
 /// A scanner that tokenizes JavaScript source code.
 #[derive(Clone)]
@@ -125,7 +125,10 @@ impl<'a> Scanner<'a> {
             '`' => self.scan_template(),
 
             // Numbers
-            '0'..='9' => self.scan_number(ch),
+            '0'..='9' => {
+                let kind = self.scan_number(ch);
+                self.end_numeric_literal(kind)
+            }
 
             // Identifiers and keywords
             _ if is_id_start(ch) => self.scan_identifier(ch, false),
@@ -217,7 +220,8 @@ impl<'a> Scanner<'a> {
     fn scan_dot(&mut self) -> TokenKind {
         // A decimal literal without an integer part, such as `.5`.
         if self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            return self.scan_decimal_tail(String::from("0."));
+            let kind = self.scan_decimal_tail(String::from("0."));
+            return self.end_numeric_literal(kind);
         }
         if self.peek() == Some('.') {
             self.advance();
@@ -568,6 +572,10 @@ impl<'a> Scanner<'a> {
                             Some(unit) => units.push(unit),
                             None => return TokenKind::Invalid,
                         },
+                        'u' if self.peek() == Some('{') => match self.scan_code_point_escape() {
+                            Some(value) => units.extend(code_point_units(value)),
+                            None => return TokenKind::Invalid,
+                        },
                         'u' => match self.scan_hex_digits(4) {
                             Some(unit) => units.push(unit),
                             None => return TokenKind::Invalid,
@@ -602,6 +610,24 @@ impl<'a> Scanner<'a> {
             Ok(value) => TokenKind::String(value),
             Err(_) => TokenKind::StringUnits(units),
         }
+    }
+
+    /// The code point of a `\u{X...}` escape (ES2015 11.8.4), at its `{`:
+    /// one or more hex digits worth at most `10FFFF`, then `}`.
+    fn scan_code_point_escape(&mut self) -> Option<u32> {
+        self.advance(); // `{`
+        let mut value: u32 = 0;
+        let mut digits = 0;
+        while let Some(digit) = self.peek().and_then(|c| c.to_digit(16)) {
+            self.advance();
+            value = value.saturating_mul(16).saturating_add(digit);
+            digits += 1;
+        }
+        if digits == 0 || value > 0x10FFFF || self.peek() != Some('}') {
+            return None;
+        }
+        self.advance();
+        Some(value)
     }
 
     /// Exactly `count` hex digits, as one code unit (`\xHH`, `\uHHHH`).
@@ -650,44 +676,214 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// [`Scanner::decode_mark`] for a Rust string: a lone surrogate becomes
-    /// U+FFFD.
-    fn decode_mark_lossy(&mut self) -> char {
-        char::from_u32(u32::from(self.decode_mark())).unwrap_or(char::REPLACEMENT_CHARACTER)
+    /// A template part after its opening backtick (see [`TemplatePart`]).
+    fn scan_template(&mut self) -> TokenKind {
+        match self.scan_template_part() {
+            Some(part) => TokenKind::Template(Box::new(part)),
+            None => TokenKind::Invalid, // Unterminated template
+        }
     }
 
-    fn scan_template(&mut self) -> TokenKind {
-        let mut value = String::new();
+    /// Scans the template part that continues after the `}` at byte
+    /// `brace_start` which ends a substitution: a middle, up to `${`, or
+    /// the tail, up to the closing backtick. The parser calls it on that
+    /// `}`, which the scanner first read as a token of its own.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::lexer::{Scanner, TokenKind};
+    ///
+    /// let mut scanner = Scanner::new("`a${x}b`");
+    /// assert!(matches!(scanner.next_token().kind, TokenKind::Template(_)));
+    /// assert!(matches!(scanner.next_token().kind, TokenKind::Identifier(_)));
+    /// let brace = scanner.next_token();
+    /// assert_eq!(brace.kind, TokenKind::RightBrace);
+    /// let tail = scanner.rescan_template_continuation(brace.span.start);
+    /// let TokenKind::Template(part) = tail.kind else { panic!("a template part") };
+    /// assert!(part.tail);
+    /// assert_eq!(String::from_utf16_lossy(&part.raw), "b");
+    /// ```
+    pub fn rescan_template_continuation(&mut self, brace_start: usize) -> Token {
+        self.seek(brace_start + 1);
+        let kind = self.scan_template();
+        Token::new(kind, Span::new(brace_start, self.current_pos))
+    }
 
+    /// The characters of a template part up to `${` or the closing
+    /// backtick, both consumed; `None` if the source ends first.
+    fn scan_template_part(&mut self) -> Option<TemplatePart> {
+        let mut cooked: Option<Vec<u16>> = Some(Vec::new());
+        let mut raw: Vec<u16> = Vec::new();
+        let push = |units: &mut Vec<u16>, ch: char| {
+            let mut buf = [0u16; 2];
+            units.extend_from_slice(ch.encode_utf16(&mut buf));
+        };
         loop {
-            match self.advance() {
-                None => return TokenKind::Invalid, // Unterminated template
-                Some((_, '`')) => break,
-                Some((_, '$')) if self.peek() == Some('{') => {
-                    // TODO: Handle template expressions
-                    self.advance();
-                    return TokenKind::Template(value);
+            let (_, ch) = self.advance()?;
+            match ch {
+                '`' => {
+                    return Some(TemplatePart {
+                        cooked,
+                        raw,
+                        tail: true,
+                    });
                 }
-                Some((_, '\\')) => {
-                    if let Some((_, escaped)) = self.advance() {
-                        match escaped {
-                            'n' => value.push('\n'),
-                            'r' => value.push('\r'),
-                            't' => value.push('\t'),
-                            '\\' => value.push('\\'),
-                            '`' => value.push('`'),
-                            '$' => value.push('$'),
-                            MARK => value.push(self.decode_mark_lossy()),
-                            _ => value.push(escaped),
-                        }
+                '$' if self.peek() == Some('{') => {
+                    self.advance();
+                    return Some(TemplatePart {
+                        cooked,
+                        raw,
+                        tail: false,
+                    });
+                }
+                // A line terminator sequence counts as LF in both values.
+                '\r' => {
+                    if self.peek() == Some('\n') {
+                        self.advance();
+                    }
+                    raw.push(0x0A);
+                    if let Some(units) = &mut cooked {
+                        units.push(0x0A);
                     }
                 }
-                Some((_, MARK)) => value.push(self.decode_mark_lossy()),
-                Some((_, ch)) => value.push(ch),
+                '\\' => {
+                    raw.push(0x5C);
+                    let escape = self.scan_template_escape(&mut raw);
+                    match (escape, &mut cooked) {
+                        (Some(units), Some(cooked)) => cooked.extend_from_slice(&units),
+                        (None, cooked) => *cooked = None,
+                        (Some(_), None) => {}
+                    }
+                }
+                MARK => {
+                    let unit = self.decode_mark();
+                    raw.push(unit);
+                    if let Some(units) = &mut cooked {
+                        units.push(unit);
+                    }
+                }
+                _ => {
+                    push(&mut raw, ch);
+                    if let Some(units) = &mut cooked {
+                        push(units, ch);
+                    }
+                }
             }
         }
+    }
 
-        TokenKind::Template(value)
+    /// The code units the escape after a `\` in a template stands for,
+    /// with its source text added to `raw`; `None` for an escape a template
+    /// does not allow (ES2018 NotEscapeSequence). The character that shows
+    /// such an escape malformed is left for the caller, so a backtick or
+    /// `${` there still ends the part.
+    fn scan_template_escape(&mut self, raw: &mut Vec<u16>) -> Option<Vec<u16>> {
+        let push_raw = |raw: &mut Vec<u16>, ch: char| {
+            let mut buf = [0u16; 2];
+            raw.extend_from_slice(ch.encode_utf16(&mut buf));
+        };
+        let Some(escaped) = self.peek() else {
+            // The source ends: the caller reports the unterminated part.
+            return Some(Vec::new());
+        };
+        self.advance();
+        let units = match escaped {
+            'n' => vec![0x0A],
+            'r' => vec![0x0D],
+            't' => vec![0x09],
+            'b' => vec![0x08],
+            'f' => vec![0x0C],
+            'v' => vec![0x0B],
+            // `\0`, but not before a digit.
+            '0' if !self.peek().is_some_and(|c| c.is_ascii_digit()) => vec![0],
+            '0'..='9' => {
+                push_raw(raw, escaped);
+                return None;
+            }
+            'x' => {
+                push_raw(raw, 'x');
+                let mut unit = 0u16;
+                for _ in 0..2 {
+                    let digit = self.peek().and_then(|c| c.to_digit(16))?;
+                    push_raw(raw, self.advance()?.1);
+                    unit = unit * 16 + digit as u16;
+                }
+                return Some(vec![unit]);
+            }
+            'u' => {
+                push_raw(raw, 'u');
+                return self.scan_template_unicode_escape(raw);
+            }
+            // LineContinuation: nothing in the cooked value; the raw value
+            // keeps the backslash and the terminator, CR LF read as LF.
+            '\r' => {
+                if self.peek() == Some('\n') {
+                    self.advance();
+                }
+                raw.push(0x0A);
+                return Some(Vec::new());
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => {
+                push_raw(raw, escaped);
+                return Some(Vec::new());
+            }
+            MARK => {
+                let unit = self.decode_mark();
+                raw.push(unit);
+                return Some(vec![unit]);
+            }
+            // Any other character stands for itself.
+            other => {
+                let mut buf = [0u16; 2];
+                other.encode_utf16(&mut buf).to_vec()
+            }
+        };
+        push_raw(raw, escaped);
+        Some(units)
+    }
+
+    /// The rest of a `\u` escape in a template, its source text added to
+    /// `raw`: `XXXX`, or `{X...}` up to `10FFFF`; `None` when malformed.
+    fn scan_template_unicode_escape(&mut self, raw: &mut Vec<u16>) -> Option<Vec<u16>> {
+        let take = |scanner: &mut Self, raw: &mut Vec<u16>| {
+            let (_, ch) = scanner.advance().expect("a peeked character");
+            raw.push(ch as u16);
+        };
+        if self.peek() == Some('{') {
+            take(self, raw);
+            let mut value: u32 = 0;
+            let mut digits = 0;
+            while let Some(digit) = self.peek().and_then(|c| c.to_digit(16)) {
+                take(self, raw);
+                value = value.saturating_mul(16).saturating_add(digit);
+                digits += 1;
+            }
+            if digits == 0 || value > 0x10FFFF || self.peek() != Some('}') {
+                return None;
+            }
+            take(self, raw);
+            return Some(code_point_units(value));
+        }
+        let mut unit = 0u16;
+        for _ in 0..4 {
+            let digit = self.peek().and_then(|c| c.to_digit(16))?;
+            take(self, raw);
+            unit = unit * 16 + digit as u16;
+        }
+        Some(vec![unit])
+    }
+
+    /// `kind`, a numeric literal just scanned, unless an identifier or a
+    /// digit follows it directly (ES2015 11.8.3), as in `3in x` or `0x1g`:
+    /// then an invalid token.
+    fn end_numeric_literal(&mut self, kind: TokenKind) -> TokenKind {
+        match self.peek() {
+            Some(next) if is_id_start(next) || next == '\\' || next.is_ascii_digit() => {
+                TokenKind::Invalid
+            }
+            _ => kind,
+        }
     }
 
     fn scan_number(&mut self, first: char) -> TokenKind {
@@ -1079,6 +1275,19 @@ impl<'a> Iterator for Scanner<'a> {
     }
 }
 
+/// The UTF-16 code units of the code point `value` (at most `10FFFF`),
+/// a surrogate pair above `FFFF`; a lone surrogate stays one unit.
+fn code_point_units(value: u32) -> Vec<u16> {
+    match char::from_u32(value) {
+        Some(ch) => {
+            let mut buf = [0u16; 2];
+            ch.encode_utf16(&mut buf).to_vec()
+        }
+        // A surrogate code point.
+        None => vec![value as u16],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1145,6 +1354,21 @@ mod tests {
         assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 2.75));
         assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 255.0));
         assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 10.0));
+    }
+
+    #[test]
+    fn test_number_followed_by_identifier_is_invalid() {
+        for source in [
+            "3in", "3in []", "0x1g", "1e3x", ".5a", "0b12", "1n2", "3\\u0061",
+        ] {
+            let mut scanner = Scanner::new(source);
+            assert_eq!(scanner.next_token().kind, TokenKind::Invalid, "{source}");
+        }
+        let mut scanner = Scanner::new("3 in 1.5.x");
+        assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 3.0));
+        assert_eq!(scanner.next_token().kind, TokenKind::In);
+        assert!(matches!(scanner.next_token().kind, TokenKind::Number(n) if n == 1.5));
+        assert_eq!(scanner.next_token().kind, TokenKind::Dot);
     }
 
     #[test]
@@ -1295,20 +1519,129 @@ mod tests {
         }
     }
 
+    /// The cooked value (lossily, `None` if invalid), raw value and tail
+    /// flag of the template part `source` starts with.
+    fn template_part(source: &str) -> (Option<String>, String, bool) {
+        let TokenKind::Template(part) = Scanner::new(source).next_token().kind else {
+            panic!("{source} starts a template");
+        };
+        (
+            part.cooked.map(|units| String::from_utf16_lossy(&units)),
+            String::from_utf16_lossy(&part.raw),
+            part.tail,
+        )
+    }
+
     #[test]
     fn test_template_literal() {
         let mut scanner = Scanner::new("`hello world`");
-        assert!(matches!(scanner.next_token().kind, TokenKind::Template(s) if s == "hello world"));
+        let TokenKind::Template(part) = scanner.next_token().kind else {
+            panic!("a template");
+        };
+        assert_eq!(String::from_utf16_lossy(&part.raw), "hello world");
+        assert!(part.tail);
     }
 
     #[test]
     fn test_template_with_escapes() {
-        let mut scanner = Scanner::new(r#"`\n\t\`\$`"#);
-        let token = scanner.next_token();
-        if let TokenKind::Template(s) = token.kind {
-            assert_eq!(s, "\n\t`$");
-        } else {
-            panic!("Expected template");
+        assert_eq!(
+            template_part(r#"`\n\t\`\$`"#),
+            (Some("\n\t`$".into()), r#"\n\t\`\$"#.into(), true)
+        );
+    }
+
+    #[test]
+    fn test_template_cooked_and_raw_values() {
+        // Hex, unicode and code point escapes, NUL.
+        assert_eq!(
+            template_part(r"`\x41\u0042\u{43}\u{1F600}\0`"),
+            (
+                Some("ABC\u{1F600}\0".into()),
+                r"\x41\u0042\u{43}\u{1F600}\0".into(),
+                true
+            )
+        );
+        // Line terminators read as LF in both; a line continuation is
+        // nothing cooked.
+        assert_eq!(
+            template_part("`a\r\nb\rc\\\r\nd`"),
+            (Some("a\nb\ncd".into()), "a\nb\nc\\\nd".into(), true)
+        );
+        // A head ends at `${`.
+        assert_eq!(
+            template_part("`a${b}`"),
+            (Some("a".into()), "a".into(), false)
+        );
+    }
+
+    #[test]
+    fn test_template_invalid_escapes_have_no_cooked_value() {
+        for source in [
+            r"`\1`",
+            r"`\01`",
+            r"`\x1`",
+            r"`\xg`",
+            r"`\u12`",
+            r"`\u{}`",
+            r"`\u{110000}`",
+            r"`\u{12`",
+        ] {
+            let (cooked, raw, tail) = template_part(source);
+            assert_eq!(cooked, None, "{source}");
+            assert_eq!(raw, source[1..source.len() - 1], "{source}");
+            assert!(tail, "{source}");
+        }
+        // The character after a malformed escape still ends the part.
+        assert_eq!(template_part(r"`\x${a}`"), (None, r"\x".into(), false));
+    }
+
+    #[test]
+    fn test_template_continuation_rescan() {
+        let mut scanner = Scanner::new("`a${x}b${y}c`");
+        let mut parts = Vec::new();
+        let mut token = scanner.next_token();
+        loop {
+            let TokenKind::Template(part) = token.kind else {
+                panic!("a template part");
+            };
+            let tail = part.tail;
+            parts.push(String::from_utf16_lossy(&part.raw));
+            if tail {
+                break;
+            }
+            assert!(matches!(
+                scanner.next_token().kind,
+                TokenKind::Identifier(_)
+            ));
+            let brace = scanner.next_token();
+            assert_eq!(brace.kind, TokenKind::RightBrace);
+            token = scanner.rescan_template_continuation(brace.span.start);
+        }
+        assert_eq!(parts, ["a", "b", "c"]);
+        assert_eq!(scanner.next_token().kind, TokenKind::Eof);
+        // An unterminated tail.
+        let mut scanner = Scanner::new("`a${x} b");
+        scanner.next_token();
+        scanner.next_token();
+        let brace = scanner.next_token();
+        assert_eq!(
+            scanner.rescan_template_continuation(brace.span.start).kind,
+            TokenKind::Invalid
+        );
+    }
+
+    #[test]
+    fn test_string_code_point_escapes() {
+        let scan = |source: &str| Scanner::new(source).next_token().kind;
+        assert_eq!(scan(r#""\u{41}""#), TokenKind::String("A".into()));
+        assert_eq!(
+            scan(r#""\u{1F600}""#),
+            TokenKind::String("\u{1F600}".into())
+        );
+        assert_eq!(scan(r#""\u{0000000041}""#), TokenKind::String("A".into()));
+        assert_eq!(scan(r#""\u{D800}""#), TokenKind::StringUnits(vec![0xD800]));
+        for invalid in [r#""\u{}""#, r#""\u{110000}""#, r#""\u{41""#, r#""\u{g}""#] {
+            assert_eq!(scan(invalid), TokenKind::Invalid, "{invalid}");
         }
     }
 
@@ -1688,7 +2021,11 @@ mod tests {
     fn test_template_with_expression() {
         let mut scanner = Scanner::new("`hello ${");
         let token = scanner.next_token();
-        assert!(matches!(token.kind, TokenKind::Template(s) if s == "hello "));
+        let TokenKind::Template(part) = token.kind else {
+            panic!("a template head");
+        };
+        assert_eq!(String::from_utf16_lossy(&part.raw), "hello ");
+        assert!(!part.tail);
     }
 
     #[test]
@@ -1886,11 +2223,12 @@ mod tests {
             Scanner::new(&source).next_token().kind,
             TokenKind::String(super::MARK.to_string())
         );
-        // In a template the surrogate cannot be kept.
+        // A template keeps the surrogate and the mark, in both values.
         let source = source_text::encode_units(&[0x60, 0x5C, 0xD800, mark, 0x60]);
-        assert_eq!(
-            Scanner::new(&source).next_token().kind,
-            TokenKind::Template(format!("\u{FFFD}{}", super::MARK))
-        );
+        let TokenKind::Template(part) = Scanner::new(&source).next_token().kind else {
+            panic!("a template");
+        };
+        assert_eq!(part.cooked, Some(vec![0xD800, mark]));
+        assert_eq!(part.raw, vec![0x5C, 0xD800, mark]);
     }
 }

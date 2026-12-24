@@ -1597,3 +1597,69 @@ fn test_early_errors_of_bodies_of_statements() {
         compile_ok(src);
     }
 }
+
+// ES2015 slice 2: templates, function kinds and lengths, new.target.
+
+#[test]
+fn test_template_literal_compiles_to_concatenation() {
+    let ops = opcodes(&compile_ok("var x; `a${x}b`;"));
+    assert!(ops.contains(&OpCode::ToString));
+    assert!(ops.contains(&OpCode::Add));
+    assert!(!opcodes(&compile_ok("`plain`;")).contains(&OpCode::Add));
+}
+
+#[test]
+fn test_tagged_template_loads_its_site_object() {
+    let bytecode = compile_ok("var f; f`a${1}b`;");
+    assert!(opcodes(&bytecode).contains(&OpCode::GetTemplateObject));
+    let strings = bytecode
+        .constants
+        .iter()
+        .find_map(|c| match c {
+            Constant::Template(t) => Some(Arc::clone(t)),
+            _ => None,
+        })
+        .expect("a template constant");
+    assert_eq!(strings.raw.len(), 2);
+    assert_eq!(strings.cooked[0].as_deref(), Some(&[u16::from(b'a')][..]));
+}
+
+#[test]
+fn test_function_template_kinds_and_lengths() {
+    let normal = only_template(&compile_ok("(function (a, b = 1, c) {});"));
+    assert_eq!((normal.kind, normal.length), (TemplateKind::Normal, 1));
+    assert!(!normal.simple_parameters);
+    let arrow = only_template(&compile_ok("((a, ...r) => r);"));
+    assert_eq!((arrow.kind, arrow.length), (TemplateKind::Arrow, 1));
+    assert!(opcodes(&arrow.code).contains(&OpCode::RestArguments));
+    let method = only_template(&compile_ok("({ m(a, b) {} });"));
+    assert_eq!((method.kind, method.length), (TemplateKind::Method, 2));
+    assert_eq!(method.name.as_deref(), Some("m"));
+    assert!(TemplateKind::Normal.is_constructor());
+    assert!(!TemplateKind::Method.is_constructor());
+    assert!(TemplateKind::Script.has_lexical_new_target());
+    assert_eq!(TemplateKind::default(), TemplateKind::Script);
+}
+
+#[test]
+fn test_new_target_is_rejected_outside_functions() {
+    assert!(compile_source("new.target;").is_err());
+    assert!(compile_source("() => new.target;").is_err());
+    assert!(compile_source("function f() { return () => new.target; }").is_ok());
+}
+
+#[test]
+fn test_computed_keys_name_their_functions_at_run_time() {
+    let ops = opcodes(&compile_ok(
+        "var k; ({ [k]: function () {}, get [k]() {} });",
+    ));
+    assert_eq!(
+        ops.iter()
+            .filter(|&&op| op == OpCode::SetFunctionName)
+            .count(),
+        2
+    );
+    assert!(ops.contains(&OpCode::ToPropertyKey));
+    assert!(!opcodes(&compile_ok("var k; ({ [k]: 1 });")).contains(&OpCode::SetFunctionName));
+    assert!(opcodes(&compile_ok("({ __proto__: null });")).contains(&OpCode::SetPrototypeLiteral));
+}

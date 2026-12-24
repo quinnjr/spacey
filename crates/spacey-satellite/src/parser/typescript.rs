@@ -668,9 +668,15 @@ mod eval_tests {
     }
 
     #[test]
-    fn test_typed_rest_arrow_reports_rest_parameters() {
-        let error = eval_ts("var g = (...args: any[]) => args;").unwrap_err();
-        assert!(error.to_string().contains("Rest parameters"), "{error}");
+    fn test_typed_rest_parameters_gather_the_arguments() {
+        assert_eq!(
+            number("var g = (a: number, ...args: number[]): number => args.length; g(1, 2, 3);"),
+            2.0
+        );
+        assert_eq!(
+            number("function f(...args: any[]) { return args[1]; } f(4, 5);"),
+            5.0
+        );
     }
 
     #[test]
@@ -790,7 +796,8 @@ mod eval_tests {
             "(a, (a = ".repeat(depth),
             "))".repeat(depth)
         );
-        assert!(eval_ts(&source).is_ok() == crate::Engine::new().eval(&source).is_ok());
+        let (t, j) = (eval_ts(&source), crate::Engine::new().eval(&source));
+        assert!(t.is_ok() == j.is_ok(), "ts {t:?} js {j:?}");
     }
 
     #[test]

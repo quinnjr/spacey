@@ -56,7 +56,7 @@ use crate::Error;
 use crate::ast::*;
 use crate::compiler::bytecode::{
     BindingFlags, Bytecode, Capture, Constant, EvalBinding, EvalScope, FunctionTemplate,
-    GlobalDeclarations, Handler, Instruction, OpCode, Operand,
+    GlobalDeclarations, Handler, Instruction, OpCode, Operand, TemplateKind, TemplateStrings,
 };
 use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, InterruptPoll, StackScope};
 
@@ -123,6 +123,12 @@ struct FunctionState {
     uses_arguments: bool,
     /// Whether a parameter has a default value.
     has_defaults: bool,
+    /// Whether the last parameter is a rest parameter.
+    has_rest: bool,
+    /// The function's `length` (see [`FunctionTemplate::length`]).
+    length: u32,
+    /// What kind of code this is.
+    kind: TemplateKind,
     /// Whether this is function code (as opposed to script code)
     is_function: bool,
     /// Whether this is an arrow function's code, whose `this` and
@@ -256,6 +262,54 @@ enum FunctionKind {
     Declaration,
     Expression,
     Arrow,
+    /// A method, getter or setter of an object literal.
+    Method,
+}
+
+impl FunctionKind {
+    /// The kind of template a function literal of this kind compiles to.
+    fn template_kind(self) -> TemplateKind {
+        match self {
+            FunctionKind::Declaration | FunctionKind::Expression => TemplateKind::Normal,
+            FunctionKind::Arrow => TemplateKind::Arrow,
+            FunctionKind::Method => TemplateKind::Method,
+        }
+    }
+}
+
+/// Whether `expr` is an anonymous function definition (ES2015 14.1.10
+/// IsAnonymousFunctionDefinition), which takes the name of what it is
+/// assigned to: a function expression without a name, or an arrow.
+fn is_anonymous_function(expr: &Expression) -> bool {
+    matches!(expr, Expression::Function(f) if f.id.is_none())
+        || matches!(expr, Expression::Arrow(_))
+}
+
+/// The name a function defined as the property `key` of an object literal
+/// gets, known at compile time for every key but a computed one.
+fn static_key_name(key: &PropertyKey) -> Option<String> {
+    match key {
+        PropertyKey::Identifier(id) => Some(id.name.clone()),
+        PropertyKey::Literal(Literal::String(s)) => Some(s.clone()),
+        PropertyKey::Literal(Literal::StringUnits(units)) => Some(String::from_utf16_lossy(units)),
+        PropertyKey::Literal(Literal::Number(n)) => {
+            Some(crate::machine::convert::number_to_string(*n))
+        }
+        PropertyKey::Literal(_) | PropertyKey::Computed(_) => None,
+    }
+}
+
+/// Whether the object literal property `prop` is `__proto__: value`,
+/// which sets the literal's prototype (ES2015 B.3.1).
+fn is_proto_setter(prop: &Property) -> bool {
+    prop.kind == PropertyKind::Init
+        && !prop.shorthand
+        && !prop.method
+        && match &prop.key {
+            PropertyKey::Identifier(id) => id.name == "__proto__",
+            PropertyKey::Literal(Literal::String(s)) => s == "__proto__",
+            _ => false,
+        }
 }
 
 /// Compiles AST to bytecode.
@@ -646,6 +700,7 @@ impl<'i> Compiler<'i> {
     ) -> Result<Arc<FunctionTemplate>, Error> {
         self.compile_function(
             Some(&func_decl.id.name),
+            None,
             &func_decl.params,
             FunctionBody::Statements(&func_decl.body),
             FunctionKind::Declaration,
@@ -1053,9 +1108,11 @@ impl<'i> Compiler<'i> {
             local_count: u16::try_from(scope.slot_count).expect("slot count fits u16"),
             captures: state.captures,
             captured_locals: state.captured_locals.into_iter().collect(),
+            kind: state.kind,
+            length: state.length,
             strict: state.strict,
             uses_arguments: state.uses_arguments,
-            simple_parameters: !state.has_defaults,
+            simple_parameters: !state.has_defaults && !state.has_rest,
             lines: state.lines,
             source,
         }
@@ -1066,13 +1123,17 @@ impl<'i> Compiler<'i> {
     // ========================================================================
 
     /// Compiles a function literal into a template, with the current
-    /// function as its parent for capture resolution.
+    /// function as its parent for capture resolution. `name` is the
+    /// function's own name, `inferred` the one its place gives a function
+    /// without one (see [`Compiler::compile_named_value`]), which is no
+    /// binding inside it.
     ///
     /// Checks the stack budget itself: hoisting compiles nested function
     /// declarations here without passing through `compile_statement`.
     fn compile_function(
         &mut self,
         name: Option<&str>,
+        inferred: Option<&str>,
         params: &[Identifier],
         body: FunctionBody<'_>,
         kind: FunctionKind,
@@ -1087,11 +1148,12 @@ impl<'i> Compiler<'i> {
         });
         self.state.is_function = true;
         self.state.is_arrow = kind == FunctionKind::Arrow;
+        self.state.kind = kind.template_kind();
         self.state.strict = strict;
 
         let result = self.compile_function_body(name, params, body, kind);
         let template = self.finish_template(
-            name.map(str::to_string),
+            name.or(inferred).map(str::to_string),
             params.iter().map(|p| p.name.clone()).collect(),
             Some(span),
         );
@@ -1128,6 +1190,26 @@ impl<'i> Compiler<'i> {
             FunctionBody::Expression(_) => Vec::new(),
         };
         self.state.has_defaults = !defaults.is_empty();
+        let rest = match body {
+            FunctionBody::Statements(statements) => statements.iter().find_map(|stmt| match stmt {
+                Statement::ParameterRest(id) => Some(id),
+                _ => None,
+            }),
+            FunctionBody::Expression(_) => None,
+        };
+        self.state.has_rest = rest.is_some();
+        // ExpectedArgumentCount: the parameters before the first with a
+        // default value or the rest one, which is the last.
+        let first_default = params
+            .iter()
+            .position(|param| defaults.iter().any(|d| d.name.name == param.name));
+        let length = match (first_default, rest) {
+            (Some(i), _) => i,
+            (None, Some(_)) => params.len() - 1,
+            (None, None) => params.len(),
+        };
+        self.state.length =
+            u32::try_from(length).map_err(|_| Error::SyntaxError("too many parameters".into()))?;
         let body_calls_eval = match body {
             FunctionBody::Statements(statements) => statements
                 .iter()
@@ -1211,6 +1293,10 @@ impl<'i> Compiler<'i> {
             ));
         }
 
+        if defaults.is_empty() && rest.is_some() {
+            // Gathered at once: no default value can observe it.
+            self.emit_rest_parameter(params.len() - 1);
+        }
         if !defaults.is_empty() {
             self.compile_parameter_defaults(params, &defaults)?;
             if body_calls_eval && !self.state.strict {
@@ -1266,6 +1352,8 @@ impl<'i> Compiler<'i> {
             .enumerate()
             .map(|(i, param)| (param.name.as_str(), i))
             .collect();
+        // The rest parameter, the last, is bound in turn after the others.
+        let rest = self.state.has_rest.then(|| params.len() - 1);
         let default_of = |param: &Identifier| by_name.get(param.name.as_str()).copied();
         let Some(first) = params.iter().position(|param| default_of(param).is_some()) else {
             return Ok(());
@@ -1292,6 +1380,14 @@ impl<'i> Compiler<'i> {
         self.state.in_parameters = true;
         let result = (first..params.len()).try_for_each(|i| {
             let default = default_of(&params[i]);
+            if Some(i) == rest {
+                if dead_zones {
+                    // The argument waiting for it is not its value.
+                    self.emit(Instruction::simple(OpCode::Pop));
+                }
+                self.emit_rest_parameter(i);
+                return Ok(());
+            }
             if !dead_zones {
                 if default.is_none() {
                     return Ok(());
@@ -1310,7 +1406,7 @@ impl<'i> Compiler<'i> {
                     Operand::Jump(0),
                 ));
                 self.emit(Instruction::simple(OpCode::Pop));
-                self.compile_expression(&default.value)?;
+                self.compile_named_value(&default.value, &params[i].name)?;
                 self.patch_jump_here(given);
             }
             self.emit(Instruction::with_operand(
@@ -1322,6 +1418,43 @@ impl<'i> Compiler<'i> {
         });
         self.state.in_parameters = false;
         result
+    }
+
+    /// Binds the rest parameter in slot `slot`, the last, to an array of the
+    /// arguments from its position on, and ends its dead zone.
+    fn emit_rest_parameter(&mut self, slot: usize) {
+        let index = u32::try_from(slot).expect("a parameter slot fits u32");
+        self.emit(Instruction::with_operand(
+            OpCode::RestArguments,
+            Operand::ArgCount(index),
+        ));
+        self.emit(Instruction::with_operand(
+            OpCode::StoreLocal,
+            Operand::Local(slot as u16),
+        ));
+        self.scope.mark_initialized(slot);
+    }
+
+    /// Compiles `value`, which is assigned to `name`: an anonymous function
+    /// definition gets `name` as its name (ES2015 12.14.4, 13.3.1.4, 13.3.2.4,
+    /// 14.1.19 NamedEvaluation).
+    fn compile_named_value(&mut self, value: &Expression, name: &str) -> Result<(), Error> {
+        match value {
+            Expression::Function(func) if func.id.is_none() => {
+                self.compile_function_expr(func, Some(name), FunctionKind::Expression)
+            }
+            Expression::Arrow(arrow) => self.compile_arrow(arrow, Some(name)),
+            _ => self.compile_expression(value),
+        }
+    }
+
+    /// [`Compiler::compile_named_value`] with `name`, if any, else
+    /// `compile_expression`.
+    fn compile_value_named(&mut self, value: &Expression, name: Option<&str>) -> Result<(), Error> {
+        match name {
+            Some(name) => self.compile_named_value(value, name),
+            None => self.compile_expression(value),
+        }
     }
 
     /// Declares a local `arguments` here, holding the function's arguments
@@ -1682,7 +1815,8 @@ impl<'i> Compiler<'i> {
     }
 
     /// `[] -> [value]` (`keep`) or `[] -> []`: assigns `value` to the
-    /// identifier `name`. The reference is resolved before `value` runs (ES5
+    /// identifier `name`, which names an anonymous function definition
+    /// `value` if `names_value`. The reference is resolved before `value` runs (ES5
     /// 11.13.1, 12.2): the `with` object (or eval variable object) that has
     /// `name` then gets the value even if `value` deletes the property, and
     /// a binding `value` creates there does not capture it.
@@ -1691,11 +1825,13 @@ impl<'i> Compiler<'i> {
         name: &str,
         value: &Expression,
         keep: bool,
+        names_value: bool,
     ) -> Result<(), Error> {
         self.check_strict_assignment(name)?;
         let (binding, withs) = self.resolve(name)?;
+        let name_of_value = names_value.then_some(name);
         if withs == 0 {
-            self.compile_expression(value)?;
+            self.compile_value_named(value, name_of_value)?;
             if keep {
                 self.emit(Instruction::simple(OpCode::Dup));
             }
@@ -1710,7 +1846,7 @@ impl<'i> Compiler<'i> {
                 count: withs,
             },
         ));
-        self.compile_expression(value)?;
+        self.compile_value_named(value, name_of_value)?;
         self.emit_store_to_with_base(binding, name)?;
         if !keep {
             self.emit(Instruction::simple(OpCode::Pop));
@@ -1860,7 +1996,7 @@ impl<'i> Compiler<'i> {
             Statement::Switch(switch_stmt) => self.compile_switch_statement(switch_stmt)?,
             Statement::Try(try_stmt) => self.compile_try_statement(try_stmt)?,
             // Applied before the body (see `compile_parameter_defaults`).
-            Statement::ParameterDefault(_) => {}
+            Statement::ParameterDefault(_) | Statement::ParameterRest(_) => {}
             // Function declarations are instantiated when their scope is
             // entered; a block-level one Annex B.3.3 gives a `var` binding
             // is copied to it here.
@@ -2030,12 +2166,12 @@ impl<'i> Compiler<'i> {
             if decl.kind == VariableKind::Var {
                 self.check_var_hoisting(name)?;
                 if let Some(init) = &declarator.init {
-                    self.compile_name_assignment(name, init, false)?;
+                    self.compile_name_assignment(name, init, false, true)?;
                 }
                 continue;
             }
             match &declarator.init {
-                Some(init) => self.compile_expression(init)?,
+                Some(init) => self.compile_named_value(init, name)?,
                 None => {
                     self.emit(Instruction::simple(OpCode::LoadUndefined));
                 }
@@ -2792,8 +2928,21 @@ impl<'i> Compiler<'i> {
             Expression::Conditional(cond) => self.compile_conditional(cond),
             Expression::Update(update) => self.compile_update(update),
             Expression::Sequence(seq) => self.compile_sequence(seq),
-            Expression::Function(func) => self.compile_function_expr(func),
-            Expression::Arrow(arrow) => self.compile_arrow(arrow),
+            Expression::Function(func) => {
+                self.compile_function_expr(func, None, FunctionKind::Expression)
+            }
+            Expression::Arrow(arrow) => self.compile_arrow(arrow, None),
+            Expression::TemplateLiteral(template) => self.compile_template_literal(template),
+            Expression::TaggedTemplate(tagged) => self.compile_tagged_template(tagged),
+            Expression::NewTarget => {
+                if !self.new_target_allowed() {
+                    return Err(Error::SyntaxError(
+                        "new.target expression is not allowed here".into(),
+                    ));
+                }
+                self.emit(Instruction::simple(OpCode::LoadNewTarget));
+                Ok(())
+            }
             Expression::New(new_expr) => self.compile_new(new_expr),
         }
     }
@@ -2828,7 +2977,7 @@ impl<'i> Compiler<'i> {
 
         match assign.left.as_ref() {
             Expression::Identifier(id) => {
-                self.compile_name_assignment(&id.name, &assign.right, true)?;
+                self.compile_name_assignment(&id.name, &assign.right, true, !assign.parenthesized)?;
             }
             Expression::Member(member) => {
                 self.compile_expression(&member.object)?;
@@ -2975,8 +3124,12 @@ impl<'i> Compiler<'i> {
         Ok(Operand::ArgCount(count_operand(arguments.len())?))
     }
 
-    fn compile_call(&mut self, call: &CallExpression) -> Result<(), Error> {
-        let opcode = match call.callee.as_ref() {
+    /// Evaluates the callee of a call (ES2015 12.3.4.1): `[] -> [callee]`
+    /// for `Call`, or `[] -> [this, callee]` for `CallMethod`, which it
+    /// returns. A member's object is its `this`, as is the `with` object
+    /// that holds a name.
+    fn compile_callee(&mut self, callee: &Expression) -> Result<OpCode, Error> {
+        Ok(match callee {
             Expression::Member(member) => {
                 // [receiver] -> [receiver, receiver] -> [receiver, callee]
                 self.compile_expression(&member.object)?;
@@ -2998,7 +3151,11 @@ impl<'i> Compiler<'i> {
                 self.compile_expression(callee)?;
                 OpCode::Call
             }
-        };
+        })
+    }
+
+    fn compile_call(&mut self, call: &CallExpression) -> Result<(), Error> {
+        let opcode = self.compile_callee(&call.callee)?;
         let argc = self.compile_arguments(&call.arguments)?;
         if matches!(call.callee.as_ref(), Expression::Identifier(id) if id.name == "eval") {
             // Possibly a direct eval (ES5 15.1.2.1.1).
@@ -3131,6 +3288,7 @@ impl<'i> Compiler<'i> {
             var_object: var_object.map(with_count),
             strict: self.state.strict,
             lexical_this: self.state.is_arrow,
+            new_target: self.new_target_allowed(),
         })
     }
 
@@ -3189,49 +3347,73 @@ impl<'i> Compiler<'i> {
         Ok(())
     }
 
-    /// An object literal (ES5 11.1.5): each property is defined on the
+    /// An object literal (ES2015 12.2.6): each property is defined on the
     /// new object with `DefineField`, `DefineGetter` or `DefineSetter`,
-    /// never assigned.
+    /// never assigned, in order; `__proto__: value` sets its prototype
+    /// instead (B.3.1). A computed key is evaluated and converted to a
+    /// property key before its value.
     fn compile_object(&mut self, obj: &ObjectExpression) -> Result<(), Error> {
         self.emit(Instruction::simple(OpCode::NewObject));
 
         for prop in &obj.properties {
+            if is_proto_setter(prop) {
+                // [obj, value] -> SetPrototypeLiteral -> [obj]
+                self.compile_expression(&prop.value)?;
+                self.emit(Instruction::simple(OpCode::SetPrototypeLiteral));
+                continue;
+            }
             let define = match prop.kind {
                 PropertyKind::Init => OpCode::DefineField,
                 PropertyKind::Get => OpCode::DefineGetter,
                 PropertyKind::Set => OpCode::DefineSetter,
             };
-            let key_name = match &prop.key {
-                PropertyKey::Identifier(id) => id.name.clone(),
-                PropertyKey::Literal(Literal::StringUnits(units)) => {
-                    // Not a Rust string, so not a name operand: the key is
-                    // pushed.
-                    // [obj, value, key] -> DefineField -> [obj]
-                    self.compile_expression(&prop.value)?;
-                    let key_idx = self
-                        .bytecode
-                        .add_constant(Constant::StringUnits(units.clone()));
-                    self.emit(Instruction::with_operand(
-                        OpCode::LoadConst,
-                        Operand::Constant(key_idx),
-                    ));
-                    self.emit(Instruction::simple(define));
-                    continue;
-                }
-                PropertyKey::Literal(lit) => match lit {
-                    Literal::String(s) => s.clone(),
-                    Literal::Number(n) => crate::machine::convert::number_to_string(*n),
-                    _ => return Err(Error::SyntaxError("Invalid property key".into())),
-                },
-                PropertyKey::Computed(_) => {
-                    return Err(Error::SyntaxError(
-                        "Computed properties not yet supported".into(),
-                    ));
-                }
+            let prefix = match prop.kind {
+                PropertyKind::Init => None,
+                PropertyKind::Get => Some("get"),
+                PropertyKind::Set => Some("set"),
             };
-
-            // [obj, value] -> DefineField(name) -> [obj]
-            self.compile_expression(&prop.value)?;
+            // Methods and accessors are always named after their key; a
+            // value only when it is an anonymous function definition.
+            let named = prop.method
+                || prop.kind != PropertyKind::Init
+                || is_anonymous_function(&prop.value);
+            if let PropertyKey::Computed(key) = &prop.key {
+                // [obj, key, value] -> [obj, value, key] -> define -> [obj]
+                self.compile_expression(key)?;
+                self.emit(Instruction::simple(OpCode::ToPropertyKey));
+                self.compile_property_value(prop, None)?;
+                if named {
+                    let operand = prefix.map(|p| Operand::Property(self.string_constant(p)));
+                    self.emit(Instruction {
+                        opcode: OpCode::SetFunctionName,
+                        operand,
+                    });
+                }
+                self.emit(Instruction::simple(OpCode::Swap));
+                self.emit(Instruction::simple(define));
+                continue;
+            }
+            let key_name = static_key_name(&prop.key)
+                .ok_or_else(|| Error::SyntaxError("Invalid property key".into()))?;
+            let function_name = match prefix {
+                Some(prefix) => format!("{prefix} {key_name}"),
+                None => key_name.clone(),
+            };
+            self.compile_property_value(prop, named.then_some(function_name.as_str()))?;
+            if let PropertyKey::Literal(Literal::StringUnits(units)) = &prop.key {
+                // Not a Rust string, so not a name operand: the key is
+                // pushed. [obj, value, key] -> define -> [obj]
+                let key_idx = self
+                    .bytecode
+                    .add_constant(Constant::StringUnits(units.clone()));
+                self.emit(Instruction::with_operand(
+                    OpCode::LoadConst,
+                    Operand::Constant(key_idx),
+                ));
+                self.emit(Instruction::simple(define));
+                continue;
+            }
+            // [obj, value] -> define(name) -> [obj]
             let key_idx = self.string_constant(&key_name);
             self.emit(Instruction::with_operand(
                 define,
@@ -3240,6 +3422,18 @@ impl<'i> Compiler<'i> {
         }
 
         Ok(())
+    }
+
+    /// The value of the object literal property `prop`: a method's or an
+    /// accessor's function (named `name`), or the value expression, named
+    /// `name` if it is an anonymous function definition.
+    fn compile_property_value(&mut self, prop: &Property, name: Option<&str>) -> Result<(), Error> {
+        match &prop.value {
+            Expression::Function(func) if prop.method || prop.kind != PropertyKind::Init => {
+                self.compile_function_expr(func, name, FunctionKind::Method)
+            }
+            value => self.compile_value_named(value, name),
+        }
     }
 
     fn compile_conditional(&mut self, cond: &ConditionalExpression) -> Result<(), Error> {
@@ -3483,16 +3677,28 @@ impl<'i> Compiler<'i> {
     }
 
     /// Compile function expressions
-    fn compile_function_expr(&mut self, func: &FunctionExpression) -> Result<(), Error> {
+    /// Compiles a function expression, or the function of a method
+    /// (`kind` [`FunctionKind::Method`]), named `inferred` if it has no
+    /// name of its own.
+    fn compile_function_expr(
+        &mut self,
+        func: &FunctionExpression,
+        inferred: Option<&str>,
+        kind: FunctionKind,
+    ) -> Result<(), Error> {
         // The function a `Function` constructor makes has a name but no
         // binding of it, as a declaration has none inside itself.
-        let kind = if self.dynamic_function && self.enclosing.is_empty() {
+        let kind = if kind == FunctionKind::Expression
+            && self.dynamic_function
+            && self.enclosing.is_empty()
+        {
             FunctionKind::Declaration
         } else {
-            FunctionKind::Expression
+            kind
         };
         let template = self.compile_function(
             func.id.as_ref().map(|id| id.name.as_str()),
+            inferred,
             &func.params,
             FunctionBody::Statements(&func.body),
             kind,
@@ -3502,15 +3708,116 @@ impl<'i> Compiler<'i> {
         Ok(())
     }
 
-    /// Compile arrow function expressions
-    fn compile_arrow(&mut self, arrow: &ArrowFunctionExpression) -> Result<(), Error> {
+    /// Compile arrow function expressions, named `inferred`.
+    fn compile_arrow(
+        &mut self,
+        arrow: &ArrowFunctionExpression,
+        inferred: Option<&str>,
+    ) -> Result<(), Error> {
         let body = match &arrow.body {
             ArrowBody::Expression(expr) => FunctionBody::Expression(expr),
             ArrowBody::Block(stmts) => FunctionBody::Statements(stmts),
         };
-        let template =
-            self.compile_function(None, &arrow.params, body, FunctionKind::Arrow, arrow.span)?;
+        let template = self.compile_function(
+            None,
+            inferred,
+            &arrow.params,
+            body,
+            FunctionKind::Arrow,
+            arrow.span,
+        )?;
         self.emit_closure(template);
+        Ok(())
+    }
+
+    /// Whether `new.target` may appear here (ES2015 15.1.1, 15.2.1.1,
+    /// 18.2.1.1): in a function that is not an arrow, or an arrow inside
+    /// one, or direct eval code called in one.
+    fn new_target_allowed(&self) -> bool {
+        let kinds = std::iter::once(self.state.kind)
+            .chain(self.enclosing.iter().rev().map(|frame| frame.state.kind));
+        for kind in kinds {
+            match kind {
+                TemplateKind::Normal | TemplateKind::Method => return true,
+                TemplateKind::Arrow => {}
+                TemplateKind::Script => {
+                    return self
+                        .eval_scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.new_target);
+                }
+            }
+        }
+        false
+    }
+
+    /// A template literal (ES2015 12.2.9.5): its first string, then each
+    /// substitution converted with `ToString` in turn and the string after
+    /// it, concatenated. Empty strings are left out.
+    fn compile_template_literal(&mut self, template: &TemplateLiteral) -> Result<(), Error> {
+        let cooked = |element: &TemplateElement| {
+            element
+                .cooked
+                .clone()
+                .expect("an untagged template has every cooked string")
+        };
+        let first = cooked(&template.quasis[0]);
+        let starts_with_string = !first.is_empty() || template.expressions.is_empty();
+        if starts_with_string {
+            self.emit_units_constant(first);
+        }
+        for (i, expression) in template.expressions.iter().enumerate() {
+            self.compile_expression(expression)?;
+            self.emit(Instruction::simple(OpCode::ToString));
+            if i > 0 || starts_with_string {
+                self.emit(Instruction::simple(OpCode::Add));
+            }
+            let next = cooked(&template.quasis[i + 1]);
+            if !next.is_empty() {
+                self.emit_units_constant(next);
+                self.emit(Instruction::simple(OpCode::Add));
+            }
+        }
+        Ok(())
+    }
+
+    /// Pushes the string of the UTF-16 code units `units`.
+    fn emit_units_constant(&mut self, units: Vec<u16>) {
+        let index = match String::from_utf16(&units) {
+            Ok(s) => self.string_constant(&s),
+            Err(_) => self.bytecode.add_constant(Constant::StringUnits(units)),
+        };
+        self.emit(Instruction::with_operand(
+            OpCode::LoadConst,
+            Operand::Constant(index),
+        ));
+    }
+
+    /// A tagged template (ES2015 12.3.7): a call of the tag, as a callee
+    /// is evaluated, with the site's template object and the substitutions.
+    fn compile_tagged_template(&mut self, tagged: &TaggedTemplateExpression) -> Result<(), Error> {
+        let opcode = self.compile_callee(&tagged.tag)?;
+        let strings = TemplateStrings {
+            cooked: tagged
+                .quasi
+                .quasis
+                .iter()
+                .map(|q| q.cooked.clone())
+                .collect(),
+            raw: tagged.quasi.quasis.iter().map(|q| q.raw.clone()).collect(),
+        };
+        let index = self
+            .bytecode
+            .add_constant(Constant::Template(Arc::new(strings)));
+        self.emit(Instruction::with_operand(
+            OpCode::GetTemplateObject,
+            Operand::Constant(index),
+        ));
+        for expression in &tagged.quasi.expressions {
+            self.compile_expression(expression)?;
+        }
+        let argc = count_operand(tagged.quasi.expressions.len() + 1)?;
+        self.emit(Instruction::with_operand(opcode, Operand::ArgCount(argc)));
         Ok(())
     }
 
