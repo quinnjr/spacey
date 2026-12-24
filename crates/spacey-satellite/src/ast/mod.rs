@@ -634,9 +634,23 @@ pub struct Class {
     pub constructor: Option<FunctionExpression>,
     /// The other methods, getters and setters, in source order
     pub members: Vec<ClassMember>,
+    /// TypeScript's initialized static fields, `static x = value;`, which
+    /// are assigned to the class after its members are defined, as `tsc`
+    /// emits them for an ES2015 target. (Initialized instance fields and
+    /// parameter properties become assignments in the constructor.)
+    pub static_fields: Vec<ClassField>,
     /// The byte range of the class's source text, from `class` to the
     /// closing `}`
     pub span: Span,
+}
+
+/// A TypeScript initialized static field: `static key = value;`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassField {
+    /// The field's name: never computed
+    pub key: PropertyKey,
+    /// The initializer, evaluated with `this` the class
+    pub value: Expression,
 }
 
 /// A method, getter or setter of a class body.

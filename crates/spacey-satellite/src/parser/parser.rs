@@ -190,6 +190,25 @@ enum ClassElement {
     Constructor(FunctionExpression),
     /// Any other method, getter or setter
     Member(ClassMember),
+    /// TypeScript: a member with no method of its own (a field, which
+    /// [`ClassAssignments`] keeps if initialized, an index signature, an
+    /// overload or abstract signature)
+    Skipped,
+}
+
+/// TypeScript: what a class body declares that becomes assignments (see
+/// [`lower_class_assignments`]).
+#[derive(Debug, Default)]
+struct ClassAssignments {
+    /// The constructor's parameter properties
+    properties: Vec<Identifier>,
+    /// How many statements the constructor's body starts with that are its
+    /// directives and parameter initialization
+    prologue: usize,
+    /// The initialized instance fields, in order
+    instance_fields: Vec<ClassField>,
+    /// The initialized static fields, in order
+    static_fields: Vec<ClassField>,
 }
 
 /// A function's parameter names, and the statements that apply their
@@ -309,6 +328,20 @@ pub struct Parser<'a> {
     /// Where the callee of the innermost `new` being read starts, which may
     /// not be `super(...)` (ES2015 12.3.3).
     new_callee_start: usize,
+    /// TypeScript: whether the next parameter list read is a class
+    /// constructor's, whose modified parameters are parameter properties.
+    constructor_parameters_next: bool,
+    /// TypeScript: whether the parameter list being read collects its
+    /// parameter properties.
+    collecting_parameter_properties: bool,
+    /// TypeScript: the parameter properties of the constructor read last.
+    parameter_properties: Vec<Identifier>,
+    /// TypeScript: what the class body being read declares that becomes
+    /// assignments, once it declares any.
+    class_assignments: Option<Box<ClassAssignments>>,
+    /// How many statements a method's body read last starts with that are
+    /// its directives and parameter initialization, before its own.
+    method_prologue: usize,
     /// TypeScript: the names of the namespaces being parsed, outermost
     /// first.
     namespace_path: Vec<String>,
@@ -433,6 +466,11 @@ impl<'a> Parser<'a> {
             in_generator_parameters: false,
             last_yield_end: 0,
             new_callee_start: usize::MAX,
+            constructor_parameters_next: false,
+            collecting_parameter_properties: false,
+            parameter_properties: Vec::new(),
+            class_assignments: None,
+            method_prologue: 0,
             namespace_path: Vec::new(),
             namespace_exports: HashMap::new(),
             declaration_scope: None,
@@ -488,6 +526,11 @@ impl<'a> Parser<'a> {
             in_generator_parameters: false,
             last_yield_end: 0,
             new_callee_start: usize::MAX,
+            constructor_parameters_next: false,
+            collecting_parameter_properties: false,
+            parameter_properties: Vec::new(),
+            class_assignments: None,
+            method_prologue: 0,
             namespace_path: Vec::new(),
             namespace_exports: HashMap::new(),
             declaration_scope: None,
@@ -1232,8 +1275,13 @@ impl<'a> Parser<'a> {
     fn parse_parameters(&mut self) -> Result<Parameters, Error> {
         let outer = self.in_generator_parameters;
         self.in_generator_parameters = self.in_generator;
+        // Only the constructor's own list collects parameter properties,
+        // not one nested in its default values.
+        let collect = std::mem::take(&mut self.constructor_parameters_next);
+        let outer_collect = std::mem::replace(&mut self.collecting_parameter_properties, collect);
         let parameters = self.parse_parameter_list();
         self.in_generator_parameters = outer;
+        self.collecting_parameter_properties = outer_collect;
         parameters
     }
 
@@ -3685,23 +3733,12 @@ impl<'a> Parser<'a> {
         // TypeScript: `class C<T> extends B<T> implements I, J`.
         self.skip_type_parameters()?;
         let super_class = if self.check(&TokenKind::Extends) {
-            self.advance();
-            // ClassHeritage: a LeftHandSideExpression, which an arrow
-            // function is only in parentheses.
-            let heritage_start = self.current.span.start;
-            let heritage = self.parse_call()?;
-            let bare_arrow =
-                matches!(&heritage, Expression::Arrow(arrow) if arrow.span.start == heritage_start);
-            if bare_arrow || matches!(heritage, Expression::Update(_)) {
-                return Err(Error::SyntaxError(
-                    "Unexpected token after class heritage".into(),
-                ));
-            }
-            Some(Box::new(heritage))
+            Some(self.parse_class_heritage()?)
         } else {
             None
         };
-        if self.is_typescript_mode() && self.check_contextual("implements") {
+        // `implements` is a keyword token in TypeScript mode.
+        if self.check(&TokenKind::Implements) {
             self.advance();
             loop {
                 self.skip_type()?;
@@ -3713,6 +3750,8 @@ impl<'a> Parser<'a> {
         }
         self.expect(&TokenKind::LeftBrace)?;
         let mut constructor = None;
+        // A class in this one's heritage or members has its own.
+        let outer_assignments = self.class_assignments.take();
         let mut members = Vec::new();
         while !self.check(&TokenKind::RightBrace) {
             if self.check(&TokenKind::Semicolon) {
@@ -3734,15 +3773,24 @@ impl<'a> Parser<'a> {
                     constructor = Some(function);
                 }
                 ClassElement::Member(member) => members.push(member),
+                ClassElement::Skipped => {}
             }
         }
         self.advance(); // `}`
+        let span = self.span_from(start);
+        let static_fields = self.finish_class_assignments(
+            outer_assignments,
+            &mut constructor,
+            super_class.is_some(),
+            span,
+        )?;
         Ok(Class {
             id,
             super_class,
             constructor,
             members,
-            span: self.span_from(start),
+            static_fields,
+            span,
         })
     }
 
@@ -3750,11 +3798,30 @@ impl<'a> Parser<'a> {
     /// (ES2015 14.5 ClassElement), after any `;` before it.
     #[inline(never)]
     fn parse_class_element(&mut self) -> Result<ClassElement, Error> {
-        // `static` is a method's name when `(` follows.
+        let typescript = self.is_typescript_mode();
+        // TypeScript: `declare` and `abstract` members have no body.
+        let mut bodyless = typescript && self.skip_class_modifiers();
+        // `static` is a member's name when `(` (or in TypeScript, what
+        // continues a field) follows.
         let is_static = self.check_contextual("static")
-            && self.scanner.peek_token().kind != TokenKind::LeftParen;
+            && !matches!(
+                self.scanner.peek_token().kind,
+                TokenKind::LeftParen
+                    | TokenKind::Equal
+                    | TokenKind::Colon
+                    | TokenKind::Semicolon
+                    | TokenKind::Question
+                    | TokenKind::Bang
+                    | TokenKind::RightBrace
+            );
         if is_static {
             self.advance();
+            if typescript {
+                bodyless |= self.skip_class_modifiers();
+            }
+        }
+        if typescript && self.skip_index_signature()? {
+            return Ok(ClassElement::Skipped);
         }
         // A method's source text starts after `static` (ES2019 toString).
         let start = self.current.span.start;
@@ -3764,7 +3831,13 @@ impl<'a> Parser<'a> {
             && (self.check_contextual("get") || self.check_contextual("set"))
             && !matches!(
                 self.scanner.peek_token().kind,
-                TokenKind::LeftParen | TokenKind::Semicolon | TokenKind::RightBrace
+                TokenKind::LeftParen
+                    | TokenKind::Semicolon
+                    | TokenKind::RightBrace
+                    | TokenKind::Equal
+                    | TokenKind::Colon
+                    | TokenKind::Question
+                    | TokenKind::Bang
             )
         {
             kind = if self.check_contextual("get") {
@@ -3787,16 +3860,24 @@ impl<'a> Parser<'a> {
                 "Classes may not have a static property named 'prototype'".into(),
             ));
         }
+        if typescript
+            && let Some(element) = self.parse_typescript_class_member(
+                key.clone(),
+                kind,
+                generator,
+                is_static,
+                bodyless,
+            )?
+        {
+            return Ok(element);
+        }
         if !is_static && name == Some("constructor") {
             if kind != PropertyKind::Init || generator {
                 return Err(Error::SyntaxError(
                     "Class constructor may not be an accessor or a generator".into(),
                 ));
             }
-            let Expression::Function(function) = self.parse_method_function(start, false)? else {
-                unreachable!("a method is a function expression")
-            };
-            return Ok(ClassElement::Constructor(function));
+            return self.parse_class_constructor(start);
         }
         let value = match kind {
             PropertyKind::Init => self.parse_method_function(start, generator)?,
@@ -3811,6 +3892,224 @@ impl<'a> Parser<'a> {
             kind,
             is_static,
         }))
+    }
+
+    /// `extends LeftHandSideExpression` (ES2015 14.5 ClassHeritage), at
+    /// `extends`.
+    #[inline(never)]
+    fn parse_class_heritage(&mut self) -> Result<Box<Expression>, Error> {
+        self.advance(); // `extends`
+        // An arrow function is a LeftHandSideExpression only in
+        // parentheses.
+        let heritage_start = self.current.span.start;
+        let heritage = self.parse_call()?;
+        // TypeScript: `extends B<T>`, whose type arguments `parse_call`
+        // leaves, as no `(` follows them.
+        if self.is_typescript_mode() && self.check(&TokenKind::LessThan) {
+            self.skip_type_arguments()?;
+        }
+        let bare_arrow =
+            matches!(&heritage, Expression::Arrow(arrow) if arrow.span.start == heritage_start);
+        if bare_arrow || matches!(heritage, Expression::Update(_)) {
+            return Err(Error::SyntaxError(
+                "Unexpected token after class heritage".into(),
+            ));
+        }
+        Ok(Box::new(heritage))
+    }
+
+    /// TypeScript: applies the assignments the class body just read
+    /// declares (see [`lower_class_assignments`]), returning its static
+    /// fields, and goes back to those of the class around it, `outer`.
+    #[inline(never)]
+    fn finish_class_assignments(
+        &mut self,
+        outer: Option<Box<ClassAssignments>>,
+        constructor: &mut Option<FunctionExpression>,
+        derived: bool,
+        span: Span,
+    ) -> Result<Vec<ClassField>, Error> {
+        match std::mem::replace(&mut self.class_assignments, outer) {
+            Some(assignments) => lower_class_assignments(constructor, *assignments, derived, span),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// A class's `constructor(...) { ... }`, after its name; in TypeScript,
+    /// with the parameter properties it declares.
+    #[inline(never)]
+    fn parse_class_constructor(&mut self, start: usize) -> Result<ClassElement, Error> {
+        self.constructor_parameters_next = self.is_typescript_mode();
+        let outer = std::mem::take(&mut self.parameter_properties);
+        let parsed = self.parse_method_function(start, false);
+        self.constructor_parameters_next = false;
+        let properties = std::mem::replace(&mut self.parameter_properties, outer);
+        let Expression::Function(function) = parsed? else {
+            unreachable!("a method is a function expression")
+        };
+        if !properties.is_empty() {
+            let assignments = self.class_assignments.get_or_insert_default();
+            assignments.properties = properties;
+            assignments.prologue = self.method_prologue;
+        }
+        Ok(ClassElement::Constructor(function))
+    }
+
+    /// TypeScript: skips the modifiers of a class member (`public`,
+    /// `private`, `protected`, `readonly`, `abstract`, `declare`,
+    /// `override`), each one only when the member's name follows on its
+    /// line; returns whether `abstract` or `declare` was among them.
+    #[inline(never)]
+    fn skip_class_modifiers(&mut self) -> bool {
+        let mut bodyless = false;
+        while matches!(
+            self.current.kind,
+            TokenKind::Public
+                | TokenKind::Private
+                | TokenKind::Protected
+                | TokenKind::Readonly
+                | TokenKind::Abstract
+                | TokenKind::Declare
+                | TokenKind::Override
+        ) {
+            let Some(next) = self.peek_on_same_line().map(|token| token.kind) else {
+                break;
+            };
+            let name_follows = next.identifier_name().is_some()
+                || matches!(
+                    next,
+                    TokenKind::String(_)
+                        | TokenKind::Number(_)
+                        | TokenKind::LeftBracket
+                        | TokenKind::Star
+                );
+            if !name_follows {
+                break;
+            }
+            bodyless |= matches!(self.current.kind, TokenKind::Abstract | TokenKind::Declare);
+            self.advance();
+        }
+        bodyless
+    }
+
+    /// TypeScript: skips an index signature member, `[key: K]: T;`, and
+    /// returns true; false, reading nothing, at anything else.
+    #[inline(never)]
+    fn skip_index_signature(&mut self) -> Result<bool, Error> {
+        if !self.check(&TokenKind::LeftBracket) {
+            return Ok(false);
+        }
+        let mut scanner = self.scanner.clone();
+        let name = next_token(&mut scanner).kind;
+        let colon = next_token(&mut scanner).kind;
+        if name.identifier_name().is_none() || colon != TokenKind::Colon {
+            return Ok(false);
+        }
+        self.skip_type_member()?;
+        self.consume_semicolon()?;
+        Ok(true)
+    }
+
+    /// TypeScript: after a class member's name, reads it as a field (a
+    /// declaration, or an initialized field) or as a method signature with
+    /// no body (an overload, or an `abstract` or `declare` method), all
+    /// erased as `tsc` erases them for an ES2015 target, except that an
+    /// initialized field is returned to be assigned. `None`, reading
+    /// nothing but a `?` or `!` mark, for a method with a body.
+    #[inline(never)]
+    fn parse_typescript_class_member(
+        &mut self,
+        key: PropertyKey,
+        kind: PropertyKind,
+        generator: bool,
+        is_static: bool,
+        bodyless: bool,
+    ) -> Result<Option<ClassElement>, Error> {
+        // The optional `?` and definite `!` marks.
+        if matches!(self.current.kind, TokenKind::Question | TokenKind::Bang) {
+            self.advance();
+        }
+        let field = kind == PropertyKind::Init
+            && !generator
+            && (matches!(
+                self.current.kind,
+                TokenKind::Colon | TokenKind::Equal | TokenKind::Semicolon | TokenKind::RightBrace
+            ) || (self.newline_before()
+                && !matches!(
+                    self.current.kind,
+                    TokenKind::LeftParen | TokenKind::LessThan
+                )));
+        if !field {
+            return Ok(self
+                .skip_method_signature()?
+                .then_some(ClassElement::Skipped));
+        }
+        let named_constructor = match &key {
+            PropertyKey::Identifier(id) => id.name == "constructor",
+            PropertyKey::Literal(Literal::String(s)) => s == "constructor",
+            _ => false,
+        };
+        if named_constructor {
+            return Err(Error::SyntaxError(
+                "Classes may not have a field named 'constructor'".into(),
+            ));
+        }
+        self.skip_optional_type_annotation()?;
+        if !self.check(&TokenKind::Equal) {
+            self.consume_semicolon()?;
+            return Ok(Some(ClassElement::Skipped));
+        }
+        self.advance();
+        if bodyless {
+            return Err(Error::SyntaxError(
+                "Initializers are not allowed in ambient contexts".into(),
+            ));
+        }
+        if matches!(key, PropertyKey::Computed(_)) {
+            return Err(Error::SyntaxError(
+                "A field with a computed name is not supported".into(),
+            ));
+        }
+        // An initializer is read as in a method of its own: no `yield`.
+        let value = self.in_function(false, |this| {
+            this.with_in_allowed(true, Self::parse_assignment)
+        })?;
+        self.consume_semicolon()?;
+        let assignments = self.class_assignments.get_or_insert_default();
+        let field = ClassField { key, value };
+        if is_static {
+            assignments.static_fields.push(field);
+        } else {
+            assignments.instance_fields.push(field);
+        }
+        Ok(Some(ClassElement::Skipped))
+    }
+
+    /// TypeScript: at what follows a method's name, skips a signature with
+    /// no body, `m(a: T): U;`, and returns true; otherwise returns false
+    /// with the parser where it was. An interrupt is not swallowed.
+    fn skip_method_signature(&mut self) -> Result<bool, Error> {
+        let snapshot = self.snapshot();
+        let skipped = (|| {
+            self.skip_type_parameters()?;
+            if !self.check(&TokenKind::LeftParen) {
+                return Ok(false);
+            }
+            self.skip_balanced()?;
+            self.skip_return_type()?;
+            Ok(!self.check(&TokenKind::LeftBrace))
+        })();
+        match skipped {
+            Ok(true) => {
+                self.consume_semicolon()?;
+                Ok(true)
+            }
+            Err(error) if is_decisive(&error) => Err(error),
+            _ => {
+                self.restore(snapshot);
+                Ok(false)
+            }
+        }
     }
 
     /// `super(arguments)`, `super.name` or `super[key]`, at `super`; where
@@ -3863,11 +4162,13 @@ impl<'a> Parser<'a> {
 
         self.expect(&TokenKind::LeftBrace)?;
         self.note_parameters(&params);
+        let defaults_len = defaults.len();
         let body = with_parameter_defaults(
             self.parse_function_body()?,
             defaults,
             self.is_typescript_mode(),
         )?;
+        self.method_prologue = directive_count(&body) + defaults_len;
         self.expect(&TokenKind::RightBrace)?;
 
         Ok(Expression::Function(FunctionExpression {
@@ -5804,7 +6105,45 @@ impl<'a> Parser<'a> {
         ) && self.next_is_name_on_same_line()
         {
             self.advance();
+            if self.collecting_parameter_properties {
+                // In a constructor, the parameter is a parameter property.
+                self.note_parameter_property()?;
+            }
         }
+        Ok(())
+    }
+
+    /// TypeScript: records the parameter property whose name the parser is
+    /// at, a constructor parameter with a modifier, which the constructor
+    /// assigns to `this`. (A second modifier, `public readonly x`, is
+    /// skipped by the caller before the name is recorded again.)
+    #[inline(never)]
+    fn note_parameter_property(&mut self) -> Result<(), Error> {
+        if self.next_is_name_on_same_line() {
+            // Another modifier follows: the name comes after it.
+            let modifier = matches!(
+                self.current.kind,
+                TokenKind::Public
+                    | TokenKind::Private
+                    | TokenKind::Protected
+                    | TokenKind::Readonly
+                    | TokenKind::Override
+            );
+            if modifier {
+                return Ok(());
+            }
+        }
+        let Some(name) = self.current.kind.identifier_name() else {
+            return Err(Error::SyntaxError(
+                "A parameter property may not be declared using a binding pattern or \
+                 rest parameter"
+                    .into(),
+            ));
+        };
+        let name = Identifier {
+            name: name.to_owned(),
+        };
+        self.parameter_properties.push(name);
         Ok(())
     }
 
@@ -7399,8 +7738,142 @@ fn with_parameter_defaults(
 /// `body` with `statements` put after its directive prologue, so that a
 /// `"use strict"` directive still comes first.
 fn insert_after_directives(mut body: Vec<Statement>, statements: Vec<Statement>) -> Vec<Statement> {
-    let directives = body
-        .iter()
+    let directives = directive_count(&body);
+    body.splice(directives..directives, statements);
+    body
+}
+
+/// TypeScript: makes `constructor` assign a class's parameter properties
+/// and initialized instance fields, as `tsc` emits them for an ES2015
+/// target, and returns its initialized static fields, which the compiler
+/// assigns to the class.
+#[inline(never)]
+fn lower_class_assignments(
+    constructor: &mut Option<FunctionExpression>,
+    assignments: ClassAssignments,
+    derived: bool,
+    span: Span,
+) -> Result<Vec<ClassField>, Error> {
+    let ClassAssignments {
+        properties,
+        prologue,
+        instance_fields,
+        static_fields,
+    } = assignments;
+    if !properties.is_empty() || !instance_fields.is_empty() {
+        *constructor = Some(lower_constructor_assignments(
+            constructor.take(),
+            properties,
+            prologue,
+            instance_fields,
+            derived,
+            span,
+        )?);
+    }
+    Ok(static_fields)
+}
+
+/// TypeScript: the constructor of a class, assigning its parameter
+/// properties and initialized instance fields: `this.p = p` for each
+/// property, then `this.f = value` for each field, after `prologue` (the
+/// parameter initialization) in a base class and after the `super(...)`
+/// call, which must be a statement of the body, in a derived one. A class
+/// without a constructor gets one: `constructor() { super(...arguments);
+/// ... }` when derived.
+fn lower_constructor_assignments(
+    constructor: Option<FunctionExpression>,
+    properties: Vec<Identifier>,
+    prologue: usize,
+    fields: Vec<ClassField>,
+    derived: bool,
+    span: Span,
+) -> Result<FunctionExpression, Error> {
+    let assign = |property: MemberProperty, value: Expression| {
+        Statement::Expression(ExpressionStatement {
+            expression: Expression::Assignment(AssignmentExpression {
+                operator: AssignmentOperator::Assign,
+                left: Box::new(Expression::Member(MemberExpression {
+                    object: Box::new(Expression::This),
+                    computed: !matches!(property, MemberProperty::Identifier(_)),
+                    property,
+                })),
+                right: Box::new(value),
+                parenthesized: false,
+                in_parens: false,
+            }),
+            line: 0,
+            directive: None,
+        })
+    };
+    let mut assignments = Vec::with_capacity(properties.len() + fields.len());
+    for property in properties {
+        let value = Expression::Identifier(property.clone());
+        assignments.push(assign(MemberProperty::Identifier(property), value));
+    }
+    for field in fields {
+        let property = match field.key {
+            PropertyKey::Identifier(id) => MemberProperty::Identifier(id),
+            PropertyKey::Literal(literal) => {
+                MemberProperty::Expression(Box::new(Expression::Literal(literal)))
+            }
+            PropertyKey::Computed(key) => MemberProperty::Expression(key),
+        };
+        assignments.push(assign(property, field.value));
+    }
+    let Some(mut constructor) = constructor else {
+        let mut body = Vec::with_capacity(assignments.len() + 1);
+        if derived {
+            let arguments = Expression::Identifier(Identifier {
+                name: "arguments".into(),
+            });
+            body.push(Statement::Expression(ExpressionStatement {
+                expression: Expression::SuperCall(vec![Expression::Spread(Box::new(arguments))]),
+                line: 0,
+                directive: None,
+            }));
+        }
+        body.extend(assignments);
+        return Ok(FunctionExpression {
+            id: None,
+            params: Vec::new(),
+            body,
+            is_async: false,
+            is_generator: false,
+            span,
+        });
+    };
+    let at = if derived {
+        let call = constructor
+            .body
+            .iter()
+            .skip(prologue)
+            .position(|statement| {
+                matches!(
+                    statement,
+                    Statement::Expression(ExpressionStatement {
+                        expression: Expression::SuperCall(_),
+                        ..
+                    })
+                )
+            });
+        let Some(call) = call else {
+            return Err(Error::SyntaxError(
+                "A 'super' call must be a statement of a constructor whose class has \
+                 parameter properties or initialized fields"
+                    .into(),
+            ));
+        };
+        prologue + call + 1
+    } else {
+        prologue
+    };
+    constructor.body.splice(at..at, assignments);
+    Ok(constructor)
+}
+
+/// How many statements of the directive prologue `body` starts with.
+fn directive_count(body: &[Statement]) -> usize {
+    body.iter()
         .take_while(|statement| {
             matches!(
                 statement,
@@ -7410,9 +7883,7 @@ fn insert_after_directives(mut body: Vec<Statement>, statements: Vec<Statement>)
                 })
             )
         })
-        .count();
-    body.splice(directives..directives, statements);
-    body
+        .count()
 }
 
 /// The parameter of the function a namespace `name` is lowered to, which

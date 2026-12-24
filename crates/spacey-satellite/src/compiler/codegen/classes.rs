@@ -3,8 +3,8 @@
 
 use crate::Error;
 use crate::ast::{
-    Class, ClassMember, Expression, Literal, MemberExpression, MemberProperty, PropertyKey,
-    PropertyKind,
+    Class, ClassField, ClassMember, Expression, FunctionExpression, Literal, MemberExpression,
+    MemberProperty, PropertyKey, PropertyKind, ReturnStatement, Span, Statement,
 };
 use crate::compiler::bytecode::{Constant, Instruction, OpCode, Operand, TemplateKind};
 
@@ -102,6 +102,9 @@ impl Compiler<'_> {
         for member in &class.members {
             self.compile_class_member(member)?;
         }
+        if !class.static_fields.is_empty() {
+            self.compile_static_fields(&class.static_fields)?;
+        }
         self.emit(Instruction::simple(OpCode::Pop));
         if let Some(slot) = inner {
             self.emit(Instruction::simple(OpCode::Dup));
@@ -183,6 +186,65 @@ impl Compiler<'_> {
             let idx = self.string_constant(&key);
             self.emit(Instruction::with_operand(define, Operand::Property(idx)));
         }
+        self.emit(Instruction::simple(OpCode::Pop));
+        Ok(())
+    }
+
+    /// Assigns a TypeScript static field's value to the class, as `tsc`
+    /// emits it for an ES2015 target, `C.key = value`, but with the value
+    /// evaluated in a static method of its own, so that `this` and `super`
+    /// mean what they do in the class's static methods: `[F, proto] -> [F,
+    /// proto]`.
+    #[inline(never)]
+    fn compile_static_fields(&mut self, fields: &[ClassField]) -> Result<(), Error> {
+        for field in fields {
+            self.compile_static_field(field)?;
+        }
+        Ok(())
+    }
+
+    fn compile_static_field(&mut self, field: &ClassField) -> Result<(), Error> {
+        let key = static_key_name(&field.key)
+            .ok_or_else(|| Error::SyntaxError("Invalid property key".into()))?;
+        let initializer = ClassMember {
+            key: field.key.clone(),
+            value: FunctionExpression {
+                id: None,
+                params: Vec::new(),
+                body: vec![Statement::Return(ReturnStatement {
+                    argument: Some(field.value.clone()),
+                    line: 0,
+                })],
+                is_async: false,
+                is_generator: false,
+                span: Span::new(0, 0),
+            },
+            kind: PropertyKind::Init,
+            is_static: true,
+        };
+        // [F, proto] -> [F, proto, F, F, f] -> [F, proto, F, value]
+        //   -> [F, proto, value] -> [F, proto]
+        self.emit(Instruction::with_operand(
+            OpCode::Pick,
+            Operand::ArgCount(1),
+        ));
+        self.emit(Instruction::simple(OpCode::Dup));
+        self.compile_function_expr(&initializer.value, Some(&key), FunctionKind::Method)?;
+        if needs_home(&initializer) {
+            self.emit(Instruction::with_operand(
+                OpCode::SetHomeObject,
+                Operand::ArgCount(1),
+            ));
+        }
+        self.emit(Instruction::with_operand(
+            OpCode::CallMethod,
+            Operand::ArgCount(0),
+        ));
+        let idx = self.string_constant(&key);
+        self.emit(Instruction::with_operand(
+            OpCode::SetProperty,
+            Operand::Property(idx),
+        ));
         self.emit(Instruction::simple(OpCode::Pop));
         Ok(())
     }

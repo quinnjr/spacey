@@ -513,6 +513,9 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
                         }
                         this.function(&member.value.params, &mut member.value.body)?;
                     }
+                    for field in &mut class.static_fields {
+                        this.expression(&mut field.value)?;
+                    }
                     Ok(())
                 })
             }

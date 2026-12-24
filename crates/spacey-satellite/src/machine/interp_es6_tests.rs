@@ -1205,3 +1205,28 @@ fn test_classes_survive_garbage_collection() {
         "mbx"
     );
 }
+
+#[test]
+fn test_super_references_as_assignment_targets() {
+    assert_eq!(
+        ok(
+            "class A { set x(v) { this.log = (this.log || '') + 'x' + v; } \
+                    set y(v) { this.log += 'y' + v; } \
+                    set z(v) { this.log += 'z' + v; } \
+                    set w(v) { this.log += 'w' + v; } } \
+            class B extends A { m() { \
+              [super.x] = [1]; ({a: super.y = 2} = {}); \
+              for (super.z of [3]) {} for (super['w'] in {k: 1}) {} \
+              return this.log; } } \
+            new B().m();"
+        ),
+        "x1y2z3wk"
+    );
+    // In an object literal method, and from an arrow.
+    assert_eq!(
+        ok("var proto = { set p(v) { this.got = v; } }; \
+            var o = { __proto__: proto, f() { (() => { [super.p] = ['v']; })(); return this.got; } }; \
+            o.f();"),
+        "v"
+    );
+}

@@ -56,8 +56,9 @@ declarations in single-statement positions.
 
 `super.x` and `super[x]` are member expressions whose object is
 `Expression::Super`. That way calls, assignments, compound assignments,
-updates, `delete` and destructuring targets reach them through the paths
-members already take.
+updates, `delete` and destructuring targets (including `for`-`in` and
+`for`-`of` heads) reach them through the paths members already take. Each
+path checks for a `super` object first and emits the super opcodes.
 
 Rules (early errors, 14.5.1 and 12.3.5.1):
 
@@ -85,6 +86,28 @@ allowed, as it does for `new.target`. It walks out of arrow functions to
 the nearest function's state (`super_property` for methods, accessors and
 constructors; `super_call` for derived constructors), and in eval code it
 reads the flags of the call site's `EvalScope`.
+
+### TypeScript
+
+In TypeScript mode a class is read as `tsc` emits it for an ES2015
+target:
+
+- The heritage's type arguments (`extends B<T>`) and `implements` are
+  skipped.
+- These are erased: member modifiers (`public`, `private`, `protected`,
+  `readonly`, `abstract`, `declare`, `override`), index signatures,
+  overload, abstract and `declare` method signatures without a body,
+  `?` and `!` marks, and field declarations without an initializer.
+- Parameter properties and initialized instance fields become
+  `this.name = value` statements in the constructor: after the parameter
+  initialization in a base class, and after the `super(...)` statement in a
+  derived one. That statement must be a statement of the body. A class
+  without a constructor gets one, `constructor() { super(...arguments); }`
+  when derived.
+- An initialized static field is assigned to the class after its members,
+  with its value evaluated in a static method of its own. `this` is the
+  class and `super` works there.
+- A computed field name is a SyntaxError.
 
 ## Scope
 
