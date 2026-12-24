@@ -90,6 +90,7 @@ pub(crate) fn install(cx: &mut Context) {
     for (name, arity, f) in methods {
         define_method(cx, proto, name, arity, f);
     }
+    crate::machine::builtins::array_es2015::install(cx, array, proto);
 }
 
 // ---------------------------------------------------------------------------
@@ -110,7 +111,7 @@ pub(crate) fn index_key(cx: &mut Context, i: u64) -> PropertyKey {
 
 /// ToObject(`this`), rooted in the caller's scope (a primitive gives a
 /// fresh wrapper).
-fn this_object(cx: &mut Context, args: &CallArgs) -> JsResult<Gc<Object>> {
+pub(super) fn this_object(cx: &mut Context, args: &CallArgs) -> JsResult<Gc<Object>> {
     let o = cx.to_object(args.this)?;
     cx.root(Value::object(o));
     Ok(o)
@@ -124,7 +125,7 @@ fn length_of(cx: &mut Context, o: Gc<Object>) -> JsResult<u32> {
 }
 
 /// `[[Put]]` with `Throw` true: a refused assignment is a `TypeError`.
-fn put(cx: &mut Context, o: Gc<Object>, key: PropertyKey, v: Value) -> JsResult<()> {
+pub(super) fn put(cx: &mut Context, o: Gc<Object>, key: PropertyKey, v: Value) -> JsResult<()> {
     if cx.set(o, key, v)? {
         return Ok(());
     }
@@ -140,7 +141,7 @@ fn put(cx: &mut Context, o: Gc<Object>, key: PropertyKey, v: Value) -> JsResult<
 }
 
 /// `[[Delete]]` with `Throw` true: a refused deletion is a `TypeError`.
-fn delete(cx: &mut Context, o: Gc<Object>, key: PropertyKey) -> JsResult<()> {
+pub(super) fn delete(cx: &mut Context, o: Gc<Object>, key: PropertyKey) -> JsResult<()> {
     if cx.delete(o, key)? {
         return Ok(());
     }
@@ -148,7 +149,7 @@ fn delete(cx: &mut Context, o: Gc<Object>, key: PropertyKey) -> JsResult<()> {
 }
 
 /// Puts `len` as `o.length`, throwing when refused.
-fn put_length(cx: &mut Context, o: Gc<Object>, len: f64) -> JsResult<()> {
+pub(super) fn put_length(cx: &mut Context, o: Gc<Object>, len: f64) -> JsResult<()> {
     let key = cx.key("length");
     put(cx, o, key, Value::number(len))
 }
@@ -306,7 +307,7 @@ fn prev_present(cx: &mut Context, o: Gc<Object>, to: u64, start: u64) -> JsResul
 
 /// The callback argument of an iteration method, which must be callable
 /// (ES5 15.4.4.16-22 step 4).
-fn callback(cx: &mut Context, args: &CallArgs, method: &str) -> JsResult<Value> {
+pub(super) fn callback(cx: &mut Context, args: &CallArgs, method: &str) -> JsResult<Value> {
     let f = args.get(0);
     if !cx.is_callable(f) {
         return Err(type_error(
@@ -321,7 +322,13 @@ fn callback(cx: &mut Context, args: &CallArgs, method: &str) -> JsResult<Value> 
 /// `unshift` and `splice` do: for each, the value is put if the source index
 /// is present, the target deleted if not. Upward moves run from the top
 /// down so that no element is overwritten before it moves.
-fn move_elements(cx: &mut Context, o: Gc<Object>, src: u64, dst: u64, count: u64) -> JsResult<()> {
+pub(super) fn move_elements(
+    cx: &mut Context,
+    o: Gc<Object>,
+    src: u64,
+    dst: u64,
+    count: u64,
+) -> JsResult<()> {
     let move_one = |cx: &mut Context, j: u64| -> JsResult<()> {
         cx.check_interrupt()?;
         cx.root_scope(|cx| {

@@ -1,7 +1,8 @@
 //! Script-level tests of ES2015 syntax and semantics: lexical scoping, the
 //! syntax of slice 2 (templates, object literals, rest parameters,
 //! `new.target`, function names and kinds) and the iteration of slice 3
-//! (`for`-`of`, destructuring, spread). The
+//! (`for`-`of`, destructuring, spread), and the standard library of slice
+//! 6. The
 //! behaviours script can check for itself are in `tests/es6_compliance.js`;
 //! these need several scripts of one realm, garbage collection or the
 //! completion value.
@@ -1228,5 +1229,248 @@ fn test_super_references_as_assignment_targets() {
             var o = { __proto__: proto, f() { (() => { [super.p] = ['v']; })(); return this.got; } }; \
             o.f();"),
         "v"
+    );
+}
+
+#[test]
+fn test_es2015_object_functions() {
+    assert_eq!(
+        ok(
+            "var t = Object.assign({a: 1}, null, {b: 2}, 'cd', undefined); \
+            [t.a, t.b, t[0], t[1], Object.keys(t).join('')].join();"
+        ),
+        "1,2,c,d,01ab"
+    );
+    // Only own enumerable properties, read with [[Get]] in key order.
+    assert_eq!(
+        ok("var log = []; var s = Object.create({inherited: 1}); \
+            Object.defineProperty(s, 'hidden', {value: 1}); \
+            Object.defineProperty(s, 'g', {get: function () { log.push('g'); return 2; }, \
+              enumerable: true}); \
+            var t = Object.assign({}, s); \
+            [t.g, 'inherited' in t, 'hidden' in t, log.join()].join();"),
+        "2,false,false,g"
+    );
+    assert_eq!(
+        err("Object.assign(Object.freeze({a: 1}), {a: 2});"),
+        "TypeError: Cannot assign to read only property"
+    );
+    assert_eq!(
+        err("Object.assign(null);").split(':').next().unwrap(),
+        "TypeError"
+    );
+    assert_eq!(
+        ok(
+            "[Object.is(NaN, NaN), Object.is(0, -0), Object.is('a', 'a'), Object.is({}, {})].join();"
+        ),
+        "true,false,true,false"
+    );
+    assert_eq!(
+        ok("var p = {x: 1}; var o = Object.setPrototypeOf({}, p); \
+            [o.x, Object.setPrototypeOf(1, null), Object.getPrototypeOf(o) === p].join();"),
+        "1,1,true"
+    );
+    assert!(err("Object.setPrototypeOf(undefined, null);").starts_with("TypeError"));
+    assert!(err("Object.setPrototypeOf({}, 1);").starts_with("TypeError"));
+    assert!(
+        err("Object.setPrototypeOf(Object.preventExtensions({}), {});").starts_with("TypeError")
+    );
+    assert!(
+        err("var a = {}; var b = Object.create(a); Object.setPrototypeOf(a, b);")
+            .starts_with("TypeError")
+    );
+}
+
+#[test]
+fn test_annex_b_object_prototype_accessors() {
+    assert_eq!(
+        ok("var p = {x: 1}; var o = {}; o.__proto__ = p; \
+            [o.x, o.__proto__ === p, ({}).__proto__ === Object.prototype, \
+             Object.create(null).__proto__].join();"),
+        "1,true,true,"
+    );
+    // A non-object value is ignored; a primitive `this` is left alone.
+    assert_eq!(
+        ok("var o = {}; o.__proto__ = 5; var n = 1; n.__proto__ = {}; \
+            [Object.getPrototypeOf(o) === Object.prototype, (1).__proto__ === Number.prototype].join();"),
+        "true,true"
+    );
+    let d = "Object.getOwnPropertyDescriptor(Object.prototype, '__proto__')";
+    assert_eq!(
+        ok(&format!(
+            "var d = {d}; [typeof d.get, typeof d.set, d.enumerable, d.configurable].join();"
+        )),
+        "function,function,false,true"
+    );
+    assert_eq!(
+        ok(
+            "var o = {}; o.__defineGetter__('g', function () { return 7; }); \
+            var v; o.__defineSetter__('s', function (x) { v = x; }); o.s = 3; \
+            var d = Object.getOwnPropertyDescriptor(o, 'g'); \
+            [o.g, v, d.enumerable, d.configurable, \
+             o.__lookupGetter__('g') === d.get, typeof o.__lookupSetter__('s'), \
+             o.__lookupGetter__('s'), Object.create(o).__lookupGetter__('g') === d.get, \
+             ({x: 1}).__lookupGetter__('x')].join();"
+        ),
+        "7,3,true,true,true,function,,true,"
+    );
+    assert!(err("({}).__defineGetter__('g', 1);").starts_with("TypeError"));
+    assert!(
+        err("Object.prototype.__defineSetter__.call(undefined, 's', function () {});")
+            .starts_with("TypeError")
+    );
+}
+
+#[test]
+fn test_es2015_number_and_math() {
+    assert_eq!(
+        ok(
+            "[Number.EPSILON === Math.pow(2, -52), Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, \
+             Number.parseInt === parseInt, Number.parseFloat === parseFloat].join();"
+        ),
+        "true,9007199254740991,-9007199254740991,true,true"
+    );
+    assert_eq!(
+        ok(
+            "[Number.isFinite(1), Number.isFinite('1'), Number.isFinite(Infinity), \
+             Number.isNaN(NaN), Number.isNaN('x'), Number.isInteger(5), Number.isInteger(5.5), \
+             Number.isInteger(Infinity), Number.isSafeInteger(Math.pow(2, 53)), \
+             Number.isSafeInteger(Math.pow(2, 53) - 1), Number.isSafeInteger('1')].join();"
+        ),
+        "true,false,false,true,false,true,false,false,false,true,false"
+    );
+    assert_eq!(
+        ok(
+            "[Math.clz32(1), Math.clz32(0), Math.clz32(-1), Math.imul(0xffffffff, 5), \
+             Math.imul(3, 4), Math.sign(-3), Math.sign(2), 1 / Math.sign(-0), \
+             Math.trunc(-4.7), Math.cbrt(27), Math.log2(8), Math.log10(1000), \
+             Math.hypot(3, 4), Math.hypot(), Math.hypot(NaN, Infinity), \
+             Math.fround(5.5), Math.fround(5.05) === 5.05, 1 / Math.asinh(-0), \
+             Math.expm1(0), Math.log1p(0), Math.cosh(0), Math.tanh(Infinity), \
+             Math.acosh(1), Math.atanh(0), Math.sinh(0)].join();"
+        ),
+        "31,32,0,-5,12,-1,1,-Infinity,-4,3,3,3,5,0,Infinity,5.5,false,-Infinity,0,0,1,1,0,0,0"
+    );
+    // Every argument converts before the result is decided.
+    assert_eq!(
+        ok("var n = 0; Math.hypot(Infinity, {valueOf: function () { n++; return 1; }}); n;"),
+        "1"
+    );
+}
+
+#[test]
+fn test_es2015_string_functions() {
+    assert_eq!(
+        ok(
+            "[String.fromCodePoint(65, 0x1F600).length, String.fromCodePoint().length, \
+             '\u{1F600}'.codePointAt(0), '\u{1F600}'.codePointAt(1), 'a'.codePointAt(1), \
+             '\\uD800'.codePointAt(0)].join();"
+        ),
+        "3,0,128512,56832,,55296"
+    );
+    assert!(err("String.fromCodePoint(-1);").starts_with("RangeError"));
+    assert!(err("String.fromCodePoint(1.5);").starts_with("RangeError"));
+    assert!(err("String.fromCodePoint(0x110000);").starts_with("RangeError"));
+    assert_eq!(
+        ok(
+            "[String.raw`a\\n${1}b`, String.raw({raw: ['x', 'y', 'z']}, 1), \
+             String.raw({raw: {length: 0}}, 1), String.raw({raw: 'abc'}, '-', '+')].join('|');"
+        ),
+        "a\\n1b|x1yz||a-b+c"
+    );
+    assert_eq!(
+        ok(
+            "['abc'.includes('b'), 'abc'.includes('b', 2), 'abc'.startsWith('ab'), \
+             'abc'.startsWith('c', 2), 'abc'.endsWith('bc'), 'abc'.endsWith('a', 1), \
+             'ab'.repeat(3), 'x'.repeat(0)].join();"
+        ),
+        "true,false,true,true,true,true,ababab,"
+    );
+    assert!(err("'a'.includes(/a/);").starts_with("TypeError"));
+    assert!(err("'a'.repeat(-1);").starts_with("RangeError"));
+    assert!(err("'a'.repeat(Infinity);").starts_with("RangeError"));
+    assert!(err("String.prototype.startsWith.call(null, 'a');").starts_with("TypeError"));
+    // An object with a false Symbol.match is not a RegExp for these.
+    assert_eq!(
+        ok("var r = /a/; r[Symbol.match] = false; '/a/'.startsWith(r);"),
+        "true"
+    );
+    assert_eq!(
+        ok("['\\u1E9B\\u0323'.normalize('NFKC') === '\\u1E69', \
+             'e\\u0301'.normalize() === '\\u00E9', '\\u00E9'.normalize('NFD').length].join();"),
+        "true,true,2"
+    );
+    assert!(err("'a'.normalize('nfc');").starts_with("RangeError"));
+    assert_eq!(
+        ok(
+            "['a'.anchor('x\"y'), 'b'.big(), 'c'.fontcolor('red'), 'd'.link('u'), 'e'.sub()].join();"
+        ),
+        "<a name=\"x&quot;y\">a</a>,<big>b</big>,<font color=\"red\">c</font>,\
+         <a href=\"u\">d</a>,<sub>e</sub>"
+    );
+}
+
+#[test]
+fn test_symbol_registry() {
+    assert_eq!(
+        ok("var a = Symbol.for('k'); \
+            [a === Symbol.for('k'), Symbol.keyFor(a), Symbol.keyFor(Symbol('k')), \
+             Symbol.keyFor(Symbol.iterator), a.toString(), Symbol.for().toString()].join();"),
+        "true,k,,,Symbol(k),Symbol(undefined)"
+    );
+    assert!(err("Symbol.keyFor('k');").starts_with("TypeError"));
+    assert_eq!(
+        ok(
+            "[typeof Symbol.match, typeof Symbol.replace, typeof Symbol.search, \
+             typeof Symbol.split, typeof Symbol.isConcatSpreadable, \
+             Symbol.match.toString()].join();"
+        ),
+        "symbol,symbol,symbol,symbol,symbol,Symbol(Symbol.match)"
+    );
+    // A registered symbol outlives collections, though no script holds it.
+    assert_eq!(
+        scripts(&[
+            "Symbol.for('kept').toString();",
+            "for (var n = 0; n < 100000; n++) { ({}); } \
+             var s = Symbol.for('kept'); Symbol.keyFor(s) + (s === Symbol.for('kept'));",
+        ])[1],
+        "kepttrue"
+    );
+}
+
+#[test]
+fn test_es2015_array_functions() {
+    assert_eq!(
+        ok("var a = Array.of(7); var b = Array.of(1, 2, 3); \
+            function C(n) { this.n = n; } var c = Array.of.call(C, 'x', 'y'); \
+            [a.length, a[0], b.join(''), c instanceof C, c.n, c.length, c[1], \
+             Array.of.call(undefined, 1).length].join();"),
+        "1,7,123,true,2,2,y,1"
+    );
+    assert_eq!(
+        ok(
+            "var seen = []; var r = [1, , 3].find(function (v, i) { seen.push(i); return v === 3; }); \
+            [r, seen.join(''), [5, 6].findIndex(function (v) { return v === 6; }), \
+             [5].findIndex(function () { return false; }), \
+             [1].find(function () { return this.x; }, {x: 1})].join();"
+        ),
+        "3,012,1,-1,1"
+    );
+    assert!(err("[].find(1);").starts_with("TypeError"));
+    assert_eq!(
+        ok(
+            "[[1, 2, 3].fill(0).join(''), [1, 2, 3].fill(9, 1).join(''), \
+             [1, 2, 3].fill(9, -1).join(''), [1, 2, 3].fill(9, 0, -2).join(''), \
+             Array.prototype.fill.call({length: 2}, 'z')[1]].join();"
+        ),
+        "000,199,129,923,z"
+    );
+    assert_eq!(
+        ok(
+            "[[1, 2, 3, 4, 5].copyWithin(0, 3).join(''), [1, 2, 3, 4, 5].copyWithin(1, 0).join(''), \
+             [1, 2, 3, 4, 5].copyWithin(-2, -4, -3).join(''), \
+             [1, , 3].copyWithin(0, 1).hasOwnProperty(0)].join();"
+        ),
+        "45345,11234,12325,false"
     );
 }

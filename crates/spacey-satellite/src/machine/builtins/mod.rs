@@ -26,11 +26,12 @@
 
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
-    Context, ErrorKind, Gc, JsResult, NativeFn, Object, PropertyDescriptor, PropertyKey, Thrown,
-    Value, WellKnown,
+    Context, ErrorKind, Gc, JsResult, NativeFn, Object, ObjectKind, PropertyDescriptor,
+    PropertyKey, Thrown, Value, WellKnown,
 };
 
 pub(crate) mod array;
+pub(crate) mod array_es2015;
 pub(crate) mod boolean;
 pub(crate) mod console;
 pub(crate) mod date;
@@ -45,6 +46,7 @@ pub(crate) mod number;
 pub(crate) mod object;
 pub(crate) mod regexp;
 pub(crate) mod string;
+pub(crate) mod string_es2015;
 pub(crate) mod symbol;
 pub(crate) mod yaml;
 
@@ -230,6 +232,26 @@ pub(crate) fn range_error(cx: &mut Context, message: &str) -> Thrown {
 pub(crate) fn to_integer(cx: &mut Context, v: Value) -> JsResult<f64> {
     let n = cx.to_number(v)?;
     Ok(if n.is_nan() { 0.0 } else { n.trunc() })
+}
+
+/// ToLength (ES2015 7.1.15): ToInteger, clamped to `0..=2^53 - 1`.
+pub(crate) fn to_length(cx: &mut Context, v: Value) -> JsResult<f64> {
+    let n = to_integer(cx, v)?;
+    Ok(n.clamp(0.0, crate::machine::builtins::number::MAX_SAFE_INTEGER))
+}
+
+/// IsRegExp (ES2015 7.2.8): an object whose `Symbol.match` is defined and
+/// truthy, or, when it is `undefined`, a RegExp object.
+pub(crate) fn is_regexp(cx: &mut Context, v: Value) -> JsResult<bool> {
+    let Some(o) = v.as_object() else {
+        return Ok(false);
+    };
+    let key = PropertyKey::Symbol(cx.well_known(WellKnown::Match));
+    let matcher = cx.get(o, key)?;
+    if !matcher.is_undefined() {
+        return Ok(cx.to_boolean(matcher));
+    }
+    Ok(matches!(*o.kind(), ObjectKind::RegExp(_)))
 }
 
 /// A new string value holding `units`.

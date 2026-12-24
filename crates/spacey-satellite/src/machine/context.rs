@@ -166,17 +166,33 @@ pub enum WellKnown {
     /// `Symbol.species`, the constructor derived objects are made with
     /// (ES2015 9.4.2.3 ArraySpeciesCreate).
     Species,
+    /// `Symbol.match`, the method `String.prototype.match` delegates to,
+    /// and what IsRegExp reads (ES2015 7.2.8).
+    Match,
+    /// `Symbol.replace`, the method `String.prototype.replace` delegates to.
+    Replace,
+    /// `Symbol.search`, the method `String.prototype.search` delegates to.
+    Search,
+    /// `Symbol.split`, the method `String.prototype.split` delegates to.
+    Split,
+    /// `Symbol.isConcatSpreadable`, read by `Array.prototype.concat`.
+    IsConcatSpreadable,
 }
 
 impl WellKnown {
     /// Every well-known symbol, in index order.
-    pub(crate) const ALL: [WellKnown; 6] = [
+    pub(crate) const ALL: [WellKnown; 11] = [
         WellKnown::Iterator,
         WellKnown::ToStringTag,
         WellKnown::HasInstance,
         WellKnown::ToPrimitive,
         WellKnown::Unscopables,
         WellKnown::Species,
+        WellKnown::Match,
+        WellKnown::Replace,
+        WellKnown::Search,
+        WellKnown::Split,
+        WellKnown::IsConcatSpreadable,
     ];
     /// The number of well-known symbols.
     pub(crate) const COUNT: usize = WellKnown::ALL.len();
@@ -190,6 +206,11 @@ impl WellKnown {
             WellKnown::ToPrimitive => "toPrimitive",
             WellKnown::Unscopables => "unscopables",
             WellKnown::Species => "species",
+            WellKnown::Match => "match",
+            WellKnown::Replace => "replace",
+            WellKnown::Search => "search",
+            WellKnown::Split => "split",
+            WellKnown::IsConcatSpreadable => "isConcatSpreadable",
         }
     }
 
@@ -247,6 +268,9 @@ pub struct Context {
     /// The well-known symbols, indexed by [`WellKnown`]; shared by every
     /// realm of the runtime and GC roots.
     pub(crate) well_known: [Gc<Symbol>; WellKnown::COUNT],
+    /// The global symbol registry of `Symbol.for` (ES2015 19.4.2.1), keyed
+    /// by description; shared by every realm and GC roots.
+    pub(crate) symbol_registry: rustc_hash::FxHashMap<Vec<u16>, Gc<Symbol>>,
     interner: Interner,
     /// The current realm: the one the running code belongs to, or the one
     /// entered with [`Context::enter_realm`].
@@ -340,6 +364,7 @@ impl Context {
         let mut cx = Context {
             heap,
             well_known,
+            symbol_registry: rustc_hash::FxHashMap::default(),
             interner: Interner::new(),
             realm,
             default_realm: realm,
@@ -1470,6 +1495,7 @@ impl Context {
         let Context {
             heap,
             well_known,
+            symbol_registry,
             interner,
             realm,
             default_realm,
@@ -1512,6 +1538,9 @@ impl Context {
                     t.mark(*r);
                 }
                 for symbol in well_known.iter() {
+                    t.mark(*symbol);
+                }
+                for symbol in symbol_registry.values() {
                     t.mark(*symbol);
                 }
                 vm.trace(t);

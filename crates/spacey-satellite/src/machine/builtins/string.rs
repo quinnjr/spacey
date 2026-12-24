@@ -65,6 +65,7 @@ pub(crate) fn install(cx: &mut Context) {
     for (name, arity, f) in methods {
         define_method(cx, proto, name, arity, f);
     }
+    crate::machine::builtins::string_es2015::install(cx, string, proto);
 }
 
 /// `String(value)` converts (ES5 15.5.1.1, `""` without an argument);
@@ -130,7 +131,7 @@ fn value_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 /// CheckObjectCoercible(`this`) then ToString(`this`), rooted in the
 /// caller's root scope (a converted object gives a fresh string that only
 /// the method holds while its arguments convert).
-fn this_str(cx: &mut Context, args: &CallArgs, method: &str) -> JsResult<Gc<JsString>> {
+pub(super) fn this_str(cx: &mut Context, args: &CallArgs, method: &str) -> JsResult<Gc<JsString>> {
     if args.this.is_nullish() {
         return Err(type_error(
             cx,
@@ -143,7 +144,7 @@ fn this_str(cx: &mut Context, args: &CallArgs, method: &str) -> JsResult<Gc<JsSt
 }
 
 /// ToString(`v`), rooted in the caller's root scope.
-fn rooted_string(cx: &mut Context, v: Value) -> JsResult<Gc<JsString>> {
+pub(super) fn rooted_string(cx: &mut Context, v: Value) -> JsResult<Gc<JsString>> {
     let s = cx.to_string(v)?;
     cx.root(Value::string(s));
     Ok(s)
@@ -175,7 +176,7 @@ fn relative_position(cx: &mut Context, v: Value, len: usize, default: usize) -> 
 }
 
 /// The first index at least `from` where `needle` occurs in `haystack`.
-fn find(haystack: &[u16], needle: &[u16], from: usize) -> Option<usize> {
+pub(super) fn find(haystack: &[u16], needle: &[u16], from: usize) -> Option<usize> {
     if needle.len() > haystack.len() {
         return None;
     }

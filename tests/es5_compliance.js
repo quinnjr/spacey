@@ -460,14 +460,16 @@ var child = Object.create(proto);
 assert(Object.getPrototypeOf(child) === proto, "getPrototypeOf");
 assert(Object.getPrototypeOf(Object.prototype) === null, "Object.prototype has a null proto");
 assert(Object.getPrototypeOf([]) === Array.prototype, "array prototype");
-assertThrows(TypeError, function () { Object.getPrototypeOf(1); },
-    "getPrototypeOf on a primitive throws");
+// ES2015 19.1.2.9 (followed over ES5 15.2.3.2): ToObject(O).
+assert(Object.getPrototypeOf(1) === Number.prototype,
+    "getPrototypeOf on a primitive gives its wrapper's");
 
 assertEqual(Object.keys({ b: 1, a: 2 }).join(","), "b,a", "keys in insertion order");
 assertEqual(Object.keys(child).length, 0, "keys skips inherited properties");
 assertEqual(Object.keys(hidden).length, 0, "keys skips non-enumerable properties");
 assertEqual(Object.keys(["x", "y"]).join(","), "0,1", "keys of an array");
-assertThrows(TypeError, function () { Object.keys("s"); }, "keys on a primitive throws");
+// ES2015 19.1.2.14 (followed over ES5 15.2.3.14): ToObject(O).
+assertEqual(Object.keys("s").join(","), "0", "keys of a primitive are its wrapper's");
 
 assertEqual(Object.getOwnPropertyNames(hidden).join(","), "h",
     "getOwnPropertyNames includes non-enumerable properties");
@@ -535,7 +537,8 @@ assert(Object.isFrozen(frozenAccessor), "accessors do not block isFrozen");
 assert(Object.isFrozen(Object.preventExtensions({})),
     "an empty non-extensible object is frozen");
 assert(!Object.isFrozen({}), "an extensible object is not frozen");
-assertThrows(TypeError, function () { Object.freeze(1); }, "freeze on a primitive throws");
+// ES2015 19.1.2.5 (followed over ES5 15.2.3.9).
+assertEqual(Object.freeze(1), 1, "freeze returns a primitive as it is");
 
 // 3.3 Internal property changes
 var protoChain = Object.create(Object.create({ deep: 3 }));
