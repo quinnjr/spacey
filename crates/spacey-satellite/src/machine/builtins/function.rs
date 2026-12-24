@@ -363,7 +363,6 @@ mod tests {
             "Function",
             "parseInt",
             "Error",
-            "TypeError",
             "Object.prototype.toString",
             "(function () {}).bind(null)",
             "Function.prototype.call",
@@ -371,6 +370,11 @@ mod tests {
             let src = format!("Object.getPrototypeOf({f}) === Function.prototype;");
             assert_eq!(ok(&src), "true", "{f}");
         }
+        // ES2015 19.5.6.2: a NativeError constructor inherits from Error.
+        assert_eq!(
+            ok("Object.getPrototypeOf(TypeError) === Error && TypeError instanceof Function;"),
+            "true"
+        );
         assert_eq!(
             ok("function f() {} f instanceof Function && f instanceof Object;"),
             "true"

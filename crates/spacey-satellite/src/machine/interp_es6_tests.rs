@@ -1881,3 +1881,45 @@ fn test_regexp_symbol_methods_and_string_delegation() {
         "a[a|c|$0|$1|$]c"
     );
 }
+
+#[test]
+fn test_concat_is_concat_spreadable() {
+    assert_eq!(
+        ok(
+            "var o = {length: 2, 0: 'a', 1: 'b', [Symbol.isConcatSpreadable]: true}; \
+            var arr = [1, 2]; arr[Symbol.isConcatSpreadable] = false; \
+            var r = [0].concat(o, arr, 'x'); \
+            [r.length, r[1], r[2], r[3] === arr, r[4]].join();"
+        ),
+        "5,a,b,true,x"
+    );
+    // A falsy value keeps an array whole; a getter runs once per item.
+    assert_eq!(
+        ok("var n = 0; var a = [1]; \
+            Object.defineProperty(a, Symbol.isConcatSpreadable, {get() { n++; return 0; }}); \
+            var r = [].concat(a, a); [r.length, n].join();"),
+        "2,2"
+    );
+    // The receiver is checked too.
+    assert_eq!(
+        ok("var a = [1, 2]; a[Symbol.isConcatSpreadable] = false; \
+            Array.prototype.concat.call(a, 3).length;"),
+        "2"
+    );
+}
+
+#[test]
+fn test_well_known_symbol_hooks_are_in_place() {
+    assert_eq!(
+        ok("var t = Symbol.toStringTag; \
+            [Symbol.prototype[t], Math[t], JSON[t], Map.prototype[t], Set.prototype[t], \
+             WeakMap.prototype[t], WeakSet.prototype[t], \
+             Object.prototype.toString.call(new Map().keys()), \
+             typeof Date.prototype[Symbol.toPrimitive], \
+             typeof Function.prototype[Symbol.hasInstance], \
+             Array.prototype[Symbol.unscopables].keys, \
+             Object.prototype.toString.call(Object.assign({}, {[t]: 'Custom'}))].join();"),
+        "Symbol,Math,JSON,Map,Set,WeakMap,WeakSet,[object Map Iterator],function,function,true,\
+         [object Custom]"
+    );
+}

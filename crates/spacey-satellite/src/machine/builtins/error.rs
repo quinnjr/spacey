@@ -49,6 +49,17 @@ pub(crate) fn install(cx: &mut Context) {
             define_method(cx, proto, "toString", 0, error_to_string);
         }
     }
+    // ES2015 19.5.6.2: each NativeError constructor inherits from `Error`.
+    let error = cx
+        .realm
+        .intrinsic(Intrinsic::error_constructor(ErrorKind::Error));
+    for kind in ERROR_KINDS {
+        if kind != ErrorKind::Error {
+            cx.realm
+                .intrinsic(Intrinsic::error_constructor(kind))
+                .set_prototype(Some(error));
+        }
+    }
 }
 
 /// `Error(message)` and `new Error(message)`, and the same for the native

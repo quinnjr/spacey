@@ -907,7 +907,24 @@ fn sort(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 // ---------------------------------------------------------------------------
 // Accessors
 
-/// `Array.prototype.concat(...items)` (ES5 15.4.4.4).
+/// IsConcatSpreadable (ES2015 22.1.3.1.1): an object whose
+/// `Symbol.isConcatSpreadable` is defined goes by its truthiness; otherwise
+/// an array is spread.
+fn concat_spreadable(cx: &mut Context, item: Value) -> JsResult<Option<Gc<Object>>> {
+    let Some(o) = item.as_object() else {
+        return Ok(None);
+    };
+    let key = PropertyKey::Symbol(cx.well_known(crate::machine::WellKnown::IsConcatSpreadable));
+    let spreadable = cx.get(o, key)?;
+    let spread = if spreadable.is_undefined() {
+        matches!(*o.kind(), ObjectKind::Array)
+    } else {
+        cx.to_boolean(spreadable)
+    };
+    Ok(spread.then_some(o))
+}
+
+/// `Array.prototype.concat(...items)` (ES2015 22.1.3.1).
 fn concat(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
         let o = this_object(cx, args)?;
@@ -915,10 +932,8 @@ fn concat(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let mut n: u64 = 0;
         let items = std::iter::once(Value::object(o)).chain(args.args.iter().copied());
         for item in items {
-            let spread = item
-                .as_object()
-                .filter(|e| matches!(*e.kind(), ObjectKind::Array));
-            let Some(e) = spread else {
+            let Some(e) = concat_spreadable(cx, item)? else {
+                check_length(cx, n + 1, "concat")?;
                 define_element(cx, a, n, item)?;
                 n += 1;
                 continue;

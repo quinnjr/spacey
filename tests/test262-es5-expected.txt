@@ -5,21 +5,6 @@
 # A debug build also fails test/language/statements/function/S13.2.1_A1_T1.js,
 # whose 32 nested functions exceed the debug build's parser stack budget.
 #
-# Many of these tests carry an es5id but were updated to ES2015 semantics
-# (e.g. Object.freeze(undefined) no longer throws; function length is
-# configurable), which Spacey's ES5 behaviour does not follow.
+# Every test passes: the tests that carry an es5id but were rewritten for
+# ES2015 semantics pass now that Spacey follows ES2015 where the two differ.
 
-test/built-ins/Error/prototype/S15.11.4_A2.js (sloppy)
-test/built-ins/Error/prototype/S15.11.4_A2.js (strict)
-test/built-ins/Object/getPrototypeOf/15.2.3.2-2-12.js (sloppy)
-test/built-ins/Object/getPrototypeOf/15.2.3.2-2-12.js (strict)
-test/built-ins/Object/getPrototypeOf/15.2.3.2-2-13.js (sloppy)
-test/built-ins/Object/getPrototypeOf/15.2.3.2-2-13.js (strict)
-test/built-ins/Object/getPrototypeOf/15.2.3.2-2-14.js (sloppy)
-test/built-ins/Object/getPrototypeOf/15.2.3.2-2-14.js (strict)
-test/built-ins/Object/getPrototypeOf/15.2.3.2-2-15.js (sloppy)
-test/built-ins/Object/getPrototypeOf/15.2.3.2-2-15.js (strict)
-test/built-ins/Object/getPrototypeOf/15.2.3.2-2-16.js (sloppy)
-test/built-ins/Object/getPrototypeOf/15.2.3.2-2-16.js (strict)
-test/built-ins/Object/getPrototypeOf/15.2.3.2-2-17.js (sloppy)
-test/built-ins/Object/getPrototypeOf/15.2.3.2-2-17.js (strict)

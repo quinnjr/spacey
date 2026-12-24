@@ -607,6 +607,84 @@ line2`, "line1\nline2", "templates may span lines");
 })();
 
 // =============================================================================
+// Section 6: Standard library (19.1.2, 20.1.2, 20.2.2, 21.1, 21.2, 22.1, 23,
+// B.2.2, B.2.5)
+// =============================================================================
+
+(function () {
+    // Object.
+    var target = Object.assign({a: 1}, {b: 2}, null, "xy");
+    assertEqual(JSON.stringify(target), '{"0":"x","1":"y","a":1,"b":2}', "Object.assign copies own enumerable properties");
+    assert(Object.is(NaN, NaN) && !Object.is(0, -0), "Object.is is SameValue");
+    var proto = {p: 1};
+    assertEqual(Object.setPrototypeOf({}, proto).p, 1, "Object.setPrototypeOf sets the prototype");
+    assertEqual(Object.keys("ab").join(), "0,1", "Object.keys accepts primitives");
+    assertEqual(({__proto__: proto}).p, 1, "__proto__ in an object literal");
+
+    // Number and Math.
+    assert(Number.isInteger(5) && !Number.isInteger(5.5) && Number.isSafeInteger(Number.MAX_SAFE_INTEGER), "Number.isInteger and isSafeInteger");
+    assert(!Number.isNaN("NaN") && Number.isNaN(NaN), "Number.isNaN does not convert");
+    assertEqual(Number.EPSILON, Math.pow(2, -52), "Number.EPSILON");
+    assertEqual([Math.sign(-3), Math.trunc(-4.7), Math.cbrt(27), Math.hypot(3, 4), Math.clz32(1), Math.imul(3, 4)].join(), "-1,-4,3,5,31,12", "Math functions of ES2015");
+
+    // String.
+    assertEqual(String.fromCodePoint(0x1F600).codePointAt(0), 0x1F600, "fromCodePoint and codePointAt");
+    assertEqual(String.raw`a\n${1}`, "a\\n1", "String.raw");
+    assert("abc".includes("b") && "abc".startsWith("ab") && "abc".endsWith("bc"), "includes, startsWith and endsWith");
+    assertEqual("ab".repeat(3), "ababab", "repeat");
+    assertEqual("\u0041\u030A".normalize("NFC"), "\u00C5", "normalize composes");
+    assertEqual("x".anchor("n"), '<a name="n">x</a>', "the Annex B HTML methods");
+
+    // Array.
+    assertEqual(Array.of(7).length, 1, "Array.of");
+    assertEqual([1, 2, 3].find(function (x) { return x > 1; }), 2, "find");
+    assertEqual([1, 2, 3].findIndex(function (x) { return x > 2; }), 2, "findIndex");
+    assertEqual([1, 2, 3].fill(0, 1).join(), "1,0,0", "fill");
+    assertEqual([1, 2, 3, 4].copyWithin(0, 2).join(), "3,4,3,4", "copyWithin");
+    var spread = {length: 1, 0: "s"};
+    spread[Symbol.isConcatSpreadable] = true;
+    assertEqual([].concat(spread).join(), "s", "concat honours Symbol.isConcatSpreadable");
+
+    // Symbols.
+    assert(Symbol.for("k") === Symbol.for("k") && Symbol.keyFor(Symbol.for("k")) === "k", "the symbol registry");
+
+    // Map and Set.
+    var m = new Map([[NaN, "n"], [0, "z"]]);
+    assert(m.get(NaN) === "n" && m.get(-0) === "z" && m.size === 2, "Map keys compare with SameValueZero");
+    var seen = [];
+    for (var [k] of m) { seen.push(k); if (k !== k) { m.delete(0); m.set("late", 1); } }
+    assertEqual(String(seen), "NaN,late", "Map iteration sees deletions and additions");
+    var s = new Set("hello");
+    assertEqual([...s].join(""), "helo", "Set keeps one of each value, in order");
+    class CountingMap extends Map { set(k, v) { this.n = (this.n || 0) + 1; return super.set(k, v); } }
+    assertEqual(new CountingMap([[1, 1], [2, 2]]).n, 2, "the Map constructor calls the subclass's set");
+
+    // WeakMap and WeakSet.
+    var key = {};
+    var wm = new WeakMap([[key, 1]]);
+    assert(wm.get(key) === 1 && !wm.has({}), "WeakMap holds object keys");
+    assertThrows(TypeError, function () { wm.set(1, 1); }, "WeakMap rejects primitive keys");
+    assert(new WeakSet([key]).has(key), "WeakSet holds objects");
+
+    // RegExp.
+    var sticky = /a/y;
+    sticky.lastIndex = 1;
+    assert(sticky.test("ba") && !sticky.test("ba"), "the y flag anchors at lastIndex");
+    assert(/^.$/u.test("\uD83D\uDE00") && !/^.$/.test("\uD83D\uDE00"), "the u flag reads code points");
+    assert(/\u{1F600}/u.test("\uD83D\uDE00"), "\\u{...} in u patterns");
+    assert(/\u017F/iu.test("s"), "the u flag folds case");
+    assertEqual(/a/gimuy.flags, "gimuy", "flags");
+    assertEqual(Object.getOwnPropertyNames(/a/).join(), "lastIndex", "RegExp instances own only lastIndex");
+    assertEqual(String(new RegExp(/a/g, "i")), "/a/i", "new flags replace a RegExp's");
+    var custom = {};
+    custom[Symbol.split] = function (str, limit) { return [str, limit]; };
+    assertEqual("ab".split(custom, 3).join(), "ab,3", "String methods delegate to the symbol methods");
+    class LoggingRegExp extends RegExp { exec(str) { this.calls = (this.calls || 0) + 1; return super.exec(str); } }
+    var logging = new LoggingRegExp("o", "g");
+    assertEqual("foo".replace(logging, "0") + logging.calls, "f003", "replace runs a subclass's exec");
+})();
+
+// =============================================================================
 // Final Summary
 // =============================================================================
 console.log("\n============================================================");

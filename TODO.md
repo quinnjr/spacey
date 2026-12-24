@@ -2,11 +2,11 @@
 
 **Status**: ES3 ✅ Complete (`tests/es3_compliance.js`: 191/191, gated by
 `test_es3_compliance_full`) → ES5 ✅ Complete (`tests/es5_compliance.js`: 382/382,
-gated by `test_es5_compliance_full`). Test262 ES5 subset: 15095/15221 (99.17%),
+gated by `test_es5_compliance_full`). Test262 ES5 subset: 15221/15221 (100%),
 gated in CI against `tests/test262-es5-expected.txt`; see
 [Remaining ES5 Gaps](#remaining-es5-gaps-test262).  
 **Next**: ES2015 (Stage E), see [Stage E: ES2015](#stage-e-es2015). Test262
-ES2015 subset: 40301/49152 (81.99%), gated in CI against
+ES2015 subset: 43486/49152 (88.47%), gated in CI against
 `tests/test262-es2015-expected.txt`.  
 **Reference**: [ECMA-262 5.1 Edition](https://262.ecma-international.org/5.1/)
 
@@ -244,9 +244,9 @@ Essential for modern web applications.
 - [x] Test strict mode in eval'd code
 - [x] Test bound functions with `new`
 
-**Milestone 8 Deliverable**: 100% ES5 Test262 pass rate (now 98.51%; every
-remaining failure is a test rewritten for ES2015 rules, see
-[Remaining ES5 Gaps](#remaining-es5-gaps-test262))
+**Milestone 8 Deliverable**: 100% ES5 Test262 pass rate, reached once the
+ES2015 slices made Spacey follow the ES2015 rules those tests were rewritten
+for (see [Remaining ES5 Gaps](#remaining-es5-gaps-test262))
 
 ---
 
@@ -274,10 +274,10 @@ All paths are under `crates/spacey-satellite/src/`.
 | 5 | Strict Mode (Runtime) | ✅ Done | Section 1.4 |
 | 6 | Function.bind | ✅ Done | Section 5 |
 | 7 | Remaining Features | ✅ Done | Sections 6–9 |
-| 8 | Testing & Compliance | 🚧 Test262 at 98.58% | 382/382; Test262 15005/15221 |
+| 8 | Testing & Compliance | ✅ Done | 382/382; Test262 15221/15221 |
 
 **Overall ES5 Progress**: every ES5 item except the strict-mode duplicate-key rule (not
-adopted); Test262 failures remain, see below
+adopted, as ES2015 dropped it); Test262 ES5 subset passes in full
 
 ---
 
@@ -305,14 +305,14 @@ cargo run --release -- --test262 --es5 -q --failures /tmp/failures.txt \
 
 ## Remaining ES5 Gaps (Test262)
 
-The ES5 Test262 failures that were real ES5 gaps, all now fixed. Every failure
-left in `tests/test262-es5-expected.txt` is a test that carries an `es5id` but
-was rewritten for ES2015 rules Spacey does not follow: built-in `length` and RegExp flag
-properties being configurable or accessors, `Object.*` accepting primitives,
-array-likes' `length` using ToLength, the `RegExp(re, flags)` and `lastIndex`
-changes, `Error.prototype` and `RegExp.prototype` being plain objects, error
-constructors inheriting from `Error`, and tests that use method shorthand or
-`Number.EPSILON`.
+The ES5 Test262 failures that were real ES5 gaps, all now fixed. The rest were
+tests that carry an `es5id` but were rewritten for ES2015 rules (built-in
+`length` and RegExp flags as configurable accessors, `Object.*` accepting
+primitives, ToLength for array-likes, the `RegExp(re, flags)` and `lastIndex`
+changes, plain `Error`, `Date` and `RegExp` prototypes, error constructors
+inheriting from `Error`, method shorthand, `Number.EPSILON`); the ES2015
+slices adopted those rules, and `tests/test262-es5-expected.txt` is now
+empty.
 
 - [x] `\uXXXX` escapes in identifiers fail unless they start a longer name:
   `var \u0061;` and `impl\u0065ments` are `SyntaxError`s
@@ -360,8 +360,9 @@ a section to `tests/es6_compliance.js` (gated by `test_es6_compliance_full`).
 - [x] 5. Classes: declarations and expressions, `extends`, `super` calls
   and properties, subclassable built-ins, `Symbol.species`
   ([spec](docs/specs/2026-12-24-es2015-slice5-classes.md))
-- [ ] 6. Standard library: `Map`, `Set`, weak collections, ES2015 methods,
+- [x] 6. Standard library: `Map`, `Set`, weak collections, ES2015 methods,
   RegExp `u`/`y`, well-known symbol hooks
+  ([spec](docs/specs/2026-12-24-es2015-slice6-stdlib.md))
 - [ ] 7. Promises and the job queue
 - [ ] 8. `Proxy` and `Reflect`
 - [ ] 9. `ArrayBuffer`, typed arrays, `DataView`
