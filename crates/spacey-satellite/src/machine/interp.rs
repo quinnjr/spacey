@@ -976,16 +976,18 @@ impl Context {
                 *pc = 0;
             }
             Ok(Flow::Return) => {
-                let value = self.pop();
+                let mut value = self.pop();
+                if self.current_frame().generator.is_some() {
+                    // A generator's return is its last result (ES2015
+                    // 25.3.3.1 step 10), made in its realm, before its
+                    // frame is popped.
+                    value = Value::object(crate::machine::builtins::iterator::iter_result(
+                        self, value, true,
+                    ));
+                }
                 let frame = self.pop_frame();
                 let value = if frame.construct && !value.is_object() {
                     frame.this
-                } else if frame.generator.is_some() {
-                    // A generator's return is its last result (ES2015
-                    // 25.3.3.1 step 10).
-                    Value::object(crate::machine::builtins::iterator::iter_result(
-                        self, value, true,
-                    ))
                 } else {
                     value
                 };

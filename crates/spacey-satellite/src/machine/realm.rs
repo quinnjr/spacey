@@ -961,6 +961,34 @@ mod tests {
     }
 
     #[test]
+    fn test_a_generators_results_are_made_in_its_realm() {
+        // Resumed through another realm's `next`, a generator still makes
+        // its results, the last one too, in its own realm (ES2015 25.3.3.1).
+        let mut cx = Context::new();
+        let b = cx.create_realm();
+        let next = cx
+            .enter_realm(b, |cx| {
+                cx.evaluate(
+                    "Object.getPrototypeOf((function* () {}).prototype).next;",
+                    &ORIGIN,
+                )
+            })
+            .unwrap();
+        let first = cx.current_realm();
+        set_global(&mut cx, first, "otherNext", next);
+        assert_eq!(
+            eval_in(
+                &mut cx,
+                "function* g() { yield 0; return 1; } var it = g(); \
+                 [otherNext.call(it), otherNext.call(it)] \
+                 .map(function (r) { return Object.getPrototypeOf(r) === Object.prototype; }) \
+                 .join();"
+            ),
+            Ok("true,true".to_owned())
+        );
+    }
+
+    #[test]
     fn test_realm_kept_alive_by_its_function_in_another_realm() {
         let mut cx = Context::new();
         cx.collect_garbage();

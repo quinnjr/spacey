@@ -1019,6 +1019,11 @@ impl<'a> Parser<'a> {
                         id.name
                     )));
                 }
+                // SingleNameBinding's BindingIdentifier[?Yield] (ES2015
+                // 13.3.3), however `yield` is spelled.
+                if self.in_generator && is_yield(id) {
+                    return Err(yield_in_generator());
+                }
                 let target = Pattern::Identifier(id.clone());
                 let default = if self.check(&TokenKind::Equal) {
                     self.advance();
@@ -2262,8 +2267,7 @@ impl<'a> Parser<'a> {
                     | TokenKind::Question
                     | TokenKind::In
                     | TokenKind::Eof
-            )
-            || self.check_contextual("of");
+            );
         let argument = if delegate || !ends {
             Some(self.parse_assignment()?)
         } else {
@@ -8209,6 +8213,8 @@ mod tests {
             "var o = { *g() { yield 1; }, *[k]() {} };",
             "var yield = 1; yield; yield: ;",
             "function f(yield) { yield = 2; }",
+            "function* g() { var of = 1; yield of; yield of + 1; }",
+            "function* g() { var { yield: y } = {}; }",
         ] {
             assert!(parsed(src).is_ok(), "{src}");
         }
@@ -8225,6 +8231,10 @@ mod tests {
             "function* g() { yield\n* 1; }",
             "var g = function* yield() {};",
             "function* g() { function* h(a = yield) {} }",
+            "function* g() { var { yield } = {}; }",
+            "function* g() { let { yield = 2 } = {}; }",
+            "function* g({ yield }) {}",
+            "function* g() { var { yi\\u0065ld } = {}; }",
         ] {
             assert!(parsed(src).is_err(), "{src}");
         }

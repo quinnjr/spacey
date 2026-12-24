@@ -12,9 +12,11 @@ use std::sync::Arc;
 use crate::compiler::bytecode::{FunctionTemplate, OpCode};
 use crate::machine::builtins::iterator::iter_result;
 use crate::machine::builtins::type_error;
+use crate::machine::function::STACK_OVERFLOW;
 use crate::machine::interp::{Flow, Frame, LocalSlot};
 use crate::machine::realm::Intrinsic;
-use crate::machine::{Context, Gc, JsResult, Object, ObjectKind, Tracer, Value};
+use crate::machine::{Context, ErrorKind, Gc, JsResult, Object, ObjectKind, Tracer, Value};
+use crate::stack_budget::StackScope;
 
 /// How a generator is resumed (ES2015 25.3.3.1-3): by `next`, `throw` or
 /// `return`.
@@ -312,6 +314,10 @@ impl Context {
         if method.as_object() != Some(self.realm.intrinsic(intrinsic)) {
             return None;
         }
+        // At the frame limit the delegate is called instead, which throws.
+        if self.vm.frames.len() >= self.vm.max_frames {
+            return None;
+        }
         match generator_state(Value::object(delegate)) {
             Some((_, GeneratorState::SuspendedYield)) => {}
             Some((_, GeneratorState::SuspendedStart)) if mode == ResumeMode::Next => {}
@@ -408,13 +414,24 @@ impl Context {
             GeneratorState::Completed => return self.completed_resume(mode, value),
             GeneratorState::SuspendedStart | GeneratorState::SuspendedYield => {}
         }
+        // A resumption from native code runs script as any call from Rust
+        // does: counted, within the stack budget and the frame limit, and
+        // before the generator leaves its suspended state.
+        let _scope = StackScope::enter();
+        self.enter_rust_call()?;
+        if self.vm.frames.len() >= self.vm.max_frames {
+            self.leave_rust_call();
+            return Err(self.throw_error(ErrorKind::Range, STACK_OVERFLOW));
+        }
         let entry = self.vm.frames.len();
         let (template, pc) = self.resume_frame(generator);
         let start = self.resume_start(&template, pc, mode, value);
         // The result object it yields, its delegate's, or the one its
         // return makes; a throw out of it completes it as its frame is
         // popped.
-        self.run_resumed(entry, start)
+        let result = self.run_resumed(entry, start);
+        self.leave_rust_call();
+        result
     }
 
     /// How the generator frame just resumed at `pc` of `template`

@@ -905,3 +905,27 @@ fn test_yield_star_delegates_to_non_generator_iterators() {
         "TypeError: Iterator result is not an object"
     );
 }
+
+#[test]
+fn test_nested_generator_resumptions_are_bounded() {
+    // Each `next` from native code is a call from Rust: a deep chain of
+    // them is a RangeError, not an overflow of the thread's stack.
+    assert_eq!(
+        err("function* r(n) { if (n) { r(n - 1).next(); } yield; } r(100000).next();"),
+        "RangeError: Maximum call stack size exceeded"
+    );
+    assert_eq!(
+        ok(
+            "var gens = []; function* g(i) { if (i + 1 < gens.length) { gens[i + 1].next(); } \
+            yield i; } for (var i = 0; i < 50; i++) { gens.push(g(i)); } gens[0].next().value;"
+        ),
+        "0"
+    );
+    // A generator refused for depth stays suspended.
+    assert_eq!(
+        ok("var it = (function* () { yield 1; })(); \
+            function deep(n) { return n ? deep(n - 1) : it.next(); } \
+            try { deep(1e6); } catch (e) {} JSON.stringify(it.next());"),
+        "{\"value\":1,\"done\":false}"
+    );
+}
