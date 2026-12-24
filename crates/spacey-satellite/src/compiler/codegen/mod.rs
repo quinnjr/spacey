@@ -286,15 +286,16 @@ fn is_anonymous_function(expr: &Expression) -> bool {
 }
 
 /// The name a function defined as the property `key` of an object literal
-/// gets, known at compile time for every key but a computed one.
+/// gets, known at compile time for every key but a computed one or a string
+/// of lone surrogates.
 fn static_key_name(key: &PropertyKey) -> Option<String> {
     match key {
         PropertyKey::Identifier(id) => Some(id.name.clone()),
         PropertyKey::Literal(Literal::String(s)) => Some(s.clone()),
-        PropertyKey::Literal(Literal::StringUnits(units)) => Some(String::from_utf16_lossy(units)),
         PropertyKey::Literal(Literal::Number(n)) => {
             Some(crate::machine::convert::number_to_string(*n))
         }
+        // Lone surrogates have no Rust string: named at run time.
         PropertyKey::Literal(_) | PropertyKey::Computed(_) => None,
     }
 }
@@ -3377,10 +3378,28 @@ impl<'i> Compiler<'i> {
             let named = prop.method
                 || prop.kind != PropertyKind::Init
                 || is_anonymous_function(&prop.value);
-            if let PropertyKey::Computed(key) = &prop.key {
-                // [obj, key, value] -> [obj, value, key] -> define -> [obj]
-                self.compile_expression(key)?;
-                self.emit(Instruction::simple(OpCode::ToPropertyKey));
+            // A computed key, or a string of lone surrogates, which no
+            // Rust string holds: pushed, and named at run time.
+            // [obj, key, value] -> [obj, value, key] -> define -> [obj]
+            let runtime_key = match &prop.key {
+                PropertyKey::Computed(key) => {
+                    self.compile_expression(key)?;
+                    self.emit(Instruction::simple(OpCode::ToPropertyKey));
+                    true
+                }
+                PropertyKey::Literal(Literal::StringUnits(units)) => {
+                    let key_idx = self
+                        .bytecode
+                        .add_constant(Constant::StringUnits(units.clone()));
+                    self.emit(Instruction::with_operand(
+                        OpCode::LoadConst,
+                        Operand::Constant(key_idx),
+                    ));
+                    true
+                }
+                _ => false,
+            };
+            if runtime_key {
                 self.compile_property_value(prop, None)?;
                 if named {
                     let operand = prefix.map(|p| Operand::Property(self.string_constant(p)));
@@ -3400,19 +3419,6 @@ impl<'i> Compiler<'i> {
                 None => key_name.clone(),
             };
             self.compile_property_value(prop, named.then_some(function_name.as_str()))?;
-            if let PropertyKey::Literal(Literal::StringUnits(units)) = &prop.key {
-                // Not a Rust string, so not a name operand: the key is
-                // pushed. [obj, value, key] -> define -> [obj]
-                let key_idx = self
-                    .bytecode
-                    .add_constant(Constant::StringUnits(units.clone()));
-                self.emit(Instruction::with_operand(
-                    OpCode::LoadConst,
-                    Operand::Constant(key_idx),
-                ));
-                self.emit(Instruction::simple(define));
-                continue;
-            }
             // [obj, value] -> define(name) -> [obj]
             let key_idx = self.string_constant(&key_name);
             self.emit(Instruction::with_operand(

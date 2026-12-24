@@ -432,6 +432,13 @@ fn test_function_names_inferred_from_their_place() {
         ok("var x = {}; with (x) { var w = function () {}; } w.name;"),
         "w"
     );
+    // Lone surrogates stay as they are.
+    assert_eq!(
+        ok("var o = {'\\uD800': function () {}, get '\\uDC00'() {}}; \
+            o['\\uD800'].name.charCodeAt(0) + ',' + \
+            Object.getOwnPropertyDescriptor(o, '\\uDC00').get.name.charCodeAt(4);"),
+        "55296,56320"
+    );
 }
 
 #[test]
@@ -517,4 +524,31 @@ fn test_object_literal_prototype_setter() {
         "true"
     );
     assert!(err("({__proto__: 1, '__proto__': 2});").contains("SyntaxError"));
+}
+
+#[test]
+fn test_template_objects_of_finished_eval_code_are_dropped() {
+    let mut cx = Context::new();
+    let r = eval_in(
+        &mut cx,
+        "function tag(s) { return s; } var kept = tag`k`;
+         for (var i = 0; i < 200; i++) { eval('tag`x' + i + '${i}`'); }
+         kept.raw[0];",
+    )
+    .unwrap();
+    assert_eq!(r, "k");
+    // The first collection sweeps the eval closures, the second the sites
+    // whose code they held. The script's own code is gone too once it has
+    // run: no site is left, but the object the script kept still lives.
+    cx.collect_garbage();
+    cx.collect_garbage();
+    assert!(
+        cx.realm.template_object_count() <= 1,
+        "{}",
+        cx.realm.template_object_count()
+    );
+    assert_eq!(
+        eval_in(&mut cx, "kept.raw[0] + Object.isFrozen(kept);").unwrap(),
+        "ktrue"
+    );
 }

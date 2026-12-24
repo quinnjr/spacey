@@ -2486,6 +2486,11 @@ impl<'a> Parser<'a> {
         expr: &mut Expression,
         parenthesized: bool,
     ) -> Result<FunctionParts, Error> {
+        // The elements stop at `, ...`; a `...` right after one, as in
+        // `(a ...r)`, lacks its comma.
+        if self.check(&TokenKind::Ellipsis) && !matches!(self.previous.kind, TokenKind::Comma) {
+            return Err(Error::SyntaxError("Expected ',' before '...'".into()));
+        }
         let expr = std::mem::replace(expr, Expression::This);
         let (params, defaults) = parenthesized_arrow_parameters(expr, parenthesized)?;
         if self.check(&TokenKind::Ellipsis) {
@@ -2908,13 +2913,24 @@ impl<'a> Parser<'a> {
 
     /// Parse the callee of a new expression (member expression without call parsing)
     fn parse_new_callee(&mut self) -> Result<Expression, Error> {
-        // Check for nested 'new' (e.g., new new Foo())
-        if self.check(&TokenKind::New) {
-            return self.parse_new_expression();
-        }
+        // A nested `new`, as in `new new Foo()`, is the callee. `new.target`
+        // is a primary that members may follow: `new new.target.G()`
+        // constructs `new.target.G`.
+        let new_target = if self.check(&TokenKind::New) {
+            let inner = self.parse_new_expression()?;
+            if !matches!(inner, Expression::NewTarget) {
+                return Ok(inner);
+            }
+            Some(inner)
+        } else {
+            None
+        };
 
         let saved = self.chain_start();
-        let mut expr = self.parse_primary()?;
+        let mut expr = match new_target {
+            Some(new_target) => new_target,
+            None => self.parse_primary()?,
+        };
 
         // Allow member access but not function calls
         loop {
@@ -7363,6 +7379,8 @@ mod tests {
             "(a, ...r);",
             "(...r) \n => 1;",
             "({ set s(...v) {} });",
+            "(a ...r) => r;",
+            "(a = 1 ...r) => r;",
         ] {
             assert!(Parser::new(src).parse_program().is_err(), "{src}");
         }
@@ -7457,6 +7475,10 @@ mod tests {
 
     #[test]
     fn test_new_target_parsing() {
+        let Expression::New(outer) = first_expression("new new.target.G();") else {
+            panic!("not a new expression");
+        };
+        assert!(matches!(*outer.callee, Expression::Member(_)));
         assert!(matches!(
             first_expression("new.target;"),
             Expression::NewTarget
