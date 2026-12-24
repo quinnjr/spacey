@@ -552,3 +552,32 @@ fn test_template_objects_of_finished_eval_code_are_dropped() {
         "ktrue"
     );
 }
+
+#[test]
+fn test_template_after_postfix_update_is_not_a_tag() {
+    // ASI ends the statement after `i++`: a template cannot continue an
+    // UpdateExpression (ES2015 12.4).
+    assert_eq!(ok("var i = 0; i++\n`done`;"), "done");
+    assert_eq!(ok("var j = 2; j--\n`x${j}`;"), "x1");
+    assert!(err("var k = 0; k++`x`;").contains("SyntaxError"));
+}
+
+#[test]
+fn test_unmapped_arguments_of_non_simple_parameters_are_poisoned() {
+    // ES2015 9.2.12 step 22, 9.4.4.6 steps 7-8.
+    for src in [
+        "function f(...r) { return arguments.callee; } f();",
+        "function g(a = 1) { return arguments.callee; } g();",
+        "function h(a = 1) { return arguments.caller; } h();",
+    ] {
+        assert!(err(src).contains("TypeError"), "{src}");
+    }
+    assert_eq!(
+        ok("function f(a, b = 2) { a = 9; return arguments[0] + ':' + arguments.length; } f(1);"),
+        "1:1"
+    );
+    assert_eq!(
+        ok("function s(a) { return arguments.callee === s; } s();"),
+        "true"
+    );
+}

@@ -1120,7 +1120,11 @@ impl Context {
     /// first `mapped` indices alias the parameters' cells.
     fn new_arguments_object(&mut self, base: usize, argc: usize, mapped: usize) -> Gc<Object> {
         let frame = self.vm.frames.last().expect("the frame just pushed");
-        let (locals_base, strict) = (frame.locals_base, frame.template.strict);
+        let locals_base = frame.locals_base;
+        // An unmapped arguments object (ES2015 9.4.4.6), of strict code or
+        // of a function whose parameters are not simple, has a poisoned
+        // `callee` and `caller` (steps 7-8).
+        let strict = frame.template.strict || !frame.template.simple_parameters;
         let callee = frame.callee.expect("a function frame");
         let cells = (0..mapped)
             .map(|i| match self.vm.locals[locals_base + i] {

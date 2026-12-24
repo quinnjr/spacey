@@ -6,7 +6,7 @@ gated by `test_es5_compliance_full`). Test262 ES5 subset: 15095/15221 (99.17%),
 gated in CI against `tests/test262-es5-expected.txt`; see
 [Remaining ES5 Gaps](#remaining-es5-gaps-test262).  
 **Next**: ES2015 (Stage E), see [Stage E: ES2015](#stage-e-es2015). Test262
-ES2015 subset: 29666/49152 (60.36%), gated in CI against
+ES2015 subset: 29667/49152 (60.36%), gated in CI against
 `tests/test262-es2015-expected.txt`.  
 **Reference**: [ECMA-262 5.1 Edition](https://262.ecma-international.org/5.1/)
 

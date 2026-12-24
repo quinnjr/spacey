@@ -2204,6 +2204,9 @@ impl<'a> Parser<'a> {
                     argument: Box::new(expr),
                     prefix: false,
                 });
+                // An UpdateExpression ends the chain: nothing, not even a
+                // template, continues it.
+                break;
             } else if self.check(&TokenKind::MinusMinus) && !self.newline_before() {
                 // Postfix decrement: x-- (not across a line terminator)
                 self.advance();
@@ -2213,6 +2216,7 @@ impl<'a> Parser<'a> {
                     argument: Box::new(expr),
                     prefix: false,
                 });
+                break;
             } else {
                 break;
             }
