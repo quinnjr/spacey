@@ -256,6 +256,53 @@ pub(crate) fn is_regexp(cx: &mut Context, v: Value) -> JsResult<bool> {
     Ok(matches!(*o.kind(), ObjectKind::RegExp(_)))
 }
 
+/// GetMethod (ES2015 7.3.9): `value[key]`, `undefined` for `undefined`
+/// or `null`, and a `TypeError` for anything else that is not callable.
+pub(crate) fn get_method(cx: &mut Context, value: Value, key: PropertyKey) -> JsResult<Value> {
+    let method = cx.get_value(value, key)?;
+    if method.is_nullish() {
+        return Ok(Value::UNDEFINED);
+    }
+    if !cx.is_callable(method) {
+        return Err(type_error(cx, "the method is not callable"));
+    }
+    Ok(method)
+}
+
+/// SpeciesConstructor (ES2015 7.3.20): `o.constructor[Symbol.species]`,
+/// `default` when the constructor or its species is `undefined` (or the
+/// species `null`); a `TypeError` when the constructor is not an object
+/// or the species not a constructor.
+pub(crate) fn species_constructor(
+    cx: &mut Context,
+    o: Gc<Object>,
+    default: Gc<Object>,
+) -> JsResult<Value> {
+    cx.root_scope(|cx| {
+        let key = cx.key("constructor");
+        let c = cx.get(o, key)?;
+        if c.is_undefined() {
+            return Ok(Value::object(default));
+        }
+        let Some(c) = c.as_object() else {
+            return Err(type_error(cx, "object.constructor is not an object"));
+        };
+        cx.root(Value::object(c));
+        let key = PropertyKey::Symbol(cx.well_known(WellKnown::Species));
+        let s = cx.get(c, key)?;
+        if s.is_nullish() {
+            return Ok(Value::object(default));
+        }
+        if !crate::machine::context::is_constructor(s) {
+            return Err(type_error(
+                cx,
+                "object.constructor[Symbol.species] is not a constructor",
+            ));
+        }
+        Ok(s)
+    })
+}
+
 /// A new string value holding `units`.
 pub(crate) fn new_string_from_units(cx: &mut Context, units: &[u16]) -> Value {
     Value::string(cx.heap.alloc(crate::machine::JsString::from_units(units)))

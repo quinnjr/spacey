@@ -1735,14 +1735,149 @@ fn test_map_forgets_dropped_iterators() {
             .expect("m")
             .as_object()
             .expect("an object");
-        let count = match &*m.kind() {
+        match &*m.kind() {
             ObjectKind::Map(d) => d.iterator_count(),
             _ => panic!("m is not a Map"),
-        };
-        count
+        }
     };
     assert_eq!(iterators(&mut cx), 51);
     cx.collect_garbage();
     assert_eq!(iterators(&mut cx), 1);
     assert_eq!(eval_in(&mut cx, "kept.next().value;").expect("runs"), "1");
+}
+
+#[test]
+fn test_regexp_sticky_and_unicode_flags() {
+    assert_eq!(
+        ok(
+            "var r = /a/y; var out = [r.test('ba'), r.lastIndex]; r.lastIndex = 1; \
+            out.push(r.test('ba'), r.lastIndex, r.test('ba'), r.lastIndex); out.join();"
+        ),
+        "false,0,true,2,false,0"
+    );
+    assert_eq!(
+        ok(
+            "var r = /b/gy; JSON.stringify(['bbab'.match(r), 'bbab'.replace(r, 'x'), \
+            'aba'.search(/b/y), 'bab'.search(/b/y)]);"
+        ),
+        "[[\"b\",\"b\"],\"xxab\",-1,0]"
+    );
+    assert_eq!(
+        ok(
+            "var s = '\\u{1F600}x'; [/^.x$/u.test(s), /^.x$/.test(s), s.match(/./gu).length, \
+            s.match(/./g).length, s.replace(/(?:)/gu, '-'), s.split(/(?:)/u).length, \
+            /\\u{1F600}/u.source, /a/giu.flags, /a/y.sticky, /a/u.unicode, /a/.sticky].join();"
+        ),
+        "true,false,2,3,-\u{1F600}-x-,2,\\u{1F600},giu,true,true,false"
+    );
+    assert!(err("new RegExp('\\\\a', 'u');").starts_with("SyntaxError"));
+    assert!(err("new RegExp('a', 'uu');").starts_with("SyntaxError"));
+}
+
+#[test]
+fn test_regexp_prototype_accessors() {
+    assert_eq!(
+        ok(
+            "[RegExp.prototype.global, RegExp.prototype.source, RegExp.prototype.flags, \
+            Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call( \
+              {global: 1, sticky: 'y', unicode: 0, multiline: true})].join();"
+        ),
+        ",(?:),,gmy"
+    );
+    assert!(
+        err("Object.getOwnPropertyDescriptor(RegExp.prototype, 'global').get.call({});")
+            .starts_with("TypeError")
+    );
+    assert!(
+        err("Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(1);")
+            .starts_with("TypeError")
+    );
+}
+
+#[test]
+fn test_regexp_constructor_es2015() {
+    assert_eq!(
+        ok("var o = {source: 'b+', flags: 'g', [Symbol.match]: true}; \
+            var r = new RegExp(o); var s = RegExp(o, 'i'); \
+            [String(r), String(s), RegExp(o) === o, \
+             (o.constructor = RegExp, RegExp(o) === o)].join();"),
+        "/b+/g,/b+/i,false,true"
+    );
+    // `Symbol.match` false makes a RegExp read as a plain pattern for
+    // IsRegExp, but its own slots still give the source.
+    assert_eq!(
+        ok("var r = /a/g; r[Symbol.match] = false; var s = RegExp(r); \
+            [s === r, String(s)].join();"),
+        "false,/a/g"
+    );
+    assert_eq!(
+        ok(
+            "class R extends RegExp { exec(s) { this.calls = (this.calls || 0) + 1; \
+              return super.exec(s); } } \
+            var r = new R('a', 'g'); \
+            [r instanceof R, r.test('xa'), r.calls, 'aXa'.replace(r, 'b'), r.calls, \
+             R[Symbol.species] === R, Object.getPrototypeOf(r) === R.prototype].join();"
+        ),
+        "true,true,1,bXb,4,true,true"
+    );
+    assert_eq!(
+        ok("var r = /a/g; r.lastIndex = 2; r.compile('b', 'i'); \
+            [String(r), r.lastIndex, String(r.compile(/c/m))].join();"),
+        "/b/i,0,/c/m"
+    );
+    assert!(err("/a/.compile(/b/, 'g');").starts_with("TypeError"));
+}
+
+#[test]
+fn test_regexp_symbol_methods_and_string_delegation() {
+    // The String methods call the symbol method of any object.
+    assert_eq!(
+        ok(
+            "var o = {[Symbol.match]: function (s) { return 'm:' + s; }, \
+                     [Symbol.search]: function (s) { return 's:' + s; }, \
+                     [Symbol.replace]: function (s, v) { return 'r:' + s + v; }, \
+                     [Symbol.split]: function (s, l) { return 'p:' + s + l; }}; \
+            ['ab'.match(o), 'ab'.search(o), 'ab'.replace(o, 1), 'ab'.split(o, 2)].join();"
+        ),
+        "m:ab,s:ab,r:ab1,p:ab2"
+    );
+    // `this` reaches the method as it is, before ToString.
+    assert_eq!(
+        ok(
+            "var seen; var o = {[Symbol.split]: function (s) { seen = typeof s; return []; }}; \
+            String.prototype.split.call(5, o); seen;"
+        ),
+        "number"
+    );
+    // A script `exec` drives the generic algorithms.
+    assert_eq!(
+        ok("var r = /x/g; var n = 0; \
+            r.exec = function (s) { \
+              if (n++ > 1) { return null; } \
+              return {0: 'b', index: n, length: 2, 1: 'c'}; \
+            }; \
+            [RegExp.prototype[Symbol.replace].call(r, 'abcd', '[$1$&]'), n].join();"),
+        "a[cb][cb]d,3"
+    );
+    assert!(
+        err("var r = /x/; r.exec = function () { return 1; }; r.test('x');")
+            .starts_with("TypeError")
+    );
+    // Symbol.search restores lastIndex.
+    assert_eq!(
+        ok("var r = /b/g; r.lastIndex = 2; ['abc'.search(r), r.lastIndex].join();"),
+        "1,2"
+    );
+    // Symbol.split goes through the species constructor.
+    assert_eq!(
+        ok("var made; class R extends RegExp { \
+              static get [Symbol.species]() { return function (p, f) { made = f; return new RegExp(p, f); }; } } \
+            var parts = 'a1b2c'.split(new R('\\\\d', 'g')); [parts.join(), made].join();"),
+        "a,b,c,gy"
+    );
+    // $' and $` and out-of-range captures.
+    assert_eq!(
+        ok("'abc'.replace(/b/, \"[$`|$'|$0|$1|$$]\");"),
+        "a[a|c|$0|$1|$]c"
+    );
 }

@@ -15,7 +15,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use rustc_hash::FxHashMap;
@@ -26,11 +25,10 @@ use crate::machine::Context;
 use crate::machine::function::{FunctionImpl, NativeCode, NativeFn};
 use crate::machine::interp::VarCell;
 use crate::machine::property::PropertyKey;
-use crate::machine::regex::Regex;
 use crate::machine::scope::{EMBEDDER_DATA_SLOTS, RegistrySlot};
 use crate::machine::{
-    ErrorData, ErrorKind, FunctionData, Gc, Heap, JsString, Object, ObjectKind, RegExpData, Trace,
-    Tracer, Value,
+    ErrorData, ErrorKind, FunctionData, Gc, Heap, JsString, Object, ObjectKind, Trace, Tracer,
+    Value,
 };
 
 /// Every error kind, in [`Intrinsic::error_prototype`] order.
@@ -181,11 +179,14 @@ pub(crate) enum Intrinsic {
     MapIteratorPrototype,
     /// %SetIteratorPrototype% (ES2015 23.2.5.2).
     SetIteratorPrototype,
+    /// `RegExp.prototype.exec`, which RegExpExec runs directly when a
+    /// `RegExp`'s `exec` is still it.
+    RegExpProtoExec,
 }
 
 impl Intrinsic {
     /// The last variant; the table has one entry per variant up to it.
-    const LAST: Intrinsic = Intrinsic::SetIteratorPrototype;
+    const LAST: Intrinsic = Intrinsic::RegExpProtoExec;
     /// The number of intrinsics.
     const COUNT: usize = Intrinsic::LAST as usize + 1;
 
@@ -440,22 +441,17 @@ impl Realm {
             };
             realm.set_intrinsic(Intrinsic::error_prototype(kind), proto);
         }
-        // ES5 15.4.4, 15.5.4, 15.6.4, 15.7.4, 15.9.5, 15.10.6: each
-        // prototype is an instance of its kind.
+        // ES5 15.4.4, 15.5.4, 15.6.4, 15.7.4, 15.9.5: each prototype is an
+        // instance of its kind; `RegExp.prototype` is an ordinary object
+        // (ES2015 21.2.5).
         let empty = heap.alloc(JsString::default());
-        let empty_regex = Regex::new(&[], &[]).expect("the empty pattern compiles");
         for (which, kind) in [
             (Intrinsic::ArrayPrototype, ObjectKind::Array),
             (Intrinsic::StringPrototype, ObjectKind::String(empty)),
             (Intrinsic::BooleanPrototype, ObjectKind::Boolean(false)),
             (Intrinsic::NumberPrototype, ObjectKind::Number(0.0)),
             (Intrinsic::DatePrototype, ObjectKind::Date(f64::NAN)),
-            (
-                Intrinsic::RegExpPrototype,
-                ObjectKind::RegExp(RegExpData {
-                    regex: Rc::new(empty_regex),
-                }),
-            ),
+            (Intrinsic::RegExpPrototype, ObjectKind::Ordinary),
         ] {
             let proto = heap.alloc(Object::new(Some(object_prototype), kind));
             realm.set_intrinsic(which, proto);

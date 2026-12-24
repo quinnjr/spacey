@@ -2,7 +2,6 @@
 //! the simple case folding of the RegExp `u` flag, over the tables that
 //! `scripts/gen-unicode-tables.py` generates.
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the RegExp u flag reads SIMPLE_FOLDS"))]
 // Generated: regenerated rather than formatted.
 #[rustfmt::skip]
 mod tables;
@@ -184,14 +183,16 @@ fn compose(chars: &mut Vec<u32>) {
 
 /// The simple case folding of `c` (CaseFolding.txt statuses C and S), or
 /// `c` itself.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the RegExp u flag folds with it")
-)]
 pub(crate) fn simple_fold(c: u32) -> u32 {
     SIMPLE_FOLDS
         .binary_search_by_key(&c, |&(cp, _)| cp)
         .map_or(c, |i| SIMPLE_FOLDS[i].1)
+}
+
+/// Every `(code point, simple case folding)` pair where the two differ,
+/// ascending by code point.
+pub(crate) fn simple_folds() -> &'static [(u32, u32)] {
+    SIMPLE_FOLDS
 }
 
 #[cfg(test)]

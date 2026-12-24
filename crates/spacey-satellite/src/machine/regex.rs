@@ -4,26 +4,35 @@
 //
 // Copyright (c) 2025 Joseph R. Quinn
 
-//! The regular-expression engine behind `RegExp` (ES5 15.10).
+//! The regular-expression engine behind `RegExp` (ES5 15.10, ES2015 21.2).
 //!
 //! A pattern is parsed into a small tree, then compiled into a program for
-//! a backtracking matcher. Everything works on UTF-16 code units, as ES5
-//! does: the input is a `&[u16]` that may hold lone surrogates, and every
-//! position (the start of a match, `lastIndex`, each capture) is a code-unit
-//! index.
+//! a backtracking matcher. The input is a `&[u16]` that may hold lone
+//! surrogates, and every position (the start of a match, `lastIndex`, each
+//! capture) is a code-unit index. Without the `u` flag a character is a
+//! code unit, as in ES5. With it (ES2015 21.2.2), a character is a code
+//! point: a surrogate pair is read as one, in the pattern and in the input,
+//! so a match only moves over whole pairs. A match then starts on a
+//! code-point boundary except when it is asked to start inside a pair, and
+//! every position it reaches from there is a boundary of the same walk;
+//! that is what lets a repetition give back one character at a time
+//! without remembering their widths.
 //!
 //! # Syntax
 //!
-//! The ES5 pattern grammar (15.10.1), with the web-compatibility extensions
-//! every browser had in the ES5 era (later written down in ES2015 Annex
-//! B.1.4): an identity escape may escape any character, `]`, `{` and `}`
+//! Without `u`, the ES5 pattern grammar (15.10.1), with the
+//! web-compatibility extensions every browser had in the ES5 era (later
+//! written down in ES2015 Annex B.1.4): an identity escape may escape any character, `]`, `{` and `}`
 //! are literal where they cannot be anything else, `\c` without a letter is
 //! a literal backslash, `\x`/`\u` without enough hex digits are the letters
 //! themselves, a decimal escape above the number of groups is a legacy
 //! octal escape, a class escape at either end of a class range makes the
 //! `-` literal, and a lookahead may be quantified. Anything else that does
 //! not parse is a [`PatternError`]: nothing is silently matched in a
-//! different way.
+//! different way. With `u`, the ES2015 grammar without those extensions,
+//! plus `\u{...}` and `\u` escapes of surrogate pairs, each one code
+//! point; case-insensitive matching then folds with the simple case
+//! folding of `CaseFolding.txt` (21.2.2.8.2).
 //!
 //! # Hostile patterns
 //!
@@ -58,6 +67,7 @@ use std::sync::OnceLock;
 use rustc_hash::FxHashMap;
 
 use crate::machine::convert::is_str_whitespace;
+use crate::machine::unicode::{simple_fold, simple_folds};
 use crate::stack_budget;
 
 /// The deepest nesting of groups and lookaheads a pattern may have (more
@@ -139,29 +149,55 @@ pub(crate) struct Regex {
     pub(crate) ignore_case: bool,
     /// The `m` flag.
     pub(crate) multiline: bool,
+    /// The `u` flag.
+    pub(crate) unicode: bool,
+    /// The `y` flag.
+    pub(crate) sticky: bool,
 }
 
-/// A sorted set of disjoint, non-adjacent code-unit ranges.
+/// The largest code point.
+const MAX_CODE_POINT: u32 = 0x10_FFFF;
+
+/// The largest character of a pattern: a code unit without the `u` flag,
+/// a code point with it.
+fn max_char(unicode: bool) -> u32 {
+    if unicode { MAX_CODE_POINT } else { 0xFFFF }
+}
+
+fn is_high_surrogate(u: u32) -> bool {
+    (0xD800..=0xDBFF).contains(&u)
+}
+
+fn is_low_surrogate(u: u32) -> bool {
+    (0xDC00..=0xDFFF).contains(&u)
+}
+
+/// The code point of the surrogate pair `hi`, `lo`.
+fn pair(hi: u32, lo: u32) -> u32 {
+    0x1_0000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+}
+
+/// A sorted set of disjoint, non-adjacent character ranges.
 #[derive(Debug, Clone, Default, PartialEq)]
-struct Ranges(Vec<(u16, u16)>);
+struct Ranges(Vec<(u32, u32)>);
 
 impl Ranges {
-    fn contains(&self, u: u16) -> bool {
-        let i = self.0.partition_point(|&(_, hi)| hi < u);
-        self.0.get(i).is_some_and(|&(lo, _)| lo <= u)
+    fn contains(&self, c: u32) -> bool {
+        let i = self.0.partition_point(|&(_, hi)| hi < c);
+        self.0.get(i).is_some_and(|&(lo, _)| lo <= c)
     }
 
-    fn add(&mut self, lo: u16, hi: u16) {
+    fn add(&mut self, lo: u32, hi: u32) {
         self.0.push((lo, hi));
     }
 
     /// Sorts and merges the ranges.
     fn normalize(mut self) -> Ranges {
         self.0.sort_unstable();
-        let mut out: Vec<(u16, u16)> = Vec::with_capacity(self.0.len());
+        let mut out: Vec<(u32, u32)> = Vec::with_capacity(self.0.len());
         for (lo, hi) in self.0 {
             match out.last_mut() {
-                Some((_, last)) if u32::from(lo) <= u32::from(*last) + 1 => {
+                Some((_, last)) if lo <= *last + 1 => {
                     *last = (*last).max(hi);
                 }
                 _ => out.push((lo, hi)),
@@ -170,34 +206,39 @@ impl Ranges {
         Ranges(out)
     }
 
-    fn complement(&self) -> Ranges {
+    /// The characters up to `max` that are not in the set.
+    fn complement(&self, max: u32) -> Ranges {
         let mut out = Vec::new();
         let mut next = 0u32;
         for &(lo, hi) in &self.0 {
-            if u32::from(lo) > next {
-                out.push((next as u16, lo - 1));
+            if lo > next {
+                out.push((next, lo - 1));
             }
-            next = u32::from(hi) + 1;
+            next = hi + 1;
         }
-        if next <= 0xFFFF {
-            out.push((next as u16, 0xFFFF));
+        if next <= max {
+            out.push((next, max));
         }
         Ranges(out)
     }
 
-    /// The units that canonicalise (ES5 15.10.2.8) like some unit of the
-    /// set: what a case-insensitive class matches. Only units whose case
-    /// group has other members are looked at, so the cost is the number of
-    /// such units in the set (a few thousand at most), returned as the
-    /// second value.
-    fn case_closure(&self) -> (Ranges, u64) {
-        let groups = case_groups();
+    /// The characters that canonicalise (ES5 15.10.2.8, ES2015 21.2.2.8.2)
+    /// like some character of the set: what a case-insensitive class
+    /// matches. Only characters whose case group has other members are
+    /// looked at, so the cost is the number of such characters in the set
+    /// (a few thousand at most), returned as the second value.
+    fn case_closure(&self, unicode: bool) -> (Ranges, u64) {
+        let groups = if unicode {
+            fold_groups()
+        } else {
+            case_groups()
+        };
         let mut out = self.clone();
         let mut work = 1;
         for &(lo, hi) in &self.0 {
             let first = groups.cased.partition_point(|&u| u < lo);
             for &u in groups.cased[first..].iter().take_while(|&&u| u <= hi) {
-                let c = canonicalize(u);
+                let c = canonical(u, unicode);
                 let members = groups.by_canon.partition_point(|&(k, _)| k < c);
                 for &(_, m) in groups.by_canon[members..]
                     .iter()
@@ -212,14 +253,15 @@ impl Ranges {
     }
 }
 
-/// The units that share their canonical value with another unit.
+/// The characters that share their canonical value with another one.
 struct CaseGroups {
-    /// Those units, ascending.
-    cased: Vec<u16>,
-    /// `(canonical value, unit)` for each of them, ascending.
-    by_canon: Vec<(u16, u16)>,
+    /// Those characters, ascending.
+    cased: Vec<u32>,
+    /// `(canonical value, character)` for each of them, ascending.
+    by_canon: Vec<(u32, u32)>,
 }
 
+/// The case groups of code units under ES5 Canonicalize.
 fn case_groups() -> &'static CaseGroups {
     static GROUPS: OnceLock<CaseGroups> = OnceLock::new();
     GROUPS.get_or_init(|| {
@@ -228,14 +270,45 @@ fn case_groups() -> &'static CaseGroups {
         for &c in table {
             *sizes.entry(c).or_default() += 1;
         }
-        let cased: Vec<u16> = (0..=u16::MAX)
+        let cased: Vec<u32> = (0..=u16::MAX)
             .filter(|&u| sizes[&table[usize::from(u)]] > 1)
+            .map(u32::from)
             .collect();
-        let mut by_canon: Vec<(u16, u16)> =
-            cased.iter().map(|&u| (table[usize::from(u)], u)).collect();
+        let mut by_canon: Vec<(u32, u32)> = cased
+            .iter()
+            .map(|&u| (u32::from(table[u as usize]), u))
+            .collect();
         by_canon.sort_unstable();
         CaseGroups { cased, by_canon }
     })
+}
+
+/// The case groups of code points under simple case folding: each code
+/// point with a folding, and each folding target.
+fn fold_groups() -> &'static CaseGroups {
+    static GROUPS: OnceLock<CaseGroups> = OnceLock::new();
+    GROUPS.get_or_init(|| {
+        let mut by_canon: Vec<(u32, u32)> = simple_folds()
+            .iter()
+            .flat_map(|&(c, f)| [(f, c), (f, f)])
+            .collect();
+        by_canon.sort_unstable();
+        by_canon.dedup();
+        let mut cased: Vec<u32> = by_canon.iter().map(|&(_, c)| c).collect();
+        cased.sort_unstable();
+        cased.dedup();
+        CaseGroups { cased, by_canon }
+    })
+}
+
+/// Canonicalize (ES2015 21.2.2.8.2) of a character: simple case folding
+/// with the `u` flag, the ES5 upper-casing rule without it.
+fn canonical(c: u32, unicode: bool) -> u32 {
+    if unicode {
+        simple_fold(c)
+    } else {
+        u16::try_from(c).map_or(c, |u| u32::from(canonicalize(u)))
+    }
 }
 /// Canonicalize (ES5 15.10.2.8) of every code unit: its upper case when
 /// that is a single unit and does not turn a non-ASCII unit into an ASCII
@@ -278,6 +351,12 @@ fn is_word_unit(u: u16) -> bool {
     u < 128 && (u as u8).is_ascii_alphanumeric() || u == u16::from(b'_')
 }
 
+/// SyntaxCharacter (ES2015 21.2.1), and `/`: what an identity escape may
+/// escape with the `u` flag.
+fn is_syntax_character(u: u16) -> bool {
+    u < 128 && b"^$\\.*+?()[]{}|/".contains(&(u as u8))
+}
+
 /// The class escapes `\d`, `\s` and `\w` (ES5 15.10.2.12).
 #[derive(Debug, Clone, Copy)]
 enum ClassEscape {
@@ -300,7 +379,7 @@ impl ClassEscape {
                         let mut r = Ranges::default();
                         for u in 0..=u16::MAX {
                             if char::from_u32(u32::from(u)).is_some_and(is_str_whitespace) {
-                                r.add(u, u);
+                                r.add(u32::from(u), u32::from(u));
                             }
                         }
                         r.normalize()
@@ -315,8 +394,8 @@ impl ClassEscape {
 #[derive(Debug)]
 enum Node {
     Empty,
-    Char(u16),
-    /// `.`: any unit but a line terminator.
+    Char(u32),
+    /// `.`: any character but a line terminator.
     Any,
     /// A class; `true` when negated (`[^...]`), which applies after the
     /// case closure (ES5 15.10.2.8 CharacterSetMatcher).
@@ -347,8 +426,8 @@ enum Node {
 /// One instruction of the matcher.
 #[derive(Debug, Clone, Copy)]
 enum Inst {
-    /// One unit, already canonicalised under the `i` flag.
-    Char(u16),
+    /// One character, already canonicalised under the `i` flag.
+    Char(u32),
     Any,
     Class(u32),
     LineStart,
@@ -409,22 +488,35 @@ enum Inst {
     Match,
 }
 
-/// An atom that matches exactly one unit.
+/// An atom that matches exactly one character.
 #[derive(Debug, Clone, Copy)]
 enum Atom {
-    Char(u16),
+    Char(u32),
     Any,
     Class(u32),
 }
 
-/// Parses `flags`: each of `g`, `i` and `m` at most once (ES5 15.10.4.1).
-fn parse_flags(flags: &[u16]) -> Result<(bool, bool, bool), PatternError> {
-    let (mut g, mut i, mut m) = (false, false, false);
+/// The flags of a pattern.
+#[derive(Debug, Clone, Copy, Default)]
+struct Flags {
+    global: bool,
+    ignore_case: bool,
+    multiline: bool,
+    unicode: bool,
+    sticky: bool,
+}
+
+/// Parses `flags`: each of `g`, `i`, `m`, `u` and `y` at most once (ES2015
+/// 21.2.3.2.2).
+fn parse_flags(flags: &[u16]) -> Result<Flags, PatternError> {
+    let mut f = Flags::default();
     for &u in flags {
         let flag = match u {
-            0x67 => &mut g,
-            0x69 => &mut i,
-            0x6D => &mut m,
+            0x67 => &mut f.global,
+            0x69 => &mut f.ignore_case,
+            0x6D => &mut f.multiline,
+            0x75 => &mut f.unicode,
+            0x79 => &mut f.sticky,
             _ => return Err(invalid_flags(flags)),
         };
         if *flag {
@@ -432,7 +524,7 @@ fn parse_flags(flags: &[u16]) -> Result<(bool, bool, bool), PatternError> {
         }
         *flag = true;
     }
-    Ok((g, i, m))
+    Ok(f)
 }
 
 fn invalid_flags(flags: &[u16]) -> PatternError {
@@ -449,20 +541,18 @@ impl Regex {
             + self
                 .classes
                 .iter()
-                .map(|r| std::mem::size_of::<Ranges>() + r.0.capacity() * 4)
+                .map(|r| std::mem::size_of::<Ranges>() + r.0.capacity() * 8)
                 .sum::<usize>()
             + self.source.capacity() * 2
     }
 
-    /// Compiles `pattern` with `flags`, without a step hook (for patterns
-    /// known to be small).
+    /// Compiles `pattern` with `flags`, without a step hook or stack
+    /// budget, for the tests' small patterns.
     ///
     /// # Errors
     ///
-    /// As [`Regex::compile`], but never stops. It checks no stack budget:
-    /// [`MAX_NESTING`] alone bounds its recursion, which suits the small
-    /// patterns it is for (realm setup compiles the empty one, at any
-    /// stack depth).
+    /// As [`Regex::compile`], but never stops.
+    #[cfg(test)]
     pub(crate) fn new(pattern: &[u16], flags: &[u16]) -> Result<Regex, PatternError> {
         match Regex::compile(pattern, flags, usize::MAX, &mut |_| true) {
             Ok(regex) => Ok(regex),
@@ -481,8 +571,8 @@ impl Regex {
     ///
     /// # Errors
     ///
-    /// [`CompileError::Syntax`] for flags other than `g`, `i` and `m` (each
-    /// at most once) and for patterns that do not parse, nest deeper than
+    /// [`CompileError::Syntax`] for flags other than `g`, `i`, `m`, `u` and
+    /// `y` (each at most once) and for patterns that do not parse, nest deeper than
     /// [`MAX_NESTING`]; [`CompileError::StackExhausted`] when they need more
     /// stack than the budget leaves; [`CompileError::Stopped`] when the
     /// hook stopped it.
@@ -492,7 +582,7 @@ impl Regex {
         stack_budget: usize,
         hook: &mut dyn FnMut(u64) -> bool,
     ) -> Result<Regex, CompileError> {
-        let (global, ignore_case, multiline) = parse_flags(flags)?;
+        let flags = parse_flags(flags)?;
         // Parsing is linear in the pattern; report it in one go.
         if !hook(pattern.len() as u64 + 1) {
             return Err(CompileError::Stopped);
@@ -503,6 +593,7 @@ impl Regex {
             depth: 0,
             groups: 0,
             total_groups: count_groups(pattern),
+            unicode: flags.unicode,
             stack_budget,
             stack_exhausted: false,
         };
@@ -520,7 +611,8 @@ impl Regex {
             insts: Vec::new(),
             classes: Vec::new(),
             registers: 0,
-            ignore_case,
+            ignore_case: flags.ignore_case,
+            unicode: flags.unicode,
             closures: FxHashMap::default(),
             hook,
             steps: 0,
@@ -552,19 +644,24 @@ impl Regex {
             group_count,
             state_len: capture_slots + compiler.registers as usize,
             source: escape_source(pattern),
-            global,
-            ignore_case,
-            multiline,
+            global: flags.global,
+            ignore_case: flags.ignore_case,
+            multiline: flags.multiline,
+            unicode: flags.unicode,
+            sticky: flags.sticky,
         })
     }
 
-    /// The flags as `RegExp.prototype.toString` writes them.
+    /// The flags in the order of `RegExp.prototype.flags` (ES2015
+    /// 21.2.5.3).
     pub(crate) fn flags_string(&self) -> String {
         let mut s = String::new();
         for (on, c) in [
             (self.global, 'g'),
             (self.ignore_case, 'i'),
             (self.multiline, 'm'),
+            (self.unicode, 'u'),
+            (self.sticky, 'y'),
         ] {
             if on {
                 s.push(c);
@@ -592,6 +689,7 @@ impl Regex {
             state: vec![UNSET; self.state_len],
             trail: Vec::new(),
             stack: Vec::new(),
+            origin: 0,
         }
     }
 
@@ -691,6 +789,8 @@ struct Parser<'a> {
     depth: usize,
     groups: u32,
     total_groups: u32,
+    /// The `u` flag: the strict grammar, code points as characters.
+    unicode: bool,
     /// See [`Regex::compile`].
     stack_budget: usize,
     /// Whether parsing stopped because the stack budget ran out.
@@ -705,9 +805,9 @@ fn is_digit(u: u16) -> bool {
     (0x30..=0x39).contains(&u)
 }
 
-/// One element of a class: a unit or a class escape.
+/// One element of a class: a character or a class escape.
 enum ClassAtom {
-    Unit(u16),
+    Unit(u32),
     Set(Ranges),
 }
 
@@ -730,6 +830,26 @@ impl Parser<'_> {
             self.pos += 1;
         }
         found
+    }
+
+    /// The character whose first unit `u` was just consumed: with the `u`
+    /// flag, a surrogate pair is one character, and its second unit is
+    /// consumed too.
+    fn finish_char(&mut self, u: u16) -> u32 {
+        let u = u32::from(u);
+        if self.unicode
+            && is_high_surrogate(u)
+            && let Some(lo) = self.peek().map(u32::from).filter(|&l| is_low_surrogate(l))
+        {
+            self.pos += 1;
+            return pair(u, lo);
+        }
+        u
+    }
+
+    /// The error for an escape the `u` grammar does not have.
+    fn invalid_escape(&self) -> PatternError {
+        self.error("Invalid escape")
     }
 
     fn parse_disjunction(&mut self) -> Result<Node, PatternError> {
@@ -781,11 +901,17 @@ impl Parser<'_> {
                 if self.parse_quantifier_bounds().is_some() {
                     return Err(self.error("Nothing to repeat"));
                 }
+                if self.unicode {
+                    return Err(self.error("Lone quantifier brackets"));
+                }
                 self.pos += 1;
-                (Node::Char(u), true)
+                (Node::Char(u32::from(u)), true)
             }
-            _ => (Node::Char(u), true),
+            0x7D | 0x5D if self.unicode => return Err(self.error("Lone quantifier brackets")),
+            _ => (Node::Char(self.finish_char(u)), true),
         };
+        // A lookahead is quantifiable only by Annex B.
+        let quantifiable = quantifiable && !(self.unicode && matches!(atom, Node::Look(..)));
         let Some((min, max)) = self.parse_quantifier()? else {
             return Ok(atom);
         };
@@ -917,28 +1043,33 @@ impl Parser<'_> {
             if n <= self.total_groups {
                 return Ok(Node::BackRef(n));
             }
+            if self.unicode {
+                return Err(self.error("Invalid escape"));
+            }
             self.pos = start;
         }
-        Ok(match self.parse_class_atom_escape()? {
+        Ok(match self.parse_class_atom_escape(false)? {
             ClassAtom::Unit(u) => Node::Char(u),
             ClassAtom::Set(r) => Node::Class(r, false),
         })
     }
 
-    /// An escape after a `\` that means a unit or a class (shared by atoms
-    /// and classes; `\b` is handled by the callers).
-    fn parse_class_atom_escape(&mut self) -> Result<ClassAtom, PatternError> {
+    /// An escape after a `\` that means a character or a class (shared by
+    /// atoms and classes, `in_class` for the latter; `\b` is handled by the
+    /// callers).
+    fn parse_class_atom_escape(&mut self, in_class: bool) -> Result<ClassAtom, PatternError> {
         let Some(u) = self.peek() else {
             return Err(self.error("\\ at end of pattern"));
         };
         self.pos += 1;
-        let unit = match u {
+        let max = max_char(self.unicode);
+        let unit: u32 = match u {
             0x64 => return Ok(ClassAtom::Set(ClassEscape::Digit.ranges())),
-            0x44 => return Ok(ClassAtom::Set(ClassEscape::Digit.ranges().complement())),
+            0x44 => return Ok(ClassAtom::Set(ClassEscape::Digit.ranges().complement(max))),
             0x73 => return Ok(ClassAtom::Set(ClassEscape::Space.ranges())),
-            0x53 => return Ok(ClassAtom::Set(ClassEscape::Space.ranges().complement())),
+            0x53 => return Ok(ClassAtom::Set(ClassEscape::Space.ranges().complement(max))),
             0x77 => return Ok(ClassAtom::Set(ClassEscape::Word.ranges())),
-            0x57 => return Ok(ClassAtom::Set(ClassEscape::Word.ranges().complement())),
+            0x57 => return Ok(ClassAtom::Set(ClassEscape::Word.ranges().complement(max))),
             0x66 => 0x0C,
             0x6E => 0x0A,
             0x72 => 0x0D,
@@ -947,16 +1078,34 @@ impl Parser<'_> {
             0x63 => match self.peek() {
                 Some(l) if (l as u8).is_ascii_alphabetic() && l < 128 => {
                     self.pos += 1;
-                    l % 32
+                    u32::from(l % 32)
                 }
+                _ if self.unicode => return Err(self.invalid_escape()),
                 // Annex B: `\c` without a letter is a backslash.
                 _ => {
                     self.pos -= 1;
                     0x5C
                 }
             },
-            0x78 => self.parse_hex(2).unwrap_or(u),
-            0x75 => self.parse_hex(4).unwrap_or(u),
+            0x78 => match self.parse_hex(2) {
+                Some(v) => v,
+                None if self.unicode => return Err(self.invalid_escape()),
+                None => u32::from(u),
+            },
+            0x75 => match self.parse_unicode_escape()? {
+                Some(v) => v,
+                None if self.unicode => return Err(self.invalid_escape()),
+                None => u32::from(u),
+            },
+            // `\0` not followed by a digit is NUL in both grammars.
+            0x30 if self.unicode => {
+                if self.peek().is_some_and(is_digit) {
+                    return Err(self.invalid_escape());
+                }
+                0
+            }
+            0x2D if self.unicode && in_class => 0x2D,
+            _ if self.unicode && !is_syntax_character(u) => return Err(self.invalid_escape()),
             0x30..=0x37 => {
                 // Legacy octal (Annex B): up to three digits, at most 0o377;
                 // `\0` alone is NUL.
@@ -970,22 +1119,59 @@ impl Parser<'_> {
                         _ => break,
                     }
                 }
-                value as u16
+                value
             }
-            _ => u,
+            _ => self.finish_char(u),
         };
         Ok(ClassAtom::Unit(unit))
     }
 
     /// `digits` hex digits, consumed if all are there.
-    fn parse_hex(&mut self, digits: usize) -> Option<u16> {
+    fn parse_hex(&mut self, digits: usize) -> Option<u32> {
         let units = self.src.get(self.pos..self.pos + digits)?;
         let mut value = 0u32;
         for &u in units {
             value = value * 16 + hex_value(u)?;
         }
         self.pos += digits;
-        Some(value as u16)
+        Some(value)
+    }
+
+    /// What follows `\u`: four hex digits; with the `u` flag also
+    /// `{...}` (at most U+10FFFF), and a high surrogate escape followed by
+    /// a low one is their pair. `None`, consuming nothing, if it is none.
+    fn parse_unicode_escape(&mut self) -> Result<Option<u32>, PatternError> {
+        if self.unicode && self.peek_is(b'{') {
+            let start = self.pos;
+            self.pos += 1;
+            let mut value = 0u32;
+            let mut digits = 0;
+            while let Some(d) = self.peek().and_then(hex_value) {
+                value = value.saturating_mul(16).saturating_add(d);
+                digits += 1;
+                self.pos += 1;
+            }
+            if digits == 0 || !self.eat(b'}') || value > MAX_CODE_POINT {
+                self.pos = start;
+                return Ok(None);
+            }
+            return Ok(Some(value));
+        }
+        let Some(value) = self.parse_hex(4) else {
+            return Ok(None);
+        };
+        if self.unicode && is_high_surrogate(value) {
+            let start = self.pos;
+            if self.eat(b'\\') && self.eat(b'u') {
+                match self.parse_hex(4) {
+                    Some(lo) if is_low_surrogate(lo) => return Ok(Some(pair(value, lo))),
+                    _ => self.pos = start,
+                }
+            } else {
+                self.pos = start;
+            }
+        }
+        Ok(Some(value))
     }
 
     fn parse_class(&mut self) -> Result<Node, PatternError> {
@@ -1018,6 +1204,9 @@ impl Parser<'_> {
                     }
                     ranges.add(lo, hi);
                 }
+                _ if self.unicode => {
+                    return Err(self.error("Invalid character class"));
+                }
                 // Annex B: a class escape at either end makes `-` literal.
                 (first, second) => {
                     add_class_atom(&mut ranges, first);
@@ -1033,7 +1222,7 @@ impl Parser<'_> {
         let u = self.peek().expect("the caller checked for a unit");
         self.pos += 1;
         if u != u16::from(b'\\') {
-            return Ok(ClassAtom::Unit(u));
+            return Ok(ClassAtom::Unit(self.finish_char(u)));
         }
         match self.peek() {
             Some(0x62) => {
@@ -1041,11 +1230,11 @@ impl Parser<'_> {
                 Ok(ClassAtom::Unit(0x08))
             }
             // Annex B: `\8` and `\9` are the digits; other digits are octal.
-            Some(d) if d == 0x38 || d == 0x39 => {
+            Some(d) if (d == 0x38 || d == 0x39) && !self.unicode => {
                 self.pos += 1;
-                Ok(ClassAtom::Unit(d))
+                Ok(ClassAtom::Unit(u32::from(d)))
             }
-            _ => self.parse_class_atom_escape(),
+            _ => self.parse_class_atom_escape(true),
         }
     }
 }
@@ -1062,8 +1251,9 @@ struct Compiler<'h> {
     classes: Vec<Ranges>,
     registers: u32,
     ignore_case: bool,
+    unicode: bool,
     /// Case closures already computed, by the ranges they close.
-    closures: FxHashMap<Vec<(u16, u16)>, Ranges>,
+    closures: FxHashMap<Vec<(u32, u32)>, Ranges>,
     hook: &'h mut dyn FnMut(u64) -> bool,
     steps: u64,
     /// See [`Regex::compile`].
@@ -1095,12 +1285,16 @@ impl Compiler<'_> {
         } else if let Some(closed) = self.closures.get(&ranges.0) {
             closed.clone()
         } else {
-            let (closed, work) = ranges.case_closure();
+            let (closed, work) = ranges.case_closure(self.unicode);
             self.tick(work)?;
             self.closures.insert(ranges.0.clone(), closed.clone());
             closed
         };
-        Ok(if negated { ranges.complement() } else { ranges })
+        Ok(if negated {
+            ranges.complement(max_char(self.unicode))
+        } else {
+            ranges
+        })
     }
 
     /// The units a node that always matches exactly one unit matches: a
@@ -1110,7 +1304,8 @@ impl Compiler<'_> {
     fn unit_set(&mut self, node: &Node) -> Result<Option<Ranges>, CompileError> {
         Ok(Some(match node {
             Node::Char(c) => self.class_set(&Ranges(vec![(*c, *c)]), false)?,
-            Node::Any => Ranges(vec![(0x0A, 0x0A), (0x0D, 0x0D), (0x2028, 0x2029)]).complement(),
+            Node::Any => Ranges(vec![(0x0A, 0x0A), (0x0D, 0x0D), (0x2028, 0x2029)])
+                .complement(max_char(self.unicode)),
             Node::Class(r, negated) => self.class_set(r, *negated)?,
             Node::Group(body, None) => return self.unit_set(body),
             Node::Alt(alternatives) => {
@@ -1136,7 +1331,7 @@ impl Compiler<'_> {
     fn atom(&mut self, node: &Node) -> Result<Option<Atom>, CompileError> {
         Ok(match node {
             Node::Char(c) => Some(Atom::Char(if self.ignore_case {
-                canonicalize(*c)
+                canonical(*c, self.unicode)
             } else {
                 *c
             })),
@@ -1309,19 +1504,19 @@ enum Backtrack {
         pos: u32,
         trail: u32,
     },
-    /// A greedy [`Inst::Star`] at `pc` that matched `count` units from
-    /// `start` and may give one back.
+    /// A greedy [`Inst::Star`] at `pc` that matched `count` characters,
+    /// up to `end`, and may give one back.
     Greedy {
         pc: u32,
-        start: u32,
+        end: u32,
         count: u32,
         trail: u32,
     },
-    /// A lazy [`Inst::Star`] at `pc` that matched `count` units from
-    /// `start` and may take one more.
+    /// A lazy [`Inst::Star`] at `pc` that matched `count` characters, up
+    /// to `end`, and may take one more.
     Lazy {
         pc: u32,
-        start: u32,
+        end: u32,
         count: u32,
         trail: u32,
     },
@@ -1342,6 +1537,9 @@ pub(crate) struct Exec<'a> {
     /// `(slot, old value)` for every state change a backtrack may undo.
     trail: Vec<(u32, u32)>,
     stack: Vec<Backtrack>,
+    /// Where the current match attempt started: the one position that may
+    /// be inside a surrogate pair under the `u` flag.
+    origin: usize,
 }
 
 impl Exec<'_> {
@@ -1366,8 +1564,11 @@ impl Exec<'_> {
     /// As [`Exec::match_at`].
     pub(crate) fn search(&mut self, from: usize) -> Result<Option<Captures>, MatchError> {
         self.check_input()?;
+        // A surrogate is not looked for: under `u` one may be half a pair.
         let first = match self.re.insts.first() {
-            Some(&Inst::Char(c)) if !self.re.ignore_case => Some(c),
+            Some(&Inst::Char(c)) if !self.re.ignore_case && !(0xD800..=0xDFFF).contains(&c) => {
+                u16::try_from(c).ok()
+            }
             _ => None,
         };
         let mut at = from;
@@ -1382,7 +1583,7 @@ impl Exec<'_> {
                 self.flush()?;
                 return Ok(Some(self.captures(at)));
             }
-            at += 1;
+            at += self.char_at(at).map_or(1, |(_, width)| width);
         }
         self.flush()?;
         Ok(None)
@@ -1457,24 +1658,60 @@ impl Exec<'_> {
         }
     }
 
-    fn unit_eq(&self, a: u16, b: u16) -> bool {
-        a == b || self.re.ignore_case && canonicalize(a) == canonicalize(b)
+    /// The character at `pos` and its width in units: under `u`, a
+    /// surrogate pair is one character.
+    fn char_at(&self, pos: usize) -> Option<(u32, usize)> {
+        let u = u32::from(*self.input.get(pos)?);
+        if self.re.unicode
+            && is_high_surrogate(u)
+            && let Some(&lo) = self.input.get(pos + 1)
+            && is_low_surrogate(u32::from(lo))
+        {
+            return Some((pair(u, u32::from(lo)), 2));
+        }
+        Some((u, 1))
     }
 
-    fn atom_matches(&self, atom: Atom, pos: usize) -> bool {
-        let Some(&u) = self.input.get(pos) else {
-            return false;
-        };
-        match atom {
-            Atom::Char(c) => {
+    /// The position one character before `end`, which the walk from
+    /// `origin` reached: under `u`, before a whole pair.
+    fn step_back(&self, end: usize) -> usize {
+        if self.re.unicode
+            && end >= self.origin + 2
+            && is_low_surrogate(u32::from(self.input[end - 1]))
+            && is_high_surrogate(u32::from(self.input[end - 2]))
+        {
+            end - 2
+        } else {
+            end - 1
+        }
+    }
+
+    /// The width of the character at `pos` if `atom` matches it.
+    fn atom_matches(&self, atom: Atom, pos: usize) -> Option<usize> {
+        let (c, width) = self.char_at(pos)?;
+        let ok = match atom {
+            Atom::Char(want) => {
                 if self.re.ignore_case {
-                    canonicalize(u) == c
+                    canonical(c, self.re.unicode) == want
                 } else {
-                    u == c
+                    c == want
                 }
             }
-            Atom::Any => !is_line_terminator(u),
-            Atom::Class(i) => self.re.classes[i as usize].contains(u),
+            Atom::Any => !u16::try_from(c).is_ok_and(is_line_terminator),
+            Atom::Class(i) => self.re.classes[i as usize].contains(c),
+        };
+        ok.then_some(width)
+    }
+
+    /// Matches the atom at `pc` at `pos`, moving past it.
+    fn step_atom(&self, atom: Atom, pc: &mut usize, pos: &mut usize) -> bool {
+        *pc += 1;
+        match self.atom_matches(atom, *pos) {
+            Some(width) => {
+                *pos += width;
+                true
+            }
+            None => false,
         }
     }
 
@@ -1483,6 +1720,7 @@ impl Exec<'_> {
         self.state.fill(UNSET);
         self.trail.clear();
         self.stack.clear();
+        self.origin = at;
         let (mut pc, mut pos) = (0usize, at);
         loop {
             self.steps += 1;
@@ -1493,24 +1731,9 @@ impl Exec<'_> {
                 self.steps = 0;
             }
             let ok = match self.re.insts[pc] {
-                Inst::Char(c) => {
-                    let ok = self.atom_matches(Atom::Char(c), pos);
-                    pos += usize::from(ok);
-                    pc += 1;
-                    ok
-                }
-                Inst::Any => {
-                    let ok = self.atom_matches(Atom::Any, pos);
-                    pos += usize::from(ok);
-                    pc += 1;
-                    ok
-                }
-                Inst::Class(i) => {
-                    let ok = self.atom_matches(Atom::Class(i), pos);
-                    pos += usize::from(ok);
-                    pc += 1;
-                    ok
-                }
+                Inst::Char(c) => self.step_atom(Atom::Char(c), &mut pc, &mut pos),
+                Inst::Any => self.step_atom(Atom::Any, &mut pc, &mut pos),
+                Inst::Class(i) => self.step_atom(Atom::Class(i), &mut pc, &mut pos),
                 Inst::LineStart => {
                     pc += 1;
                     pos == 0 || self.re.multiline && is_line_terminator(self.input[pos - 1])
@@ -1637,10 +1860,13 @@ impl Exec<'_> {
                     max,
                     greedy,
                 } => {
-                    let start = pos;
                     let limit = if greedy { max } else { min };
-                    let mut count = 0u32;
-                    while count < limit && self.atom_matches(atom, start + count as usize) {
+                    let (mut count, mut end) = (0u32, pos);
+                    while count < limit {
+                        let Some(width) = self.atom_matches(atom, end) else {
+                            break;
+                        };
+                        end += width;
                         count += 1;
                     }
                     self.steps += u64::from(count);
@@ -1651,19 +1877,19 @@ impl Exec<'_> {
                         if greedy && count > min {
                             self.push(Backtrack::Greedy {
                                 pc: pc as u32,
-                                start: start as u32,
+                                end: end as u32,
                                 count,
                                 trail,
                             })?;
                         } else if !greedy && count < max {
                             self.push(Backtrack::Lazy {
                                 pc: pc as u32,
-                                start: start as u32,
+                                end: end as u32,
                                 count,
                                 trail,
                             })?;
                         }
-                        pos = start + count as usize;
+                        pos = end;
                         pc += 1;
                         true
                     }
@@ -1685,18 +1911,29 @@ impl Exec<'_> {
             return true;
         }
         let (s, e) = (s as usize, e as usize);
-        let len = e - s;
-        let Some(here) = self.input.get(*pos..*pos + len) else {
-            return false;
-        };
-        let ok = here
-            .iter()
-            .zip(&self.input[s..e])
-            .all(|(&a, &b)| self.unit_eq(a, b));
-        if ok {
-            *pos += len;
+        if !self.re.ignore_case {
+            let len = e - s;
+            let ok = self.input.get(*pos..*pos + len) == Some(&self.input[s..e]);
+            if ok {
+                *pos += len;
+            }
+            return ok;
         }
-        ok
+        // Character by character, canonicalised; under `u` a folded pair
+        // may match a character of another width.
+        let (mut i, mut at) = (s, *pos);
+        while i < e {
+            let (Some((a, wa)), Some((b, wb))) = (self.char_at(i), self.char_at(at)) else {
+                return false;
+            };
+            if a != b && canonical(a, self.re.unicode) != canonical(b, self.re.unicode) {
+                return false;
+            }
+            i += wa;
+            at += wb;
+        }
+        *pos = at;
+        true
     }
 
     /// The body of a lookahead matched: drop its backtracking points (a
@@ -1753,7 +1990,7 @@ impl Exec<'_> {
                 }
                 Backtrack::Greedy {
                     pc: star,
-                    start,
+                    end,
                     count,
                     trail,
                 } => {
@@ -1762,21 +1999,22 @@ impl Exec<'_> {
                         unreachable!("a Greedy entry names a Star");
                     };
                     let count = count - 1;
+                    let end = self.step_back(end as usize);
                     if count > min {
                         self.push(Backtrack::Greedy {
                             pc: star,
-                            start,
+                            end: end as u32,
                             count,
                             trail,
                         })?;
                     }
                     *pc = star as usize + 1;
-                    *pos = start as usize + count as usize;
+                    *pos = end;
                     return Ok(true);
                 }
                 Backtrack::Lazy {
                     pc: star,
-                    start,
+                    end,
                     count,
                     trail,
                 } => {
@@ -1784,18 +2022,19 @@ impl Exec<'_> {
                     let Inst::Star { atom, max, .. } = self.re.insts[star as usize] else {
                         unreachable!("a Lazy entry names a Star");
                     };
-                    if self.atom_matches(atom, start as usize + count as usize) {
+                    if let Some(width) = self.atom_matches(atom, end as usize) {
                         let count = count + 1;
+                        let end = end as usize + width;
                         if count < max {
                             self.push(Backtrack::Lazy {
                                 pc: star,
-                                start,
+                                end: end as u32,
                                 count,
                                 trail,
                             })?;
                         }
                         *pc = star as usize + 1;
-                        *pos = start as usize + count as usize;
+                        *pos = end;
                         return Ok(true);
                     }
                 }
@@ -2227,9 +2466,127 @@ mod tests {
     fn test_regex_ranges_helpers() {
         let r = Ranges(vec![(1, 2), (5, 5), (3, 4)]).normalize();
         assert_eq!(r, Ranges(vec![(1, 5)]));
-        assert_eq!(r.complement(), Ranges(vec![(0, 0), (6, 0xFFFF)]));
-        assert_eq!(Ranges::default().complement(), Ranges(vec![(0, 0xFFFF)]));
-        assert!(Ranges(vec![(0, 0xFFFF)]).complement().0.is_empty());
+        assert_eq!(r.complement(0xFFFF), Ranges(vec![(0, 0), (6, 0xFFFF)]));
+        assert_eq!(
+            Ranges::default().complement(0xFFFF),
+            Ranges(vec![(0, 0xFFFF)])
+        );
+        assert!(Ranges(vec![(0, 0xFFFF)]).complement(0xFFFF).0.is_empty());
         assert!(r.contains(3) && !r.contains(6));
+    }
+
+    fn rejects_u(pattern: &str) -> bool {
+        Regex::new(&units(pattern), &units("u")).is_err()
+    }
+
+    #[test]
+    fn test_regex_unicode_flag_reads_code_points() {
+        let clef = "\u{1D11E}";
+        assert_eq!(whole("^.$", "u", clef), Some(clef.into()));
+        assert_eq!(whole("^.$", "", clef), None);
+        assert_eq!(whole("^..$", "", clef), Some(clef.into()));
+        assert_eq!(whole("^[^x]$", "u", clef), Some(clef.into()));
+        assert_eq!(whole("\\u{1D11E}", "u", clef), Some(clef.into()));
+        assert_eq!(whole("\\uD834\\uDD1E", "u", clef), Some(clef.into()));
+        assert_eq!(whole("^[\\uD834\\uDD1E]$", "u", clef), Some(clef.into()));
+        assert_eq!(
+            whole("^[\u{1D11E}-\u{1D120}]+$", "u", "\u{1D11F}\u{1D11E}"),
+            Some("\u{1D11F}\u{1D11E}".into())
+        );
+        // A lone half of a pair does not match inside a pair.
+        assert_eq!(whole("\\uD834", "u", clef), None);
+        assert_eq!(whole("\\uDD1E", "u", clef), None);
+        assert_eq!(whole("\\uD834", "", clef), Some("\u{FFFD}".into()));
+        // Repetitions give back whole pairs.
+        assert_eq!(
+            whole("^.*.$", "u", "a\u{1D11E}\u{1D11E}"),
+            Some("a\u{1D11E}\u{1D11E}".into())
+        );
+        assert_eq!(
+            find("^(.+?)(\u{1D11E})$", "u", "\u{1D11E}\u{1D11E}"),
+            Some(vec![
+                Some("\u{1D11E}\u{1D11E}".into()),
+                Some("\u{1D11E}".into()),
+                Some("\u{1D11E}".into())
+            ])
+        );
+        assert_eq!(
+            whole("\u{1D11E}{2}", "u", "\u{1D11E}\u{1D11E}"),
+            Some("\u{1D11E}\u{1D11E}".into())
+        );
+        // Lone surrogates are characters of their own.
+        let lone: Vec<u16> = vec![0xD834, 0x61];
+        let re = compile("^..$", "u");
+        assert!(re.search(&lone, 0, &mut |_| true).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_regex_unicode_flag_folds_case() {
+        assert_eq!(whole("\u{17F}", "iu", "s"), Some("s".into()));
+        assert_eq!(whole("\u{17F}", "i", "s"), None);
+        assert_eq!(whole("[a-z]", "iu", "\u{212A}"), Some("\u{212A}".into()));
+        assert_eq!(whole("[a-z]", "i", "\u{212A}"), None);
+        assert_eq!(
+            whole("\u{10400}", "iu", "\u{10428}"),
+            Some("\u{10428}".into())
+        );
+        assert_eq!(
+            whole("(\u{10400})\\1", "iu", "\u{10400}\u{10428}"),
+            Some("\u{10400}\u{10428}".into())
+        );
+        assert_eq!(whole("[^\u{10400}]", "iu", "\u{10428}"), None);
+        // Status S entries between letters with the same full folding.
+        assert_eq!(whole("\u{390}", "iu", "\u{1FD3}"), Some("\u{1FD3}".into()));
+        assert_eq!(
+            whole("[\u{FB06}]", "iu", "\u{FB05}"),
+            Some("\u{FB05}".into())
+        );
+    }
+
+    #[test]
+    fn test_regex_unicode_flag_has_no_annex_b_syntax() {
+        for pattern in [
+            "\\c1",
+            "\\c",
+            "\\x1",
+            "\\u12",
+            "\\u{110000}",
+            "\\u{}",
+            "\\a",
+            "\\-",
+            "\\8",
+            "\\1",
+            "\\01",
+            "{",
+            "}",
+            "]",
+            "a{1",
+            "(?=a)*",
+            "[\\d-z]",
+            "[\\8]",
+            "[\\1]",
+        ] {
+            assert!(rejects_u(pattern), "/{pattern}/u should be rejected");
+        }
+        for pattern in ["\\c1", "{", "}", "]", "\\a", "(?=a)*", "[\\d-z]", "\\8"] {
+            assert!(!rejects(pattern), "/{pattern}/ should be accepted");
+        }
+        assert_eq!(whole("[\\-]", "u", "-"), Some("-".into()));
+        assert_eq!(whole("\\0", "u", "\0"), Some("\0".into()));
+        assert_eq!(whole("\\/\\^\\$", "u", "/^$"), Some("/^$".into()));
+        assert_eq!(
+            whole("\\u{41}\\u{0000000042}", "u", "AB"),
+            Some("AB".into())
+        );
+    }
+
+    #[test]
+    fn test_regex_flags_u_and_y() {
+        let re = compile("a", "gimuy");
+        assert!(re.global && re.ignore_case && re.multiline && re.unicode && re.sticky);
+        assert_eq!(re.flags_string(), "gimuy");
+        assert_eq!(compile("a", "yumig").flags_string(), "gimuy");
+        assert!(Regex::new(&[], &units("uu")).is_err());
+        assert!(Regex::new(&[], &units("yy")).is_err());
     }
 }

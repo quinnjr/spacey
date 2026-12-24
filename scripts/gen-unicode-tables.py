@@ -11,7 +11,9 @@ matching of the RegExp `u` flag need:
 - the primary composites: canonical pairs that NFC composes;
 - simple case folding (CaseFolding.txt status C and S), derived from
   `str.casefold` where that gives one code point and from `str.lower`
-  where full folding gives several.
+  where full folding gives several, plus the S entries that join two
+  lowercase letters with the same full folding (`SHARED_FULL_FOLDS`),
+  which neither function shows.
 
 Run it from the repository root with any Python 3; it writes the file and
 prints the Unicode version. The output is committed, so building needs no
@@ -23,6 +25,10 @@ import unicodedata
 
 OUT = "crates/spacey-satellite/src/machine/unicode/tables.rs"
 HANGUL = range(0xAC00, 0xD7A4)
+
+# CaseFolding.txt (Unicode 15.1 on) status S entries between two lowercase
+# letters whose full foldings are the same: `str.lower` leaves both alone.
+SHARED_FULL_FOLDS = {0x1FD3: 0x0390, 0x1FE3: 0x03B0, 0xFB05: 0xFB06}
 
 
 def surrogate(cp):
@@ -72,7 +78,7 @@ def main():
                 compose.append((parts[0], parts[1], cp))
         folded = ch.casefold()
         if len(folded) != 1:
-            folded = ch.lower()
+            folded = chr(SHARED_FULL_FOLDS[cp]) if cp in SHARED_FULL_FOLDS else ch.lower()
         if len(folded) == 1 and ord(folded) != cp:
             folds.append((cp, ord(folded)))
     compose.sort()

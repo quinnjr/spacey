@@ -15,14 +15,14 @@
 //! `match` and `search`, and `replace` and `split` with a `RegExp`, hand
 //! over to `builtins::regexp`.
 
-use crate::machine::builtins::regexp::{self, expand_replacement};
+use crate::machine::builtins::regexp::{self, get_substitution};
 use crate::machine::builtins::{
     define_constructor, define_method, new_string_from_units, range_error, to_integer, type_error,
 };
 use crate::machine::convert::is_str_whitespace;
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
-    CallArgs, Context, Gc, JsResult, JsString, NativeFn, Object, ObjectKind, Value,
+    CallArgs, Context, Gc, JsResult, JsString, NativeFn, Object, ObjectKind, Value, WellKnown,
 };
 
 /// Defines `String`, `String.fromCharCode` and the methods of
@@ -274,40 +274,66 @@ fn locale_compare(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     })
 }
 
-/// `v` as a `RegExp` object, if it is one.
-fn as_regexp(v: Value) -> Option<Gc<Object>> {
-    v.as_object()
-        .filter(|o| matches!(*o.kind(), ObjectKind::RegExp(_)))
+/// RequireObjectCoercible(`this`) for String method `method`.
+fn require_coercible_this(cx: &mut Context, args: &CallArgs, method: &str) -> JsResult<()> {
+    if args.this.is_nullish() {
+        return Err(type_error(
+            cx,
+            &format!("String.prototype.{method} called on null or undefined"),
+        ));
+    }
+    Ok(())
 }
 
-/// `String.prototype.match(regexp)` (ES5 15.5.4.10).
+/// `String.prototype.match(regexp)` (ES2015 21.1.3.11): `regexp`'s
+/// `Symbol.match` method if it has one, otherwise that of a new `RegExp`
+/// made from it.
 fn match_(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
+        require_coercible_this(cx, args, "match")?;
+        let regexp = args.get(0);
+        if let Some(v) = regexp::delegate(cx, regexp, WellKnown::Match, args.this, None)? {
+            return Ok(v);
+        }
         let s = this_str(cx, args, "match")?;
-        regexp::string_match(cx, s, args.get(0))
+        regexp::create_and_invoke(cx, s, regexp, WellKnown::Match)
     })
 }
 
-/// `String.prototype.search(regexp)` (ES5 15.5.4.12).
+/// `String.prototype.search(regexp)` (ES2015 21.1.3.15), as `match` with
+/// `Symbol.search`.
 fn search(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
+        require_coercible_this(cx, args, "search")?;
+        let regexp = args.get(0);
+        if let Some(v) = regexp::delegate(cx, regexp, WellKnown::Search, args.this, None)? {
+            return Ok(v);
+        }
         let s = this_str(cx, args, "search")?;
-        regexp::string_search(cx, s, args.get(0))
+        regexp::create_and_invoke(cx, s, regexp, WellKnown::Search)
     })
 }
 
-/// `String.prototype.replace(searchValue, replaceValue)` (ES5 15.5.4.11).
-/// A `RegExp` `searchValue` is `builtins::regexp`'s; for any other, its
-/// string's first occurrence is replaced by the
-/// result of calling `replaceValue(match, position, string)` if it is a
-/// function, otherwise by `replaceValue` with `$$`, `$&`, `` $` `` and `$'`
-/// substituted (a string pattern has no captures, so `$n` stays as it is).
+/// `String.prototype.replace(searchValue, replaceValue)` (ES2015
+/// 21.1.3.14): `searchValue`'s `Symbol.replace` method if it has one;
+/// otherwise the first occurrence of its string is replaced by the result
+/// of calling `replaceValue(match, position, string)` if it is a
+/// function, otherwise by GetSubstitution of `replaceValue` (a string
+/// pattern has no captures, so `$n` stays as it is).
 fn replace(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
-        let s = this_str(cx, args, "replace")?;
-        if let Some(r) = as_regexp(args.get(0)) {
-            return regexp::string_replace(cx, s, r, args.get(1));
+        require_coercible_this(cx, args, "replace")?;
+        let search_value = args.get(0);
+        if let Some(v) = regexp::delegate(
+            cx,
+            search_value,
+            WellKnown::Replace,
+            args.this,
+            Some(args.get(1)),
+        )? {
+            return Ok(v);
         }
+        let s = this_str(cx, args, "replace")?;
         let search = rooted_string(cx, args.get(0))?;
         let replace_value = args.get(1);
         let template = if cx.is_callable(replace_value) {
@@ -331,10 +357,18 @@ fn replace(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
                 result.extend_from_slice(replacement.code_units());
             }
             Some(template) => {
-                let caps = [Some((position, end))];
                 let limit = cx.max_string_length;
-                if expand_replacement(&mut result, template.code_units(), units, &caps, limit)
-                    .is_err()
+                let matched = &units[position..end];
+                if get_substitution(
+                    &mut result,
+                    matched,
+                    units,
+                    position,
+                    &[],
+                    template.code_units(),
+                    limit,
+                )
+                .is_err()
                 {
                     return Err(range_error(cx, "Invalid string length"));
                 }
@@ -393,10 +427,21 @@ fn substr(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     })
 }
 
-/// `String.prototype.split(separator, limit)` (ES5 15.5.4.14); a `RegExp`
-/// separator is `builtins::regexp`'s.
+/// `String.prototype.split(separator, limit)` (ES2015 21.1.3.17):
+/// `separator`'s `Symbol.split` method if it has one, otherwise a split
+/// on its string.
 fn split(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
+        require_coercible_this(cx, args, "split")?;
+        if let Some(v) = regexp::delegate(
+            cx,
+            args.get(0),
+            WellKnown::Split,
+            args.this,
+            Some(args.get(1)),
+        )? {
+            return Ok(v);
+        }
         let s = this_str(cx, args, "split")?;
         let limit = args.get(1);
         let lim = if limit.is_undefined() {
@@ -405,9 +450,6 @@ fn split(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             cx.to_uint32(limit)?
         } as usize;
         let separator = args.get(0);
-        if let Some(r) = as_regexp(separator) {
-            return regexp::string_split(cx, s, r, lim);
-        }
         let r = rooted_string(cx, separator)?;
         if lim == 0 {
             return Ok(Value::object(cx.new_array(&[])));
