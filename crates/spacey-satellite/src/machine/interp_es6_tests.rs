@@ -1474,3 +1474,61 @@ fn test_es2015_array_functions() {
         "45345,11234,12325,false"
     );
 }
+
+#[test]
+fn test_array_methods_use_to_length() {
+    // ToLength, not ToUint32: negative is 0, and 2^32 + 1 stays.
+    assert_eq!(
+        ok("var o = {length: -1, 0: 'a'}; \
+            [Array.prototype.join.call(o), Array.prototype.indexOf.call({length: 4294967297, \
+             4294967296: 'x'}, 'x')].join();"),
+        ",4294967296"
+    );
+    // Indices past 2^32 - 2 are found among string keys.
+    assert_eq!(
+        ok(
+            "var big = {length: 9007199254740991, 9007199254740990: 'last', 4294967295: 'mid'}; \
+            [Array.prototype.lastIndexOf.call(big, 'last'), \
+             Array.prototype.lastIndexOf.call(big, 'mid'), \
+             Array.prototype.pop.call(big), big.length, 9007199254740990 in big].join();"
+        ),
+        "9007199254740990,4294967295,last,9007199254740990,false"
+    );
+    assert_eq!(
+        ok("var o = {length: 4294967296, 4294967295: 'z'}; \
+            var r = Array.prototype.slice.call(o, 4294967295); [r.length, r[0]].join();"),
+        "1,z"
+    );
+    assert_eq!(
+        ok(
+            "var o = {length: 4294967297, 4294967296: 1, 4294967295: 2}; \
+            var seen = []; Array.prototype.forEach.call(o, function (v, i) { seen.push(i + ':' + v); }); \
+            seen.join();"
+        ),
+        "4294967295:2,4294967296:1"
+    );
+    // The length stays at most 2^53 - 1.
+    assert!(
+        err("Array.prototype.push.call({length: 9007199254740991}, 1);").starts_with("TypeError")
+    );
+    assert!(
+        err("Array.prototype.unshift.call({length: 9007199254740991}, 1);")
+            .starts_with("TypeError")
+    );
+    assert!(
+        err("Array.prototype.splice.call({length: 9007199254740991}, 0, 0, 1);")
+            .starts_with("TypeError")
+    );
+    assert_eq!(
+        ok("var o = {length: 9007199254740991}; Array.prototype.push.call(o); o.length;"),
+        "9007199254740991"
+    );
+    // `apply` and JSON take ToLength too.
+    assert_eq!(
+        ok(
+            "[Math.max.apply(null, {length: -1, 0: 5}), JSON.stringify(Object.defineProperty([1, 2], \
+             'length', {value: 2}))].join();"
+        ),
+        "-Infinity,[1,2]"
+    );
+}

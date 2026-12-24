@@ -265,13 +265,15 @@ fn function_apply(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
         let key = cx.key("length");
         let length = cx.get(array, key)?;
-        let length = cx.to_uint32(length)?;
-        if length > MAX_APPLY_ARGUMENTS {
+        // ToLength (ES2015 7.3.17 CreateListFromArrayLike).
+        let length = crate::machine::builtins::to_length(cx, length)?;
+        if length > u64::from(MAX_APPLY_ARGUMENTS) {
             return Err(cx.throw_error(
                 ErrorKind::Range,
                 "too many arguments provided for a function call",
             ));
         }
+        let length = length as u32;
         let mut list = Vec::with_capacity(length as usize);
         for i in 0..length {
             cx.check_interrupt()?;

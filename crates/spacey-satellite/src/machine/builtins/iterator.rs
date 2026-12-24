@@ -51,9 +51,6 @@ pub(crate) struct StringIteratorData {
     pub(crate) position: usize,
 }
 
-/// The largest length ToLength gives, 2^53 - 1.
-const MAX_LENGTH: f64 = 9_007_199_254_740_991.0;
-
 /// Installs %IteratorPrototype%, the array and string iterator prototypes,
 /// the iterator methods of `Array.prototype`, `String.prototype` and
 /// arguments objects, and `Array.from`.
@@ -365,14 +362,7 @@ pub(crate) fn iter_result(cx: &mut Context, value: Value, done: bool) -> Gc<Obje
 pub(crate) fn length_of(cx: &mut Context, object: Gc<Object>) -> JsResult<u64> {
     let key = cx.key("length");
     let length = cx.get(object, key)?;
-    to_length(cx, length)
-}
-
-/// ToLength (ES2015 7.1.15): the integer part of ToNumber(`v`), clamped to
-/// 0 through 2^53 - 1.
-pub(crate) fn to_length(cx: &mut Context, v: Value) -> JsResult<u64> {
-    let n = super::date::to_integer(cx.to_number(v)?);
-    Ok(n.clamp(0.0, MAX_LENGTH) as u64)
+    super::to_length(cx, length)
 }
 
 /// The property key of index `i` for bytecode, which has no root scope:

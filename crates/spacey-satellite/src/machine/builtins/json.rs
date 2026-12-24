@@ -111,11 +111,14 @@ fn enumerable_own_keys(cx: &mut Context, o: Gc<Object>) -> JsResult<Vec<Property
     Ok(names)
 }
 
-/// ToUint32(`o.length`).
-fn length_of(cx: &mut Context, o: Gc<Object>) -> JsResult<u32> {
-    let key = cx.key("length");
-    let len = cx.get(o, key)?;
-    cx.to_uint32(len)
+/// ToLength(`o.length`) (ES2015 24.3.1.1, 24.3.2.4).
+fn length_of(cx: &mut Context, o: Gc<Object>) -> JsResult<u64> {
+    crate::machine::builtins::iterator::length_of(cx, o)
+}
+
+/// The property key of index `i`, rooted in the caller's scope.
+fn index(cx: &mut Context, i: u64) -> PropertyKey {
+    crate::machine::builtins::array::index_key(cx, i)
 }
 
 // JSON.parse
@@ -161,7 +164,10 @@ fn walk(cx: &mut Context, reviver: Value, holder: Gc<Object>, key: PropertyKey) 
                 // huge, and the walk must stay interruptible.
                 for i in 0..length_of(cx, o)? {
                     cx.check_interrupt()?;
-                    revive_member(cx, reviver, o, PropertyKey::Index(i))?;
+                    cx.root_scope(|cx| {
+                        let key = index(cx, i);
+                        revive_member(cx, reviver, o, key)
+                    })?;
                 }
             } else {
                 for k in enumerable_own_keys(cx, o)? {
@@ -537,7 +543,10 @@ fn property_list(cx: &mut Context, list: Gc<Object>) -> JsResult<Vec<PropertyKey
     let mut keys = Vec::new();
     for i in 0..len {
         cx.check_interrupt()?;
-        let v = cx.get(list, PropertyKey::Index(i))?;
+        let v = cx.root_scope(|cx| {
+            let key = index(cx, i);
+            cx.get(list, key)
+        })?;
         let name = if v.is_string() || v.is_number() {
             Some(v)
         } else if matches!(wrapper_of(v), Some(Wrapper::Number | Wrapper::String)) {
@@ -791,7 +800,11 @@ impl Serializer {
         for i in 0..len {
             cx.check_interrupt()?;
             self.begin_member(i == 0, out);
-            if !self.serialize_property(cx, o, PropertyKey::Index(i), out)? {
+            let present = cx.root_scope(|cx| {
+                let key = index(cx, i);
+                self.serialize_property(cx, o, key, out)
+            })?;
+            if !present {
                 out.extend("null".encode_utf16());
             }
             cx.check_string_length(out.len())?;

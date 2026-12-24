@@ -79,7 +79,7 @@ fn raw(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root(Value::object(raw));
     let key = cx.key("length");
     let length = cx.get(raw, key)?;
-    let length = to_length(cx, length)? as u64;
+    let length = to_length(cx, length)?;
     let substitutions = args.args.get(1..).unwrap_or(&[]);
     let mut units = Vec::new();
     let mut next = 0u64;

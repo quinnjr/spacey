@@ -235,9 +235,9 @@ pub(crate) fn to_integer(cx: &mut Context, v: Value) -> JsResult<f64> {
 }
 
 /// ToLength (ES2015 7.1.15): ToInteger, clamped to `0..=2^53 - 1`.
-pub(crate) fn to_length(cx: &mut Context, v: Value) -> JsResult<f64> {
+pub(crate) fn to_length(cx: &mut Context, v: Value) -> JsResult<u64> {
     let n = to_integer(cx, v)?;
-    Ok(n.clamp(0.0, crate::machine::builtins::number::MAX_SAFE_INTEGER))
+    Ok(n.clamp(0.0, crate::machine::builtins::number::MAX_SAFE_INTEGER) as u64)
 }
 
 /// IsRegExp (ES2015 7.2.8): an object whose `Symbol.match` is defined and

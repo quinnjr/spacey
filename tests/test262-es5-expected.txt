@@ -9,14 +9,6 @@
 # (e.g. Object.freeze(undefined) no longer throws; function length is
 # configurable), which Spacey's ES5 behaviour does not follow.
 
-test/built-ins/Array/prototype/every/15.4.4.16-3-8.js (sloppy)
-test/built-ins/Array/prototype/every/15.4.4.16-3-8.js (strict)
-test/built-ins/Array/prototype/forEach/15.4.4.18-3-12.js (sloppy)
-test/built-ins/Array/prototype/forEach/15.4.4.18-3-12.js (strict)
-test/built-ins/Array/prototype/forEach/15.4.4.18-3-25.js (sloppy)
-test/built-ins/Array/prototype/forEach/15.4.4.18-3-25.js (strict)
-test/built-ins/Array/prototype/forEach/15.4.4.18-3-7.js (sloppy)
-test/built-ins/Array/prototype/forEach/15.4.4.18-3-7.js (strict)
 test/built-ins/Error/prototype/S15.11.4_A2.js (sloppy)
 test/built-ins/Error/prototype/S15.11.4_A2.js (strict)
 test/built-ins/Object/getOwnPropertyDescriptor/15.2.3.3-4-212.js (sloppy)

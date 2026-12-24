@@ -28,7 +28,7 @@ pub(crate) fn install(cx: &mut Context, array: Gc<Object>, proto: Gc<Object>) {
 fn length_of(cx: &mut Context, o: Gc<Object>) -> JsResult<u64> {
     let key = cx.key("length");
     let len = cx.get(o, key)?;
-    Ok(to_length(cx, len)? as u64)
+    to_length(cx, len)
 }
 
 /// ToInteger(`v`) as a position in `0..=len`, counting from the end when
