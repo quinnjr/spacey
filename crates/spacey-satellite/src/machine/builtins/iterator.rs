@@ -117,6 +117,7 @@ pub(crate) fn install(cx: &mut Context) {
             debug_assert!(defined, "a built-in object accepts its properties");
         }
     }
+    define_array_unscopables(cx, array_prototype);
 
     let string_prototype = cx.realm.intrinsic(Intrinsic::StringPrototype);
     define_symbol_method(
@@ -131,6 +132,34 @@ pub(crate) fn install(cx: &mut Context) {
 
     let array = cx.realm.intrinsic(Intrinsic::Array);
     define_method(cx, array, "from", 1, array_from);
+}
+
+/// `Array.prototype[@@unscopables]` (ES2015 22.1.3.31): a null-prototype
+/// object listing the names ES2015 added to `Array.prototype`, which a
+/// `with (array)` statement does not bind, so code written before them
+/// keeps seeing its own `keys` or `values`.
+fn define_array_unscopables(cx: &mut Context, array_prototype: Gc<Object>) {
+    let list = cx.heap.alloc(Object::new(None, ObjectKind::Ordinary));
+    for name in [
+        "copyWithin",
+        "entries",
+        "fill",
+        "find",
+        "findIndex",
+        "keys",
+        "values",
+    ] {
+        let key = cx.key(name);
+        let defined =
+            list.define_own_property(key, PropertyDescriptor::data(Value::TRUE, true, true, true));
+        debug_assert!(defined, "a new object accepts its properties");
+    }
+    let key = PropertyKey::Symbol(cx.well_known(WellKnown::Unscopables));
+    let defined = array_prototype.define_own_property(
+        key,
+        PropertyDescriptor::data(Value::object(list), false, false, true),
+    );
+    debug_assert!(defined, "a built-in object accepts its properties");
 }
 
 /// A prototype of one kind of built-in iterator: inheriting from
@@ -442,6 +471,29 @@ impl Context {
     /// a non-object result is a TypeError. The caller keeps `iterator`
     /// rooted.
     pub(crate) fn iterator_close(&mut self, iterator: Gc<Object>, throwing: bool) -> JsResult<()> {
+        // The error being thrown, if it is pending (a native's), is set
+        // aside while `return` runs, which may throw and catch errors of
+        // its own, and is pending again afterwards.
+        let pending = if throwing {
+            self.take_exception()
+        } else {
+            None
+        };
+        let result = self.root_scope(|cx| {
+            if let Some(error) = pending {
+                cx.root(error);
+            }
+            cx.close_iterator(iterator, throwing)
+        });
+        if let Some(error) = pending {
+            // Pending again; the caller returns its own `Err`.
+            let _rethrown = self.throw(error);
+        }
+        result
+    }
+
+    /// [`Context::iterator_close`] with nothing pending.
+    fn close_iterator(&mut self, iterator: Gc<Object>, throwing: bool) -> JsResult<()> {
         self.root_scope(|cx| {
             let key = cx.key("return");
             let method = match cx.get(iterator, key) {

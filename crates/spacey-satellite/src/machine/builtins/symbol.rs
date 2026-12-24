@@ -390,6 +390,7 @@ mod tests {
             ("toStringTag", WellKnown::ToStringTag),
             ("hasInstance", WellKnown::HasInstance),
             ("toPrimitive", WellKnown::ToPrimitive),
+            ("unscopables", WellKnown::Unscopables),
         ] {
             let key = cx.key(name);
             let value = cx.get(symbol, key).unwrap();

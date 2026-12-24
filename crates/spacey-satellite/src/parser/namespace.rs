@@ -318,11 +318,17 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
                 self.block(&mut statement.block.body)?;
                 if let Some(handler) = &mut statement.handler {
                     let mut scope = HashSet::new();
-                    if let Some(param) = &mut handler.param {
+                    if let Some(param) = &handler.param {
                         scope.extend(param.bound_names().into_iter().map(|n| n.name.clone()));
-                        self.pattern(param)?;
                     }
-                    self.scoped(scope, |this| this.block(&mut handler.body.body))?;
+                    // The pattern's defaults and keys see its own names,
+                    // as a function's parameters do.
+                    self.scoped(scope, |this| {
+                        if let Some(param) = &mut handler.param {
+                            this.pattern(param)?;
+                        }
+                        this.block(&mut handler.body.body)
+                    })?;
                 }
                 if let Some(finalizer) = &mut statement.finalizer {
                     self.block(&mut finalizer.body)?;

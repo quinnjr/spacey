@@ -1481,7 +1481,13 @@ impl<'i> Compiler<'i> {
                     Operand::Jump(0),
                 ));
                 self.emit(Instruction::simple(OpCode::Pop));
-                self.compile_named_value(&default.value, &params[i].name)?;
+                // Only a SingleNameBinding names its default (ES2015
+                // 13.3.3.6); a pattern's hidden slot is no name.
+                if params[i].name.starts_with('#') {
+                    self.compile_expression(&default.value)?;
+                } else {
+                    self.compile_named_value(&default.value, &params[i].name)?;
+                }
                 self.patch_jump_here(given);
             }
             self.emit(Instruction::with_operand(

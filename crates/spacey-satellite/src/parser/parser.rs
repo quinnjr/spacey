@@ -1788,7 +1788,16 @@ impl<'a> Parser<'a> {
             None
         } else {
             let starts_async = self.check_contextual("async");
+            // `let` here is an identifier (a declaration would have been
+            // read above), which may not start a for-of head (ES2015
+            // 13.7.5's lookahead ∉ {let}); `for (let.x in o)` is fine.
+            let starts_let = self.check_contextual("let");
             let expr = self.with_in_allowed(false, Self::parse_expression)?;
+            if starts_let && self.check_contextual("of") {
+                return Err(Error::SyntaxError(
+                    "The left-hand side of a for-of loop may not start with 'let'".into(),
+                ));
+            }
             // `for (async of x)` would read as an async arrow head (ES2017
             // 13.7.5's lookahead ∉ {async of}); `for ((async) of x)` is fine.
             if starts_async
@@ -7936,6 +7945,8 @@ mod tests {
             "for (var x o\\u0066 []) ;",
             "for (x o\\u0066 []) ;",
             "var async; for (async of [1]) ;",
+            "var let = {}; for (let.x of [1]) ;",
+            "var let; for (let of [1]) ;",
         ] {
             assert!(Parser::new(src).parse_program().is_err(), "{src}");
         }
@@ -7944,6 +7955,8 @@ mod tests {
             "var async; for (async.x of [1]) ;",
             "var async; for (async in {}) ;",
             "var of; for (of of [1]) ;",
+            "var let = {}; for (let.x in {}) ;",
+            "var let = {}; for ((let).x of [1]) ;",
         ] {
             assert!(Parser::new(src).parse_program().is_ok(), "{src}");
         }

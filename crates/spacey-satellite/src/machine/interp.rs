@@ -75,7 +75,7 @@ use crate::Error;
 use crate::compiler::{
     Compiler, Constant, EvalScope, FunctionTemplate, Handler, Instruction, OpCode, Operand,
 };
-use crate::machine::context::is_length_key;
+use crate::machine::context::{WellKnown, is_length_key};
 use crate::machine::convert::{f64_to_int32, f64_to_uint32, number_to_string};
 use crate::machine::function::{Called, DEFAULT_STACK_LIMIT};
 use crate::machine::realm::{GlobalLexical, Intrinsic};
@@ -2562,13 +2562,32 @@ impl Context {
                 crate::machine::function::closure_with(self.current_frame(), i - own)
                     .expect("WithBase counts more with objects than exist")
             };
-            if self.has(o, key)? {
+            if self.with_binds(o, key)? {
                 self.push(Value::object(o));
                 return Ok(());
             }
         }
         self.push(Value::UNDEFINED);
         Ok(())
+    }
+
+    /// HasBinding of a `with` statement's object environment (ES2015
+    /// 8.1.1.2.1): `o` has the property `key`, and its `@@unscopables`
+    /// object, if any, does not list it as truthy. The caller keeps `o`
+    /// rooted.
+    fn with_binds(&mut self, o: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
+        if !self.has(o, key)? {
+            return Ok(false);
+        }
+        let unscopables = PropertyKey::Symbol(self.well_known(WellKnown::Unscopables));
+        let Some(blocked) = self.get(o, unscopables)?.as_object() else {
+            return Ok(true);
+        };
+        let listed = self.root_scope(|cx| {
+            cx.root(Value::object(blocked));
+            cx.get(blocked, key)
+        })?;
+        Ok(!self.to_boolean(listed))
     }
 
     /// `ForInInit` (ES5 12.6.4): `[obj] -> [keys, next]`.

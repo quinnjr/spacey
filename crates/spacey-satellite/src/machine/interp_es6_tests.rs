@@ -725,3 +725,77 @@ fn test_destructuring_errors() {
         "TypeError: number 1 is not iterable"
     );
 }
+
+#[test]
+fn test_iterator_close_keeps_the_error_being_thrown() {
+    // `return` throws, or catches an error of its own: the mapper's error
+    // is the one that propagates.
+    for close in ["throw 2;", "try { throw 3; } catch (e) {}"] {
+        assert_eq!(
+            ok(&format!(
+                "var it = {{ [Symbol.iterator]() {{ return this; }}, \
+                   next() {{ return {{ done: false, value: 1 }}; }}, return() {{ {close} }} }}; \
+                 var r; try {{ Array.from(it, () => {{ throw 1; }}); }} catch (e) {{ r = e; }} r;"
+            )),
+            "1",
+            "{close}"
+        );
+    }
+}
+
+#[test]
+fn test_with_skips_array_unscopables() {
+    assert_eq!(
+        ok("var values = 42, keys = 1; with ([]) { values + keys; }"),
+        "43"
+    );
+    assert_eq!(ok("with ([5]) { length; }"), "1");
+    assert_eq!(
+        ok("var o = { x: 1, [Symbol.unscopables]: { x: true } }; var x = 2; with (o) { x; }"),
+        "2"
+    );
+    assert_eq!(
+        ok("var o = { x: 1, [Symbol.unscopables]: { x: 0 } }; var x = 2; with (o) { x; }"),
+        "1"
+    );
+    assert_eq!(
+        ok(
+            "var d = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.unscopables); \
+            [d.writable, d.enumerable, d.configurable, Object.getPrototypeOf(d.value), \
+             Object.keys(d.value).join()].join();"
+        ),
+        "false,false,true,,copyWithin,entries,fill,find,findIndex,keys,values"
+    );
+}
+
+#[test]
+fn test_pattern_parameter_defaults_are_not_named() {
+    assert_eq!(
+        ok("function f({ name } = function () {}) { return name; } f();"),
+        ""
+    );
+    assert_eq!(ok("var g = ({ name } = () => {}) => name; g();"), "");
+    assert_eq!(
+        ok("function h(a = function () {}) { return a.name; } h();"),
+        "a"
+    );
+}
+
+#[test]
+fn test_for_of_var_may_redeclare_a_catch_parameter() {
+    // ES2015 B.3.5 forbade it in a for-of head; later editions, and
+    // Test262 (annexB/language/statements/try/catch-redeclared-for-of-var.js),
+    // allow it, assigning the catch parameter.
+    assert_eq!(
+        ok("var r; try { throw 0; } catch (e) { for (var e of [1]) ; r = e; } r;"),
+        "1"
+    );
+    assert_eq!(
+        ok("try { throw 0; } catch (e) { for (var e in { a: 1 }) ; } e;"),
+        "undefined"
+    );
+    assert_eq!(
+        ok("try { throw 0; } catch (e) { (function () { for (var e of [1]) ; return e; })(); }"),
+        "1"
+    );
+}

@@ -372,6 +372,17 @@ mod eval_tests {
     }
 
     #[test]
+    fn test_namespace_catch_pattern_defaults_see_the_pattern() {
+        assert_eq!(
+            number(
+                "namespace N { export var a = 1; export var r = 0; \
+                 try { throw { a: 2 }; } catch ({ a, b = a }) { r = b; } } N.r;"
+            ),
+            2.0
+        );
+    }
+
+    #[test]
     fn test_namespace_exported_function_is_callable() {
         assert_eq!(
             number("namespace N { export function f() { return 2; } } N.f();"),
