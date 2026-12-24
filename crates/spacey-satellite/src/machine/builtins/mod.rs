@@ -33,6 +33,7 @@ use crate::machine::{
 pub(crate) mod array;
 pub(crate) mod array_es2015;
 pub(crate) mod boolean;
+pub(crate) mod collection;
 pub(crate) mod console;
 pub(crate) mod date;
 pub(crate) mod error;
@@ -65,6 +66,7 @@ pub(crate) fn install(cx: &mut Context) {
     symbol::install(cx);
     iterator::install(cx);
     generator::install(cx);
+    collection::install(cx);
     math::install(cx);
     json::install(cx);
     date::install(cx);

@@ -112,6 +112,25 @@ pub(crate) trait Trace {
     fn external_bytes(&self) -> usize {
         0
     }
+
+    /// Whether this value holds weak references: ephemeron entries (a
+    /// `WeakMap`'s) or a list of objects it must not keep alive (a `Map`'s
+    /// iterators). The collector then calls [`Trace::trace_weak`] and
+    /// [`Trace::prune_weak`] on it. Defaults to false.
+    fn has_weak(&self) -> bool {
+        false
+    }
+
+    /// Marks what this value's weak parts keep alive given what is marked
+    /// so far: the value of each ephemeron entry whose key is marked. The
+    /// collector calls it again whenever more was marked, until nothing
+    /// more is. Defaults to nothing.
+    fn trace_weak(&self, _tracer: &mut Tracer) {}
+
+    /// Once marking is done, drops the weak references to cells that were
+    /// not marked: ephemeron entries whose key dies, and dead listed
+    /// objects. Defaults to nothing.
+    fn prune_weak(&self, _marks: &Marks) {}
 }
 
 thread_local! {
@@ -160,6 +179,10 @@ impl GcHeader {
 struct GcVTable {
     /// Traces the cell's value; the header pointer must head a `GcBox<T>`.
     trace: unsafe fn(NonNull<GcHeader>, &mut Tracer),
+    /// Runs [`Trace::trace_weak`] on the cell's value.
+    trace_weak: unsafe fn(NonNull<GcHeader>, &mut Tracer),
+    /// Runs [`Trace::prune_weak`] on the cell's value.
+    prune_weak: unsafe fn(NonNull<GcHeader>, &Marks),
     /// The external bytes of the cell's value (see [`Trace::external_bytes`]).
     external: unsafe fn(NonNull<GcHeader>) -> usize,
     /// Drops and frees the cell.
@@ -185,6 +208,8 @@ struct GcBox<T> {
 impl<T: Trace> GcBox<T> {
     const VTABLE: GcVTable = GcVTable {
         trace: Self::trace_erased,
+        trace_weak: Self::trace_weak_erased,
+        prune_weak: Self::prune_weak_erased,
         external: Self::external_erased,
         free: Self::free_erased,
         #[cfg(debug_assertions)]
@@ -201,7 +226,28 @@ impl<T: Trace> GcBox<T> {
         // SAFETY: the caller guarantees `header` heads a live `GcBox<T>`, and
         // the header sits at offset zero of the `repr(C)` box.
         let cell = unsafe { header.cast::<GcBox<T>>().as_ref() };
+        if cell.value.has_weak() {
+            tracer.weak.push(header);
+        }
         cell.value.trace(tracer);
+    }
+
+    /// # Safety
+    ///
+    /// As `trace_erased`.
+    unsafe fn trace_weak_erased(header: NonNull<GcHeader>, tracer: &mut Tracer) {
+        // SAFETY: as `trace_erased`.
+        let cell = unsafe { header.cast::<GcBox<T>>().as_ref() };
+        cell.value.trace_weak(tracer);
+    }
+
+    /// # Safety
+    ///
+    /// As `trace_erased`.
+    unsafe fn prune_weak_erased(header: NonNull<GcHeader>, marks: &Marks) {
+        // SAFETY: as `trace_erased`.
+        let cell = unsafe { header.cast::<GcBox<T>>().as_ref() };
+        cell.value.prune_weak(marks);
     }
 
     /// # Safety
@@ -382,6 +428,8 @@ impl<T> fmt::Debug for Gc<T> {
 /// ```
 pub struct Tracer {
     worklist: Vec<NonNull<GcHeader>>,
+    /// The marked cells with weak parts (see [`Trace::has_weak`]).
+    weak: Vec<NonNull<GcHeader>>,
     /// The epoch of the collection in progress; never 0.
     epoch: u64,
     /// The context whose heap is being collected, if the heap has one.
@@ -420,6 +468,25 @@ impl Tracer {
     /// The context whose heap this tracer collects, if it has one.
     pub(crate) fn context(&self) -> Option<ContextId> {
         self.context
+    }
+
+    /// Whether the cell behind `gc` is marked so far, for
+    /// [`Trace::trace_weak`].
+    pub(crate) fn is_marked<T>(&self, gc: Gc<T>) -> bool {
+        #[cfg(debug_assertions)]
+        gc.assert_live();
+        // SAFETY: `gc` points at a live cell, whose header is at offset
+        // zero.
+        unsafe { gc.header().as_ref().mark_epoch.get() == self.epoch }
+    }
+
+    /// Marks every cell the worklist leads to.
+    fn drain(&mut self) {
+        while let Some(header) = self.worklist.pop() {
+            // SAFETY: only headers of live cells are pushed, and `trace` was
+            // installed by `alloc` for this cell's own type.
+            unsafe { (header.as_ref().vtable.trace)(header, self) };
+        }
     }
 
     /// Marks the cell a [`Value`] references, if it references one.
@@ -582,20 +649,40 @@ impl Heap {
         self.epoch += 1;
         let mut tracer = Tracer {
             worklist: Vec::new(),
+            weak: Vec::new(),
             epoch: self.epoch,
             context: self.owner,
             _not_send: PhantomData,
         };
         roots(&mut tracer);
-        while let Some(header) = tracer.worklist.pop() {
-            // SAFETY: only headers of live cells are pushed, and `trace` was
-            // installed by `alloc` for this cell's own type.
-            unsafe { (header.as_ref().vtable.trace)(header, &mut tracer) };
+        tracer.drain();
+        // Ephemerons: an entry's value lives if its key does, which may
+        // only turn out after other entries' values are marked. Until a
+        // pass marks nothing new, each cell with weak parts marks what its
+        // marked keys keep (cells found on the way join the list).
+        loop {
+            let mut i = 0;
+            while i < tracer.weak.len() {
+                let header = tracer.weak[i];
+                // SAFETY: the header is of a marked, so live, cell, and
+                // `trace_weak` was installed for its own type.
+                unsafe { (header.as_ref().vtable.trace_weak)(header, &mut tracer) };
+                i += 1;
+            }
+            if tracer.worklist.is_empty() {
+                break;
+            }
+            tracer.drain();
         }
-        after_mark(&Marks {
+        let marks = Marks {
             epoch: self.epoch,
             _not_send: PhantomData,
-        });
+        };
+        for &header in &tracer.weak {
+            // SAFETY: as above.
+            unsafe { (header.as_ref().vtable.prune_weak)(header, &marks) };
+        }
+        after_mark(&marks);
         self.sweep();
     }
 

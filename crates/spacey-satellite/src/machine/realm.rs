@@ -165,11 +165,27 @@ pub(crate) enum Intrinsic {
     GeneratorThrow,
     /// %GeneratorPrototype%.return.
     GeneratorReturn,
+    /// `Map` and `Map.prototype` (ES2015 23.1).
+    Map,
+    MapPrototype,
+    /// `Set` and `Set.prototype` (ES2015 23.2).
+    Set,
+    SetPrototype,
+    /// `WeakMap` and `WeakMap.prototype` (ES2015 23.3).
+    WeakMap,
+    WeakMapPrototype,
+    /// `WeakSet` and `WeakSet.prototype` (ES2015 23.4).
+    WeakSet,
+    WeakSetPrototype,
+    /// %MapIteratorPrototype% (ES2015 23.1.5.2).
+    MapIteratorPrototype,
+    /// %SetIteratorPrototype% (ES2015 23.2.5.2).
+    SetIteratorPrototype,
 }
 
 impl Intrinsic {
     /// The last variant; the table has one entry per variant up to it.
-    const LAST: Intrinsic = Intrinsic::GeneratorReturn;
+    const LAST: Intrinsic = Intrinsic::SetIteratorPrototype;
     /// The number of intrinsics.
     const COUNT: usize = Intrinsic::LAST as usize + 1;
 

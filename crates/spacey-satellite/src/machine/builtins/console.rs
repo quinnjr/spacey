@@ -322,7 +322,12 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         | ObjectKind::Global(_)
         | ObjectKind::ArrayIterator(_)
         | ObjectKind::StringIterator(_)
-        | ObjectKind::Generator(_) => Shape::Plain,
+        | ObjectKind::Generator(_)
+        | ObjectKind::Map(_)
+        | ObjectKind::Set(_)
+        | ObjectKind::WeakMap(_)
+        | ObjectKind::WeakSet(_)
+        | ObjectKind::CollectionIterator(_) => Shape::Plain,
     };
     match shape {
         Shape::Text(text) if !text.is_empty() => text,

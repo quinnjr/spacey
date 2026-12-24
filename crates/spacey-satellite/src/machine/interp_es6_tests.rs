@@ -1532,3 +1532,217 @@ fn test_array_methods_use_to_length() {
         "-Infinity,[1,2]"
     );
 }
+
+#[test]
+fn test_map_and_set_basics() {
+    assert_eq!(
+        ok("var m = new Map([[1, 'a'], ['1', 'b'], [NaN, 'n']]); \
+            m.set(-0, 'z').set(1, 'A'); \
+            [m.size, m.get(1), m.get('1'), m.get(NaN), m.get(0), Object.is(m.keys().next().value, 1), \
+             m.has(+0), m.delete(0), m.has(-0), m.size].join();"),
+        "4,A,b,n,z,true,true,true,false,3"
+    );
+    assert_eq!(
+        ok("var s = new Set('abca'); s.add(-0); \
+            var out = []; s.forEach(function (v, k, set) { out.push(v === k && set === s ? v : '?'); }); \
+            [s.size, out.join(''), Object.is([...s][3], 0), s.has(0), \
+             Set.prototype.keys === Set.prototype.values, \
+             Set.prototype[Symbol.iterator] === Set.prototype.values, \
+             Map.prototype[Symbol.iterator] === Map.prototype.entries].join();"),
+        "4,abc0,true,true,true,true,true"
+    );
+    assert_eq!(
+        ok("var m = new Map([[1, 2]]); var s = new Set([1]); \
+            [String(m), String(s), String(m.entries()), String(s.values()), \
+             JSON.stringify([...m.entries()]), JSON.stringify([...s.entries()]), \
+             Object.getPrototypeOf(Object.getPrototypeOf(m.keys())) === \
+               Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())), \
+             Map[Symbol.species] === Map, Map.length, Set.length].join(' ');"),
+        "[object Map] [object Set] [object Map Iterator] [object Set Iterator] \
+         [[1,2]] [[1,1]] true true 0 0"
+    );
+    assert!(err("Map();").starts_with("TypeError"));
+    assert!(err("Map.prototype.get.call({}, 1);").starts_with("TypeError"));
+    assert!(err("Map.prototype.get.call(new Set(), 1);").starts_with("TypeError"));
+    assert!(
+        err("Object.getOwnPropertyDescriptor(Map.prototype, 'size').get.call(new Set());")
+            .starts_with("TypeError")
+    );
+    assert!(err("new Map([1]);").starts_with("TypeError"));
+    assert!(err("new Set().forEach(1);").starts_with("TypeError"));
+}
+
+#[test]
+fn test_map_iteration_sees_mutation() {
+    // Entries added during iteration are visited; deleted ones are not;
+    // compaction and `clear` keep the iterator's place.
+    assert_eq!(
+        ok("var m = new Map([[1, 1], [2, 2], [3, 3]]); var seen = []; \
+            for (var [k] of m) { seen.push(k); if (k === 1) { m.delete(2); m.set(4, 4); } } \
+            seen.join();"),
+        "1,3,4"
+    );
+    assert_eq!(
+        ok(
+            "var s = new Set(); for (var i = 0; i < 100; i++) { s.add(i); } \
+            var it = s.values(); it.next(); it.next(); \
+            for (var i = 0; i < 90; i++) { s.delete(i); } \
+            var rest = []; for (var v of it) { rest.push(v); } rest.join();"
+        ),
+        "90,91,92,93,94,95,96,97,98,99"
+    );
+    assert_eq!(
+        ok(
+            "var s = new Set([1, 2, 3]); var it = s.values(); it.next(); \
+            s.clear(); s.add(7); var a = it.next(), b = it.next(); \
+            [a.value, a.done, b.value, b.done, s.size, it.next().done].join();"
+        ),
+        "7,false,,true,1,true"
+    );
+    // A finished iterator stays finished, even if entries are added.
+    assert_eq!(
+        ok("var m = new Map(); var it = m.keys(); it.next(); m.set(1, 1); it.next().done;"),
+        "true"
+    );
+    // forEach visits additions and skips deletions.
+    assert_eq!(
+        ok("var s = new Set([1, 2, 3]); var out = []; \
+            s.forEach(function (v) { out.push(v); if (v === 1) { s.delete(2); s.add(5); } }); \
+            out.join();"),
+        "1,3,5"
+    );
+}
+
+#[test]
+fn test_collection_constructors_use_adder_and_close_iterators() {
+    assert_eq!(
+        ok(
+            "var calls = []; class M extends Map { set(k, v) { calls.push(k); return super.set(k, v); } } \
+            var m = new M([[1, 2], [3, 4]]); \
+            [calls.join(), m instanceof M, m instanceof Map, m.get(3), \
+             Object.getPrototypeOf(m) === M.prototype].join();"
+        ),
+        "1,3,true,true,4,true"
+    );
+    assert_eq!(
+        ok("var closed = false; \
+            var iterable = {[Symbol.iterator]() { return { \
+              next() { return {value: 1, done: false}; }, \
+              return() { closed = true; return {}; } }; }}; \
+            try { new Map(iterable); } catch (e) { [closed, e instanceof TypeError].join(); }"),
+        "true,true"
+    );
+    assert!(
+        err("var s = Set.prototype.add; Set.prototype.add = 1; \
+                 try { new Set([1]); } finally { Set.prototype.add = s; }")
+        .starts_with("TypeError")
+    );
+    // The adder is read once, and not at all without an iterable.
+    assert_eq!(
+        ok("var n = 0; var add = Set.prototype.add; \
+            Object.defineProperty(Set.prototype, 'add', {get() { n++; return add; }, configurable: true}); \
+            new Set([1, 2, 3]); new Set(); new Set(null); \
+            Object.defineProperty(Set.prototype, 'add', {value: add, writable: true, configurable: true}); n;"),
+        "1"
+    );
+}
+
+#[test]
+fn test_weak_collections() {
+    assert_eq!(
+        ok(
+            "var k = {}, j = function () {}; var wm = new WeakMap([[k, 1]]); wm.set(j, 2); \
+            var ws = new WeakSet([k]); \
+            [wm.get(k), wm.get(j), wm.has({}), wm.get(1), wm.has(1), wm.delete(1), \
+             wm.delete(k), wm.has(k), ws.has(k), ws.has(j), ws.add(j) === ws, ws.has(j), \
+             ws.delete(k), ws.has(k), String(wm), String(ws), WeakMap.length].join();"
+        ),
+        "1,2,false,,false,false,true,false,true,false,true,true,true,false,\
+         [object WeakMap],[object WeakSet],0"
+    );
+    assert!(err("new WeakMap().set(1, 1);").starts_with("TypeError"));
+    assert!(err("new WeakSet().add('s');").starts_with("TypeError"));
+    assert!(err("new WeakSet([Symbol()]);").starts_with("TypeError"));
+    assert!(err("WeakMap.prototype.set.call(new Map(), {}, 1);").starts_with("TypeError"));
+    assert!(err("WeakMap();").starts_with("TypeError"));
+    assert_eq!(ok("typeof WeakMap.prototype.clear;"), "undefined");
+}
+
+/// The entries of the `WeakMap` or `WeakSet` held by the global `name`.
+fn weak_len(cx: &mut Context, name: &str) -> usize {
+    use crate::machine::ObjectKind;
+    let global = cx.global();
+    let key = cx.key(name);
+    let v = cx.get(global, key).expect("global exists");
+    let o = v.as_object().expect("an object");
+    match &*o.kind() {
+        ObjectKind::WeakMap(d) | ObjectKind::WeakSet(d) => d.len(),
+        _ => panic!("{name} is not a weak collection"),
+    }
+}
+
+#[test]
+fn test_weak_map_entries_are_ephemerons() {
+    let mut cx = Context::new();
+    // `kept` lives; `dead` does not; `chain` is reachable only through the
+    // value of `kept`'s entry; `cycle`'s value refers back to its key.
+    eval_in(
+        &mut cx,
+        "var wm = new WeakMap(); var ws = new WeakSet(); var kept = {}; \
+         (function () { \
+           var chain = {}; var dead = {}; var cycle = {}; \
+           wm.set(kept, chain); wm.set(chain, {payload: 1}); \
+           wm.set(dead, {payload: 2}); wm.set(cycle, {back: cycle}); \
+           ws.add(kept); ws.add(dead); \
+         })();",
+    )
+    .expect("setup runs");
+    assert_eq!(weak_len(&mut cx, "wm"), 4);
+    cx.collect_garbage();
+    assert_eq!(weak_len(&mut cx, "wm"), 2);
+    assert_eq!(weak_len(&mut cx, "ws"), 1);
+    assert_eq!(
+        eval_in(
+            &mut cx,
+            "wm.get(wm.get(kept)).payload + ',' + ws.has(kept);"
+        )
+        .expect("runs"),
+        "1,true"
+    );
+    // A key whose only reference is the value of its own entry dies too.
+    eval_in(&mut cx, "kept = null;").expect("runs");
+    cx.collect_garbage();
+    assert_eq!(weak_len(&mut cx, "wm"), 0);
+    assert_eq!(weak_len(&mut cx, "ws"), 0);
+}
+
+#[test]
+fn test_map_forgets_dropped_iterators() {
+    use crate::machine::ObjectKind;
+    let mut cx = Context::new();
+    eval_in(
+        &mut cx,
+        "var m = new Map([[1, 1]]); var kept = m.keys(); \
+         for (var i = 0; i < 50; i++) { m.values(); } \
+         var done = m.keys(); done.next(); done.next();",
+    )
+    .expect("setup runs");
+    let iterators = |cx: &mut Context| {
+        let global = cx.global();
+        let key = cx.key("m");
+        let m = cx
+            .get(global, key)
+            .expect("m")
+            .as_object()
+            .expect("an object");
+        let count = match &*m.kind() {
+            ObjectKind::Map(d) => d.iterator_count(),
+            _ => panic!("m is not a Map"),
+        };
+        count
+    };
+    assert_eq!(iterators(&mut cx), 51);
+    cx.collect_garbage();
+    assert_eq!(iterators(&mut cx), 1);
+    assert_eq!(eval_in(&mut cx, "kept.next().value;").expect("runs"), "1");
+}

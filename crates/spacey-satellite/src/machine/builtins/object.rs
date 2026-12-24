@@ -246,7 +246,12 @@ pub(crate) fn class_of(o: Gc<Object>) -> &'static str {
         | ObjectKind::Global(_)
         | ObjectKind::ArrayIterator(_)
         | ObjectKind::StringIterator(_)
-        | ObjectKind::Generator(_) => "Object",
+        | ObjectKind::Generator(_)
+        | ObjectKind::Map(_)
+        | ObjectKind::Set(_)
+        | ObjectKind::WeakMap(_)
+        | ObjectKind::WeakSet(_)
+        | ObjectKind::CollectionIterator(_) => "Object",
         ObjectKind::Host(data) => data.class().name,
         ObjectKind::Array => "Array",
         ObjectKind::Function(_) => "Function",
