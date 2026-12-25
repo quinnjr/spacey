@@ -457,8 +457,13 @@ impl Engine {
     /// assert_eq!(engine.eval("done;").unwrap(), OwnedValue::Boolean(true));
     /// ```
     pub fn run_jobs(&mut self) -> Result<(), Error> {
-        let result = self.context.scope(|s| s.run_jobs());
-        result.map_err(|Thrown| self.take_error())
+        let rejection_errors = self.unhandled_rejection_errors;
+        let result = self.context.scope(|s| checkpoint(s, rejection_errors));
+        match result {
+            Ok(None) => Ok(()),
+            Ok(Some(error)) => Err(error),
+            Err(Thrown) => Err(self.take_error()),
+        }
     }
 
     /// The engine's context, for its configuration (interrupts, stack
@@ -555,6 +560,7 @@ impl Engine {
     /// ```
     pub fn set_unhandled_rejection_errors(&mut self, errors: bool) {
         self.unhandled_rejection_errors = errors;
+        self.context.scope(|s| s.set_rejection_tracking(errors));
     }
 
     /// Runs `source` and copies its completion value out of the engine.
@@ -574,28 +580,37 @@ impl Engine {
         let origin = ScriptOrigin { name, line: 1 };
         let rejection_errors = self.unhandled_rejection_errors;
         let result = self.context.scope(|s| {
-            let v = if typescript {
+            let evaluated = if typescript {
                 let v = s.cx().evaluate_typescript(source, &origin);
                 let v = v.map(|v| s.root_local(v));
-                s.boundary_then(v)?
+                s.boundary_then(v)
             } else {
-                s.evaluate(source, &origin)?
+                s.evaluate(source, &origin)
+            };
+            let v = match evaluated {
+                Ok(v) => v,
+                // A terminated script's jobs wait for the next checkpoint.
+                Err(thrown) if s.cx().is_terminated() => return Err(thrown),
+                Err(thrown) => {
+                    // HTML runs the checkpoint after a script that threw
+                    // too; the script's exception is still its error.
+                    let Some(exception) = s.cx().take_exception() else {
+                        return Err(thrown);
+                    };
+                    let exception: Local<'_, AnyValue> = s.root_local(exception);
+                    checkpoint(s, false)?;
+                    s.take_unhandled_rejections();
+                    return Err(s.throw(exception));
+                }
             };
             // A microtask checkpoint, as a shell has after each script.
-            s.run_jobs()?;
-            if rejection_errors {
-                let unhandled = s.take_unhandled_rejections();
-                if let Some(&promise) = unhandled.first()
-                    && let Some(PromiseStatus::Rejected(reason)) = s.promise_state(promise)
-                {
-                    return Ok(Err(s.error_report(reason).text()));
-                }
-            }
-            Ok(Ok(f(s, v)))
+            Ok(match checkpoint(s, rejection_errors)? {
+                Some(error) => Err(error),
+                None => Ok(f(s, v)),
+            })
         });
         match result {
-            Ok(Ok(r)) => Ok(r),
-            Ok(Err(text)) => Err(Error::UnhandledRejection(text)),
+            Ok(r) => r,
             Err(Thrown) => Err(self.take_error()),
         }
     }
@@ -624,15 +639,60 @@ impl Engine {
         if self.context.was_terminated() {
             return self.termination_error();
         }
-        match report.name.as_str() {
-            "SyntaxError" => Error::SyntaxError(report.message),
-            "TypeError" => Error::TypeError(report.message),
-            "ReferenceError" => Error::ReferenceError(report.message),
-            "RangeError" => Error::RangeError(report.message),
-            "InternalError" => Error::InternalError(report.message),
-            _ => Error::Thrown(report.text()),
+        error_of_report(report)
+    }
+}
+
+/// The [`Error`] an uncaught exception's report stands for.
+fn error_of_report(report: ErrorReport) -> Error {
+    match report.name.as_str() {
+        "SyntaxError" => Error::SyntaxError(report.message),
+        "TypeError" => Error::TypeError(report.message),
+        "ReferenceError" => Error::ReferenceError(report.message),
+        "RangeError" => Error::RangeError(report.message),
+        "InternalError" => Error::InternalError(report.message),
+        _ => Error::Thrown(report.text()),
+    }
+}
+
+/// An [`Engine`]'s microtask checkpoint: runs every queued job and, with
+/// `rejection_errors`, takes the rejections left unhandled. The first job
+/// that threw is the error (the jobs after it still run); failing that,
+/// the first unhandled rejection.
+///
+/// # Errors
+///
+/// A termination, with the jobs after the one it stopped still queued.
+fn checkpoint(s: &mut Scope<'_>, rejection_errors: bool) -> JsResult<Option<Error>> {
+    let mut first = None;
+    let ran = s.cx().run_jobs_with(&mut |cx, error| {
+        if first.is_none() {
+            first = Some(error_of_report(cx.error_report(error)));
+        }
+    });
+    s.boundary_then(ran)?;
+    if rejection_errors {
+        // Only an unhandled rejection is an error; the list of those handled
+        // late is dropped, as nothing reports them.
+        s.take_handled_rejections();
+    }
+    if first.is_some() {
+        if rejection_errors {
+            s.take_unhandled_rejections();
+        }
+        return Ok(first);
+    }
+    if rejection_errors {
+        let unhandled = s.take_unhandled_rejections();
+        if let Some(&promise) = unhandled.first()
+            && let Some(PromiseStatus::Rejected(reason)) = s.promise_state(promise)
+        {
+            return Ok(Some(Error::UnhandledRejection(
+                s.error_report(reason).text(),
+            )));
         }
     }
+    Ok(None)
 }
 
 impl Default for Engine {

@@ -74,7 +74,9 @@ pub fn printed_line(s: &mut Scope<'_>, holder: &GlobalHandle<Obj>) -> Option<Str
     s.to_rust_string(line).ok()
 }
 
-/// `print(message)`: keeps the first asynchronous test result line.
+/// `print(message)`: keeps the first asynchronous test result line, or
+/// the first failure line printed after it, since any failure fails the
+/// test (as the reference harness judges it).
 fn print<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
     let line = s.to_rust_string(args.get(0))?;
     if line.starts_with("Test262:Async") {
@@ -82,7 +84,10 @@ fn print<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
             .to_object_local(args.slot(0))
             .expect("slot 0 holds the holder");
         let kept = s.get(holder, "line")?;
-        if s.type_of(kept) == ValueType::Undefined {
+        let replace = s.type_of(kept) == ValueType::Undefined
+            || (line.starts_with(ASYNC_FAILURE)
+                && !s.to_rust_string(kept)?.starts_with(ASYNC_FAILURE));
+        if replace {
             let line = s.string(&line);
             set(s, holder, "line", line.value());
         }

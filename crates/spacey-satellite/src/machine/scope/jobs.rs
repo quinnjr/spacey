@@ -50,16 +50,20 @@ pub enum PromiseStatus<'s> {
 impl<'s> Scope<'s> {
     /// Runs the queued jobs until the queue is empty, including the jobs
     /// they queue, each in the realm it was queued for (ES2015 8.6
-    /// RunJobs). Called while script is running (from a host function) or
+    /// RunJobs). Called while script or a host function is running, or
     /// from a job, it does nothing.
+    ///
+    /// A job that throws is reported as [`Scope::report_exception`] reports
+    /// an exception (to the hook of [`Scope::set_uncaught_error_hook`]),
+    /// and the run goes on with the next job, as HTML's microtask
+    /// checkpoint does. Promise jobs pass their handlers' errors to the
+    /// promises they settle, so they throw only when a promise subclass's
+    /// resolving function does, or a job of [`Scope::enqueue_job`] throws.
     ///
     /// # Errors
     ///
-    /// A job that throws stops the run with its exception pending, as a
-    /// call does; so does a termination. The jobs after it stay queued, and
-    /// another call runs them. Promise jobs pass their handlers' errors to
-    /// the promises they settle, so they throw only when a promise
-    /// subclass's resolving function does.
+    /// A termination stops the run, as it stops a call; the jobs after the
+    /// one it stopped stay queued, and another call runs them.
     ///
     /// # Examples
     ///
@@ -78,8 +82,43 @@ impl<'s> Scope<'s> {
     /// });
     /// ```
     pub fn run_jobs(&mut self) -> JsResult<()> {
-        let r = self.cx.run_jobs();
+        let r = self.cx.run_jobs_with(&mut |cx, error| {
+            if cx.uncaught_error_hook.is_none() {
+                return;
+            }
+            let report = cx.error_report(error);
+            // Building the report may have run script that changed the hook.
+            if let Some(hook) = cx.uncaught_error_hook.as_mut() {
+                hook(&report);
+            }
+        });
         self.boundary_then(r)
+    }
+
+    /// Turns tracking of unhandled rejections on or off (off at first):
+    /// while on, [`Scope::take_unhandled_rejections`] and
+    /// [`Scope::take_handled_rejections`] report them. The context keeps
+    /// each tracked promise alive until it is taken, so an embedder that
+    /// turns tracking on takes them regularly (at each microtask
+    /// checkpoint, as HTML does). Turning it off forgets what was tracked.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     s.evaluate("Promise.reject(1);", &origin).unwrap();
+    ///     assert!(s.take_unhandled_rejections().is_empty(), "not tracked yet");
+    ///     s.set_rejection_tracking(true);
+    ///     s.evaluate("Promise.reject(2);", &origin).unwrap();
+    ///     assert_eq!(s.take_unhandled_rejections().len(), 1);
+    /// });
+    /// ```
+    pub fn set_rejection_tracking(&mut self, on: bool) {
+        self.cx.jobs.set_tracking(on);
     }
 
     /// The number of jobs waiting in the queue.
@@ -170,7 +209,9 @@ impl<'s> Scope<'s> {
     /// The promises rejected with no handler since the last call that
     /// still have none, in the order they were rejected; the embedder
     /// reports them (as HTML's `unhandledrejection` event does). A promise
-    /// rejected and handled before this call is not among them.
+    /// rejected and handled before this call is not among them. Only
+    /// rejections made while tracking is on (see
+    /// [`Scope::set_rejection_tracking`]) are reported.
     ///
     /// # Examples
     ///
@@ -180,6 +221,7 @@ impl<'s> Scope<'s> {
     /// let mut cx = Context::new();
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
     /// cx.scope(|s| {
+    ///     s.set_rejection_tracking(true);
     ///     s.evaluate("Promise.reject(1); Promise.reject(2).catch(() => {});", &origin).unwrap();
     ///     s.run_jobs().unwrap();
     ///     let unhandled = s.take_unhandled_rejections();
@@ -216,6 +258,7 @@ impl<'s> Scope<'s> {
     /// let mut cx = Context::new();
     /// let origin = ScriptOrigin { name: "a.js", line: 1 };
     /// cx.scope(|s| {
+    ///     s.set_rejection_tracking(true);
     ///     s.evaluate("var p = Promise.reject(1);", &origin).unwrap();
     ///     assert_eq!(s.take_unhandled_rejections().len(), 1);
     ///     s.evaluate("p.catch(() => {});", &origin).unwrap();

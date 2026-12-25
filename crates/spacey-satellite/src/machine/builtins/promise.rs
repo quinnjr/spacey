@@ -307,8 +307,8 @@ pub(crate) fn promise_resolve_with(cx: &mut Context, c: Value, x: Value) -> JsRe
 // Jobs
 
 /// Runs `job` (ES2015 25.4.2), its values rooted by the caller. A promise
-/// job ends abruptly only when a capability's function throws, or on a
-/// termination.
+/// job ends abruptly when a capability's function throws (one a promise
+/// subclass made), and on a termination.
 pub(crate) fn run_job(cx: &mut Context, job: Job) -> JsResult<()> {
     match job {
         Job::Reaction { reaction, argument } => {
@@ -356,14 +356,21 @@ pub(crate) fn run_job(cx: &mut Context, job: Job) -> JsResult<()> {
 impl Context {
     /// Runs the queued jobs until the queue is empty, the jobs they queue
     /// included (ES2015 8.6 RunJobs), each in the realm it was queued for.
-    /// It does nothing when called while script is running or from a job.
+    /// A job that throws has its error passed to `report` (HostReportErrors),
+    /// and the run goes on. It does nothing when called while script or a
+    /// native function is running, or from a job.
     ///
     /// # Errors
     ///
-    /// A job that throws, or a termination, stops the run with its error
-    /// (pending, as for a call); the jobs after it stay queued.
-    pub(crate) fn run_jobs(&mut self) -> JsResult<()> {
-        if self.jobs.running || !self.vm.frames.is_empty() {
+    /// A termination stops the run (as for a call); the jobs after the one
+    /// it stopped stay queued.
+    pub(crate) fn run_jobs_with(
+        &mut self,
+        report: &mut dyn FnMut(&mut Context, Value),
+    ) -> JsResult<()> {
+        // A native function runs with no frame of its own, but every call
+        // from Rust into the VM counts in `rust_depth`.
+        if self.jobs.running || self.vm.rust_depth > 0 || !self.vm.frames.is_empty() {
             return Ok(());
         }
         self.jobs.running = true;
@@ -373,7 +380,18 @@ impl Context {
                     for v in queued.job.values() {
                         cx.root(v);
                     }
-                    cx.enter_realm(queued.realm, |cx| run_job(cx, queued.job))
+                    let ran = cx.enter_realm(queued.realm, |cx| run_job(cx, queued.job));
+                    if let Err(thrown) = ran {
+                        if cx.interrupt.terminating {
+                            return Err(thrown);
+                        }
+                        let Some(error) = cx.take_exception() else {
+                            return Err(thrown);
+                        };
+                        cx.root(error);
+                        report(cx, error);
+                    }
+                    Ok(())
                 })?;
             }
             Ok(())
@@ -477,11 +495,13 @@ fn all_resolve_element(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         r.remaining -= 1;
         (r.remaining == 0).then(|| r.values.clone())
     });
-    if let Some(values) = done {
-        let array = cx.new_array(&values);
-        cx.call(args.slot(2), Value::UNDEFINED, &[Value::object(array)])?;
+    match done {
+        Some(values) => {
+            let array = cx.new_array(&values);
+            cx.call(args.slot(2), Value::UNDEFINED, &[Value::object(array)])
+        }
+        None => Ok(Value::UNDEFINED),
     }
-    Ok(Value::UNDEFINED)
 }
 
 // ---------------------------------------------------------------------------

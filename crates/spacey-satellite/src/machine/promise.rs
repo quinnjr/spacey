@@ -4,9 +4,11 @@
 //!
 //! Promise jobs wait in [`JobQueue`] until the embedder runs them (see
 //! `Scope::run_jobs`); nothing runs them while script is on the stack.
-//! The queue also keeps the rejected promises nobody handled, as HTML's
+//! When the embedder asks for it (`Scope::set_rejection_tracking`), the
+//! queue also keeps the rejected promises nobody handled, as HTML's
 //! "about-to-be-notified rejected promises list" does, for
-//! `Scope::take_unhandled_rejections`.
+//! `Scope::take_unhandled_rejections`; it holds them until taken, so
+//! tracking is off by default.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -199,6 +201,8 @@ pub(crate) struct JobQueue {
     /// Whether `Context::run_jobs` is running, so that a nested call
     /// returns at once.
     pub(crate) running: bool,
+    /// Whether rejections are tracked (see `Scope::set_rejection_tracking`).
+    pub(crate) tracking: bool,
     /// Rejected promises with no handler, in rejection order, not yet
     /// taken by the embedder.
     pub(crate) unhandled: Vec<Gc<Object>>,
@@ -213,6 +217,7 @@ impl fmt::Debug for JobQueue {
             .field("jobs", &self.jobs.len())
             .field("notifier", &self.notifier.is_some())
             .field("running", &self.running)
+            .field("tracking", &self.tracking)
             .field("unhandled", &self.unhandled.len())
             .field("handled_late", &self.handled_late.len())
             .finish()
@@ -230,16 +235,30 @@ impl JobQueue {
         }
     }
 
+    /// Turns rejection tracking on or off; off forgets what was tracked.
+    pub(crate) fn set_tracking(&mut self, on: bool) {
+        self.tracking = on;
+        if !on {
+            self.unhandled = Vec::new();
+            self.handled_late = Vec::new();
+        }
+    }
+
     /// HostPromiseRejectionTracker (ES2016 25.4.1.9) for "reject": a
     /// promise rejected with no handler.
     pub(crate) fn track_rejection(&mut self, promise: Gc<Object>) {
-        self.unhandled.push(promise);
+        if self.tracking {
+            self.unhandled.push(promise);
+        }
     }
 
     /// HostPromiseRejectionTracker for "handle": a handler added to a
     /// rejected promise that had none. `reported` says whether the
     /// embedder took it as unhandled already.
     pub(crate) fn track_handled(&mut self, promise: Gc<Object>, reported: bool) {
+        if !self.tracking {
+            return;
+        }
         if let Some(i) = self.unhandled.iter().position(|&p| p == promise) {
             self.unhandled.remove(i);
         } else if reported {

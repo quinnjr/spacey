@@ -613,7 +613,17 @@ fn test_async_tests_report_through_done() {
         "Promise.resolve(1).then(v => { assert.sameValue(v, 2, 'two'); }).then($DONE, $DONE);",
     );
     checkout.test("silent.js", "flags: [async]", "Promise.resolve();");
+    checkout.test(
+        "twice.js",
+        "flags: [async]",
+        "$DONE(); $DONE(new Test262Error('again'));",
+    );
     let (outcomes, _) = run_all(&checkout, &options());
+    assert!(
+        matches!(&outcomes["test/twice.js (sloppy)"], Outcome::Fail(m) if m.contains("again")),
+        "{:?}",
+        outcomes["test/twice.js (sloppy)"]
+    );
     assert_eq!(outcomes["test/done.js (sloppy)"], Outcome::Pass);
     assert_eq!(outcomes["test/done.js (strict)"], Outcome::Pass);
     assert!(

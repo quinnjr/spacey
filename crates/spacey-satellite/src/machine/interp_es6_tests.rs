@@ -1970,6 +1970,97 @@ fn after_jobs(script: &str, result: &str, zeal: bool) -> String {
     eval_in(&mut cx, result).unwrap_or_else(|e| panic!("{result:?} threw {e}"))
 }
 
+/// A species constructor whose resolving function throws, making its
+/// reaction job end abruptly; the source defines `p` and `C`.
+const THROWING_JOB: &str = "function C(ex) { ex(function () { throw new Error('boom'); }, \
+    function () {}); } \
+    C[Symbol.species] = C; \
+    var p = Promise.resolve(1); p.constructor = C; \
+    var log = []; \
+    p.then(function (v) { return v; }); \
+    Promise.resolve().then(function () { log.push('ran'); });";
+
+#[test]
+fn test_run_jobs_reports_a_throwing_job_and_goes_on() {
+    let mut cx = Context::new();
+    eval_in(&mut cx, THROWING_JOB).unwrap();
+    let reports = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = std::rc::Rc::clone(&reports);
+    cx.scope(|s| {
+        s.set_uncaught_error_hook(Some(Box::new(move |r| seen.borrow_mut().push(r.text()))));
+        s.run_jobs().unwrap();
+        assert_eq!(s.pending_jobs(), 0);
+    });
+    assert_eq!(*reports.borrow(), ["Error: boom"]);
+    assert_eq!(eval_in(&mut cx, "log.join()").unwrap(), "ran");
+}
+
+#[test]
+fn test_engine_reports_a_throwing_job_after_running_the_rest() {
+    let mut engine = crate::Engine::new();
+    assert_eq!(
+        engine.eval(THROWING_JOB),
+        Err(crate::Error::Thrown("Error: boom".to_owned()))
+    );
+    assert_eq!(
+        engine.eval("log.join()").unwrap(),
+        crate::OwnedValue::String("ran".to_owned())
+    );
+}
+
+#[test]
+fn test_engine_runs_the_checkpoint_after_a_script_throws() {
+    let mut engine = crate::Engine::new();
+    engine.set_unhandled_rejection_errors(true);
+    let src = "var log = []; Promise.resolve().then(function () { log.push('x'); }); \
+               Promise.reject(new Error('a')); throw 1;";
+    assert_eq!(engine.eval(src), Err(crate::Error::Thrown("1".to_owned())));
+    // Neither the job nor the rejection spills into the next script.
+    assert_eq!(
+        engine.eval("log.join()").unwrap(),
+        crate::OwnedValue::String("x".to_owned())
+    );
+}
+
+#[test]
+fn test_rejections_are_not_kept_without_tracking() {
+    let mut cx = Context::new();
+    eval_in(
+        &mut cx,
+        "for (var i = 0; i < 10; i++) { Promise.reject(i); }",
+    )
+    .unwrap();
+    cx.scope(|s| {
+        assert!(s.take_unhandled_rejections().is_empty());
+        s.set_rejection_tracking(true);
+    });
+    eval_in(&mut cx, "var q = Promise.reject(1);").unwrap();
+    cx.scope(|s| {
+        s.set_rejection_tracking(false);
+        assert!(
+            s.take_unhandled_rejections().is_empty(),
+            "turning it off forgets"
+        );
+    });
+}
+
+#[test]
+fn test_promise_all_resolve_element_returns_the_resolve_result() {
+    assert_eq!(
+        after_jobs(
+            "function C(ex) { ex(function () { return 'r'; }, function () {}); } \
+             C.resolve = function (v) { return v; }; \
+             var saved; \
+             var t = { then: function (f) { saved = f; } }; \
+             Promise.all.call(C, [t]);",
+            // The last element resolved calls the capability's resolve.
+            "saved(1)",
+            false
+        ),
+        "r"
+    );
+}
+
 #[test]
 fn test_promise_reactions_run_in_queue_order() {
     assert_eq!(
@@ -2101,6 +2192,7 @@ fn test_promise_jobs_keep_their_values_alive() {
 #[test]
 fn test_unhandled_rejections_are_tracked() {
     let mut cx = Context::new();
+    cx.scope(|s| s.set_rejection_tracking(true));
     eval_in(
         &mut cx,
         "var handledLater = Promise.reject('late'); \
@@ -2131,7 +2223,7 @@ fn test_unhandled_rejections_are_tracked() {
 }
 
 #[test]
-fn test_run_jobs_from_script_does_nothing_and_errors_stop_the_run() {
+fn test_run_jobs_from_script_does_nothing() {
     use crate::machine::{Args, JsResult, Local, Scope};
 
     fn drain<'s>(s: &mut Scope<'s>, _args: &Args<'s>) -> JsResult<Local<'s>> {
@@ -2156,28 +2248,15 @@ fn test_run_jobs_from_script_does_nothing_and_errors_stop_the_run() {
     });
     assert_eq!(pending, Some(1.0), "nothing ran while script was running");
 
-    // A subclass whose resolving function throws makes a job throw; the
-    // run stops there, and the next job stays queued.
-    eval_in(
-        &mut cx,
-        "var log = []; \
-         var Bad = function (executor) { \
-             executor(function () { throw 'resolve threw'; }, function () {}); \
-         }; \
-         Bad[Symbol.species] = Bad; \
-         var p = Promise.resolve(1); p.constructor = Bad; \
-         p.then(function () {}); \
-         Promise.resolve().then(function () { log.push('after'); });",
-    )
-    .unwrap();
-    let (first, left) = cx.scope(|s| {
-        let first = s.run_jobs().is_err();
-        let thrown = s.take_exception();
-        assert!(thrown.is_some());
-        (first, s.pending_jobs())
+    // Nor while a host function called from Rust is running.
+    let pending = cx.scope(|s| {
+        let global = s.global_object();
+        let drain = s.get(global, "drain").unwrap();
+        let undefined = s.undefined();
+        let v = s.call(drain, undefined, &[]).unwrap();
+        s.as_number(v)
     });
-    assert!(first);
-    assert_eq!(left, 1);
+    assert_eq!(pending, Some(1.0));
     cx.scope(|s| s.run_jobs()).unwrap();
-    assert_eq!(eval_in(&mut cx, "log.join();").unwrap(), "after");
+    cx.scope(|s| assert_eq!(s.pending_jobs(), 0));
 }

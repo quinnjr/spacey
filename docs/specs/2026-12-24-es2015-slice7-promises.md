@@ -21,6 +21,15 @@ Part of [the ES2015 design](2026-12-12-es2015-design.md), after
 `Promise.prototype.finally` (ES2018), `allSettled` (ES2020) and `any`
 (ES2021) stay out.
 
+Where Test262 follows a later edition, so does this slice: `all` and
+`race` use the `this` value as the constructor, without ES2015's
+`Get(C, @@species)` (ES2016), and read `C.resolve` once before getting
+the iterator (ES2020 GetPromiseResolve). The constructor reads
+`newTarget.prototype` before it checks the executor, as every native
+constructor does for now; script can see the order only through
+`Reflect.construct` or a proxy, so slice 8 fixes it with
+GetPrototypeFromConstructor.
+
 ## Promise objects
 
 ```rust
@@ -83,14 +92,16 @@ records the realm current when it was queued (the realm of its handler
 function, per 8.4.1 EnqueueJob and ES2017's HostEnqueuePromiseJob) and runs
 in it. `run_jobs` pops and runs jobs until the queue is empty, including
 the jobs those jobs queue. A promise job's own errors go to its derived
-promise, so it can end abruptly only by a termination or an out-of-memory
-error, which stops the drain and is returned; the jobs left stay queued. A
-host job that throws reports its error the same way, and the drain stops
-there.
+promise, so it ends abruptly only when a promise subclass's resolving
+function throws; a host job can throw too. Such an error is reported
+(HostReportErrors: `Scope::run_jobs` passes it to the uncaught-error hook)
+and the drain goes on, as HTML's microtask checkpoint does. A termination
+or an out-of-memory error stops the drain and is returned; the jobs left
+stay queued.
 
 Nothing runs jobs while script is on the stack: the queue is drained only
 by an explicit `run_jobs`, which does nothing when called from a host
-function or from a job.
+function (from script or from Rust) or from a job.
 
 ## Embedding API
 
@@ -101,21 +112,29 @@ function or from a job.
   (Satellite) can schedule a microtask checkpoint without polling.
 - `Scope::enqueue_job(f: Local<Function>)`: queues a call of `f` with no
   arguments, as a host job.
+- `Scope::set_rejection_tracking(bool)`, off at first: the context keeps
+  each rejected promise that has no handler until the embedder takes it,
+  so it tracks rejections only for an embedder that asks (and then takes
+  them at each checkpoint).
 - `Scope::take_unhandled_rejections(&mut self) -> Vec<Local<Obj>>`: the
   promises rejected with no handler that are still unhandled, in rejection
   order, as HTML's "about-to-be-notified rejected promises list" keeps
   them. A promise gets a handler later is dropped from the list; one the
   embedder has already taken and that gets a handler later is reported by
-  `take_rejection_handled` (the "rejectionhandled" event).
+  `take_handled_rejections` (the "rejectionhandled" event).
 - `Scope::promise_state(promise)` gives `PromiseStatus::Pending`,
   `Fulfilled(value)` or `Rejected(reason)`, so an embedder can report a
   rejection's reason.
 - `Engine::eval` and its file and TypeScript forms run the queue after the
-  script, a microtask checkpoint as a shell does; a failure there is
-  reported as the script's would be. `Engine::run_jobs` is the same as the
-  scope method, for embedders that evaluate through `Engine::scope`.
+  script, a microtask checkpoint as a shell does, even when the script
+  threw (its exception stays the error; the checkpoint's rejections are
+  dropped). The first job that threw is reported as the script's error
+  would be, after the rest have run. A terminated script's jobs wait for
+  the next checkpoint. `Engine::run_jobs` is that checkpoint, for
+  embedders that evaluate through `Engine::scope`.
 - `Engine::set_unhandled_rejection_errors(true)` makes a rejection still
-  unhandled after that checkpoint the `eval`'s error,
+  unhandled after that checkpoint the `eval`'s error (it turns rejection
+  tracking on),
   `Error::UnhandledRejection`, shown as `Uncaught (in promise) <error>`.
   `AsyncEngine::with_setup` configures the engine on its thread. The CLI
   turns it on, so such a rejection fails the run with status 1 as an
@@ -128,9 +147,10 @@ function or from a job.
   (async functions, `finally`) join the expected list, the one way a slice
   adds to it. The runner includes
   `doneprintHandle.js`, defines a host `print` that records its lines, runs
-  the test, then the job queue, and passes the test when the last line
-  recorded is `Test262:AsyncTestComplete`, failing it with the message of a
-  `Test262:AsyncTestFailure:` line or when neither appears.
+  the test, then the job queue, and passes the test when the line recorded
+  is `Test262:AsyncTestComplete`, failing it with the message of the first
+  `Test262:AsyncTestFailure:` line (which wins over a complete line before
+  it, as `$DONE` called twice fails) or when neither appears.
 - `Promise` tests are in the ES2015 subset already, as known failures;
   the expected list shrinks as they pass.
 
