@@ -2795,9 +2795,13 @@ impl Context {
         // its hooks run, and nothing else collects.
         let names = self.root_scope(|cx| -> JsResult<Vec<Value>> {
             let mut seen = std::collections::HashSet::new();
+            let mut visited = std::collections::HashSet::new();
             let mut names = vec![Value::object(object)];
             let mut cursor = Some(object);
-            while let Some(o) = cursor {
+            // A proxy's trap can make the chain endless or cyclic: an
+            // object met again adds nothing new, so the walk ends there.
+            while let Some(o) = cursor.filter(|&o| visited.insert(o)) {
+                cx.check_interrupt()?;
                 let (keys, listed) = cx.own_keys_listed(o)?;
                 for &key in &keys {
                     crate::machine::builtins::root_key(cx, key);

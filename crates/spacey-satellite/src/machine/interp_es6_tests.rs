@@ -2413,3 +2413,65 @@ fn test_host_prototype_hooks_drive_lookups() {
     });
     assert_eq!(result, "true,true,hi,true,false,false");
 }
+
+/// A chain or cycle of proxies without traps forwards in Rust: it runs out
+/// of stack budget with a `RangeError` instead of overflowing the thread
+/// (slice 8 review).
+#[test]
+fn test_proxy_chains_and_cycles_throw_range_error() {
+    let mut cx = Context::new();
+    let script = "var out = []; \
+        function attempt(f) { try { f(); out.push('ok'); } \
+            catch (e) { out.push(e instanceof RangeError); } } \
+        var t = {}; var p = new Proxy(t, {}); Object.setPrototypeOf(t, p); \
+        attempt(function () { return t.x; }); \
+        attempt(function () { return 'x' in t; }); \
+        attempt(function () { t.x = 1; }); \
+        var q = {}; for (var i = 0; i < 100000; i++) { q = new Proxy(q, {}); } \
+        attempt(function () { return q.x; }); \
+        attempt(function () { return Object.keys(q); }); \
+        out.join()";
+    assert_eq!(
+        eval_in(&mut cx, script).unwrap(),
+        "true,true,true,true,true"
+    );
+}
+
+/// for-in over a cycle made through a proxy ends: an object met again
+/// adds nothing (slice 8 review).
+#[test]
+fn test_for_in_over_a_proxy_cycle_ends() {
+    let mut cx = Context::new();
+    let script = "var t = { a: 1 }; var p = new Proxy(t, {}); Object.setPrototypeOf(t, p); \
+        var keys = []; for (var k in t) { keys.push(k); } keys.join()";
+    assert_eq!(eval_in(&mut cx, script).unwrap(), "a");
+}
+
+/// The descriptor a proxy's `defineProperty` gets is rooted before the
+/// trap is read, which may collect (slice 8 review).
+#[test]
+fn test_proxy_define_property_roots_the_descriptor() {
+    let mut cx = Context::new();
+    cx.set_gc_zeal(1);
+    let script = "var h = { get defineProperty() { var junk = []; \
+            for (var i = 0; i < 50; i++) { junk.push({ i: i }); } return undefined; } }; \
+        var a = [1, 2, 3]; \
+        a.constructor = {}; \
+        a.constructor[Symbol.species] = function () { return new Proxy({}, h); }; \
+        var out = a.map(function (x) { return { tag: x }; }); \
+        [out[0].tag, out[1].tag, out[2].tag].join()";
+    assert_eq!(eval_in(&mut cx, script).unwrap(), "1,2,3");
+}
+
+/// `ownKeys`'s result is checked element by element as it is read
+/// (ES2015 7.3.17 step 7; slice 8 review).
+#[test]
+fn test_proxy_own_keys_checks_each_element_as_read() {
+    let mut cx = Context::new();
+    let script = "var log = []; \
+        var p = new Proxy({}, { ownKeys: function () { \
+            return { length: 2, 0: 1, get 1() { log.push('read'); return 'a'; } }; } }); \
+        var threw; try { Object.keys(p); } catch (e) { threw = e instanceof TypeError; } \
+        [threw, log.length].join()";
+    assert_eq!(eval_in(&mut cx, script).unwrap(), "true,0");
+}

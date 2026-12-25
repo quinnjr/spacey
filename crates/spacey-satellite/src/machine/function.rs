@@ -1371,13 +1371,16 @@ impl Context {
         // collect and may make the chain endless.
         self.root_scope(|cx| {
             cx.root(Value::object(proto));
+            // One root slot, reused: an endless chain must not grow the
+            // roots.
+            let slot = cx.root(Value::UNDEFINED);
             let mut cursor = cx.get_prototype_of(object)?;
             while let Some(p) = cursor {
                 if p == proto {
                     return Ok(true);
                 }
                 cx.check_interrupt()?;
-                cx.root(Value::object(p));
+                cx.set_rooted(slot, Value::object(p));
                 cursor = cx.get_prototype_of(p)?;
             }
             Ok(false)

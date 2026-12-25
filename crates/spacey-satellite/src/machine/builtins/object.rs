@@ -213,6 +213,8 @@ fn lookup_accessor(cx: &mut Context, args: &CallArgs, getter: bool) -> JsResult<
     let mut o = to_object_rooted(cx, args.this)?;
     let key = to_property_key(cx, args.get(0))?;
     root_key(cx, key);
+    // One root slot, reused: an endless chain must not grow the roots.
+    let slot = cx.root(Value::UNDEFINED);
     loop {
         // A proxy's trap can make the chain endless.
         cx.check_interrupt()?;
@@ -225,7 +227,7 @@ fn lookup_accessor(cx: &mut Context, args: &CallArgs, getter: bool) -> JsResult<
         }
         match cx.get_prototype_of(o)? {
             Some(proto) => {
-                cx.root(Value::object(proto));
+                cx.set_rooted(slot, Value::object(proto));
                 o = proto;
             }
             None => return Ok(Value::UNDEFINED),
@@ -761,6 +763,8 @@ fn is_prototype_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let o = cx.to_object(args.this)?;
     cx.root_scope(|cx| {
         cx.root(Value::object(o));
+        // One root slot, reused: an endless chain must not grow the roots.
+        let slot = cx.root(Value::UNDEFINED);
         let mut cursor = cx.get_prototype_of(v)?;
         while let Some(p) = cursor {
             // A proxy's trap can make the chain endless.
@@ -768,7 +772,7 @@ fn is_prototype_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             if p == o {
                 return Ok(Value::TRUE);
             }
-            cx.root(Value::object(p));
+            cx.set_rooted(slot, Value::object(p));
             cursor = cx.get_prototype_of(p)?;
         }
         Ok(Value::FALSE)

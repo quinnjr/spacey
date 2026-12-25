@@ -13,7 +13,6 @@
 
 use std::collections::HashSet;
 
-use crate::machine::builtins::function::create_list_from_array_like;
 use crate::machine::builtins::object::{from_property_descriptor, to_property_descriptor};
 use crate::machine::builtins::{key_value, root_key, type_error};
 use crate::machine::heap::Tracer;
@@ -133,6 +132,10 @@ impl Context {
         parts: Option<Parts>,
         name: &str,
     ) -> JsResult<(Gc<Object>, Gc<Object>, Option<Value>)> {
+        // A handler without the trap forwards to the target in Rust, with
+        // no script call to count the depth: a chain or cycle of proxies
+        // must run out of stack budget here, not overflow the thread.
+        self.check_native_stack()?;
         let Some(Parts { target, handler }) = parts else {
             let message = format!("Cannot perform '{name}' on a proxy that has been revoked");
             return Err(type_error(self, &message));
@@ -140,6 +143,7 @@ impl Context {
         self.root(Value::object(target));
         self.root(Value::object(handler));
         let key = self.key(name);
+        root_key(self, key);
         let trap = self.get(handler, key)?;
         if trap.is_nullish() {
             return Ok((target, handler, None));
@@ -200,6 +204,9 @@ impl Context {
         proto: Option<Gc<Object>>,
     ) -> JsResult<bool> {
         self.root_scope(|cx| {
+            if let Some(proto) = proto {
+                cx.root(Value::object(proto));
+            }
             let (target, handler, trap) = cx.proxy_trap(parts, "setPrototypeOf")?;
             let Some(trap) = trap else {
                 return cx.set_prototype_of(target, proto);
@@ -353,8 +360,11 @@ impl Context {
         desc: PropertyDescriptor,
     ) -> JsResult<bool> {
         self.root_scope(|cx| {
-            let (target, handler, trap) = cx.proxy_trap(parts, "defineProperty")?;
+            // Reading the trap may run script: the descriptor's values may
+            // be held nowhere else.
             root_descriptor(cx, Some(&desc));
+            root_key(cx, key);
+            let (target, handler, trap) = cx.proxy_trap(parts, "defineProperty")?;
             let Some(trap) = trap else {
                 return cx.define_property(target, key, desc);
             };
@@ -611,10 +621,17 @@ impl Context {
                 ));
             }
             cx.root(array);
-            let values = create_list_from_array_like(cx, array)?;
-            let mut keys = Vec::with_capacity(values.len());
-            let mut seen = HashSet::with_capacity(values.len());
-            for v in values {
+            let array = array.as_object().expect("checked above");
+            // CreateListFromArrayLike with element types (ES2015 7.3.17):
+            // each element is checked as it is read.
+            let len_key = cx.key("length");
+            let len = cx.get(array, len_key)?;
+            let len = crate::machine::builtins::to_length(cx, len)?;
+            let mut keys = Vec::new();
+            let mut seen = HashSet::new();
+            for i in 0..len {
+                let index = crate::machine::builtins::array::index_key(cx, i);
+                let v = cx.get(array, index)?;
                 if !v.is_string() && !v.is_symbol() {
                     return Err(type_error(
                         cx,

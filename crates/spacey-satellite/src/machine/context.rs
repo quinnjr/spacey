@@ -912,7 +912,7 @@ impl Context {
             if own_first && let Some(v) = self.host_get(o, key, receiver)? {
                 return Ok(v);
             }
-            cursor = self.walk_prototype(o, receiver)?;
+            cursor = self.walk_prototype(o, receiver, key, Value::UNDEFINED)?;
         }
         Ok(Value::UNDEFINED)
     }
@@ -1085,7 +1085,7 @@ impl Context {
                 found = Some((o, desc));
                 break;
             }
-            cursor = self.walk_prototype(o, receiver)?;
+            cursor = self.walk_prototype(o, receiver, key, value)?;
         }
         match found {
             Some((_, desc)) if desc.is_accessor_descriptor() => {
@@ -1133,14 +1133,23 @@ impl Context {
     }
 
     /// The next object of a `[[Get]]` or `[[Set]]` walk after `o`, rooting
-    /// `o` and `receiver` while a host hook reads it.
-    fn walk_prototype(&mut self, o: Gc<Object>, receiver: Value) -> JsResult<Option<Gc<Object>>> {
+    /// `o`, `receiver`, `key` and a `[[Set]]`'s `value` while a host hook
+    /// reads it: the walk's caller may hold them nowhere else.
+    fn walk_prototype(
+        &mut self,
+        o: Gc<Object>,
+        receiver: Value,
+        key: PropertyKey,
+        value: Value,
+    ) -> JsResult<Option<Gc<Object>>> {
         if host_class_of(o).is_none_or(|c| c.get_prototype_of.is_none()) {
             return Ok(o.prototype());
         }
         self.root_scope(|cx| {
             cx.root(Value::object(o));
             cx.root(receiver);
+            cx.root(value);
+            crate::machine::builtins::root_key(cx, key);
             cx.get_prototype_of(o)
         })
     }
@@ -1203,7 +1212,7 @@ impl Context {
             {
                 return Ok(true);
             }
-            cursor = self.walk_prototype(o, Value::object(obj))?;
+            cursor = self.walk_prototype(o, Value::object(obj), key, Value::UNDEFINED)?;
         }
         Ok(false)
     }
