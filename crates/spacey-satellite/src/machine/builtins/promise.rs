@@ -12,7 +12,7 @@
 
 use crate::machine::builtins::{define_constructor, define_method, define_species, type_error};
 use crate::machine::context::is_constructor;
-use crate::machine::generator::awaiting;
+use crate::machine::generator::{async_function, awaiting};
 use crate::machine::promise::{
     Capability, Job, PromiseRecord, PromiseState, Reaction, ReactionKind,
 };
@@ -177,7 +177,12 @@ fn settle(cx: &mut Context, promise: Gc<Object>, state: PromiseState) {
 fn enqueue_reaction(cx: &mut Context, reaction: Reaction, argument: Value) {
     let realm = match reaction.handler.as_object() {
         Some(f) if cx.is_callable(reaction.handler) => cx.realm_of(f),
-        _ => cx.realm,
+        // A suspended async function's: its own realm runs it.
+        Some(g) => match async_function(g) {
+            Some(f) => cx.realm_of(f),
+            None => cx.realm,
+        },
+        None => cx.realm,
     };
     cx.jobs.enqueue(realm, Job::Reaction { reaction, argument });
 }

@@ -2769,6 +2769,35 @@ fn test_call_assignment_targets_throw_after_the_call() {
     );
 }
 
+/// A job that resumes an async function is queued for the function's
+/// realm, whichever realm settled the promise it awaits (resuming the frame
+/// then enters that realm, as a call does).
+#[test]
+fn test_async_functions_resume_in_their_own_realm() {
+    use crate::machine::Value;
+
+    let mut cx = Context::new();
+    eval_in(
+        &mut cx,
+        "var p = new Promise(function () {}), out; \
+         async function f() { await p; return Object.getPrototypeOf({}) === Object.prototype; } \
+         f().then(function (v) { out = v; });",
+    )
+    .unwrap();
+    let key = cx.key("p");
+    let p = cx.get(cx.global(), key).unwrap().as_object().unwrap();
+    let other = cx.create_realm();
+    cx.enter_realm(other, |cx| {
+        crate::machine::builtins::promise::resolve_promise(cx, p, Value::UNDEFINED)
+    })
+    .unwrap();
+    let main = cx.realm;
+    assert_eq!(cx.jobs.jobs.len(), 1);
+    assert!(cx.jobs.jobs.iter().all(|queued| queued.realm == main));
+    cx.scope(|s| s.run_jobs()).unwrap();
+    assert_eq!(eval_in(&mut cx, "String(out);").unwrap(), "true");
+}
+
 #[test]
 fn test_termination_in_an_async_resumption_leaves_nothing_behind() {
     use std::time::Duration;

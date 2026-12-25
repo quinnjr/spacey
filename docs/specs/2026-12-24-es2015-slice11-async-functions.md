@@ -110,6 +110,35 @@ it wraps the source in.
   runs and then `ThrowCallAssign` throws, before the right-hand side is
   evaluated.
 
+## Found on the way
+
+- An arrow function is an AssignmentExpression, but the parser read it
+  as a primary expression and let operators take it: `typeof x => 1`,
+  `1 + x => 1`, `x => {}()` and `x => {} + 1` were all accepted, for plain
+  arrows as well as async ones. The parser now records where the last
+  arrow ends. Nothing after that point continues the expression, so a
+  `(` on the next line starts a new statement by ASI. Any expression
+  ending there that is not the arrow itself is a SyntaxError.
+  Restoring a parser snapshot forgets an arrow that ended past it.
+- `new async()` constructs `async`: an arrow function is no
+  MemberExpression, so `async (` is not an async arrow's head as `new`'s
+  callee.
+- An async arrow's head is read twice, first as a call and then as
+  parameters. Without care this is exponential in the nesting depth of
+  async arrows in default values, so the parser remembers each `(` found
+  to be a head and reads it only as one after that. In a generator or an
+  async function, the first reading also rejects a `yield` or `await` in
+  the cover, which the second reading would take for a name.
+- A setter's parameter takes no trailing comma (PropertySetParameterList
+  is one FormalParameter).
+- In TypeScript, `async` before a class member's name makes it a method,
+  as `*` does, never a field.
+- A job that resumes an async function is queued for that function's
+  realm, which the hidden generator records. Resuming the frame already
+  enters that realm, as a call does. When an embedder runs jobs with no
+  stack left, the function's promise is rejected with the `RangeError`
+  instead of staying pending.
+
 ## Known failures
 
 Test262 does not tag a few tests that use async generators (ES2018).
@@ -144,10 +173,13 @@ more, which includes the trailing-comma, `globalThis` and Annex B call
 target tests. ES5 still passes in full (15221/15221). The interpreter's
 frames are unchanged. The compiler's recursive functions keep their
 frames or shrink (`compile_assignment`, `compile_modify`), because the
-async and Annex B paths are out of line. A few parser functions grew by
-at most 0x20 bytes: `parse_class_element`,
-`parse_parenthesized_or_arrow_parameters`, `parse_function_expression`
-and `parse_object_binding_pattern`. That is one or two spilled
+async and Annex B paths are out of line. So do `parse_call`,
+`parse_binary` and `parse_conditional`, whose arrow checks are
+out-of-line calls; `parse_conditional` makes its check as its last call.
+A few parser functions grew by at most 0x20 bytes:
+`parse_class_element`, `parse_parenthesized_or_arrow_parameters`,
+`parse_function_expression`, `parse_object_binding_pattern` and
+`parse_async_arrow_or_call`. That is one or two spilled
 registers for the new flag checks. The growth is accepted because the
 parser's recursion is bounded by its stack budget, not by a depth count:
 deeper nesting gets the "nesting too deep" error a little sooner, and

@@ -342,6 +342,14 @@ pub struct Parser<'a> {
     /// Where the callee of the innermost `new` being read starts, which may
     /// not be `super(...)` (ES2015 12.3.3).
     new_callee_start: usize,
+    /// Where the last arrow function read ends: an arrow is an
+    /// AssignmentExpression, so no operator may follow it nor take it as
+    /// an operand unless it is in parentheses (ES2015 14.2).
+    arrow_end: usize,
+    /// The `(` of each `async (...)` found to be an async arrow function's
+    /// head, which is then read only as one, so that nested async arrows
+    /// are read a number of times linear, not exponential, in their depth.
+    async_arrow_heads: HashSet<usize>,
     /// TypeScript: whether the next parameter list read is a class
     /// constructor's, whose modified parameters are parameter properties.
     constructor_parameters_next: bool,
@@ -482,6 +490,8 @@ impl<'a> Parser<'a> {
             trailing_comma_at: usize::MAX,
             last_yield_end: 0,
             new_callee_start: usize::MAX,
+            arrow_end: usize::MAX,
+            async_arrow_heads: HashSet::new(),
             constructor_parameters_next: false,
             collecting_parameter_properties: false,
             parameter_properties: Vec::new(),
@@ -544,6 +554,8 @@ impl<'a> Parser<'a> {
             trailing_comma_at: usize::MAX,
             last_yield_end: 0,
             new_callee_start: usize::MAX,
+            arrow_end: usize::MAX,
+            async_arrow_heads: HashSet::new(),
             constructor_parameters_next: false,
             collecting_parameter_properties: false,
             parameter_properties: Vec::new(),
@@ -1269,16 +1281,25 @@ impl<'a> Parser<'a> {
         let snapshot = self.snapshot();
         self.advance(); // `async`
         let paren = self.current.span.start;
-        self.advance(); // `(`
-        let arguments = self.parse_arguments()?;
-        self.expect(&TokenKind::RightParen)?;
-        if !self.check(&TokenKind::Arrow) {
-            return Ok(Expression::Call(CallExpression {
-                callee: Box::new(Expression::Identifier(Identifier {
-                    name: "async".to_owned(),
-                })),
-                arguments,
-            }));
+        if !self.known_async_arrow_head(paren) {
+            self.advance(); // `(`
+            let arguments = self.parse_arguments()?;
+            self.expect(&TokenKind::RightParen)?;
+            if !self.check(&TokenKind::Arrow) {
+                return Ok(Expression::Call(CallExpression {
+                    callee: Box::new(Expression::Identifier(Identifier {
+                        name: "async".to_owned(),
+                    })),
+                    arguments,
+                }));
+            }
+            // No YieldExpression (in a generator) or AwaitExpression (in an
+            // async function) in the cover (ES2017 14.7.1), which the
+            // second reading, with neither, would take for names.
+            if self.last_yield_end > paren {
+                return Err(yield_in_arrow_parameters());
+            }
+            self.note_async_arrow_head(paren);
         }
         self.restore(snapshot);
         self.advance(); // `async`
@@ -1296,6 +1317,18 @@ impl<'a> Parser<'a> {
             a.is_async = true;
         }
         Ok(arrow)
+    }
+
+    /// Whether the `(` at byte `paren` is known to start an async arrow
+    /// function's parameters (see [`Parser::async_arrow_heads`]).
+    #[inline(never)]
+    fn known_async_arrow_head(&self, paren: usize) -> bool {
+        self.async_arrow_heads.contains(&paren)
+    }
+
+    #[inline(never)]
+    fn note_async_arrow_head(&mut self, paren: usize) {
+        self.async_arrow_heads.insert(paren);
     }
 
     /// Whether the current token is an `async` that starts an async method,
@@ -2397,13 +2430,37 @@ impl<'a> Parser<'a> {
     /// 14.6, 14.7).
     #[inline(never)]
     fn at_async_head(&self) -> bool {
+        // An arrow function is no MemberExpression, so `new async (...)`
+        // constructs `async`; an async function expression is one.
+        let new_callee = self.current.span.start == self.new_callee_start;
         self.check_contextual("async")
-            && self.peek_on_same_line().is_some_and(|next| {
-                matches!(
-                    next.kind,
-                    TokenKind::Function | TokenKind::LeftParen | TokenKind::Identifier(_)
-                )
-            })
+            && self
+                .peek_on_same_line()
+                .is_some_and(|next| match next.kind {
+                    TokenKind::Function => true,
+                    TokenKind::LeftParen | TokenKind::Identifier(_) => !new_callee,
+                    _ => false,
+                })
+    }
+
+    /// Whether the token just read ends an arrow function, which nothing
+    /// may continue or take as an operand (see [`Parser::arrow_end`]).
+    #[inline(never)]
+    fn after_arrow(&self) -> bool {
+        self.previous.span.end == self.arrow_end
+    }
+
+    /// `expression`, just read, unless it takes an arrow function as an
+    /// operand: it ends where the arrow does but is not the arrow, as
+    /// `typeof x => 1` or `1 + x => 1`. Out of line and the last call of
+    /// [`Parser::parse_conditional`], whose frame every nested expression
+    /// repeats.
+    #[inline(never)]
+    fn unless_arrow_operand(&self, expression: Expression) -> Result<Expression, Error> {
+        if self.after_arrow() && !matches!(expression, Expression::Arrow(_)) {
+            return Err(arrow_operand_error());
+        }
+        Ok(expression)
     }
 
     /// Whether the current token is an `async` that starts an async
@@ -2716,7 +2773,7 @@ impl<'a> Parser<'a> {
     fn parse_conditional(&mut self) -> Result<Expression, Error> {
         let test = self.parse_binary(1)?;
 
-        if self.check(&TokenKind::Question) {
+        if self.check(&TokenKind::Question) && !self.after_arrow() {
             self.advance(); // consume '?'
             let consequent = self.with_in_allowed(true, Self::parse_consequent)?;
             self.expect(&TokenKind::Colon)?;
@@ -2729,7 +2786,7 @@ impl<'a> Parser<'a> {
             }));
         }
 
-        Ok(test)
+        self.unless_arrow_operand(test)
     }
 
     /// The consequent of a conditional, `c ? here : d`.
@@ -2746,7 +2803,10 @@ impl<'a> Parser<'a> {
         let saved = self.chain_start();
         let mut left = self.parse_unary()?;
         while let Some((operator, precedence)) = binary_operator(&self.current.kind) {
-            if precedence < min_precedence || (operator == BinaryOperator::In && !self.in_allowed) {
+            if precedence < min_precedence
+                || (operator == BinaryOperator::In && !self.in_allowed)
+                || self.after_arrow()
+            {
                 break;
             }
             self.advance();
@@ -2828,6 +2888,9 @@ impl<'a> Parser<'a> {
         let mut expr = self.parse_primary()?;
 
         loop {
+            if self.after_arrow() {
+                break;
+            }
             if self.is_typescript_mode() {
                 match self.parse_typescript_postfix()? {
                     TypescriptPostfix::Skipped => continue,
@@ -3534,6 +3597,11 @@ impl<'a> Parser<'a> {
         self.in_conditional_consequent = snapshot.in_conditional_consequent;
         self.strict = snapshot.strict;
         self.leave_function(snapshot.generator);
+        // An arrow read past the snapshot is read again, or not at all: its
+        // end must not stop what is read before it is.
+        if self.arrow_end > self.previous.span.end {
+            self.arrow_end = usize::MAX;
+        }
     }
 
     /// Parses `=> body` of an arrow function whose source starts at byte
@@ -3594,6 +3662,7 @@ impl<'a> Parser<'a> {
             arrow_expression_body(expr?, defaults)
         };
 
+        self.arrow_end = self.previous.span.end;
         Ok(Expression::Arrow(ArrowFunctionExpression {
             params,
             body,
@@ -4184,7 +4253,7 @@ impl<'a> Parser<'a> {
             && let Some(element) = self.parse_typescript_class_member(
                 key.clone(),
                 kind,
-                prefix == GENERATOR,
+                prefix != 0,
                 is_static,
                 bodyless,
             )?
@@ -4335,13 +4404,14 @@ impl<'a> Parser<'a> {
     /// no body (an overload, or an `abstract` or `declare` method), all
     /// erased as `tsc` erases them for an ES2015 target, except that an
     /// initialized field is returned to be assigned. `None`, reading
-    /// nothing but a `?` or `!` mark, for a method with a body.
+    /// nothing but a `?` or `!` mark, for a method with a body. `prefixed`
+    /// says the name followed `*` or `async`, which only a method may.
     #[inline(never)]
     fn parse_typescript_class_member(
         &mut self,
         key: PropertyKey,
         kind: PropertyKind,
-        generator: bool,
+        prefixed: bool,
         is_static: bool,
         bodyless: bool,
     ) -> Result<Option<ClassElement>, Error> {
@@ -4350,7 +4420,7 @@ impl<'a> Parser<'a> {
             self.advance();
         }
         let field = kind == PropertyKind::Init
-            && !generator
+            && !prefixed
             && (matches!(
                 self.current.kind,
                 TokenKind::Colon | TokenKind::Equal | TokenKind::Semicolon | TokenKind::RightBrace
@@ -4526,8 +4596,11 @@ impl<'a> Parser<'a> {
         let parameters = self.parse_parameters()?;
         let rest = parameters.rest;
         let (params, defaults) = parameters.into_parts()?;
+        // PropertySetParameterList is one FormalParameter, with no
+        // trailing comma (ES2017 14.3).
+        let trailing_comma = self.previous.kind == TokenKind::Comma;
         self.expect(&TokenKind::RightParen)?;
-        match (kind, params.len(), rest) {
+        match (kind, params.len(), rest || trailing_comma) {
             (PropertyKind::Get, 0, _) | (PropertyKind::Set, 1, false) => {}
             (PropertyKind::Get, _, _) => {
                 return Err(Error::SyntaxError(
@@ -7648,6 +7721,14 @@ fn yield_in_arrow_parameters() -> Error {
     Error::SyntaxError("Yield or await expression not allowed in arrow parameters".into())
 }
 
+/// The SyntaxError for an arrow function as an operand, or followed by
+/// what would continue it, outside parentheses (ES2015 14.2: it is an
+/// AssignmentExpression).
+#[inline(never)]
+fn arrow_operand_error() -> Error {
+    Error::SyntaxError("An arrow function must be in parentheses here".into())
+}
+
 /// Destructuring parameter `index`: the hidden name of its slot, with the
 /// [`Statement::ParameterPattern`] that binds `target` from it pushed to
 /// `statements`.
@@ -9342,6 +9423,14 @@ mod tests {
             "f(a, b,); new F(a,); (a, b,) => 1; function g(a,) {}",
             "label: async\nfunction f() {}",
             "async\nx => x;",
+            "new async(); new async; new async.b(); new async function () {};",
+            "var f = () => {}\n(g)",
+            "x => {}\n+ 1",
+            "typeof (x => 1); 1 + (x => 1); (x => 1) ? a : b; (async x => 1)();",
+            "async function f() { await (x => 1); }",
+            "a ? x => 1 : y => 2; a = x => 1, b = y => 2;",
+            "({ set x(v) {} }); class C { set x(v) {} }",
+            "function* g() { async (a = function* () { yield; }) => 0; }",
         ] {
             assert!(parsed(src).is_ok(), "{src}");
         }
@@ -9366,9 +9455,52 @@ mod tests {
             "f(,);",
             "function g(...a,) {}",
             "(...a,) => 1;",
+            "new async () => 0;",
+            "new x => 1;",
+            "function* g() { async (yield) => 0; }",
+            "function* g() { async (x = yield) => 0; }",
+            "async function f() { async (x = await 1) => 0; }",
+            "({ set x(v,) {} });",
+            "class C { set x(v,) {} }",
+            "async function f() { await x => 1; }",
+            "1 + async x => 1;",
+            "typeof async () => 1;",
+            "void async x => 1;",
+            "typeof x => 1;",
+            "1 + x => 1;",
+            "!x => 1;",
+            "x => {} + 1;",
+            "x => {} ? a : b;",
+            "x => {}();",
+            "x => {}.p;",
+            "x => {}++;",
+            "x => {} `t`;",
         ] {
             assert!(parsed(src).is_err(), "{src}");
         }
+        // `new async()` constructs `async`.
+        let program = parsed("new async(1);").unwrap();
+        let Statement::Expression(statement) = &program.body[0] else {
+            panic!("an expression statement");
+        };
+        assert!(matches!(
+            &statement.expression,
+            Expression::New(n) if matches!(&*n.callee, Expression::Identifier(_)) && n.arguments.len() == 1
+        ));
+        // Nested async arrows are read in linear, not exponential, time.
+        let depth = 40;
+        let src = format!(
+            "var f = {}0{};",
+            "async (a = ".repeat(depth),
+            ") => 0".repeat(depth)
+        );
+        let started = std::time::Instant::now();
+        assert!(parsed(&src).is_ok());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
         // An escaped `async` is a name, not the keyword.
         let program = parsed("\\u0061sync\nfunction f() {}").unwrap();
         assert_eq!(program.body.len(), 2);

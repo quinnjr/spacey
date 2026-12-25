@@ -103,6 +103,10 @@ pub(crate) struct GeneratorData {
     /// For an async function's frame, the promise its call returned, which
     /// its code settles.
     promise: Option<Gc<Object>>,
+    /// For an async function's frame, the function, whose realm runs the
+    /// jobs that resume it (ES2017 25.5.5.3: the reactions' handlers are
+    /// its functions).
+    function: Option<Gc<Object>>,
 }
 
 impl std::fmt::Debug for GeneratorData {
@@ -122,6 +126,9 @@ impl GeneratorData {
         }
         if let Some(promise) = self.promise {
             tracer.mark(promise);
+        }
+        if let Some(function) = self.function {
+            tracer.mark(function);
         }
     }
 
@@ -144,6 +151,15 @@ fn generator_state(value: Value) -> Option<(Gc<Object>, GeneratorState)> {
 pub(crate) fn async_promise(generator: Gc<Object>) -> Option<Gc<Object>> {
     match &*generator.kind() {
         ObjectKind::Generator(data) => data.promise,
+        _ => None,
+    }
+}
+
+/// The async function whose frame `generator` (an [`awaiting`] handler)
+/// holds.
+pub(crate) fn async_function(generator: Gc<Object>) -> Option<Gc<Object>> {
+    match &*generator.kind() {
+        ObjectKind::Generator(data) => data.function,
         _ => None,
     }
 }
@@ -254,6 +270,7 @@ impl Context {
                 state: GeneratorState::SuspendedStart,
                 frame: None,
                 promise: None,
+                function: None,
             })),
         ));
         self.vm
@@ -529,6 +546,7 @@ impl Context {
     /// generator object that holds it and, at each `await`, its frame.
     pub(crate) fn op_async_start(&mut self) {
         let promise = new_promise(self);
+        let function = self.current_frame().callee;
         // Allocation never collects: the promise is in no slot until the
         // generator holds it.
         let generator = self.heap.alloc(Object::new(
@@ -537,6 +555,7 @@ impl Context {
                 state: GeneratorState::Executing,
                 frame: None,
                 promise: Some(promise),
+                function,
             })),
         ));
         self.vm
@@ -644,7 +663,17 @@ impl Context {
         value: Value,
     ) -> JsResult<()> {
         let _scope = StackScope::enter();
-        self.enter_rust_call()?;
+        if self.enter_rust_call().is_err() {
+            // No stack left to resume on (an embedder that runs jobs deep
+            // in its own stack): the function cannot go on, so its promise
+            // is rejected with the RangeError rather than left pending.
+            let error = self.take_exception().unwrap_or(Value::UNDEFINED);
+            complete(generator);
+            if let Some(promise) = async_promise(generator) {
+                reject_promise(self, promise, error);
+            }
+            return Ok(());
+        }
         let entry = self.vm.frames.len();
         let (template, pc) = self.resume_frame(generator);
         let start = self.resume_start(&template, pc, mode, value);
