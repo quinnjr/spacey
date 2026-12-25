@@ -332,6 +332,25 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         | ObjectKind::PromiseRecord(_) => Shape::Plain,
         // Shown without running a trap.
         ObjectKind::Proxy(_) => Shape::Text("Proxy {}".to_owned()),
+        ObjectKind::ArrayBuffer(data) => Shape::Text(format!(
+            "ArrayBuffer {{ byteLength: {} }}",
+            data.heap_size()
+        )),
+        ObjectKind::DataView(data) => {
+            Shape::Text(format!("DataView {{ byteLength: {} }}", data.byte_length))
+        }
+        ObjectKind::TypedArray(data) => {
+            let data = **data;
+            let len = data.live_length();
+            let items: Vec<String> = (0..len)
+                .map(|i| show_number(data.get(i).as_number().unwrap_or(f64::NAN)))
+                .collect();
+            Shape::Text(format!(
+                "{}({len}) [{}]",
+                data.element.name(),
+                items.join(", ")
+            ))
+        }
     };
     match shape {
         Shape::Text(text) if !text.is_empty() => text,

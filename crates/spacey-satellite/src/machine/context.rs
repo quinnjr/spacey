@@ -33,6 +33,7 @@ use crate::machine::realm::{EmbedderData, Intrinsic, Realm};
 use crate::machine::roots::{
     ContextId, Handle, HandleTable, Persistent, PersistentRoots, RootStack,
 };
+use crate::machine::typed_array::is_typed_array;
 use crate::machine::{
     FunctionData, Gc, Heap, Interner, JsString, Object, ObjectKind, PropertyDescriptor,
     PropertyKey, Symbol, Tracer, Value,
@@ -894,6 +895,13 @@ impl Context {
             if let Some(parts) = proxy_parts(o) {
                 return self.proxy_get(parts, key, receiver);
             }
+            // A typed array's numeric keys never reach its prototypes
+            // (ES2015 9.4.5.4).
+            if let Some((data, index)) = self.integer_indexed(o, key) {
+                return Ok(data
+                    .valid_index(index)
+                    .map_or(Value::UNDEFINED, |i| data.get(i)));
+            }
             // A host global's own properties come before its hook.
             let own_first = is_host_global(o);
             if !own_first && let Some(v) = self.host_get(o, key, receiver)? {
@@ -1004,6 +1012,9 @@ impl Context {
         obj: Gc<Object>,
         key: PropertyKey,
     ) -> Option<PropertyDescriptor> {
+        if let Some((data, index)) = self.integer_indexed(obj, key) {
+            return Context::element_descriptor(data, index);
+        }
         if let Some(unit) = obj.string_unit(key) {
             let value = Value::string(self.intern_units(&[unit]));
             return Some(PropertyDescriptor::data(value, false, true, false));
@@ -1066,6 +1077,19 @@ impl Context {
         while let Some(o) = cursor {
             if let Some(parts) = proxy_parts(o) {
                 return self.proxy_set(parts, key, value, receiver);
+            }
+            // ES2022 10.4.5.5: a typed array writes its own element; for
+            // another receiver, a missing element ends the walk.
+            if let Some((data, index)) = self.integer_indexed(o, key) {
+                if Value::object(o) == receiver {
+                    self.typed_array_set_element(o, index, value)?;
+                    return Ok(true);
+                }
+                let Some(desc) = Context::element_descriptor(data, index) else {
+                    return Ok(true);
+                };
+                found = Some((o, desc));
+                break;
             }
             if o.string_unit(key).is_some() {
                 // A `String` wrapper's index is read-only.
@@ -1194,6 +1218,9 @@ impl Context {
             if let Some(parts) = proxy_parts(o) {
                 return self.proxy_has(parts, key);
             }
+            if let Some((data, index)) = self.integer_indexed(o, key) {
+                return Ok(data.valid_index(index).is_some());
+            }
             // A host global's own properties come before its hooks.
             if is_host_global(o) && o.get_own_property(key).is_some() {
                 return Ok(true);
@@ -1243,6 +1270,9 @@ impl Context {
         if let Some(parts) = proxy_parts(obj) {
             return self.proxy_delete(parts, key);
         }
+        if let Some((data, index)) = self.integer_indexed(obj, key) {
+            return Ok(data.valid_index(index).is_none());
+        }
         // A host global's own properties come before its hook.
         let own_first = is_host_global(obj) && obj.get_own_property(key).is_some();
         if !own_first && let Some(deleted) = self.host_delete(obj, key)? {
@@ -1287,6 +1317,9 @@ impl Context {
     ) -> JsResult<bool> {
         if let Some(parts) = proxy_parts(obj) {
             return self.proxy_define_own_property(parts, key, desc);
+        }
+        if let Some((data, index)) = self.integer_indexed(obj, key) {
+            return self.define_element(obj, data, index, desc);
         }
         // A host global's own properties come before its hook.
         let own_first = is_host_global(obj) && obj.get_own_property(key).is_some();
@@ -1390,6 +1423,12 @@ impl Context {
     /// [`Context::own_keys`] without the keys host hooks report; runs no
     /// script and never collects.
     pub(crate) fn ordinary_own_keys(&mut self, obj: Gc<Object>) -> Vec<PropertyKey> {
+        if is_typed_array(obj) {
+            // The elements first (ES2015 9.4.5.6).
+            let mut keys = Context::element_keys(obj);
+            keys.extend(obj.own_keys());
+            return keys;
+        }
         let mut keys = obj.own_keys();
         if has_virtual_length(obj) {
             let length = PropertyKey::String(self.intern("length"));

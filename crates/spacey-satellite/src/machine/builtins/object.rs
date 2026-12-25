@@ -261,7 +261,10 @@ pub(crate) fn class_of(o: Gc<Object>) -> &'static str {
         | ObjectKind::WeakSet(_)
         | ObjectKind::CollectionIterator(_)
         | ObjectKind::Promise(_)
-        | ObjectKind::PromiseRecord(_) => "Object",
+        | ObjectKind::PromiseRecord(_)
+        | ObjectKind::ArrayBuffer(_)
+        | ObjectKind::TypedArray(_)
+        | ObjectKind::DataView(_) => "Object",
         // ES2015 19.1.3.6: a proxy's builtinTag is `Array` (see
         // `object_to_string`), `Function` or `Object`.
         ObjectKind::Proxy(data) if data.callable => "Function",

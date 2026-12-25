@@ -139,9 +139,18 @@ fn gc<'s>(s: &mut Scope<'s>, _args: &Args<'s>) -> JsResult<Local<'s>> {
     Ok(s.undefined())
 }
 
-/// `$262.detachArrayBuffer(buffer)`.
-fn detach_array_buffer<'s>(s: &mut Scope<'s>, _args: &Args<'s>) -> JsResult<Local<'s>> {
-    Err(s.throw_error(ErrorKind::Type, "$262.detachArrayBuffer is not supported"))
+/// `$262.detachArrayBuffer(buffer)`: DetachArrayBuffer (ES2015
+/// 24.1.1.3), which may detach a buffer again; a `TypeError` for anything
+/// but a buffer.
+fn detach_array_buffer<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+    let Some(buffer) = s
+        .to_object_local(args.get(0))
+        .filter(|&b| s.array_buffer_len(b).is_some())
+    else {
+        return Err(s.throw_error(ErrorKind::Type, "not an ArrayBuffer"));
+    };
+    s.detach_array_buffer(buffer);
+    Ok(s.null())
 }
 
 #[cfg(test)]
@@ -240,5 +249,13 @@ mod tests {
             engine.eval("$262.detachArrayBuffer({});"),
             Err(Error::TypeError(_))
         ));
+        assert_eq!(
+            eval(
+                &mut engine,
+                "var b = new ArrayBuffer(4); var a = new Int8Array(b); $262.detachArrayBuffer(b); \
+                 [b.byteLength, a.length, a[0]].join();"
+            ),
+            OwnedValue::String("0,0,".into())
+        );
     }
 }

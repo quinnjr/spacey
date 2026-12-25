@@ -2,8 +2,8 @@
 //! syntax of slice 2 (templates, object literals, rest parameters,
 //! `new.target`, function names and kinds) and the iteration of slice 3
 //! (`for`-`of`, destructuring, spread), the standard library of slice 6,
-//! the promises and job queue of slice 7 and the proxies, realms and host
-//! hooks of slice 8. The
+//! the promises and job queue of slice 7, the proxies, realms and host
+//! hooks of slice 8 and the binary data of slice 9. The
 //! behaviours script can check for itself are in `tests/es6_compliance.js`;
 //! these need several scripts of one realm, garbage collection or the
 //! completion value.
@@ -2474,4 +2474,150 @@ fn test_proxy_own_keys_checks_each_element_as_read() {
         var threw; try { Object.keys(p); } catch (e) { threw = e instanceof TypeError; } \
         [threw, log.length].join()";
     assert_eq!(eval_in(&mut cx, script).unwrap(), "true,0");
+}
+
+/// A typed array's numeric keys are its elements: never inherited, never
+/// added, and `"-0"` or `"1.5"` name no element (ES2015 9.4.5).
+#[test]
+fn test_typed_array_integer_indexed_keys() {
+    let mut cx = Context::new();
+    let script = "Object.prototype[5] = 'inherited'; Object.prototype['-0'] = 'x'; \
+        var a = new Int8Array(2); a[5] = 1; a['1.5'] = 2; a.foo = 3; \
+        var out = [a[5], a['-0'], a['1.5'], 5 in a, '1.5' in a, 'foo' in a, \
+            Object.keys(a).join('|'), delete a[0], delete a[9], \
+            Reflect.defineProperty(a, 0, { value: 7 }), a[0], \
+            Reflect.defineProperty(a, 1, { value: 1, enumerable: false }), \
+            Reflect.defineProperty(a, 2, { value: 1 })]; \
+        delete Object.prototype[5]; delete Object.prototype['-0']; out.join()";
+    assert_eq!(
+        eval_in(&mut cx, script).unwrap(),
+        ",,,false,false,true,0|1|foo,false,true,true,7,false,false"
+    );
+}
+
+/// Element writes convert with the element type's conversion.
+#[test]
+fn test_typed_array_element_conversions() {
+    let mut cx = Context::new();
+    let script = "var c = new Uint8ClampedArray([300, -5, 1.5, 2.5, NaN]); \
+        var i = new Int8Array([200, -129]); var u = new Uint32Array([-1]); \
+        var f = new Float32Array([1.1]); \
+        [Array.prototype.join.call(c), Array.prototype.join.call(i), u[0], \
+         f[0] === Math.fround(1.1)].join(' ')";
+    assert_eq!(
+        eval_in(&mut cx, script).unwrap(),
+        "255,0,2,2,0 -56,127 4294967295 true"
+    );
+}
+
+/// A detached buffer reads as empty and ignores writes; methods that
+/// need its bytes throw.
+#[test]
+fn test_detached_buffer_reads_empty() {
+    let mut cx = Context::new();
+    let script = "var b = new ArrayBuffer(8); var a = new Int16Array(b); a[0] = 5; \
+        var d = new DataView(b); \
+        $detach(b); a[0] = 9; \
+        var threw = []; \
+        [function () { a.fill(0); }, function () { d.getInt8(0); }, \
+         function () { b.slice(0); }, function () { new Int8Array(b); }].forEach(function (f) { \
+            try { f(); threw.push('no'); } catch (e) { threw.push(e.constructor.name); } }); \
+        [a.length, a.byteLength, a[0], b.byteLength, d.byteLength, threw.join('/')].join()";
+    cx.scope(|s| {
+        fn detach<'s>(
+            s: &mut crate::machine::Scope<'s>,
+            args: &crate::machine::Args<'s>,
+        ) -> crate::machine::JsResult<crate::machine::Local<'s>> {
+            let buffer = s.to_object_local(args.get(0)).expect("a buffer");
+            assert!(s.detach_array_buffer(buffer).is_some());
+            Ok(s.undefined())
+        }
+        let f = s.new_function("$detach", 1, detach, &[]);
+        let global = s.global_object();
+        s.set(global, "$detach", f).unwrap();
+    });
+    assert_eq!(
+        eval_in(&mut cx, script).unwrap(),
+        "0,0,,0,0,TypeError/TypeError/TypeError/TypeError"
+    );
+}
+
+/// Methods that make a new typed array use the species constructor,
+/// which must make a typed array long enough.
+#[test]
+fn test_typed_array_species() {
+    let mut cx = Context::new();
+    let script = "class My extends Uint8Array {} \
+        var m = new My([3, 1, 2]); \
+        var out = [m.map(function (x) { return x * 2; }) instanceof My, \
+            m.slice(1) instanceof My, m.subarray(1).length, m.filter(Boolean) instanceof My]; \
+        m.constructor = {}; m.constructor[Symbol.species] = function () { return new Uint8Array(1); }; \
+        try { m.slice(0); out.push('no'); } catch (e) { out.push(e instanceof TypeError); } \
+        out.join()";
+    assert_eq!(eval_in(&mut cx, script).unwrap(), "true,true,2,true,true");
+}
+
+/// DataView reads and writes each type in either byte order.
+#[test]
+fn test_data_view_byte_order() {
+    let mut cx = Context::new();
+    let script = "var d = new DataView(new ArrayBuffer(8)); \
+        d.setUint16(0, 0x1234); d.setUint16(2, 0x1234, true); d.setFloat32(4, 1.5); \
+        var b = new Uint8Array(d.buffer); \
+        [b[0], b[1], b[2], b[3], d.getUint16(0), d.getUint16(2, true), d.getFloat32(4), \
+         d.getInt8(0), d.getInt32(0) === 0x12343412].join()";
+    assert_eq!(
+        eval_in(&mut cx, script).unwrap(),
+        "18,52,52,18,4660,4660,1.5,18,true"
+    );
+}
+
+/// Buffers and views survive collections at every allocation point.
+#[test]
+fn test_binary_data_under_gc_zeal() {
+    let mut cx = Context::new();
+    cx.set_gc_zeal(1);
+    let script = "var views = []; \
+        for (var i = 0; i < 20; i++) { views.push(new Float64Array(new ArrayBuffer(16), 8, 1)); } \
+        views.forEach(function (v, i) { v[0] = i + 0.5; }); \
+        var a = Int16Array.from({ length: 3, 0: 1, 1: 2, 2: 3 }, function (x) { return x * 3; }); \
+        var s = a.map(function (x) { return { valueOf: function () { return x + 1; } }; }); \
+        [views[19][0], Array.prototype.join.call(a), Array.prototype.join.call(s), \
+         new Uint8Array([1, 2, 3]).slice(1).join()].join(' ')";
+    assert_eq!(eval_in(&mut cx, script).unwrap(), "19.5 3,6,9 4,7,10 2,3");
+}
+
+/// A typed array made with another realm's `new.target` whose
+/// `prototype` is not an object takes that realm's default prototype.
+#[test]
+fn test_typed_array_proto_from_new_target_realm() {
+    let mut cx = Context::new();
+    let origin = crate::machine::ScriptOrigin {
+        name: "t.js",
+        line: 1,
+    };
+    let result = cx.scope(|s| {
+        let other = s.create_realm();
+        let f = s.enter_realm(&other, |n| {
+            let f = n
+                .evaluate("var F = function () {}; F.prototype = 1; F", &origin)
+                .unwrap();
+            let f = n.to_object_local(f).unwrap();
+            n.global(f)
+        });
+        let f = s.local(&f);
+        let global = s.global_object();
+        s.set(global, "F", f).unwrap();
+        let v = s
+            .evaluate(
+                "var a = Reflect.construct(Int8Array, [2], F); \
+                 var b = Reflect.construct(ArrayBuffer, [2], F); \
+                 [Object.getPrototypeOf(a) !== Int8Array.prototype, a.length, \
+                  Object.getPrototypeOf(b) !== ArrayBuffer.prototype].join()",
+                &origin,
+            )
+            .unwrap();
+        s.to_rust_string(v).unwrap()
+    });
+    assert_eq!(result, "true,2,true");
 }

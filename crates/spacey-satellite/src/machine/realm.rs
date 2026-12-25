@@ -186,12 +186,48 @@ pub(crate) enum Intrinsic {
     PromisePrototype,
     /// %Proxy% (ES2015 26.2.1).
     Proxy,
+    /// `ArrayBuffer` and `ArrayBuffer.prototype` (ES2015 24.1).
+    ArrayBuffer,
+    ArrayBufferPrototype,
+    /// `DataView` and `DataView.prototype` (ES2015 24.2).
+    DataView,
+    DataViewPrototype,
+    /// %TypedArray% and %TypedArrayPrototype% (ES2015 22.2.1, 22.2.3).
+    TypedArray,
+    TypedArrayPrototype,
+    /// `Int8Array` and its prototype (ES2015 22.2.4, 22.2.6).
+    Int8Array,
+    Int8ArrayPrototype,
+    /// `Uint8Array` and its prototype (ES2015 22.2.4, 22.2.6).
+    Uint8Array,
+    Uint8ArrayPrototype,
+    /// `Uint8ClampedArray` and its prototype (ES2015 22.2.4, 22.2.6).
+    Uint8ClampedArray,
+    Uint8ClampedArrayPrototype,
+    /// `Int16Array` and its prototype (ES2015 22.2.4, 22.2.6).
+    Int16Array,
+    Int16ArrayPrototype,
+    /// `Uint16Array` and its prototype (ES2015 22.2.4, 22.2.6).
+    Uint16Array,
+    Uint16ArrayPrototype,
+    /// `Int32Array` and its prototype (ES2015 22.2.4, 22.2.6).
+    Int32Array,
+    Int32ArrayPrototype,
+    /// `Uint32Array` and its prototype (ES2015 22.2.4, 22.2.6).
+    Uint32Array,
+    Uint32ArrayPrototype,
+    /// `Float32Array` and its prototype (ES2015 22.2.4, 22.2.6).
+    Float32Array,
+    Float32ArrayPrototype,
+    /// `Float64Array` and its prototype (ES2015 22.2.4, 22.2.6).
+    Float64Array,
+    Float64ArrayPrototype,
 }
 
 /// Each built-in constructor and the intrinsic its instances' prototype
 /// defaults to (the `intrinsicDefaultProto` of ES2015 9.1.13), for
 /// GetPrototypeFromConstructor.
-const DEFAULT_PROTOTYPES: [(Intrinsic, Intrinsic); 21] = [
+const DEFAULT_PROTOTYPES: [(Intrinsic, Intrinsic); 32] = [
     (Intrinsic::Object, Intrinsic::ObjectPrototype),
     (Intrinsic::Function, Intrinsic::FunctionPrototype),
     (Intrinsic::Error, Intrinsic::ErrorPrototype),
@@ -219,11 +255,25 @@ const DEFAULT_PROTOTYPES: [(Intrinsic, Intrinsic); 21] = [
     (Intrinsic::WeakMap, Intrinsic::WeakMapPrototype),
     (Intrinsic::WeakSet, Intrinsic::WeakSetPrototype),
     (Intrinsic::Promise, Intrinsic::PromisePrototype),
+    (Intrinsic::ArrayBuffer, Intrinsic::ArrayBufferPrototype),
+    (Intrinsic::DataView, Intrinsic::DataViewPrototype),
+    (Intrinsic::Int8Array, Intrinsic::Int8ArrayPrototype),
+    (Intrinsic::Uint8Array, Intrinsic::Uint8ArrayPrototype),
+    (
+        Intrinsic::Uint8ClampedArray,
+        Intrinsic::Uint8ClampedArrayPrototype,
+    ),
+    (Intrinsic::Int16Array, Intrinsic::Int16ArrayPrototype),
+    (Intrinsic::Uint16Array, Intrinsic::Uint16ArrayPrototype),
+    (Intrinsic::Int32Array, Intrinsic::Int32ArrayPrototype),
+    (Intrinsic::Uint32Array, Intrinsic::Uint32ArrayPrototype),
+    (Intrinsic::Float32Array, Intrinsic::Float32ArrayPrototype),
+    (Intrinsic::Float64Array, Intrinsic::Float64ArrayPrototype),
 ];
 
 impl Intrinsic {
     /// The last variant; the table has one entry per variant up to it.
-    const LAST: Intrinsic = Intrinsic::Proxy;
+    const LAST: Intrinsic = Intrinsic::Float64ArrayPrototype;
     /// The number of intrinsics.
     const COUNT: usize = Intrinsic::LAST as usize + 1;
 
@@ -512,8 +562,22 @@ impl Realm {
     /// `prototype` first: `Proxy` (which has none) and `Promise` (which
     /// checks its executor first, ES2015 25.4.3.1 steps 2-3).
     pub(crate) fn makes_own_object(&self, constructor: Gc<Object>) -> bool {
-        [Intrinsic::Proxy, Intrinsic::Promise]
-            .iter()
+        const OWN: [Intrinsic; 13] = [
+            Intrinsic::Proxy,
+            Intrinsic::Promise,
+            Intrinsic::ArrayBuffer,
+            Intrinsic::DataView,
+            Intrinsic::Int8Array,
+            Intrinsic::Uint8Array,
+            Intrinsic::Uint8ClampedArray,
+            Intrinsic::Int16Array,
+            Intrinsic::Uint16Array,
+            Intrinsic::Int32Array,
+            Intrinsic::Uint32Array,
+            Intrinsic::Float32Array,
+            Intrinsic::Float64Array,
+        ];
+        OWN.iter()
             .any(|&c| self.intrinsics[c as usize].get() == Some(constructor))
     }
 

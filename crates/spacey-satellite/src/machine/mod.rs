@@ -82,6 +82,7 @@ mod regex;
 pub(crate) mod roots;
 pub mod scope;
 pub(crate) mod string;
+pub(crate) mod typed_array;
 pub(crate) mod unicode;
 pub(crate) mod value;
 
