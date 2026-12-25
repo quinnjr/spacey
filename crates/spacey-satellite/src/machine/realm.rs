@@ -562,10 +562,12 @@ impl Realm {
     /// `prototype` first: `Proxy` (which has none) and `Promise` (which
     /// checks its executor first, ES2015 25.4.3.1 steps 2-3).
     pub(crate) fn makes_own_object(&self, constructor: Gc<Object>) -> bool {
-        const OWN: [Intrinsic; 13] = [
+        const OWN: [Intrinsic; 14] = [
             Intrinsic::Proxy,
             Intrinsic::Promise,
             Intrinsic::ArrayBuffer,
+            // Abstract: throws before reading `newTarget.prototype`.
+            Intrinsic::TypedArray,
             Intrinsic::DataView,
             Intrinsic::Int8Array,
             Intrinsic::Uint8Array,

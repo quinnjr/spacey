@@ -2495,6 +2495,32 @@ fn test_typed_array_integer_indexed_keys() {
     );
 }
 
+/// `%TypedArray%` throws before it reads `newTarget.prototype`; listing
+/// the keys of a huge typed array throws a `RangeError` instead of making
+/// a key per element; freezing or sealing a non-empty one throws, and it
+/// is never frozen or sealed (ES2021 10.4.5).
+#[test]
+fn test_typed_array_abstract_and_key_limits() {
+    let mut cx = Context::new();
+    let script = "var TA = Object.getPrototypeOf(Int8Array); var read = false; \
+        var nt = new Proxy(function () {}, { get: function (t, k) { \
+            if (k === 'prototype') { read = true; } return t[k]; } }); \
+        var out = []; \
+        try { Reflect.construct(TA, [], nt); } catch (e) { out.push(e.constructor.name, read); } \
+        var big = new Uint8Array(16777217); \
+        try { Object.keys(big); } catch (e) { out.push(e.constructor.name); } \
+        try { for (var k in big) { break; } } catch (e) { out.push(e.constructor.name); } \
+        try { Object.freeze(new Int8Array(2)); } catch (e) { out.push(e.constructor.name); } \
+        try { Object.seal(new Int8Array(2)); } catch (e) { out.push(e.constructor.name); } \
+        var p = Object.preventExtensions(new Int8Array(2)); \
+        out.push(Object.isFrozen(p), Object.isSealed(p), Object.isFrozen(Object.freeze(new Int8Array(0)))); \
+        out.join()";
+    assert_eq!(
+        eval_in(&mut cx, script).unwrap(),
+        "TypeError,false,RangeError,RangeError,TypeError,TypeError,false,false,true"
+    );
+}
+
 /// Element writes convert with the element type's conversion.
 #[test]
 fn test_typed_array_element_conversions() {

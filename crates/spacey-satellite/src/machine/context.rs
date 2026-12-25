@@ -33,7 +33,7 @@ use crate::machine::realm::{EmbedderData, Intrinsic, Realm};
 use crate::machine::roots::{
     ContextId, Handle, HandleTable, Persistent, PersistentRoots, RootStack,
 };
-use crate::machine::typed_array::is_typed_array;
+use crate::machine::typed_array::{MAX_LISTED_ELEMENTS, is_typed_array, typed_array_of};
 use crate::machine::{
     FunctionData, Gc, Heap, Interner, JsString, Object, ObjectKind, PropertyDescriptor,
     PropertyKey, Symbol, Tracer, Value,
@@ -1409,6 +1409,9 @@ impl Context {
     ) -> JsResult<(Vec<PropertyKey>, HashSet<PropertyKey>)> {
         if let Some(parts) = proxy_parts(obj) {
             return Ok((self.proxy_own_keys(parts)?, HashSet::new()));
+        }
+        if typed_array_of(obj).is_some_and(|data| data.live_length() > MAX_LISTED_ELEMENTS) {
+            return Err(self.throw_error(ErrorKind::Range, "Too many elements to list the keys of"));
         }
         let Some(mut keys) = self.host_own_keys(obj)? else {
             return Ok((self.ordinary_own_keys(obj), HashSet::new()));

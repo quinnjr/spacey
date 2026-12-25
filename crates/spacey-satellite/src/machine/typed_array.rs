@@ -20,6 +20,12 @@ use crate::machine::{Gc, JsResult, Object, ObjectKind, PropertyDescriptor, Prope
 /// this, allocation is not attempted.
 pub(crate) const MAX_BYTE_LENGTH: usize = 1 << 31;
 
+/// The most elements of a typed array whose keys script may list
+/// (`Object.keys`, `Reflect.ownKeys`, `for`-`in`): a list of more throws a
+/// `RangeError`, as one key per element would need memory far beyond the
+/// buffer's.
+pub(crate) const MAX_LISTED_ELEMENTS: usize = 1 << 24;
+
 /// The bytes of an `ArrayBuffer`, `None` once it is detached (ES2015
 /// 24.1.1.3).
 #[derive(Debug, Default)]
@@ -453,7 +459,8 @@ impl Context {
     }
 
     /// The element keys of the typed array `o` (ES2015 9.4.5.6 step 3):
-    /// none for anything else or a detached buffer.
+    /// none for anything else or a detached buffer. Callers that script
+    /// reaches check [`MAX_LISTED_ELEMENTS`] first.
     pub(crate) fn element_keys(o: Gc<Object>) -> Vec<PropertyKey> {
         let Some(data) = typed_array_of(o) else {
             return Vec::new();
