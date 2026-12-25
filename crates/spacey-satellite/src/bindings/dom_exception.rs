@@ -450,7 +450,7 @@ pub(crate) mod tests {
         let mut cx = Context::new();
         let first = in_test_realm(&mut cx, |s| {
             let proto = crate::bindings::interface::interface_prototype(s, &DOM_EXCEPTION).unwrap();
-            let parent = s.prototype_of(proto).unwrap();
+            let parent = s.prototype_of(proto).unwrap().unwrap();
             s.global(parent)
         });
         in_test_realm(&mut cx, |s| {
@@ -463,7 +463,7 @@ pub(crate) mod tests {
                 "true"
             );
             let proto = crate::bindings::interface::interface_prototype(s, &DOM_EXCEPTION).unwrap();
-            let parent = s.prototype_of(proto).unwrap();
+            let parent = s.prototype_of(proto).unwrap().unwrap();
             assert!(!s.strict_equals(first.value(), parent.value()));
         });
     }

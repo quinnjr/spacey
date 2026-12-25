@@ -76,6 +76,7 @@ pub mod interrupt;
 pub(crate) mod object;
 pub(crate) mod promise;
 pub(crate) mod property;
+pub(crate) mod proxy;
 mod realm;
 mod regex;
 pub(crate) mod roots;
@@ -95,8 +96,8 @@ pub(crate) use heap::Heap;
 pub use heap::Tracer;
 pub(crate) use heap::{Gc, Trace};
 pub(crate) use host::{
-    HostClass, HostData, HostDefineFn, HostGetFn, HostGetOwnFn, HostOwnKeysFn, HostQueryFn,
-    HostSetFn,
+    HostClass, HostData, HostDefineFn, HostFlagFn, HostGetFn, HostGetOwnFn, HostOwnKeysFn,
+    HostProtoFn, HostQueryFn, HostSetFn, HostSetProtoFn,
 };
 pub use interp::ScriptOrigin;
 pub use interrupt::{InterruptHandle, InterruptHandler};
@@ -106,10 +107,10 @@ pub(crate) use realm::Realm;
 pub(crate) use roots::Handle;
 pub use scope::{
     AccessorSpec, AnyHostRef, AnyValue, Args, COLLECTED, Class, ConstantSpec, ConstantValue,
-    DefineHook, Descriptor, EMBEDDER_DATA_SLOTS, GlobalHandle, HostFn, HostObject, HostRef,
-    HostRoot, HostView, IntoKey, Key, Kind, Local, MethodSpec, Obj, OwnPropertyHook, PinnedKey,
-    PromiseStatus, RealmHandle, RegistrySlot, Scope, ScriptLocation, Str, Sym, ValueType, ViewFn,
-    WeakHandle, exact_view,
+    DefineHook, Descriptor, EMBEDDER_DATA_SLOTS, ExtensibilityHook, GlobalHandle, HostFn,
+    HostObject, HostRef, HostRoot, HostView, IntoKey, Key, Kind, Local, MethodSpec, Obj,
+    OwnPropertyHook, PinnedKey, PromiseStatus, PrototypeHook, RealmHandle, RegistrySlot, Scope,
+    ScriptLocation, SetPrototypeHook, Str, Sym, ValueType, ViewFn, WeakHandle, exact_view,
 };
 pub(crate) use string::Interner;
 pub(crate) use string::{JsString, Symbol};

@@ -64,9 +64,9 @@ use crate::machine::scope::function::call_host;
 use crate::machine::scope::object::sealed::Sealed;
 use crate::machine::scope::{Descriptor, HostFn, Key, Local, Obj, Scope};
 use crate::machine::{
-    CallArgs, Context, ErrorKind, Gc, HostClass, HostDefineFn, HostGetFn, HostGetOwnFn,
-    HostOwnKeysFn, HostQueryFn, HostSetFn, JsResult, NativeFn, Object, ObjectKind,
-    PropertyDescriptor, PropertyKey, Tracer, Value,
+    CallArgs, Context, ErrorKind, Gc, HostClass, HostDefineFn, HostFlagFn, HostGetFn, HostGetOwnFn,
+    HostOwnKeysFn, HostProtoFn, HostQueryFn, HostSetFn, HostSetProtoFn, JsResult, NativeFn, Object,
+    ObjectKind, PropertyDescriptor, PropertyKey, Tracer, Value,
 };
 
 /// The `get` hook of a [`Class`]: `[[Get]]` of `key` at the host object
@@ -191,6 +191,107 @@ pub type OwnPropertyHook =
 pub type DefineHook =
     for<'s> fn(&mut Scope<'s>, Local<'s, Obj>, Key<'s>, Descriptor<'s>) -> JsResult<Option<bool>>;
 
+/// The `get_prototype_of` hook of a [`Class`]: `[[GetPrototypeOf]]` of the
+/// host object, as an object or `null` local; `None` falls through to the
+/// ordinary prototype. The `set_prototype_of` hook ([`SetPrototypeHook`])
+/// is its partner, given the new prototype (an object or `null`), and
+/// answers whether it was set, or `None` to fall through.
+///
+/// # Examples
+///
+/// An object that always reports `Array.prototype` and refuses changes:
+///
+/// ```
+/// use spacey_satellite::machine::{
+///     Class, Context, HostObject, JsResult, Local, Obj, PrototypeHook, Scope, ScriptOrigin,
+///     SetPrototypeHook,
+/// };
+///
+/// fn get_proto<'s>(s: &mut Scope<'s>, _holder: Local<'s, Obj>) -> JsResult<Option<Local<'s>>> {
+///     let origin = ScriptOrigin { name: "hook", line: 1 };
+///     s.evaluate("Array.prototype", &origin).map(Some)
+/// }
+///
+/// fn set_proto<'s>(
+///     _s: &mut Scope<'s>,
+///     _holder: Local<'s, Obj>,
+///     _proto: Local<'s>,
+/// ) -> JsResult<Option<bool>> {
+///     Ok(Some(false))
+/// }
+///
+/// static GET: PrototypeHook = get_proto;
+/// static SET: SetPrototypeHook = set_proto;
+/// static FIXED: Class = Class {
+///     get_prototype_of: Some(GET),
+///     set_prototype_of: Some(SET),
+///     ..Class::new("Fixed")
+/// };
+///
+/// struct Fixed;
+/// impl HostObject for Fixed {
+///     const CLASS: &'static Class = &FIXED;
+/// }
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// cx.scope(|s| {
+///     let f = s.new_host_object(None, Box::new(Fixed));
+///     let global = s.global_object();
+///     s.set(global, "f", f).unwrap();
+///     let v = s
+///         .evaluate("Array.isArray([]) && f instanceof Array && !Reflect.setPrototypeOf(f, null)", &origin)
+///         .unwrap();
+///     assert_eq!(s.as_boolean(v), Some(true));
+/// });
+/// ```
+pub type PrototypeHook = for<'s> fn(&mut Scope<'s>, Local<'s, Obj>) -> JsResult<Option<Local<'s>>>;
+
+/// The `set_prototype_of` hook of a [`Class`]: see [`PrototypeHook`].
+pub type SetPrototypeHook =
+    for<'s> fn(&mut Scope<'s>, Local<'s, Obj>, Local<'s>) -> JsResult<Option<bool>>;
+
+/// The `is_extensible` and `prevent_extensions` hooks of a [`Class`]:
+/// `[[IsExtensible]]` and `[[PreventExtensions]]` of the host object, the
+/// answer, or `None` to fall through to the ordinary behaviour.
+///
+/// # Examples
+///
+/// An object that can never be made non-extensible:
+///
+/// ```
+/// use spacey_satellite::machine::{
+///     Class, Context, ExtensibilityHook, HostObject, JsResult, Local, Obj, Scope, ScriptOrigin,
+/// };
+///
+/// fn refuse<'s>(_s: &mut Scope<'s>, _holder: Local<'s, Obj>) -> JsResult<Option<bool>> {
+///     Ok(Some(false))
+/// }
+///
+/// static REFUSE: ExtensibilityHook = refuse;
+/// static OPEN: Class = Class { prevent_extensions: Some(REFUSE), ..Class::new("Open") };
+///
+/// struct Open;
+/// impl HostObject for Open {
+///     const CLASS: &'static Class = &OPEN;
+/// }
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// cx.scope(|s| {
+///     let o = s.new_host_object(None, Box::new(Open));
+///     let global = s.global_object();
+///     s.set(global, "o", o).unwrap();
+///     let v = s
+///         .evaluate("!Reflect.preventExtensions(o) && Object.isExtensible(o)", &origin)
+///         .unwrap();
+///     assert_eq!(s.as_boolean(v), Some(true));
+///     assert!(s.evaluate("Object.preventExtensions(o)", &origin).is_err());
+///     s.take_exception();
+/// });
+/// ```
+pub type ExtensibilityHook = for<'s> fn(&mut Scope<'s>, Local<'s, Obj>) -> JsResult<Option<bool>>;
+
 /// A kind of host object: its name, parent class, value slots and hooks.
 ///
 /// Make each class a `static`, not a `const`: a class is identified by its
@@ -283,6 +384,14 @@ pub struct Class {
     /// `[[Construct]]`: makes `new` apply to the objects. The hook gets
     /// `this` as `undefined` and must return an object.
     pub construct: Option<HostFn>,
+    /// `[[GetPrototypeOf]]` (see [`PrototypeHook`]).
+    pub get_prototype_of: Option<PrototypeHook>,
+    /// `[[SetPrototypeOf]]` (see [`PrototypeHook`]).
+    pub set_prototype_of: Option<SetPrototypeHook>,
+    /// `[[IsExtensible]]` (see [`ExtensibilityHook`]).
+    pub is_extensible: Option<ExtensibilityHook>,
+    /// `[[PreventExtensions]]` (see [`ExtensibilityHook`]).
+    pub prevent_extensions: Option<ExtensibilityHook>,
 }
 
 impl Class {
@@ -330,6 +439,10 @@ impl Class {
             define: None,
             call: None,
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         }
     }
 }
@@ -547,6 +660,18 @@ fn lower(class: &'static Class) -> &'static HostClass {
                 define: class.define.map(|_| define_trampoline as HostDefineFn),
                 call: class.call.map(|_| call_trampoline as NativeFn),
                 construct: class.construct.map(|_| construct_trampoline as NativeFn),
+                get_prototype_of: class
+                    .get_prototype_of
+                    .map(|_| get_prototype_trampoline as HostProtoFn),
+                set_prototype_of: class
+                    .set_prototype_of
+                    .map(|_| set_prototype_trampoline as HostSetProtoFn),
+                is_extensible: class
+                    .is_extensible
+                    .map(|_| is_extensible_trampoline as HostFlagFn),
+                prevent_extensions: class
+                    .prevent_extensions
+                    .map(|_| prevent_extensions_trampoline as HostFlagFn),
             }))
         })
 }
@@ -687,6 +812,68 @@ fn define_trampoline(
     let desc = s.root_descriptor(desc);
     s.cx().zeal_point();
     define(&mut s, holder, key, desc)
+}
+
+fn get_prototype_trampoline(
+    cx: &mut Context,
+    holder: Gc<Object>,
+) -> JsResult<Option<Option<Gc<Object>>>> {
+    let hook = hook_class(holder)
+        .get_prototype_of
+        .expect("installed with the hook");
+    let mut s = Scope::enter(cx);
+    let holder = s.root_local(Value::object(holder));
+    s.cx().zeal_point();
+    let Some(proto) = hook(&mut s, holder)? else {
+        return Ok(None);
+    };
+    let proto = s.raw(proto);
+    if proto.is_null() {
+        return Ok(Some(None));
+    }
+    match proto.as_object() {
+        Some(o) => Ok(Some(Some(o))),
+        None => Err(s.cx().throw_error(
+            ErrorKind::Type,
+            "get_prototype_of hook returned neither object nor null",
+        )),
+    }
+}
+
+fn set_prototype_trampoline(
+    cx: &mut Context,
+    holder: Gc<Object>,
+    proto: Option<Gc<Object>>,
+) -> JsResult<Option<bool>> {
+    let hook = hook_class(holder)
+        .set_prototype_of
+        .expect("installed with the hook");
+    let mut s = Scope::enter(cx);
+    let holder = s.root_local(Value::object(holder));
+    let proto = s.root_local(proto.map_or(Value::NULL, Value::object));
+    s.cx().zeal_point();
+    hook(&mut s, holder, proto)
+}
+
+/// Runs the extensibility hook `pick` selects from `holder`'s class.
+fn flag_trampoline(
+    cx: &mut Context,
+    holder: Gc<Object>,
+    pick: fn(&Class) -> Option<ExtensibilityHook>,
+) -> JsResult<Option<bool>> {
+    let hook = pick(hook_class(holder)).expect("installed with the hook");
+    let mut s = Scope::enter(cx);
+    let holder = s.root_local(Value::object(holder));
+    s.cx().zeal_point();
+    hook(&mut s, holder)
+}
+
+fn is_extensible_trampoline(cx: &mut Context, holder: Gc<Object>) -> JsResult<Option<bool>> {
+    flag_trampoline(cx, holder, |c| c.is_extensible)
+}
+
+fn prevent_extensions_trampoline(cx: &mut Context, holder: Gc<Object>) -> JsResult<Option<bool>> {
+    flag_trampoline(cx, holder, |c| c.prevent_extensions)
 }
 
 fn call_trampoline(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
@@ -1282,6 +1469,10 @@ mod tests {
             define: None,
             call: None,
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
         let mut cx = Context::new();
         cx.scope(|s| {

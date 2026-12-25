@@ -46,6 +46,8 @@ pub(crate) mod math;
 pub(crate) mod number;
 pub(crate) mod object;
 pub(crate) mod promise;
+pub(crate) mod proxy;
+pub(crate) mod reflect;
 pub(crate) mod regexp;
 pub(crate) mod string;
 pub(crate) mod string_es2015;
@@ -69,6 +71,8 @@ pub(crate) fn install(cx: &mut Context) {
     generator::install(cx);
     collection::install(cx);
     promise::install(cx);
+    proxy::install(cx);
+    reflect::install(cx);
     math::install(cx);
     json::install(cx);
     date::install(cx);
@@ -321,6 +325,16 @@ pub(crate) fn require_object(cx: &mut Context, v: Value, what: &str) -> JsResult
 /// [`Context::property_key_of`]. The key is not rooted (see [`root_key`]).
 pub(crate) fn to_property_key(cx: &mut Context, v: Value) -> JsResult<PropertyKey> {
     cx.property_key_of(v)
+}
+
+/// A property key as a value: its string (an index as its decimal form)
+/// or its symbol. The result is not rooted.
+pub(crate) fn key_value(cx: &mut Context, key: PropertyKey) -> Value {
+    match key {
+        PropertyKey::String(s) => Value::string(s),
+        PropertyKey::Index(i) => cx.new_string(&i.to_string()),
+        PropertyKey::Symbol(s) => Value::symbol(s),
+    }
 }
 
 /// Roots `key` until the enclosing [`Context::root_scope`] exits; a key made

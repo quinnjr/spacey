@@ -1,8 +1,9 @@
 //! Script-level tests of ES2015 syntax and semantics: lexical scoping, the
 //! syntax of slice 2 (templates, object literals, rest parameters,
 //! `new.target`, function names and kinds) and the iteration of slice 3
-//! (`for`-`of`, destructuring, spread), the standard library of slice 6
-//! and the promises and job queue of slice 7. The
+//! (`for`-`of`, destructuring, spread), the standard library of slice 6,
+//! the promises and job queue of slice 7 and the proxies, realms and host
+//! hooks of slice 8. The
 //! behaviours script can check for itself are in `tests/es6_compliance.js`;
 //! these need several scripts of one realm, garbage collection or the
 //! completion value.
@@ -2259,4 +2260,156 @@ fn test_run_jobs_from_script_does_nothing() {
     assert_eq!(pending, Some(1.0));
     cx.scope(|s| s.run_jobs()).unwrap();
     cx.scope(|s| assert_eq!(s.pending_jobs(), 0));
+}
+
+/// Proxy traps that allocate, run under collection at every point.
+#[test]
+fn test_proxy_traps_survive_gc_zeal() {
+    let mut cx = Context::new();
+    cx.set_gc_zeal(1);
+    let script = "var log = []; \
+        var handler = { \
+            get: function (t, k, r) { log.push(String(k)); return Reflect.get(t, k, r); }, \
+            ownKeys: function (t) { return Reflect.ownKeys(t).concat(['extra']); }, \
+            getOwnPropertyDescriptor: function (t, k) { \
+                return k === 'extra' ? { value: 1, enumerable: true, configurable: true } \
+                    : Reflect.getOwnPropertyDescriptor(t, k); }, \
+            apply: function (t, self, args) { return args.map(String).join('+'); } \
+        }; \
+        var p = new Proxy(function () {}, handler); \
+        p.a = 1; \
+        var keys = Object.keys(p).join(); \
+        [keys, p(1, 2), p.a, log.join()].join(' | ')";
+    assert_eq!(eval_in(&mut cx, script).unwrap(), "a,extra | 1+2 | 1 | a");
+}
+
+/// The revoke function holds its proxy until it is called; then the proxy
+/// can be collected.
+#[test]
+fn test_revoke_releases_the_proxy() {
+    let mut cx = Context::new();
+    let origin = crate::machine::ScriptOrigin {
+        name: "t.js",
+        line: 1,
+    };
+    let weak = cx.scope(|s| {
+        let v = s
+            .evaluate(
+                "var r = Proxy.revocable({}, {}); var revoke = r.revoke; var proxy = r.proxy; \
+                 r = null; proxy",
+                &origin,
+            )
+            .unwrap();
+        let proxy = s.to_object_local(v).unwrap();
+        let weak = s.weak(proxy);
+        s.evaluate("proxy = null;", &origin).unwrap();
+        weak
+    });
+    cx.scope(|s| s.collect_garbage());
+    assert!(!weak.is_cleared(), "the revoke function keeps the proxy");
+    cx.scope(|s| {
+        s.evaluate("revoke();", &origin).unwrap();
+        s.collect_garbage();
+    });
+    assert!(weak.is_cleared(), "a revoked proxy is no longer held");
+}
+
+/// GetPrototypeFromConstructor falls back to the default prototype of the
+/// new target's realm (ES2015 9.1.14 step 4).
+#[test]
+fn test_proto_from_constructor_uses_the_new_target_realm() {
+    let mut cx = Context::new();
+    let origin = crate::machine::ScriptOrigin {
+        name: "t.js",
+        line: 1,
+    };
+    let same = cx.scope(|s| {
+        let other = s.create_realm();
+        let f = s.enter_realm(&other, |n| {
+            let f = n
+                .evaluate("var F = function () {}; F.prototype = null; F", &origin)
+                .unwrap();
+            let f = n.to_object_local(f).unwrap();
+            n.global(f)
+        });
+        let f = s.local(&f);
+        let global = s.global_object();
+        s.set(global, "F", f).unwrap();
+        let v = s
+            .evaluate(
+                "var a = Reflect.construct(Array, [], F); \
+                 var m = Reflect.construct(Map, [], F); \
+                 var o = Reflect.construct(function () {}, [], F); \
+                 [Object.getPrototypeOf(a) !== Array.prototype, \
+                  Array.isArray(a), \
+                  Object.getPrototypeOf(m) !== Map.prototype, \
+                  Object.getPrototypeOf(o) !== Object.prototype].join()",
+                &origin,
+            )
+            .unwrap();
+        s.to_rust_string(v).unwrap()
+    });
+    assert_eq!(same, "true,true,true,true");
+}
+
+/// A host class's prototype hooks answer `Object.getPrototypeOf`,
+/// `instanceof`, inherited reads and `Object.setPrototypeOf`.
+#[test]
+fn test_host_prototype_hooks_drive_lookups() {
+    use crate::machine::{
+        Class, ExtensibilityHook, HostObject, JsResult, Local, Obj, PrototypeHook, Scope,
+        SetPrototypeHook,
+    };
+
+    fn get_proto<'s>(s: &mut Scope<'s>, _h: Local<'s, Obj>) -> JsResult<Option<Local<'s>>> {
+        let origin = crate::machine::ScriptOrigin {
+            name: "hook",
+            line: 1,
+        };
+        s.evaluate("hostProto", &origin).map(Some)
+    }
+    fn set_proto<'s>(
+        _s: &mut Scope<'s>,
+        _h: Local<'s, Obj>,
+        _p: Local<'s>,
+    ) -> JsResult<Option<bool>> {
+        Ok(Some(false))
+    }
+    fn not_extensible<'s>(_s: &mut Scope<'s>, _h: Local<'s, Obj>) -> JsResult<Option<bool>> {
+        Ok(Some(false))
+    }
+    static GET: PrototypeHook = get_proto;
+    static SET: SetPrototypeHook = set_proto;
+    static FLAG: ExtensibilityHook = not_extensible;
+    static HOOKED: Class = Class {
+        get_prototype_of: Some(GET),
+        set_prototype_of: Some(SET),
+        is_extensible: Some(FLAG),
+        ..Class::new("Hooked")
+    };
+    struct Hooked;
+    impl HostObject for Hooked {
+        const CLASS: &'static Class = &HOOKED;
+    }
+
+    let mut cx = Context::new();
+    let origin = crate::machine::ScriptOrigin {
+        name: "t.js",
+        line: 1,
+    };
+    let result = cx.scope(|s| {
+        let h = s.new_host_object(None, Box::new(Hooked));
+        let global = s.global_object();
+        s.set(global, "h", h).unwrap();
+        let v = s
+            .evaluate(
+                "function K() {} K.prototype.greet = 'hi'; var hostProto = K.prototype; \
+                 [Object.getPrototypeOf(h) === K.prototype, h instanceof K, h.greet, \
+                  'greet' in h, Reflect.setPrototypeOf(h, null), Object.isExtensible(h)].join()",
+                &origin,
+            )
+            .unwrap();
+        s.to_rust_string(v).unwrap()
+    });
+    assert_eq!(result, "true,true,hi,true,false,false");
 }

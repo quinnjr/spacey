@@ -72,12 +72,6 @@ fn wrapper_of(v: Value) -> Option<Wrapper> {
     }
 }
 
-/// Whether `v` is an array (`[[Class]]` "Array").
-fn is_array(v: Value) -> bool {
-    v.as_object()
-        .is_some_and(|o| matches!(&*o.kind(), ObjectKind::Array))
-}
-
 /// The string value of a property key, as passed to a reviver, replacer or
 /// `toJSON`.
 fn key_string(cx: &mut Context, key: PropertyKey) -> Value {
@@ -159,7 +153,7 @@ fn walk(cx: &mut Context, reviver: Value, holder: Gc<Object>, key: PropertyKey) 
         let value = cx.get(holder, key)?;
         cx.root(value);
         if let Some(o) = value.as_object() {
-            if is_array(value) {
+            if cx.is_array_value(value)? {
                 // One index at a time: a `length` set by the reviver may be
                 // huge, and the walk must stay interruptible.
                 for i in 0..length_of(cx, o)? {
@@ -512,7 +506,9 @@ fn stringify(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let replacer = args.get(1);
         if cx.is_callable(replacer) {
             s.replacer = replacer;
-        } else if let Some(list) = replacer.as_object().filter(|_| is_array(replacer)) {
+        } else if let Some(list) = replacer.as_object()
+            && cx.is_array_value(replacer)?
+        {
             s.property_list = Some(property_list(cx, list)?);
         }
         s.gap = gap(cx, args.get(2))?;
@@ -657,7 +653,7 @@ impl Serializer {
         } else if let Some(o) = value.as_object()
             && !cx.is_callable(value)
         {
-            if is_array(value) {
+            if cx.is_array_value(value)? {
                 self.serialize_array(cx, o, out)?;
             } else {
                 self.serialize_object(cx, o, out)?;

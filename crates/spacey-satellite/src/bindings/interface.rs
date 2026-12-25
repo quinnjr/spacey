@@ -336,7 +336,8 @@ fn create_interface(s: &mut Scope<'_>, spec: &'static InterfaceSpec) -> JsResult
     let object = s.new_function(spec.name, arity, call_interface_object, &[data.value()]);
     if let Some(parent) = spec.parent {
         let parent_object = interface_object(s, parent)?;
-        s.set_prototype_of(object, Some(parent_object));
+        let set = s.set_prototype_of(object, Some(parent_object))?;
+        debug_assert!(set, "a fresh function takes any prototype");
     }
 
     let desc = Descriptor {
@@ -1473,7 +1474,7 @@ mod tests {
             assert!(s.strict_equals(p1.value(), p2.value()));
             assert!(s.strict_equals(o1.value(), o2.value()));
             let base = interface_prototype(s, &BASE).unwrap();
-            let parent = s.prototype_of(p1).unwrap();
+            let parent = s.prototype_of(p1).unwrap().unwrap();
             assert!(s.strict_equals(base.value(), parent.value()));
         });
     }

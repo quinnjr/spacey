@@ -60,7 +60,10 @@ mod object;
 mod view;
 
 pub(crate) use class::TypedHost;
-pub use class::{Class, DefineHook, HostObject, OwnPropertyHook};
+pub use class::{
+    Class, DefineHook, ExtensibilityHook, HostObject, OwnPropertyHook, PrototypeHook,
+    SetPrototypeHook,
+};
 pub use embedder::{EMBEDDER_DATA_SLOTS, RealmHandle};
 pub(crate) use function::call_host;
 pub use function::{Args, HostFn};
@@ -702,7 +705,7 @@ impl<'s> Scope<'s> {
     ///     let proto = s.error_prototype(ErrorKind::Error);
     ///     assert!(s.strict_equals(proto.value(), original));
     ///     let range = s.error_prototype(ErrorKind::Range);
-    ///     let parent = s.prototype_of(range).unwrap();
+    ///     let parent = s.prototype_of(range).unwrap().unwrap();
     ///     assert!(s.strict_equals(parent.value(), proto.value()));
     /// });
     /// ```

@@ -118,6 +118,8 @@ pub(crate) enum ObjectKind {
     /// State the promise built-ins share between functions they make,
     /// never seen by script.
     PromiseRecord(Box<PromiseRecord>),
+    /// A proxy exotic object (ES2015 9.5).
+    Proxy(Box<crate::machine::proxy::ProxyData>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -357,6 +359,9 @@ pub(crate) struct Object {
     /// The `length` of an array object; unused otherwise.
     array_length: Cell<u32>,
     array_length_writable: Cell<bool>,
+    /// Whether the prototype can never change (an immutable prototype
+    /// exotic object, ES2016 9.4.7: `Object.prototype`).
+    immutable_prototype: Cell<bool>,
 }
 
 impl std::fmt::Debug for Object {
@@ -422,7 +427,14 @@ impl Object {
             props: RefCell::new(Props::default()),
             array_length: Cell::new(0),
             array_length_writable: Cell::new(true),
+            immutable_prototype: Cell::new(false),
         }
+    }
+
+    /// Makes the object an immutable prototype exotic object (ES2016
+    /// 9.4.7): [`Object::set_prototype`] refuses every change from now on.
+    pub(crate) fn make_prototype_immutable(&self) {
+        self.immutable_prototype.set(true);
     }
 
     /// Borrows the object's kind.
@@ -474,7 +486,7 @@ impl Object {
         if proto == self.proto.get() {
             return true;
         }
-        if !self.extensible.get() {
+        if !self.extensible.get() || self.immutable_prototype.get() {
             return false;
         }
         let mut cursor = proto;
@@ -930,6 +942,7 @@ impl Trace for Object {
             ObjectKind::WeakMap(_) | ObjectKind::WeakSet(_) => {}
             ObjectKind::Promise(data) => data.trace(tracer),
             ObjectKind::PromiseRecord(data) => data.trace(tracer),
+            ObjectKind::Proxy(data) => data.trace(tracer),
             ObjectKind::Ordinary
             | ObjectKind::Array
             | ObjectKind::Error(_)

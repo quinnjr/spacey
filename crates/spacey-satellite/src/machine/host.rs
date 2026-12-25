@@ -125,6 +125,19 @@ pub(crate) type HostGetOwnFn =
 pub(crate) type HostDefineFn =
     fn(&mut Context, Gc<Object>, PropertyKey, PropertyDescriptor) -> JsResult<Option<bool>>;
 
+/// A [`HostClass::get_prototype_of`] hook: the prototype (`Some(None)` for
+/// `null`), or `None` to fall through to the ordinary one.
+pub(crate) type HostProtoFn = fn(&mut Context, Gc<Object>) -> JsResult<Option<Option<Gc<Object>>>>;
+
+/// A [`HostClass::set_prototype_of`] hook: whether the prototype was set,
+/// or `None` to fall through.
+pub(crate) type HostSetProtoFn =
+    fn(&mut Context, Gc<Object>, Option<Gc<Object>>) -> JsResult<Option<bool>>;
+
+/// A [`HostClass::is_extensible`] or [`HostClass::prevent_extensions`]
+/// hook: the answer, or `None` to fall through.
+pub(crate) type HostFlagFn = fn(&mut Context, Gc<Object>) -> JsResult<Option<bool>>;
+
 /// The hooks and layout shared by the host objects of one kind.
 ///
 /// Make each class a `static`, not a `const`: a class is identified by its
@@ -272,6 +285,14 @@ pub(crate) struct HostClass {
     pub call: Option<NativeFn>,
     /// `[[Construct]]`: makes `new` apply to the objects.
     pub construct: Option<NativeFn>,
+    /// `[[GetPrototypeOf]]`; `None` falls through.
+    pub get_prototype_of: Option<HostProtoFn>,
+    /// `[[SetPrototypeOf]]`; `None` falls through.
+    pub set_prototype_of: Option<HostSetProtoFn>,
+    /// `[[IsExtensible]]`; `None` falls through.
+    pub is_extensible: Option<HostFlagFn>,
+    /// `[[PreventExtensions]]`; `None` falls through.
+    pub prevent_extensions: Option<HostFlagFn>,
 }
 
 impl fmt::Debug for HostClass {
@@ -653,6 +674,52 @@ impl Context {
         self.run_hook(&[Value::object(obj)], Some(key), |cx| delete(cx, obj, key))
     }
 
+    /// The `get_prototype_of` hook of `obj`.
+    pub(crate) fn host_get_prototype_of(
+        &mut self,
+        obj: Gc<Object>,
+    ) -> JsResult<Option<Option<Gc<Object>>>> {
+        let Some(hook) = host_class_of(obj).and_then(|c| c.get_prototype_of) else {
+            return Ok(None);
+        };
+        self.run_hook(&[Value::object(obj)], None, |cx| hook(cx, obj))
+    }
+
+    /// The `set_prototype_of` hook of `obj`.
+    pub(crate) fn host_set_prototype_of(
+        &mut self,
+        obj: Gc<Object>,
+        proto: Option<Gc<Object>>,
+    ) -> JsResult<Option<bool>> {
+        let Some(hook) = host_class_of(obj).and_then(|c| c.set_prototype_of) else {
+            return Ok(None);
+        };
+        let proto_value = proto.map_or(Value::NULL, Value::object);
+        self.run_hook(&[Value::object(obj), proto_value], None, |cx| {
+            hook(cx, obj, proto)
+        })
+    }
+
+    /// The `is_extensible` (or, with `prevent`, `prevent_extensions`) hook
+    /// of `obj`.
+    pub(crate) fn host_extensibility(
+        &mut self,
+        obj: Gc<Object>,
+        prevent: bool,
+    ) -> JsResult<Option<bool>> {
+        let hook = host_class_of(obj).and_then(|c| {
+            if prevent {
+                c.prevent_extensions
+            } else {
+                c.is_extensible
+            }
+        });
+        let Some(hook) = hook else {
+            return Ok(None);
+        };
+        self.run_hook(&[Value::object(obj)], None, |cx| hook(cx, obj))
+    }
+
     /// The keys the `own_keys` hook of `obj` appends, without duplicates;
     /// `None` when there is no hook. The keys are not rooted.
     pub(crate) fn host_own_keys(&mut self, obj: Gc<Object>) -> JsResult<Option<Vec<PropertyKey>>> {
@@ -821,6 +888,10 @@ mod tests {
         define: None,
         call: None,
         construct: None,
+        get_prototype_of: None,
+        set_prototype_of: None,
+        is_extensible: None,
+        prevent_extensions: None,
     };
 
     /// A node without property hooks, with two slots.
@@ -845,6 +916,10 @@ mod tests {
         name: "Callable",
         call: Some(double),
         construct: Some(make),
+        get_prototype_of: None,
+        set_prototype_of: None,
+        is_extensible: None,
+        prevent_extensions: None,
         ..BASE
     };
 
@@ -859,6 +934,10 @@ mod tests {
     static BAD_CONSTRUCTOR: HostClass = HostClass {
         name: "Bad",
         construct: Some(double),
+        get_prototype_of: None,
+        set_prototype_of: None,
+        is_extensible: None,
+        prevent_extensions: None,
         ..BASE
     };
 
@@ -1565,6 +1644,10 @@ mod tests {
             define: None,
             call: None,
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
         let mut cx = Context::new();
         // SAFETY: a static class whose hooks never read the (null) private.
@@ -1753,6 +1836,10 @@ mod tests {
             define: None,
             call: None,
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
 
         let mut cx = Context::new();
@@ -1789,6 +1876,10 @@ mod tests {
             define: None,
             call: None,
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
 
         let mut cx = Context::new();
@@ -1827,6 +1918,10 @@ mod tests {
             define: None,
             call: None,
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
 
         let finalized = Rc::new(Cell::new(0));
@@ -1860,6 +1955,10 @@ mod tests {
             define: None,
             call: None,
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
 
         let mut cx = Context::new();
@@ -1892,6 +1991,10 @@ mod tests {
             define: None,
             call: None,
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
         static B: HostClass = HostClass {
             name: "B",
@@ -1907,6 +2010,10 @@ mod tests {
             define: None,
             call: None,
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
 
         let mut cx = Context::new();

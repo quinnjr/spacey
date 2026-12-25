@@ -86,8 +86,8 @@ use std::collections::HashSet;
 use crate::machine::builtins::{define_hidden, define_method, root_key};
 use crate::machine::context::is_callable;
 use crate::machine::{
-    CallArgs, Context, ErrorKind, Gc, JsResult, Object, ObjectKind, PropertyDescriptor,
-    PropertyKey, Value, WellKnown,
+    CallArgs, Context, ErrorKind, Gc, JsResult, Object, PropertyDescriptor, PropertyKey, Value,
+    WellKnown,
 };
 
 /// Defines the global `YAML` object.
@@ -195,7 +195,7 @@ fn walk(
     {
         cx.root(value);
         let mut keys: Vec<PropertyKey> = Vec::new();
-        if matches!(*object.kind(), ObjectKind::Array) {
+        if cx.is_array_value(value)? {
             let length_key = cx.key("length");
             let length = cx.get(object, length_key)?;
             let length = cx.to_uint32(length)?;
@@ -204,7 +204,7 @@ fn walk(
                 cx.check_interrupt()?;
                 let key = PropertyKey::Index(i);
                 let revived = walk(cx, object, key, reviver, visited)?;
-                set_or_delete(object, key, revived);
+                set_or_delete(cx, object, key, revived)?;
             }
         } else {
             let (own, listed) = cx.own_keys_listed(object)?;
@@ -224,7 +224,7 @@ fn walk(
         for key in keys {
             cx.check_interrupt()?;
             let revived = walk(cx, object, key, reviver, visited)?;
-            set_or_delete(object, key, revived);
+            set_or_delete(cx, object, key, revived)?;
         }
     }
     let name = match key {
@@ -235,14 +235,30 @@ fn walk(
     cx.call(reviver, Value::object(holder), &[name, value])
 }
 
-/// Stores a revived value, or deletes the property for `undefined` (both
-/// may fail silently, as in `JSON.parse`).
-fn set_or_delete(object: Gc<Object>, key: PropertyKey, value: Value) {
-    if value.is_undefined() {
-        object.delete_own(key);
-    } else {
-        object.define_own_property(key, PropertyDescriptor::data(value, true, true, true));
-    }
+/// Stores a revived value, or deletes the property for `undefined`, through
+/// `[[Delete]]` and `[[DefineOwnProperty]]` (both may fail silently, as in
+/// `JSON.parse`; a proxy's trap may throw).
+fn set_or_delete(
+    cx: &mut Context,
+    object: Gc<Object>,
+    key: PropertyKey,
+    value: Value,
+) -> JsResult<()> {
+    cx.root_scope(|cx| {
+        cx.root(Value::object(object));
+        cx.root(value);
+        root_key(cx, key);
+        if value.is_undefined() {
+            cx.delete(object, key)?;
+        } else {
+            cx.define_property(
+                object,
+                key,
+                PropertyDescriptor::data(value, true, true, true),
+            )?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

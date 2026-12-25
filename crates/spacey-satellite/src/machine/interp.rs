@@ -2822,7 +2822,12 @@ impl Context {
                         names.push(name);
                     }
                 }
-                cursor = o.prototype();
+                // ES2020 EnumerateObjectProperties: a proxy's chain comes
+                // from its `getPrototypeOf` trap.
+                cursor = cx.get_prototype_of(o)?;
+                if let Some(next) = cursor {
+                    cx.root(Value::object(next));
+                }
             }
             Ok(names)
         })?;

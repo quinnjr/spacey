@@ -755,6 +755,102 @@ line2`, "line1\nline2", "templates may span lines");
 })();
 
 // =============================================================================
+// Section 8: Proxy and Reflect (9.5, 26.1, 26.2)
+// =============================================================================
+
+(function () {
+    var log = [];
+    var target = { a: 1 };
+    var p = new Proxy(target, {
+        get: function (t, k, r) { log.push("get " + String(k)); return k === "b" ? 2 : Reflect.get(t, k, r); },
+        has: function (t, k) { log.push("has " + String(k)); return k === "b" || Reflect.has(t, k); },
+        set: function (t, k, v, r) { log.push("set " + String(k)); return Reflect.set(t, k, v, r); },
+        deleteProperty: function (t, k) { log.push("delete " + String(k)); return Reflect.deleteProperty(t, k); }
+    });
+    assertEqual(p.a + p.b, 3, "the get trap answers reads");
+    assert("b" in p && !("c" in p), "the has trap answers in");
+    p.c = 3;
+    assertEqual(target.c, 3, "with no handler result the set trap forwards");
+    assert(delete p.c && !("c" in target), "the deleteProperty trap");
+    assertEqual(log.join(), "get a,get b,has b,has c,set c,delete c", "traps run in order");
+
+    var empty = new Proxy({ x: 1 }, {});
+    assertEqual(empty.x, 1, "a missing trap forwards to the target");
+    assertEqual(Object.keys(new Proxy({ k: 1, j: 2 }, {})).join(), "k,j", "keys through ownKeys");
+    assertEqual(Object.prototype.toString.call(new Proxy([], {})), "[object Array]", "toString sees an array target");
+    assert(Array.isArray(new Proxy([], {})), "IsArray looks through proxies");
+
+    var fn = new Proxy(function (a, b) { return a + b; }, {
+        apply: function (t, self, args) { return t.apply(self, args) * 10; }
+    });
+    assertEqual(typeof fn, "function", "a callable proxy is a function");
+    assertEqual(fn(1, 2), 30, "the apply trap");
+    var C = new Proxy(function () {}, {
+        construct: function (t, args, nt) { return { args: args.length, nt: nt === C }; }
+    });
+    var made = new C(1, 2);
+    assert(made.args === 2 && made.nt, "the construct trap gets the arguments and new.target");
+    assertThrows(TypeError, function () { new (new Proxy({}, {}))(); }, "a proxy of a non-constructor is no constructor");
+
+    var frozen = Object.freeze({ k: 1 });
+    var liar = new Proxy(frozen, { get: function () { return 2; } });
+    assertThrows(TypeError, function () { return liar.k; }, "get must report a frozen value");
+    var lying = new Proxy({}, { getPrototypeOf: function () { return 1; } });
+    assertThrows(TypeError, function () { Object.getPrototypeOf(lying); }, "getPrototypeOf must return an object or null");
+    var dup = new Proxy({}, { ownKeys: function () { return ["a", "a"]; } });
+    assertThrows(TypeError, function () { Reflect.ownKeys(dup); }, "ownKeys must not repeat a key");
+
+    var r = Proxy.revocable({}, {});
+    r.revoke();
+    assertThrows(TypeError, function () { return r.proxy.x; }, "a revoked proxy throws");
+    assertThrows(TypeError, function () { Array.isArray(r.proxy); }, "IsArray of a revoked proxy throws");
+    assertEqual(r.revoke(), undefined, "revoking twice does nothing");
+    assertThrows(TypeError, function () { Proxy({}, {}); }, "Proxy needs new");
+    assert(!("prototype" in Proxy), "Proxy has no prototype");
+
+    var proto = { inherited: "yes" };
+    var viaProxy = Object.create(new Proxy(proto, {}));
+    assertEqual(viaProxy.inherited, "yes", "a proxy as a prototype answers lookups");
+    var seen;
+    var receiverProto = new Proxy({}, { set: function (t, k, v, rcv) { seen = rcv; return true; } });
+    var child = Object.create(receiverProto);
+    child.z = 1;
+    assert(seen === child, "a proxy prototype's set trap gets the receiver");
+
+    var keys = [];
+    for (var k in new Proxy({ one: 1, two: 2 }, {})) { keys.push(k); }
+    assertEqual(keys.join(), "one,two", "for-in over a proxy");
+    var withLog = [];
+    var scope = new Proxy({ v: 5 }, { has: function (t, key) { withLog.push(key); return key in t; } });
+    with (scope) { assertEqual(v, 5, "with reads through a proxy"); }
+    assert(withLog.indexOf("v") >= 0, "with asks the has trap");
+
+    // Reflect
+    assertEqual(Reflect.apply(Math.max, null, [1, 3, 2]), 3, "Reflect.apply");
+    function F() { this.nt = new.target; }
+    function G() {}
+    var g = Reflect.construct(F, [], G);
+    assert(g.nt === G && Object.getPrototypeOf(g) === G.prototype, "Reflect.construct with newTarget");
+    var o = {};
+    assert(Reflect.defineProperty(o, "x", { value: 1 }), "Reflect.defineProperty returns true");
+    assert(!Reflect.defineProperty(Object.freeze({}), "x", { value: 1 }), "Reflect.defineProperty returns false");
+    assertEqual(Reflect.getOwnPropertyDescriptor(o, "x").writable, false, "Reflect.getOwnPropertyDescriptor");
+    assert(Reflect.has(o, "x") && !Reflect.deleteProperty(o, "x"), "Reflect.has and deleteProperty");
+    var getterHolder = { get who() { return this; } };
+    var other = {};
+    assert(Reflect.get(getterHolder, "who", other) === other, "Reflect.get passes the receiver");
+    assert(Reflect.set({}, "y", 1, other) && other.y === 1, "Reflect.set passes the receiver");
+    assertEqual(Reflect.ownKeys({ b: 1, [Symbol.iterator]: 2 }).length, 2, "Reflect.ownKeys includes symbols");
+    var sealed = {};
+    assert(Reflect.preventExtensions(sealed) && !Reflect.isExtensible(sealed), "Reflect.preventExtensions");
+    assert(!Reflect.setPrototypeOf(sealed, null), "Reflect.setPrototypeOf fails on a non-extensible object");
+    assert(Reflect.getPrototypeOf([]) === Array.prototype, "Reflect.getPrototypeOf");
+    assert(!Reflect.setPrototypeOf(Object.prototype, {}), "Object.prototype's prototype is immutable");
+    assertThrows(TypeError, function () { Reflect.get(1, "x"); }, "Reflect needs an object target");
+    assertEqual(typeof Reflect.enumerate, "undefined", "Reflect.enumerate is gone (ES2016)");
+})();
+
+// =============================================================================
 // Final Summary
 // =============================================================================
 function summarize() {

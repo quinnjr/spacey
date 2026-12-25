@@ -52,6 +52,10 @@ enum TargetReference<'a> {
     Computed,
     /// `[this, key, base]`, for `SuperSet`.
     Super,
+    /// `[base]`: the `with` object `WithBase` found to have the name, or
+    /// `undefined` for the binding (ES2015 13.3.3.6 step 2 resolves the
+    /// binding before the value is read).
+    WithName(&'a str),
 }
 
 impl Compiler<'_> {
@@ -139,10 +143,10 @@ impl Compiler<'_> {
         mode: PatternMode,
         fetch: &mut dyn FnMut(&mut Self, usize) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let reference = self.compile_target_reference(&element.target)?;
+        let reference = self.pattern_reference(&element.target, mode)?;
         let above = match reference {
             TargetReference::None => 0,
-            TargetReference::Named(_) => 1,
+            TargetReference::Named(_) | TargetReference::WithName(..) => 1,
             TargetReference::Computed => 2,
             TargetReference::Super => 3,
         };
@@ -186,6 +190,7 @@ impl Compiler<'_> {
                 self.emit(Instruction::simple(OpCode::Pop));
                 Ok(())
             }
+            TargetReference::WithName(name) => self.store_with_name(name),
         }
     }
 
@@ -220,6 +225,63 @@ impl Compiler<'_> {
                 TargetReference::Computed
             }
         })
+    }
+
+    /// The reference of a pattern element's target: a member target's
+    /// (see [`Compiler::compile_target_reference`]) or a name's that a
+    /// `with` object may shadow (see [`Compiler::with_name_reference`]).
+    #[inline(never)]
+    fn pattern_reference<'p>(
+        &mut self,
+        target: &'p Pattern,
+        mode: PatternMode,
+    ) -> Result<TargetReference<'p>, Error> {
+        match target {
+            Pattern::Identifier(id) if mode != PatternMode::Init => {
+                self.with_name_reference(&id.name, mode)
+            }
+            _ => self.compile_target_reference(target),
+        }
+    }
+
+    /// The reference of a name target that a `with` object may shadow:
+    /// `WithBase` before the value is read (`[] -> [base]`), or nothing
+    /// when no `with` encloses it. Kept out of line so the recursive
+    /// pattern functions keep small frames.
+    #[inline(never)]
+    fn with_name_reference<'p>(
+        &mut self,
+        name: &'p str,
+        mode: PatternMode,
+    ) -> Result<TargetReference<'p>, Error> {
+        if mode == PatternMode::Var {
+            self.check_var_hoisting(name)?;
+        }
+        self.check_strict_assignment(name)?;
+        let (_, withs) = self.resolve(name)?;
+        if withs == 0 {
+            return Ok(TargetReference::None);
+        }
+        let idx = self.string_constant(name);
+        self.emit(Instruction::with_operand(
+            OpCode::WithBase,
+            Operand::With {
+                name: idx,
+                count: withs,
+            },
+        ));
+        Ok(TargetReference::WithName(name))
+    }
+
+    /// `[base, value] -> []`: stores a name target's value through the
+    /// reference [`Compiler::with_name_reference`] made.
+    #[inline(never)]
+    fn store_with_name(&mut self, name: &str) -> Result<(), Error> {
+        // The scope is the one the reference was made in: the same binding.
+        let (binding, _) = self.resolve(name)?;
+        self.emit_store_to_with_base(binding, name)?;
+        self.emit(Instruction::simple(OpCode::Pop));
+        Ok(())
     }
 
     /// An object pattern (ES2015 12.14.5.2, 13.3.3.5): `[value] -> []`.
