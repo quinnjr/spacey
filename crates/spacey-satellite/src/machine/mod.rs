@@ -74,6 +74,7 @@ pub(crate) mod host;
 pub(crate) mod interp;
 pub mod interrupt;
 pub(crate) mod object;
+pub(crate) mod promise;
 pub(crate) mod property;
 mod realm;
 mod regex;
@@ -107,8 +108,8 @@ pub use scope::{
     AccessorSpec, AnyHostRef, AnyValue, Args, COLLECTED, Class, ConstantSpec, ConstantValue,
     DefineHook, Descriptor, EMBEDDER_DATA_SLOTS, GlobalHandle, HostFn, HostObject, HostRef,
     HostRoot, HostView, IntoKey, Key, Kind, Local, MethodSpec, Obj, OwnPropertyHook, PinnedKey,
-    RealmHandle, RegistrySlot, Scope, ScriptLocation, Str, Sym, ValueType, ViewFn, WeakHandle,
-    exact_view,
+    PromiseStatus, RealmHandle, RegistrySlot, Scope, ScriptLocation, Str, Sym, ValueType, ViewFn,
+    WeakHandle, exact_view,
 };
 pub(crate) use string::Interner;
 pub(crate) use string::{JsString, Symbol};

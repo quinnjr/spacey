@@ -13,8 +13,19 @@
 //! - `global` is the realm's global object; `gc()` collects garbage.
 //! - `detachArrayBuffer` throws a `TypeError` (there are no array buffers
 //!   yet) and `agent` is empty (blocking agents are not supported).
+//!
+//! [`install_print`] adds the global `print` that `$DONE` (the harness's
+//! `doneprintHandle.js`) reports an asynchronous test's end with.
 
-use spacey_satellite::{Args, ErrorKind, JsResult, Local, Obj, Scope, ScriptOrigin};
+use spacey_satellite::{
+    Args, ErrorKind, GlobalHandle, JsResult, Local, Obj, Scope, ScriptOrigin, ValueType,
+};
+
+/// What an asynchronous test prints when it passes.
+pub const ASYNC_COMPLETE: &str = "Test262:AsyncTestComplete";
+
+/// The start of what an asynchronous test prints when it fails.
+pub const ASYNC_FAILURE: &str = "Test262:AsyncTestFailure:";
 
 /// The name scripts run by `$262.evalScript` are reported under.
 const EVAL_SCRIPT_ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
@@ -41,6 +52,42 @@ pub fn install<'s>(s: &mut Scope<'s>) -> Local<'s, Obj> {
     set(s, host, "agent", agent.value());
     set(s, global, "$262", host.value());
     host
+}
+
+/// Defines the global `print(message)` and returns the object whose `line`
+/// property keeps the first `Test262:Async...` line printed.
+pub fn install_print(s: &mut Scope<'_>) -> GlobalHandle<Obj> {
+    let global = s.global_object();
+    let holder = s.new_object();
+    let print = s.new_function("print", 1, print, &[holder.value()]);
+    set(s, global, "print", print.value());
+    s.global(holder)
+}
+
+/// The line [`install_print`]'s holder kept, if any.
+pub fn printed_line(s: &mut Scope<'_>, holder: &GlobalHandle<Obj>) -> Option<String> {
+    let holder = s.local(holder);
+    let line = s.get(holder, "line").ok()?;
+    if s.type_of(line) == ValueType::Undefined {
+        return None;
+    }
+    s.to_rust_string(line).ok()
+}
+
+/// `print(message)`: keeps the first asynchronous test result line.
+fn print<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+    let line = s.to_rust_string(args.get(0))?;
+    if line.starts_with("Test262:Async") {
+        let holder = s
+            .to_object_local(args.slot(0))
+            .expect("slot 0 holds the holder");
+        let kept = s.get(holder, "line")?;
+        if s.type_of(kept) == ValueType::Undefined {
+            let line = s.string(&line);
+            set(s, holder, "line", line.value());
+        }
+    }
+    Ok(s.undefined())
 }
 
 /// Sets `obj[name]`, which cannot fail on the plain objects used here.

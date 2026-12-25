@@ -57,6 +57,9 @@ function assertThrows(ErrorType, fn, message) {
     fail(message + " (did not throw)");
 }
 
+// Promises of checks that finish in later jobs; the summary waits for them.
+var asyncTests = [];
+
 // Passes when `source` is rejected with a SyntaxError.
 function assertSyntaxError(source, message) {
     assertThrows(SyntaxError, function () { eval(source); }, message);
@@ -685,18 +688,92 @@ line2`, "line1\nline2", "templates may span lines");
 })();
 
 // =============================================================================
+// Section 7: Promises (8.4, 25.4)
+// =============================================================================
+
+(function () {
+    var order = [];
+    Promise.resolve().then(function () { order.push("job"); });
+    order.push("sync");
+    assertEqual(order.join(), "sync", "reactions wait for the job queue");
+
+    assertEqual(Object.prototype.toString.call(Promise.resolve()), "[object Promise]", "Symbol.toStringTag");
+    assertThrows(TypeError, function () { Promise(function () {}); }, "Promise needs new");
+    assertThrows(TypeError, function () { new Promise(1); }, "the executor must be callable");
+    var p = Promise.resolve(1);
+    assert(Promise.resolve(p) === p, "Promise.resolve returns its own promises");
+
+    asyncTests.push(
+        Promise.resolve(1).then(function (v) { return v + 1; }).then(function (v) {
+            assertEqual(v, 2, "then chains values");
+        }),
+        Promise.reject(new Error("e")).then(null, function (e) { return e.message; }).then(function (m) {
+            assertEqual(m, "e", "a rejection reaches the next onRejected");
+        }),
+        Promise.reject(3).catch(function (r) {
+            assertEqual(r, 3, "catch handles rejections");
+        }),
+        new Promise(function () { throw new TypeError("thrown"); }).catch(function (e) {
+            assert(e instanceof TypeError, "an executor that throws rejects");
+        }),
+        Promise.resolve({ then: function (resolve) { resolve("thenable"); } }).then(function (v) {
+            assertEqual(v, "thenable", "thenables are followed");
+        }),
+        Promise.all([1, Promise.resolve(2), { then: function (r) { r(3); } }]).then(function (vs) {
+            assertEqual(vs.join(), "1,2,3", "Promise.all keeps the order");
+        }),
+        Promise.all([Promise.reject("first"), new Promise(function () {})]).catch(function (r) {
+            assertEqual(r, "first", "Promise.all rejects with the first rejection");
+        }),
+        Promise.race([new Promise(function () {}), Promise.resolve("fast")]).then(function (v) {
+            assertEqual(v, "fast", "Promise.race settles with the first");
+        }),
+        (function () {
+            var q = Promise.resolve().then(function () { return q; });
+            return q.catch(function (e) {
+                assert(e instanceof TypeError, "resolving a promise with itself rejects");
+            });
+        })()
+    );
+
+    class Counted extends Promise {}
+    var counted = Counted.resolve(1).then(function (v) { return v; });
+    assert(counted instanceof Counted, "then makes promises of the subclass");
+
+    var ticks = [];
+    asyncTests.push(Promise.resolve().then(function () {
+        ticks.push(1);
+        Promise.resolve().then(function () { ticks.push(3); });
+    }).then(function () {
+        ticks.push(2);
+    }).then(function () {
+        assertEqual(ticks.join(), "1,3,2", "jobs run in the order they are queued");
+    }));
+    asyncTests.push(Promise.resolve().then(function () {
+        assertEqual(order.join(), "sync,job", "queued jobs run after the script");
+    }));
+})();
+
+// =============================================================================
 // Final Summary
 // =============================================================================
-console.log("\n============================================================");
-console.log("Test Summary");
-console.log("============================================================");
-console.log("Tests Passed: " + testsPassed);
-console.log("Tests Failed: " + testsFailed);
-console.log("Total Tests:  " + (testsPassed + testsFailed));
-console.log("============================================================");
+function summarize() {
+    console.log("\n============================================================");
+    console.log("Test Summary");
+    console.log("============================================================");
+    console.log("Tests Passed: " + testsPassed);
+    console.log("Tests Failed: " + testsFailed);
+    console.log("Total Tests:  " + (testsPassed + testsFailed));
+    console.log("============================================================");
 
-if (testsFailed === 0) {
-    console.log("\nSUCCESS: All ES2015 compliance tests passed!");
-} else {
-    console.log("\nFAILURE: Some tests failed. Please review the failures above.");
+    if (testsFailed === 0) {
+        console.log("\nSUCCESS: All ES2015 compliance tests passed!");
+    } else {
+        console.log("\nFAILURE: Some tests failed. Please review the failures above.");
+    }
 }
+
+Promise.all(asyncTests).then(summarize, function (e) {
+    fail("an asynchronous check threw: " + e);
+    summarize();
+});

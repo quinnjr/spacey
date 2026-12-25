@@ -170,10 +170,7 @@ fn test_skip_reason_filters_unsupported_and_non_es5_tests() {
         skip_reason(&meta("flags: [module]"), Subset::All),
         Some(SkipReason::Module)
     );
-    assert_eq!(
-        skip_reason(&meta("flags: [async]"), Subset::All),
-        Some(SkipReason::Async)
-    );
+    assert_eq!(skip_reason(&meta("flags: [async]"), Subset::All), None);
     assert_eq!(
         skip_reason(&meta("flags: [CanBlockIsTrue]"), Subset::All),
         Some(SkipReason::CanBlock)
@@ -190,7 +187,6 @@ fn test_skip_reason_filters_unsupported_and_non_es5_tests() {
     assert_eq!(skip_reason(&meta("es5id: 1"), Subset::Es5), None);
     assert_eq!(SkipReason::NotEs5.to_string(), "not an ES5 test");
     assert_eq!(SkipReason::Module.to_string(), "module");
-    assert_eq!(SkipReason::Async.to_string(), "async");
     assert_eq!(SkipReason::CanBlock.to_string(), "needs blocking agents");
 }
 
@@ -594,4 +590,40 @@ fn test_set_on_drop_stops_a_waiting_thread_when_the_scope_panics() {
     }));
     assert!(result.is_err());
     assert!(done.load(Ordering::Relaxed));
+}
+
+#[test]
+fn test_async_tests_report_through_done() {
+    let checkout = Checkout::new("async");
+    checkout.write(
+        "harness/doneprintHandle.js",
+        "function $DONE(error) {\n\
+           if (error) { print('Test262:AsyncTestFailure:' + error.name + ': ' + error.message); }\n\
+           else { print('Test262:AsyncTestComplete'); }\n\
+         }\n",
+    );
+    checkout.test(
+        "done.js",
+        "flags: [async]",
+        "Promise.resolve(2).then(v => { assert.sameValue(v, 2); }).then($DONE, $DONE);",
+    );
+    checkout.test(
+        "failed.js",
+        "flags: [async]",
+        "Promise.resolve(1).then(v => { assert.sameValue(v, 2, 'two'); }).then($DONE, $DONE);",
+    );
+    checkout.test("silent.js", "flags: [async]", "Promise.resolve();");
+    let (outcomes, _) = run_all(&checkout, &options());
+    assert_eq!(outcomes["test/done.js (sloppy)"], Outcome::Pass);
+    assert_eq!(outcomes["test/done.js (strict)"], Outcome::Pass);
+    assert!(
+        matches!(&outcomes["test/failed.js (sloppy)"], Outcome::Fail(m) if m.contains("two")),
+        "{:?}",
+        outcomes["test/failed.js (sloppy)"]
+    );
+    assert!(
+        matches!(&outcomes["test/silent.js (sloppy)"], Outcome::Fail(m) if m.contains("$DONE")),
+        "{:?}",
+        outcomes["test/silent.js (sloppy)"]
+    );
 }

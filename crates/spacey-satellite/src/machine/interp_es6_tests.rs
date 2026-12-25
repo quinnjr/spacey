@@ -1,8 +1,8 @@
 //! Script-level tests of ES2015 syntax and semantics: lexical scoping, the
 //! syntax of slice 2 (templates, object literals, rest parameters,
 //! `new.target`, function names and kinds) and the iteration of slice 3
-//! (`for`-`of`, destructuring, spread), and the standard library of slice
-//! 6. The
+//! (`for`-`of`, destructuring, spread), the standard library of slice 6
+//! and the promises and job queue of slice 7. The
 //! behaviours script can check for itself are in `tests/es6_compliance.js`;
 //! these need several scripts of one realm, garbage collection or the
 //! completion value.
@@ -1955,4 +1955,229 @@ fn test_math_asinh_acosh_stay_finite_for_large_numbers() {
         ),
         "709.889,-709.889,709.889,true,-Infinity,true"
     );
+}
+
+/// Runs `script`, then the job queue, then evaluates `result`; with `zeal`,
+/// the context collects at every collection point.
+fn after_jobs(script: &str, result: &str, zeal: bool) -> String {
+    let mut cx = Context::new();
+    if zeal {
+        cx.set_gc_zeal(1);
+    }
+    eval_in(&mut cx, script).unwrap_or_else(|e| panic!("{script:?} threw {e}"));
+    cx.scope(|s| s.run_jobs())
+        .unwrap_or_else(|_| panic!("a job threw"));
+    eval_in(&mut cx, result).unwrap_or_else(|e| panic!("{result:?} threw {e}"))
+}
+
+#[test]
+fn test_promise_reactions_run_in_queue_order() {
+    assert_eq!(
+        after_jobs(
+            "var log = []; \
+             var a = Promise.resolve('a'), b = Promise.reject('b'); \
+             b.catch(function (r) { log.push(r); }); \
+             a.then(function (v) { log.push(v); return 'a2'; }).then(function (v) { log.push(v); }); \
+             new Promise(function (resolve) { log.push('executor'); resolve('c'); }) \
+                 .then(function (v) { log.push(v); }); \
+             log.push('sync');",
+            "log.join();",
+            false
+        ),
+        "executor,sync,b,a,c,a2"
+    );
+}
+
+#[test]
+fn test_promise_resolution_procedure() {
+    assert_eq!(
+        after_jobs(
+            "var log = []; \
+             var p = new Promise(function (resolve, reject) { resolve(1); resolve(2); reject(3); }); \
+             p.then(function (v) { log.push('once:' + v); }); \
+             var getter = {}; Object.defineProperty(getter, 'then', {get: function () { throw 'bad then'; }}); \
+             Promise.resolve(getter).catch(function (e) { log.push(e); }); \
+             Promise.resolve({then: 5}).then(function (v) { log.push(typeof v.then); }); \
+             Promise.resolve({then: function () { throw 'thrower'; }}).catch(function (e) { log.push(e); }); \
+             Promise.resolve().then(5, 6).then(function (v) { log.push('passed:' + v); }); \
+             Promise.reject('r').then(function () {}).catch(function (r) { log.push('rethrown:' + r); });",
+            "log.sort().join();",
+            false
+        ),
+        "bad then,number,once:1,passed:undefined,rethrown:r,thrower"
+    );
+}
+
+#[test]
+fn test_promise_species_and_subclasses() {
+    assert_eq!(
+        after_jobs(
+            "var log = []; \
+             class P extends Promise { \
+                 constructor(executor) { log.push('new'); super(executor); } \
+             } \
+             var p = P.resolve(1); \
+             var q = p.then(function (v) { return v + 1; }); \
+             log.push(q instanceof P, P.resolve(p) === p, Promise.resolve(p) === p); \
+             q.then(function (v) { log.push(v); });",
+            "log.join();",
+            false
+        ),
+        // `Promise.resolve(p)` follows `p` through `p.then`, a job that
+        // makes one more `P`.
+        "new,new,true,true,false,new,new,2"
+    );
+    assert_eq!(
+        ok("var log = []; \
+            var thenable = function (executor) { \
+                executor(function (v) { log.push('res'); }, function () {}); \
+            }; \
+            Promise.resolve.call(thenable, 1); log.join();"),
+        "res"
+    );
+    // GetCapabilitiesExecutor checks.
+    assert_eq!(
+        ok("var r = []; \
+            [function (e) { e(1, 2); }, function (e) { e(); e(function () {}, function () {}); }, \
+             function (e) { e(function () {}); e(function () {}, function () {}); }] \
+            .forEach(function (body) { \
+                try { Promise.resolve.call(body, 0); r.push('ok'); } \
+                catch (err) { r.push(err.name); } \
+            }); r.join();"),
+        "TypeError,ok,TypeError"
+    );
+    assert_eq!(
+        crate::machine::interp::tests::eval("Promise.prototype.then.call({}, function () {});")
+            .unwrap_err(),
+        "TypeError: Promise.prototype.then called on an object that is not a Promise"
+    );
+}
+
+#[test]
+fn test_promise_all_and_race() {
+    assert_eq!(
+        after_jobs(
+            "var log = []; \
+             Promise.all([]).then(function (v) { log.push('empty:' + v.length); }); \
+             Promise.all('ab').then(function (v) { log.push('str:' + v.join('')); }); \
+             Promise.race([]).then(function () { log.push('never'); }); \
+             Promise.all(5).catch(function (e) { log.push('notiter:' + e.name); }); \
+             var closed = 0; \
+             var it = {}; it[Symbol.iterator] = function () { return { \
+                 next: function () { return {done: false, value: 1}; }, \
+                 return: function () { closed++; return {}; } }; }; \
+             var C = function (executor) { return new Promise(executor); }; \
+             C.resolve = function () { throw 'resolve threw'; }; \
+             Promise.all.call(C, it).catch(function (e) { log.push(e + ':' + closed); }); \
+             var C2 = function (executor) { return new Promise(executor); }; \
+             C2.resolve = 1; \
+             Promise.race.call(C2, it).catch(function (e) { log.push('noresolve:' + e.name + ':' + closed); });",
+            "log.sort().join();",
+            false
+        ),
+        "empty:0,noresolve:TypeError:1,notiter:TypeError,resolve threw:1,str:ab"
+    );
+}
+
+#[test]
+fn test_promise_jobs_keep_their_values_alive() {
+    assert_eq!(
+        after_jobs(
+            "var out = []; \
+             for (var i = 0; i < 20; i++) { \
+                 Promise.resolve({n: i}) \
+                     .then(function (o) { return {n: o.n * 2}; }) \
+                     .then(function (o) { out.push(o.n); }); \
+             } \
+             Promise.all([1, 2, 3].map(function (n) { return Promise.resolve([n]); })) \
+                 .then(function (v) { out.push(v.join('|')); });",
+            "out.length + ':' + out[19] + ':' + out[20];",
+            true
+        ),
+        "21:38:1|2|3"
+    );
+}
+
+#[test]
+fn test_unhandled_rejections_are_tracked() {
+    let mut cx = Context::new();
+    eval_in(
+        &mut cx,
+        "var handledLater = Promise.reject('late'); \
+         Promise.reject('lost'); \
+         Promise.reject('caught').catch(function () {}); \
+         new Promise(function (_, reject) { reject('in executor'); });",
+    )
+    .unwrap();
+    let texts = cx.scope(|s| {
+        s.run_jobs().unwrap();
+        let unhandled = s.take_unhandled_rejections();
+        unhandled
+            .iter()
+            .map(|&p| match s.promise_state(p) {
+                Some(crate::machine::PromiseStatus::Rejected(r)) => s.to_rust_string(r).unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(texts, ["late", "lost", "in executor"]);
+    eval_in(&mut cx, "handledLater.catch(function () {});").unwrap();
+    let late = cx.scope(|s| {
+        let handled = s.take_handled_rejections();
+        assert!(s.take_unhandled_rejections().is_empty());
+        handled.len()
+    });
+    assert_eq!(late, 1);
+}
+
+#[test]
+fn test_run_jobs_from_script_does_nothing_and_errors_stop_the_run() {
+    use crate::machine::{Args, JsResult, Local, Scope};
+
+    fn drain<'s>(s: &mut Scope<'s>, _args: &Args<'s>) -> JsResult<Local<'s>> {
+        s.run_jobs()?;
+        let n = s.pending_jobs() as f64;
+        Ok(s.number(n))
+    }
+
+    let mut cx = Context::new();
+    let pending = cx.scope(|s| {
+        let global = s.global_object();
+        let f = s.new_function("drain", 0, drain, &[]);
+        s.set(global, "drain", f).unwrap();
+        let origin = crate::machine::ScriptOrigin {
+            name: "t.js",
+            line: 1,
+        };
+        let v = s
+            .evaluate("Promise.resolve().then(); drain();", &origin)
+            .unwrap();
+        s.as_number(v)
+    });
+    assert_eq!(pending, Some(1.0), "nothing ran while script was running");
+
+    // A subclass whose resolving function throws makes a job throw; the
+    // run stops there, and the next job stays queued.
+    eval_in(
+        &mut cx,
+        "var log = []; \
+         var Bad = function (executor) { \
+             executor(function () { throw 'resolve threw'; }, function () {}); \
+         }; \
+         Bad[Symbol.species] = Bad; \
+         var p = Promise.resolve(1); p.constructor = Bad; \
+         p.then(function () {}); \
+         Promise.resolve().then(function () { log.push('after'); });",
+    )
+    .unwrap();
+    let (first, left) = cx.scope(|s| {
+        let first = s.run_jobs().is_err();
+        let thrown = s.take_exception();
+        assert!(thrown.is_some());
+        (first, s.pending_jobs())
+    });
+    assert!(first);
+    assert_eq!(left, 1);
+    cx.scope(|s| s.run_jobs()).unwrap();
+    assert_eq!(eval_in(&mut cx, "log.join();").unwrap(), "after");
 }

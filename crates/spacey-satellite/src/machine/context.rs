@@ -322,6 +322,8 @@ pub struct Context {
     /// Called when the heap is over its limit after a collection; gets no
     /// context (see `Scope::set_out_of_memory_hook`).
     pub(crate) out_of_memory_hook: Option<OutOfMemoryHook>,
+    /// The job queue (ES2015 8.4) and the promise rejections it tracks.
+    pub(crate) jobs: crate::machine::promise::JobQueue,
 }
 
 /// The hook `Scope::report_exception` calls.
@@ -389,6 +391,7 @@ impl Context {
             embedder_data: Default::default(),
             uncaught_error_hook: None,
             out_of_memory_hook: None,
+            jobs: Default::default(),
         };
         cx.define_global_values();
         crate::machine::builtins::install(&mut cx);
@@ -1524,6 +1527,7 @@ impl Context {
             // The hooks hold no GC values.
             uncaught_error_hook: _,
             out_of_memory_hook: _,
+            jobs,
         } = self;
         let handles: &HandleTable = handles;
         // From before the roots are traced until the weak slots are
@@ -1550,6 +1554,7 @@ impl Context {
                 if let Some(v) = *pending_exception {
                     t.mark_value(v);
                 }
+                jobs.trace(t);
                 if let Some(f) = embedder_tracer {
                     f(t);
                 }

@@ -327,7 +327,9 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         | ObjectKind::Set(_)
         | ObjectKind::WeakMap(_)
         | ObjectKind::WeakSet(_)
-        | ObjectKind::CollectionIterator(_) => Shape::Plain,
+        | ObjectKind::CollectionIterator(_)
+        | ObjectKind::Promise(_)
+        | ObjectKind::PromiseRecord(_) => Shape::Plain,
     };
     match shape {
         Shape::Text(text) if !text.is_empty() => text,

@@ -6,7 +6,7 @@ gated by `test_es5_compliance_full`). Test262 ES5 subset: 15221/15221 (100%),
 gated in CI against `tests/test262-es5-expected.txt`; see
 [Remaining ES5 Gaps](#remaining-es5-gaps-test262).  
 **Next**: ES2015 (Stage E), see [Stage E: ES2015](#stage-e-es2015). Test262
-ES2015 subset: 43486/49152 (88.47%), gated in CI against
+ES2015 subset: 44270/49996 (88.55%), gated in CI against
 `tests/test262-es2015-expected.txt`.  
 **Reference**: [ECMA-262 5.1 Edition](https://262.ecma-international.org/5.1/)
 
@@ -363,7 +363,8 @@ a section to `tests/es6_compliance.js` (gated by `test_es6_compliance_full`).
 - [x] 6. Standard library: `Map`, `Set`, weak collections, ES2015 methods,
   RegExp `u`/`y`, well-known symbol hooks
   ([spec](docs/specs/2026-12-24-es2015-slice6-stdlib.md))
-- [ ] 7. Promises and the job queue
+- [x] 7. Promises and the job queue, with embedder hooks and Test262
+  `async` tests ([spec](docs/specs/2026-12-24-es2015-slice7-promises.md))
 - [ ] 8. `Proxy` and `Reflect`
 - [ ] 9. `ArrayBuffer`, typed arrays, `DataView`
 - [ ] 10. Modules
