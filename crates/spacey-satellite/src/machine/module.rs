@@ -11,6 +11,7 @@
 //! the module's statements.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -72,7 +73,8 @@ enum Status {
     Loaded,
     /// Linked: imports resolved, functions made.
     Linked,
-    /// Its body, or one of its requests', is running.
+    /// Its body, or one of its requests', is running; or its body ran but
+    /// a cycle it is part of has not finished.
     Evaluating,
     /// Evaluated, maybe with an error.
     Evaluated,
@@ -117,6 +119,16 @@ pub(crate) struct ModuleRecord {
     namespace_cell: Option<Gc<VarCell>>,
     /// Whether the namespace is being made, while its exports resolve.
     building_namespace: bool,
+    /// `[[DFSIndex]]` (ES2020 16.2.1.5.2.1): the order evaluation reached
+    /// the module in.
+    dfs_index: usize,
+    /// `[[DFSAncestorIndex]]`: the least index of a module still
+    /// evaluating that the module's requests reach, which marks the
+    /// cycle it is part of.
+    dfs_ancestor: usize,
+    /// The evaluation (see `Context::module_evaluations`) whose
+    /// depth-first stack `dfs_index` and `dfs_ancestor` refer to.
+    evaluation: u64,
 }
 
 impl ModuleRecord {
@@ -240,6 +252,21 @@ fn namespace_binding(cx: &Context, ns: Gc<Object>, key: PropertyKey) -> Option<G
             .iter()
             .find(|(k, _)| *k == key)
             .map(|&(_, cell)| cell)
+    })
+}
+
+/// The exports of the namespace `ns`, in order, each with its binding's
+/// value (`Value::UNINITIALIZED` in its dead zone), read without running
+/// script, for showing the namespace.
+pub(crate) fn namespace_entries(cx: &Context, ns: Gc<Object>) -> Vec<(PropertyKey, Value)> {
+    let Some(m) = cx.host_slot(ns, 0).as_object() else {
+        return Vec::new();
+    };
+    with_record(m, |r| {
+        r.namespace_exports
+            .iter()
+            .map(|&(key, cell)| (key, cell.get()))
+            .collect()
     })
 }
 
@@ -379,9 +406,12 @@ impl Context {
     ) -> JsResult<Gc<Object>> {
         let source = crate::lexer::source_text::encode_str(source);
         let entry = self.begin_entry();
+        let linking = self.linking_modules;
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             self.evaluate_module_inner(&source, origin)
         }));
+        // A panic may have left a link unfinished.
+        self.linking_modules = linking;
         self.end_entry(entry, result)
     }
 
@@ -403,6 +433,14 @@ impl Context {
 
     /// Loads, links and evaluates the module, and makes its namespace.
     fn run_module(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Gc<Object>> {
+        // An interrupt handler may evaluate a module while a graph is being
+        // loaded or linked; that graph's records are half made and only
+        // the module map holds them, so another link must not see them, or
+        // drop them from the map when it fails.
+        if self.linking_modules {
+            let message = "Cannot load a module while another module is being loaded";
+            return Err(self.throw_error(ErrorKind::Type, message));
+        }
         let existing = self.realm.module(origin.name);
         let m = match existing {
             Some(m) => m,
@@ -514,6 +552,9 @@ impl Context {
             namespace_exports: Vec::new(),
             namespace_cell: None,
             building_namespace: false,
+            dfs_index: 0,
+            dfs_ancestor: 0,
+            evaluation: 0,
         };
         let m = self.heap.alloc(Object::new(
             None,
@@ -572,7 +613,8 @@ impl Context {
     /// from the module map.
     fn link(&mut self, m: Gc<Object>) -> JsResult<()> {
         let mut fresh = Vec::new();
-        self.root_scope(|cx| {
+        self.linking_modules = true;
+        let linked = self.root_scope(|cx| {
             cx.root(Value::object(m));
             let linked = cx
                 .load_graph(m, &mut fresh)
@@ -589,7 +631,9 @@ impl Context {
                 }
             }
             linked
-        })
+        });
+        self.linking_modules = false;
+        linked
     }
 
     /// Links the loaded records `fresh`.
@@ -758,32 +802,30 @@ impl Context {
         Ok(star_resolution)
     }
 
-    /// GetExportedNames (ES2015 15.2.1.16.2).
-    fn exported_names(&mut self, m: Gc<Object>, star_set: &mut Vec<Gc<Object>>) -> Vec<String> {
-        if star_set.contains(&m) {
-            return Vec::new();
-        }
-        star_set.push(m);
-        let (mut names, stars) = with_record(m, |r| {
-            let names: Vec<String> = r
-                .local_exports
-                .iter()
-                .chain(&r.indirect_exports)
-                .filter_map(|e| e.export_name.clone())
-                .collect();
-            let stars: Vec<Gc<Object>> = r
-                .star_exports
-                .iter()
-                .map(|e| r.requested(e.module_request.as_deref().expect("a request")))
-                .collect();
-            (names, stars)
-        });
-        for imported in stars {
-            for name in self.exported_names(imported, star_set) {
-                if name != "default" && !names.contains(&name) {
-                    names.push(name);
+    /// GetExportedNames (ES2015 15.2.1.16.2), without recursion, so a long
+    /// chain of `export *` cannot overflow the native stack: the names of
+    /// `m` and of every module its star exports reach, but `default` only
+    /// from `m`. The order does not matter, as the namespace sorts them.
+    fn exported_names(&mut self, m: Gc<Object>) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut seen_names = HashSet::new();
+        let mut seen = HashSet::from([m]);
+        let mut pending = vec![m];
+        while let Some(module) = pending.pop() {
+            with_record(module, |r| {
+                let own = r.local_exports.iter().chain(&r.indirect_exports);
+                for name in own.filter_map(|e| e.export_name.as_deref()) {
+                    if (module == m || name != "default") && seen_names.insert(name.to_owned()) {
+                        names.push(name.to_owned());
+                    }
                 }
-            }
+                for e in &r.star_exports {
+                    let imported = r.requested(e.module_request.as_deref().expect("a request"));
+                    if seen.insert(imported) {
+                        pending.push(imported);
+                    }
+                }
+            });
         }
         names
     }
@@ -795,7 +837,9 @@ impl Context {
         if let Some(cell) = with_record(m, |r| r.namespace_cell) {
             return cell;
         }
-        let cell = self.heap.alloc(VarCell::new(Value::UNDEFINED));
+        // The entry module's namespace is made without the binding.
+        let initial = with_record(m, |r| r.namespace).map_or(Value::UNDEFINED, Value::object);
+        let cell = self.heap.alloc(VarCell::new(initial));
         with_record_mut(m, |r| r.namespace_cell = Some(cell));
         if !with_record(m, |r| r.building_namespace) {
             self.namespace(m);
@@ -810,7 +854,7 @@ impl Context {
             return namespace;
         }
         with_record_mut(m, |r| r.building_namespace = true);
-        let mut names = self.exported_names(m, &mut Vec::new());
+        let mut names = self.exported_names(m);
         names.sort_by(|a, b| code_unit_order(a, b));
         let mut exports = Vec::with_capacity(names.len());
         for name in names {
@@ -850,53 +894,90 @@ impl Context {
     }
 
     /// ModuleEvaluation (ES2015 15.2.1.16.5): evaluates `m`'s requests,
-    /// then its body, once; an error is kept and rethrown by later
-    /// evaluations (as ES2017 has it).
+    /// then its body, once. As ES2020 16.2.1.5.2 has it, an error is kept
+    /// by every module still evaluating, so by each module of the failing
+    /// one's cycle as well as by those that import it, and later
+    /// evaluations rethrow it.
     fn evaluate_record(&mut self, m: Gc<Object>) -> JsResult<()> {
+        self.module_evaluations += 1;
+        let evaluation = self.module_evaluations;
+        let mut stack = Vec::new();
+        let Err(thrown) = self.inner_evaluate(m, evaluation, &mut stack, 0) else {
+            debug_assert!(stack.is_empty(), "every cycle finished");
+            return Ok(());
+        };
+        if self.interrupt.terminating {
+            // A termination is not an error a module keeps: a module whose
+            // body ran is evaluated, and the others may run again.
+            for (module, ran) in stack {
+                let status = if ran {
+                    Status::Evaluated
+                } else {
+                    Status::Linked
+                };
+                with_record_mut(module, |r| r.status = status);
+            }
+            return Err(thrown);
+        }
+        let error = self.take_exception().unwrap_or(Value::UNDEFINED);
+        for (module, _) in stack {
+            with_record_mut(module, |r| {
+                r.status = Status::Evaluated;
+                r.error = Some(error);
+            });
+        }
+        Err(self.throw(error))
+    }
+
+    /// InnerModuleEvaluation (ES2020 16.2.1.5.2.1) for `m`, reached as the
+    /// `index`th module of evaluation `evaluation`: the next index. The
+    /// modules on `stack` are evaluating, each with whether its body ran.
+    fn inner_evaluate(
+        &mut self,
+        m: Gc<Object>,
+        evaluation: u64,
+        stack: &mut Vec<(Gc<Object>, bool)>,
+        mut index: usize,
+    ) -> JsResult<usize> {
         match with_record(m, |r| (r.status, r.error)) {
             (Status::Evaluated, Some(error)) => return Err(self.throw(error)),
-            (Status::Evaluated | Status::Evaluating, _) => return Ok(()),
+            (Status::Evaluated | Status::Evaluating, _) => return Ok(index),
             _ => {}
         }
         self.check_native_stack()?;
-        with_record_mut(m, |r| r.status = Status::Evaluating);
-        let requested = with_record(m, |r| r.requested.clone());
-        let mut result = Ok(());
-        for imported in requested {
-            result = self.evaluate_record(imported);
-            if result.is_err() {
-                break;
-            }
-        }
-        if result.is_ok() {
-            let (template, cells, script) = with_record(m, |r| {
-                (Arc::clone(&r.body), r.cells.clone(), Rc::clone(&r.script))
-            });
-            let closure = self.new_module_closure(&template, &cells, script);
-            result = self
-                .call(Value::object(closure), Value::UNDEFINED, &[])
-                .map(|_| ());
-        }
-        let error = match result {
-            Ok(()) => None,
-            // A termination is not an error a module keeps.
-            Err(thrown) if self.interrupt.terminating => {
-                with_record_mut(m, |r| r.status = Status::Linked);
-                return Err(thrown);
-            }
-            Err(_) => {
-                let error = self.take_exception().unwrap_or(Value::UNDEFINED);
-                Some(error)
-            }
-        };
         with_record_mut(m, |r| {
-            r.status = Status::Evaluated;
-            r.error = error;
+            r.status = Status::Evaluating;
+            r.dfs_index = index;
+            r.dfs_ancestor = index;
+            r.evaluation = evaluation;
         });
-        match error {
-            Some(error) => Err(self.throw(error)),
-            None => Ok(()),
+        index += 1;
+        let position = stack.len();
+        stack.push((m, false));
+        let requested = with_record(m, |r| r.requested.clone());
+        for imported in requested {
+            index = self.inner_evaluate(imported, evaluation, stack, index)?;
+            // A module evaluating for an outer evaluation (one an embedder
+            // started from script) is not on this stack.
+            let (status, ancestor, of) =
+                with_record(imported, |r| (r.status, r.dfs_ancestor, r.evaluation));
+            if status == Status::Evaluating && of == evaluation {
+                with_record_mut(m, |r| r.dfs_ancestor = r.dfs_ancestor.min(ancestor));
+            }
         }
+        let (template, cells, script) = with_record(m, |r| {
+            (Arc::clone(&r.body), r.cells.clone(), Rc::clone(&r.script))
+        });
+        let closure = self.new_module_closure(&template, &cells, script);
+        self.call(Value::object(closure), Value::UNDEFINED, &[])?;
+        stack[position].1 = true;
+        // The first module of a cycle finishes the whole cycle.
+        if with_record(m, |r| r.dfs_ancestor == r.dfs_index) {
+            for (module, _) in stack.drain(position..) {
+                with_record_mut(module, |r| r.status = Status::Evaluated);
+            }
+        }
+        Ok(index)
     }
 }
 
@@ -1199,5 +1280,126 @@ mod tests {
             "{shown}"
         );
         assert!(with_record(m, ModuleRecord::heap_size) > 0);
+    }
+
+    #[test]
+    fn test_namespace_imports_of_an_evaluated_entry_module() {
+        let mut cx = Context::new();
+        let lib = ScriptOrigin {
+            name: "lib",
+            line: 1,
+        };
+        cx.evaluate_module("export var x = 1;", &lib).unwrap();
+        let main = "import * as ns from 'lib'; export * as again from 'lib'; \
+            import { again } from 'main.js'; G.out = typeof ns + ',' + ns.x + ',' + (again === ns);";
+        // `main.js` imports itself to read its own re-export.
+        cx.set_module_loader(loader(&[("lib", ""), ("main.js", main)], Rc::default()));
+        assert_eq!(run_in(&mut cx, main).unwrap(), "object,1,true");
+    }
+
+    #[test]
+    fn test_long_star_export_chains_do_not_overflow() {
+        let mut cx = Context::new();
+        cx.set_module_loader(Box::new(|_referrer, specifier| {
+            let i: u32 = specifier[1..].parse().unwrap();
+            let source = if i == 20_000 {
+                "export var leaf = 1;".to_owned()
+            } else {
+                format!("export * from 'm{}';", i + 1)
+            };
+            Ok(LoadedModule {
+                name: specifier.to_owned(),
+                source,
+            })
+        }));
+        // Evaluating 20000 nested modules may run out of stack, but as a
+        // RangeError, never an abort.
+        match run_in(
+            &mut cx,
+            "import * as ns from 'm0'; G.out = Object.keys(ns).length;",
+        ) {
+            Ok(out) => assert!(out == "0" || out == "1", "{out}"),
+            Err(e) => assert!(e.starts_with("RangeError"), "{e}"),
+        }
+    }
+
+    #[test]
+    fn test_cycles_share_evaluation_errors() {
+        let mut cx = Context::new();
+        let a = "import { b } from 'B'; throw new Error('A fails'); export let a = 1;";
+        let b = "import { a } from 'A'; export function readA() { return a; } export let b = 1;";
+        let c = "import 'A'; export let c = 1;";
+        cx.set_module_loader(loader(&[("A", a), ("B", b), ("C", c)], Rc::default()));
+        let first = run_in(&mut cx, "import 'C';").unwrap_err();
+        assert_eq!(first, "Error: A fails");
+        // B is in A's cycle and C imports A: both keep A's error.
+        for (name, main) in [
+            ("e2.js", "import { readA } from 'B'; readA();"),
+            ("e3.js", "import 'C';"),
+        ] {
+            let origin = ScriptOrigin { name, line: 1 };
+            let e = cx.scope(|s| {
+                assert!(s.evaluate_module(main, &origin).is_err());
+                let e = s.take_exception().unwrap();
+                s.display(e)
+            });
+            assert_eq!(e, "Error: A fails", "{name}");
+        }
+    }
+
+    #[test]
+    fn test_a_cycle_finishes_together() {
+        let mut cx = Context::new();
+        let a = "import { b } from 'B'; G.log = (G.log || '') + 'A'; export let a = 1;";
+        let b = "import { a } from 'A'; G.log = (G.log || '') + 'B'; export let b = 2;";
+        cx.set_module_loader(loader(&[("A", a), ("B", b)], Rc::default()));
+        let main = "import { a } from 'A'; import { b } from 'B'; G.out = G.log + ':' + a + b;";
+        assert_eq!(run_in(&mut cx, main).unwrap(), "BA:12");
+    }
+
+    #[test]
+    fn test_modules_cannot_load_during_a_load() {
+        let mut cx = Context::new();
+        cx.set_gc_zeal(1);
+        let handle = cx.interrupt_handle();
+        let big = "var v = 0;\n".repeat(20_000);
+        let a = "export var x = 1; export function f() { return x; }";
+        let modules = [("a".to_owned(), a.to_owned()), ("c".to_owned(), big)];
+        cx.set_module_loader(Box::new(move |_referrer, specifier| {
+            if specifier == "c" {
+                handle.request();
+            }
+            let (name, source) = modules.iter().find(|(name, _)| name == specifier).unwrap();
+            Ok(LoadedModule {
+                name: name.clone(),
+                source: source.clone(),
+            })
+        }));
+        let nested: Rc<std::cell::RefCell<Vec<String>>> = Rc::default();
+        let seen = Rc::clone(&nested);
+        cx.set_interrupt_handler(Some(Box::new(move |s| {
+            for (name, source) in [("y", "import { nope } from 'a';"), ("main.js", "")] {
+                let origin = ScriptOrigin { name, line: 1 };
+                let message = match s.evaluate_module(source, &origin) {
+                    Ok(_) => "ok".to_owned(),
+                    Err(_) => {
+                        let e = s.take_exception().unwrap();
+                        s.display(e)
+                    }
+                };
+                seen.borrow_mut().push(message);
+            }
+            true
+        })));
+        let out = run_in(&mut cx, "import { f } from 'a'; import 'c'; G.out = f();").unwrap();
+        assert_eq!(out, "1");
+        let nested = nested.borrow();
+        assert_eq!(nested.len(), 2, "{nested:?}");
+        for message in nested.iter() {
+            assert!(
+                message.starts_with("TypeError") && message.contains("being loaded"),
+                "{message}"
+            );
+        }
     }
 }

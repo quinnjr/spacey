@@ -408,7 +408,6 @@ impl Realm {
         self.lexicals.borrow_mut().remove(&key);
     }
 
-    /// The registry entry for the class at `class` and `slot`.
     /// The module record the realm has under the resolved name `name`.
     pub(crate) fn module(&self, name: &str) -> Option<Gc<Object>> {
         self.modules.borrow().get(name).copied()
@@ -424,6 +423,7 @@ impl Realm {
         self.modules.borrow_mut().remove(name);
     }
 
+    /// The registry entry for the class at `class` and `slot`.
     pub(crate) fn registry_get(&self, class: usize, slot: RegistrySlot) -> Option<Gc<Object>> {
         self.registry.borrow().get(&(class, slot)).copied()
     }
