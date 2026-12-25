@@ -97,12 +97,7 @@ impl Compiler<'_> {
             }
             PatternMode::Assign => self.emit_store_name(name),
             PatternMode::Init => {
-                if self.state.global_lexicals && self.scope.depth == 0 {
-                    let idx = self.string_constant(name);
-                    self.emit(Instruction::with_operand(
-                        OpCode::InitGlobalLex,
-                        Operand::Property(idx),
-                    ));
+                if self.emit_top_level_init(name) {
                     return Ok(());
                 }
                 let slot = self

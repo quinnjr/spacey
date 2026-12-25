@@ -392,6 +392,66 @@ pub struct Compiler<'i> {
     /// Set for the next function compiled, the default constructor of a
     /// derived class, which forwards its arguments to `super`.
     forward_super: bool,
+    /// Which template of a module is being compiled, if any (see
+    /// [`Compiler::compile_module`]).
+    module_part: Option<ModulePart>,
+}
+
+/// The two templates of a module (see [`Compiler::compile_module`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModulePart {
+    /// Creates the top-level functions.
+    Instantiation,
+    /// Runs the module's statements.
+    Body,
+}
+
+/// What a module binding is (see [`CompiledModule::bindings`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleBindingKind {
+    /// A `var`: starts `undefined`.
+    Var,
+    /// A top-level function: set by the instantiation template.
+    Function,
+    /// A `let` or class: starts uninitialized.
+    Let,
+    /// A `const`: starts uninitialized; assignment throws.
+    Const,
+    /// A named import: the exporting module's binding.
+    Import,
+    /// A namespace import: holds the namespace object.
+    Namespace,
+}
+
+impl ModuleBindingKind {
+    /// How module code accesses a binding of this kind.
+    fn flags(self) -> BindingFlags {
+        BindingFlags {
+            check_init: matches!(
+                self,
+                ModuleBindingKind::Let | ModuleBindingKind::Const | ModuleBindingKind::Import
+            ),
+            constant: matches!(
+                self,
+                ModuleBindingKind::Const | ModuleBindingKind::Import | ModuleBindingKind::Namespace
+            ),
+            callee: false,
+            lexical: false,
+        }
+    }
+}
+
+/// A compiled module (see [`Compiler::compile_module`]).
+#[derive(Debug)]
+pub struct CompiledModule {
+    /// The module's environment: each binding's name and kind. A
+    /// template's capture `{ from_parent_local: false, index: i }` is
+    /// binding `i`.
+    pub bindings: Vec<(String, ModuleBindingKind)>,
+    /// Creates the top-level functions and stores them in their bindings.
+    pub instantiation: FunctionTemplate,
+    /// Runs the module's statements, with `this` undefined.
+    pub body: FunctionTemplate,
 }
 
 impl<'i> Compiler<'i> {
@@ -417,6 +477,7 @@ impl<'i> Compiler<'i> {
             dynamic_function: false,
             eval_scope: None,
             forward_super: false,
+            module_part: None,
         }
     }
 
@@ -611,6 +672,9 @@ impl<'i> Compiler<'i> {
     /// and `const` bindings (in script code, the realm's global lexical
     /// environment). Function declarations are instantiated here.
     fn hoist_declarations(&mut self, statements: &[Statement]) -> Result<(), Error> {
+        if self.at_module_top() && !self.state.is_function {
+            return self.hoist_module_declarations(statements);
+        }
         let var_names = declarations::var_names(statements);
         let func_decls = declarations::top_level_functions(statements);
         for name in &var_names {
@@ -756,7 +820,7 @@ impl<'i> Compiler<'i> {
         func_decl: &FunctionDeclaration,
     ) -> Result<Arc<FunctionTemplate>, Error> {
         self.compile_function(
-            Some(&func_decl.id.name),
+            Some(function_name(&func_decl.id.name)),
             None,
             &func_decl.params,
             FunctionBody::Statements(&func_decl.body),
@@ -1157,6 +1221,208 @@ impl<'i> Compiler<'i> {
         self.emit(Instruction::simple(end));
 
         Ok(self.finish_template(None, Vec::new(), None))
+    }
+
+    /// Compiles a module (ES2015 15.2) to its two templates, over one
+    /// environment in which every top-level name, imports included, is a
+    /// capture: the instantiation template creates the top-level functions
+    /// (15.2.1.16.4 step 16) and the body template runs the statements.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::compiler::{Compiler, ModuleBindingKind};
+    /// use spacey_satellite::parser::Parser;
+    ///
+    /// let module = Parser::new("import { a } from 'm'; export function f() { return a; }")
+    ///     .parse_module()
+    ///     .unwrap();
+    /// let compiled = Compiler::new().compile_module(&module).unwrap();
+    /// assert_eq!(
+    ///     compiled.bindings,
+    ///     [("f".to_owned(), ModuleBindingKind::Function), ("a".to_owned(), ModuleBindingKind::Import)]
+    /// );
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::SyntaxError` for early errors, such as `return` at
+    /// the top level:
+    ///
+    /// ```
+    /// use spacey_satellite::compiler::Compiler;
+    /// use spacey_satellite::parser::Parser;
+    ///
+    /// let module = Parser::new("return;").parse_module();
+    /// assert!(module.is_err() || Compiler::new().compile_module(&module.unwrap()).is_err());
+    /// ```
+    pub fn compile_module(&mut self, module: &Module) -> Result<CompiledModule, Error> {
+        let bindings = module_bindings(module);
+        if bindings.len() > usize::from(u16::MAX) {
+            return Err(Error::SyntaxError("too many module bindings".into()));
+        }
+        let scope = EvalScope {
+            bindings: bindings
+                .iter()
+                .enumerate()
+                .map(|(i, (name, kind))| EvalBinding {
+                    name: name.clone(),
+                    capture: Capture {
+                        from_parent_local: false,
+                        index: i as u16,
+                    },
+                    withs: 0,
+                    flags: kind.flags(),
+                    var_target: None,
+                })
+                .collect(),
+            withs: 0,
+            var_object: None,
+            strict: true,
+            lexical_this: false,
+            new_target: false,
+            super_property: false,
+            super_call: false,
+        };
+        self.eval_scope = Some(Arc::new(scope));
+        let instantiation = self.compile_module_part(&module.body, ModulePart::Instantiation);
+        let body = instantiation
+            .and_then(|i| Ok((i, self.compile_module_part(&module.body, ModulePart::Body)?)));
+        self.eval_scope = None;
+        self.module_part = None;
+        let (instantiation, body) = body?;
+        Ok(CompiledModule {
+            bindings,
+            instantiation,
+            body,
+        })
+    }
+
+    /// One template of a module (see [`Compiler::compile_module`]).
+    fn compile_module_part(
+        &mut self,
+        body: &[Statement],
+        part: ModulePart,
+    ) -> Result<FunctionTemplate, Error> {
+        let _scope = StackScope::enter();
+        self.module_part = Some(part);
+        self.state.strict = true;
+        if arrow_scan::body_arrow_uses(body).this {
+            self.declare_lexical_this()?;
+        }
+        self.hoist_declarations(body)?;
+        if part == ModulePart::Body {
+            // The body initializes its `let`s, `const`s and classes with
+            // no dead-zone check (see `emit_top_level_init`), through
+            // captures made here.
+            for decl in declarations::lexical_declarations(body) {
+                for declarator in &decl.declarations {
+                    for name in declarator.id.bound_names() {
+                        self.resolve(&name.name)?;
+                    }
+                }
+            }
+            self.compile_statement_list(body)?;
+        }
+        self.emit(Instruction::simple(OpCode::LoadUndefined));
+        self.emit(Instruction::simple(OpCode::Return));
+        Ok(self.finish_template(None, Vec::new(), None))
+    }
+
+    /// [`Compiler::check_strict_reference`] in module code, which is strict
+    /// and where `await` is reserved too (ES2015 11.6.2.2).
+    #[inline(never)]
+    fn check_module_reference(&self, name: &str) -> Result<(), Error> {
+        if is_strict_reserved_word(name) || name == "await" {
+            return Err(Error::SyntaxError(format!(
+                "Unexpected reserved word '{name}' in module code"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the code being compiled is the top level of a module, where
+    /// declarations bind the module's environment.
+    fn at_module_top(&self) -> bool {
+        self.module_part.is_some() && self.enclosing.is_empty() && self.scope.depth == 0
+    }
+
+    /// `[value] -> []` when `name` is a top-level `let`, `const` or class
+    /// of a script (a global lexical binding) or a module (a binding of
+    /// its environment): initializes it and returns true. Otherwise does
+    /// nothing and returns false, for a binding of the current scope.
+    /// Out of line, to keep the frames of the recursive callers small.
+    #[inline(never)]
+    fn emit_top_level_init(&mut self, name: &str) -> bool {
+        if self.state.global_lexicals && self.scope.depth == 0 {
+            let idx = self.string_constant(name);
+            self.emit(Instruction::with_operand(
+                OpCode::InitGlobalLex,
+                Operand::Property(idx),
+            ));
+            return true;
+        }
+        if self.at_module_top() {
+            let idx = self
+                .module_capture(name)
+                .expect("compile_module_part captures every lexical binding");
+            self.emit(Instruction::with_operand(
+                OpCode::StoreUpvalue,
+                Operand::Capture(idx),
+            ));
+            return true;
+        }
+        false
+    }
+
+    /// The capture index of the module binding `name`, if the template
+    /// being compiled captures it.
+    fn module_capture(&self, name: &str) -> Option<u16> {
+        let capture = self.eval_scope.as_ref()?.binding(name)?.capture;
+        let idx = self.state.captures.iter().position(|c| *c == capture)?;
+        u16::try_from(idx).ok()
+    }
+
+    /// `[value] -> []`: initializes the module binding `name`, a function,
+    /// at the top level of a module.
+    fn emit_module_init(&mut self, name: &str) -> Result<(), Error> {
+        match self.resolve(name)? {
+            (Binding::Capture(idx, _), _) => {
+                self.emit(Instruction::with_operand(
+                    OpCode::StoreUpvalue,
+                    Operand::Capture(idx),
+                ));
+                Ok(())
+            }
+            _ => Err(Error::InternalError(format!(
+                "'{name}' is not a module binding"
+            ))),
+        }
+    }
+
+    /// The top-level declarations of a module: in the instantiation
+    /// template, its functions are made and stored; otherwise nothing, as
+    /// the module's environment holds every top-level name.
+    fn hoist_module_declarations(&mut self, statements: &[Statement]) -> Result<(), Error> {
+        for name in declarations::var_names(statements) {
+            self.check_strict_binding(&name)?;
+        }
+        for f in declarations::top_level_functions(statements) {
+            self.check_strict_binding(&f.id.name)?;
+            if self.module_part == Some(ModulePart::Instantiation) {
+                let template = self.compile_function_declaration(f)?;
+                self.emit_closure(template);
+                self.emit_module_init(&f.id.name)?;
+            }
+        }
+        for decl in declarations::lexical_declarations(statements) {
+            for declarator in &decl.declarations {
+                for name in declarator.id.bound_names() {
+                    self.check_strict_binding(&name.name)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Takes the current function's output as a template, leaving fresh state.
@@ -1605,6 +1871,7 @@ impl<'i> Compiler<'i> {
     /// definition gets `name` as its name (ES2015 12.14.4, 13.3.1.4, 13.3.2.4,
     /// 14.1.19 NamedEvaluation).
     fn compile_named_value(&mut self, value: &Expression, name: &str) -> Result<(), Error> {
+        let name = function_name(name);
         match value {
             Expression::Function(func) if func.id.is_none() => {
                 self.compile_function_expr(func, Some(name), FunctionKind::Expression)
@@ -1679,6 +1946,9 @@ impl<'i> Compiler<'i> {
     /// In strict code, a `SyntaxError` for an identifier reference or label
     /// that is a strict-only reserved word (ES5 7.6.1.2).
     fn check_strict_reference(&self, name: &str) -> Result<(), Error> {
+        if self.module_part.is_some() {
+            return self.check_module_reference(name);
+        }
         if self.state.strict && is_strict_reserved_word(name) {
             return Err(Error::SyntaxError(format!(
                 "Unexpected reserved word '{name}' in strict mode"
@@ -2294,7 +2564,7 @@ impl<'i> Compiler<'i> {
 
     /// Compile labeled statement (ES3 Section 12.12).
     fn compile_labeled_statement(&mut self, labeled: &LabeledStatement) -> Result<(), Error> {
-        self.check_strict_reference(&labeled.label.name)?;
+        self.check_label(&labeled.label.name)?;
         let is_iteration = matches!(
             labeled.body.as_ref(),
             Statement::While(_)
@@ -2354,12 +2624,7 @@ impl<'i> Compiler<'i> {
                     self.emit(Instruction::simple(OpCode::LoadUndefined));
                 }
             }
-            if self.state.global_lexicals && self.scope.depth == 0 {
-                let idx = self.string_constant(name);
-                self.emit(Instruction::with_operand(
-                    OpCode::InitGlobalLex,
-                    Operand::Property(idx),
-                ));
+            if self.emit_top_level_init(name) {
                 continue;
             }
             let slot = self.lexical_slot(name)?;
@@ -2368,6 +2633,27 @@ impl<'i> Compiler<'i> {
                 Operand::Local(slot as u16),
             ));
             self.scope.mark_initialized(slot);
+        }
+        Ok(())
+    }
+
+    /// A `SyntaxError` if the label `name` is a reserved word, or already
+    /// labels a statement around this one in the same function (ES5 12.12,
+    /// ES2015 13.13.1 ContainsDuplicateLabels). Kept out of line, so that
+    /// the frame of the recursive `compile_labeled_statement` stays small.
+    #[inline(never)]
+    fn check_label(&self, name: &str) -> Result<(), Error> {
+        self.check_strict_reference(name)?;
+        let duplicate = self.state.pending_label.as_deref() == Some(name)
+            || self
+                .state
+                .loop_stack
+                .iter()
+                .any(|ctx| ctx.label.as_deref() == Some(name));
+        if duplicate {
+            return Err(Error::SyntaxError(format!(
+                "Label '{name}' has already been declared"
+            )));
         }
         Ok(())
     }
@@ -4179,6 +4465,53 @@ pub(crate) fn has_use_strict(body: &[Statement]) -> bool {
             _ => None,
         })
         .any(|raw| raw == "use strict")
+}
+
+/// The name a function or class bound to `binding` gets: `default` for
+/// the hidden binding of `export default` (ES2015 14.1.20, 14.5.15,
+/// 15.2.3.11), else the binding's name. Out of line, to keep the callers'
+/// frames small.
+#[inline(never)]
+fn function_name(binding: &str) -> &str {
+    if binding == DEFAULT_BINDING {
+        "default"
+    } else {
+        binding
+    }
+}
+
+/// The bindings of a module's environment, in the order of
+/// [`CompiledModule::bindings`]: its `var`s, functions, `let`s, `const`s
+/// and classes, then its imports. The early errors of
+/// [`crate::parser::Parser::parse_module`] make the names distinct.
+fn module_bindings(module: &Module) -> Vec<(String, ModuleBindingKind)> {
+    let mut bindings: Vec<(String, ModuleBindingKind)> = declarations::var_names(&module.body)
+        .into_iter()
+        .map(|name| (name, ModuleBindingKind::Var))
+        .collect();
+    for f in declarations::top_level_functions(&module.body) {
+        bindings.push((f.id.name.clone(), ModuleBindingKind::Function));
+    }
+    for decl in declarations::lexical_declarations(&module.body) {
+        let kind = if decl.kind == VariableKind::Const {
+            ModuleBindingKind::Const
+        } else {
+            ModuleBindingKind::Let
+        };
+        for declarator in &decl.declarations {
+            for name in declarator.id.bound_names() {
+                bindings.push((name.name.clone(), kind));
+            }
+        }
+    }
+    for import in &module.imports {
+        let kind = match import.import_name {
+            ImportName::Name(_) => ModuleBindingKind::Import,
+            ImportName::Namespace => ModuleBindingKind::Namespace,
+        };
+        bindings.push((import.local_name.clone(), kind));
+    }
+    bindings
 }
 
 /// Whether `name` is a FutureReservedWord only in strict code (ES5

@@ -118,6 +118,9 @@ pub(crate) enum ObjectKind {
     /// State the promise built-ins share between functions they make,
     /// never seen by script.
     PromiseRecord(Box<PromiseRecord>),
+    /// A Source Text Module Record (ES2015 15.2.1.16), never seen by
+    /// script.
+    ModuleRecord(Box<crate::machine::module::ModuleRecord>),
     /// A proxy exotic object (ES2015 9.5).
     Proxy(Box<crate::machine::proxy::ProxyData>),
     /// An `ArrayBuffer` (ES2015 24.1).
@@ -908,6 +911,7 @@ impl Trace for Object {
             Ok(ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m)) => m.heap_size(),
             Ok(ObjectKind::Promise(p)) => p.heap_size(),
             Ok(ObjectKind::PromiseRecord(r)) => r.heap_size(),
+            Ok(ObjectKind::ModuleRecord(r)) => r.heap_size(),
             Ok(ObjectKind::Error(e)) => e.origin.capacity() + e.stack.capacity(),
             Ok(ObjectKind::Host(h)) => h.heap_size(),
             Ok(ObjectKind::ArrayBuffer(b)) => b.heap_size(),
@@ -949,6 +953,7 @@ impl Trace for Object {
             ObjectKind::WeakMap(_) | ObjectKind::WeakSet(_) => {}
             ObjectKind::Promise(data) => data.trace(tracer),
             ObjectKind::PromiseRecord(data) => data.trace(tracer),
+            ObjectKind::ModuleRecord(data) => data.trace(tracer),
             ObjectKind::Proxy(data) => data.trace(tracer),
             ObjectKind::TypedArray(data) => data.trace(tracer),
             ObjectKind::DataView(data) => data.trace(tracer),

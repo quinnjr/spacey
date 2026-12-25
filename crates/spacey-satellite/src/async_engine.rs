@@ -30,7 +30,7 @@ use std::thread::JoinHandle;
 
 use crate::compiler::Compiler;
 use crate::parser::Parser;
-use crate::{Engine, Error, InterruptHandle};
+use crate::{Engine, Error, InterruptHandle, SourceMode, file_module_loader};
 
 pub use crate::OwnedValue;
 
@@ -41,6 +41,9 @@ struct Job {
     source: String,
     /// The origin name for error reports.
     name: String,
+    /// Whether the source is a module, run with the file module loader
+    /// unless the engine has a loader.
+    module: bool,
     reply: oneshot::Sender<Result<OwnedValue, Error>>,
 }
 
@@ -214,7 +217,7 @@ impl AsyncEngine {
                         }
                         running.job = job.id;
                     }
-                    let result = run_job(&mut engine, &job.source, &job.name);
+                    let result = run_job(&mut engine, &job);
                     {
                         let mut running = lock(&thread_running);
                         running.job = 0;
@@ -266,7 +269,8 @@ impl AsyncEngine {
     /// # });
     /// ```
     pub async fn eval(&self, source: &str) -> Result<OwnedValue, Error> {
-        self.submit(source.to_owned(), "<eval>".to_owned()).await
+        self.submit(source.to_owned(), "<eval>".to_owned(), false)
+            .await
     }
 
     /// Evaluates a JavaScript file. The file is read with tokio's async
@@ -291,10 +295,43 @@ impl AsyncEngine {
     /// ```
     pub async fn eval_file(&self, path: impl AsRef<Path>) -> Result<OwnedValue, Error> {
         let path = path.as_ref();
+        if path.extension().and_then(|e| e.to_str()) == Some("mjs") {
+            return self.eval_file_module(path).await;
+        }
         let source = fs::read_to_string(path)
             .await
             .map_err(|e| Error::Io(format!("Failed to read {}: {}", path.display(), e)))?;
-        self.submit(source, path.display().to_string()).await
+        self.submit(source, path.display().to_string(), false).await
+    }
+
+    /// Evaluates the file at `path` as a module on the engine thread (see
+    /// [`Engine::eval_file_module`]) and returns its namespace object.
+    /// `eval_file` runs a `.mjs` file this way.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] if the file cannot be read, otherwise as
+    /// [`Engine::eval_module`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::{AsyncEngine, Error};
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = AsyncEngine::new();
+    /// let r = engine.eval_file_module("/no/such/module.mjs").await;
+    /// assert!(matches!(r, Err(Error::Io(_))));
+    /// # });
+    /// ```
+    pub async fn eval_file_module(&self, path: impl AsRef<Path>) -> Result<OwnedValue, Error> {
+        let path = path.as_ref();
+        let failed =
+            |e: std::io::Error| Error::Io(format!("Failed to read {}: {}", path.display(), e));
+        let canonical = fs::canonicalize(path).await.map_err(failed)?;
+        let source = fs::read_to_string(&canonical).await.map_err(failed)?;
+        self.submit(source, canonical.display().to_string(), true)
+            .await
     }
 
     /// Evaluates several JavaScript files: they are read concurrently and
@@ -365,7 +402,12 @@ impl AsyncEngine {
     }
 
     /// Queues a script and waits for its result.
-    async fn submit(&self, source: String, name: String) -> Result<OwnedValue, Error> {
+    async fn submit(
+        &self,
+        source: String,
+        name: String,
+        module: bool,
+    ) -> Result<OwnedValue, Error> {
         let stopped = || Error::InternalError("the engine thread has stopped".to_owned());
         let (reply, result) = oneshot::channel();
         let jobs = self.jobs.as_ref().ok_or_else(stopped)?;
@@ -381,6 +423,7 @@ impl AsyncEngine {
             id,
             source,
             name,
+            module,
             reply,
         })
         .map_err(|_| stopped())?;
@@ -397,8 +440,14 @@ fn lock(m: &Mutex<Running>) -> std::sync::MutexGuard<'_, Running> {
 }
 
 /// Runs one script on the engine thread.
-fn run_job(engine: &mut Engine, source: &str, name: &str) -> Result<OwnedValue, Error> {
-    engine.run(source, name, false)
+fn run_job(engine: &mut Engine, job: &Job) -> Result<OwnedValue, Error> {
+    if !job.module {
+        return engine.run(&job.source, &job.name, SourceMode::Script);
+    }
+    if engine.context.module_loader.is_none() {
+        engine.set_module_loader(file_module_loader());
+    }
+    engine.run(&job.source, &job.name, SourceMode::Module)
 }
 
 #[cfg(feature = "async")]
@@ -569,6 +618,34 @@ mod tests {
     async fn test_async_engine_default() {
         let _engine = AsyncEngine::default();
         // Engine should be created successfully
+    }
+
+    #[tokio::test]
+    async fn test_async_eval_file_runs_mjs_as_module() {
+        let dir = std::env::temp_dir().join(format!("spacey-async-modules-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let main = dir.join("main.mjs");
+        tokio::fs::write(&main, "import { v } from './dep.mjs'; report.v = v;")
+            .await
+            .unwrap();
+        tokio::fs::write(dir.join("dep.mjs"), "export let v = 7;")
+            .await
+            .unwrap();
+        let engine = AsyncEngine::new();
+        engine.eval("var report = {};").await.unwrap();
+        assert!(engine.eval_file(&main).await.is_ok());
+        assert_eq!(
+            engine.eval("report.v;").await.unwrap(),
+            OwnedValue::Number(7.0)
+        );
+        // A module error is reported like a script's.
+        let bad = dir.join("bad.js");
+        tokio::fs::write(&bad, "export { nothing };").await.unwrap();
+        assert!(matches!(
+            engine.eval_file_module(&bad).await,
+            Err(Error::SyntaxError(_))
+        ));
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 
     #[tokio::test]

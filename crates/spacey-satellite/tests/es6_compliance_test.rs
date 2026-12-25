@@ -56,3 +56,77 @@ fn test_es6_compliance_full() {
         "the summary ran"
     );
 }
+
+/// Modules (slice 10): the compliance script is a script, so its module
+/// checks run here, as a small graph through the engine's loader.
+#[test]
+fn test_es6_compliance_modules() {
+    use spacey_satellite::{Error, LoadedModule};
+
+    let modules: Vec<(&str, &str)> = vec![
+        (
+            "./counter.js",
+            "export let count = 0; export function inc() { return ++count; } \
+             export default class Counter {}",
+        ),
+        (
+            "./reexport.js",
+            "export * from './counter.js'; export { inc as increment } from './counter.js';",
+        ),
+        (
+            "./cycle-a.js",
+            "import { b } from './cycle-b.js'; export function a() { return 'a'; } export var fromB = b;",
+        ),
+        (
+            "./cycle-b.js",
+            "import { a } from './cycle-a.js'; export var b = a() + 'b';",
+        ),
+    ];
+    let mut engine = Engine::new();
+    engine.set_module_loader(Box::new(move |_, specifier| {
+        modules
+            .iter()
+            .find(|(name, _)| *name == specifier)
+            .map(|(name, source)| LoadedModule {
+                name: (*name).to_owned(),
+                source: (*source).to_owned(),
+            })
+            .ok_or_else(|| format!("Cannot find module '{specifier}'"))
+    }));
+    let main = "import Counter, { count, inc } from './counter.js'; \
+        import * as ns from './reexport.js'; import { fromB } from './cycle-a.js'; \
+        var results = []; \
+        results.push(count === 0, inc() === 1, count === 1, ns.count === 1); \
+        results.push(ns.increment === inc, !('default' in ns), Counter.name === 'Counter'); \
+        results.push(fromB === 'ab', this === undefined); \
+        results.push(Object.prototype.toString.call(ns) === '[object Module]'); \
+        var assigned = false; try { count = 5; } catch (e) { assigned = e instanceof TypeError; } \
+        results.push(assigned); \
+        report.failed = results.map(function (ok, i) { return ok ? -1 : i; }) \
+            .filter(function (i) { return i >= 0; }).join(); report.total = results.length;";
+    // Module code has no `this`; the report goes through a global.
+    engine.eval("var report = {};").unwrap();
+    engine.eval_module(main, "./main.js").unwrap();
+    assert_eq!(
+        engine.eval("report.failed;").unwrap(),
+        OwnedValue::String(String::new())
+    );
+    assert_eq!(
+        engine.eval("report.total;").unwrap(),
+        OwnedValue::Number(11.0)
+    );
+    let errors = [
+        ("import { nope } from './counter.js';", "SyntaxError"),
+        ("import './missing.js';", "TypeError"),
+        ("export { undeclared };", "SyntaxError"),
+    ];
+    for (source, kind) in errors {
+        let e = engine.eval_module(source, "./bad.js");
+        let name = match e {
+            Err(Error::SyntaxError(_)) => "SyntaxError",
+            Err(Error::TypeError(_)) => "TypeError",
+            other => panic!("{source}: {other:?}"),
+        };
+        assert_eq!(name, kind, "{source}");
+    }
+}

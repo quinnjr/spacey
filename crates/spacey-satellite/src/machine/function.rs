@@ -462,6 +462,37 @@ impl Context {
         self.new_closure(template, None)
     }
 
+    /// A closure of a module's `template` (see `machine::module`), whose
+    /// captures are the module's binding `cells`.
+    pub(crate) fn new_module_closure(
+        &mut self,
+        template: &Arc<FunctionTemplate>,
+        cells: &[Gc<VarCell>],
+        script: Rc<ScriptSource>,
+    ) -> Gc<Object> {
+        let captures: Box<[Gc<VarCell>]> = template
+            .captures
+            .iter()
+            .map(|capture| {
+                debug_assert!(!capture.from_parent_local, "module code has no outer frame");
+                cells[usize::from(capture.index)]
+            })
+            .collect();
+        let imp = FunctionImpl::Script {
+            template: Arc::clone(template),
+            captures,
+            withs: Box::new([]),
+            script,
+            new_target: Value::UNDEFINED,
+            home: None,
+        };
+        // Allocation never collects: the cells stay reachable from the
+        // module record.
+        let function = self.new_function_object(imp);
+        self.define_function_properties(function, "", 0);
+        function
+    }
+
     /// [`Context::new_script_function`] for code from `script`, or from the
     /// running frame's script when `None`.
     pub(crate) fn new_closure(

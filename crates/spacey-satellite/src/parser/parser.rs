@@ -9,6 +9,8 @@ use crate::ast::*;
 use crate::lexer::{Scanner, TemplatePart, Token, TokenKind};
 
 use super::namespace::ExportQualifier;
+
+mod module;
 use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, InterruptPoll, StackScope};
 
 /// The tallest expression chain the parser builds without recursing, such

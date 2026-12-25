@@ -355,6 +355,9 @@ pub(crate) struct Realm {
     /// (eval or `Function` code that ran) is dropped by the collection after
     /// the one that swept the code's last function object.
     template_objects: RefCell<FxHashMap<TemplateSite, TemplateEntry>>,
+    /// The module map: each module record, under the name the host's
+    /// loader resolved it to (see `machine::module`).
+    modules: RefCell<FxHashMap<String, Gc<Object>>>,
 }
 
 /// A tagged template site: the address of the template that holds its
@@ -406,6 +409,21 @@ impl Realm {
     }
 
     /// The registry entry for the class at `class` and `slot`.
+    /// The module record the realm has under the resolved name `name`.
+    pub(crate) fn module(&self, name: &str) -> Option<Gc<Object>> {
+        self.modules.borrow().get(name).copied()
+    }
+
+    /// Adds the module record `m` under the resolved name `name`.
+    pub(crate) fn add_module(&self, name: &str, m: Gc<Object>) {
+        self.modules.borrow_mut().insert(name.to_owned(), m);
+    }
+
+    /// Removes the module record under `name` (one that failed to link).
+    pub(crate) fn remove_module(&self, name: &str) {
+        self.modules.borrow_mut().remove(name);
+    }
+
     pub(crate) fn registry_get(&self, class: usize, slot: RegistrySlot) -> Option<Gc<Object>> {
         self.registry.borrow().get(&(class, slot)).copied()
     }
@@ -496,6 +514,7 @@ impl Realm {
             embedder_data: RefCell::new(Default::default()),
             lexicals: RefCell::new(FxHashMap::default()),
             template_objects: RefCell::new(FxHashMap::default()),
+            modules: RefCell::new(FxHashMap::default()),
         });
         *global.kind_mut() = ObjectKind::Global(realm);
         let call: NativeFn = function_prototype_call;
@@ -645,11 +664,14 @@ impl Trace for Realm {
             mark_key(tracer, key);
             tracer.mark(binding.cell);
         }
+        for &m in self.modules.borrow().values() {
+            tracer.mark(m);
+        }
     }
 }
 
 /// Marks the string or symbol a property key holds.
-fn mark_key(tracer: &mut Tracer, key: PropertyKey) {
+pub(crate) fn mark_key(tracer: &mut Tracer, key: PropertyKey) {
     match key {
         PropertyKey::String(s) => tracer.mark(s),
         PropertyKey::Symbol(symbol) => tracer.mark(symbol),

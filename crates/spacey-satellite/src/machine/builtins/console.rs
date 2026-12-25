@@ -329,7 +329,8 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         | ObjectKind::WeakSet(_)
         | ObjectKind::CollectionIterator(_)
         | ObjectKind::Promise(_)
-        | ObjectKind::PromiseRecord(_) => Shape::Plain,
+        | ObjectKind::PromiseRecord(_)
+        | ObjectKind::ModuleRecord(_) => Shape::Plain,
         // Shown without running a trap.
         ObjectKind::Proxy(_) => Shape::Text("Proxy {}".to_owned()),
         ObjectKind::ArrayBuffer(data) => Shape::Text(format!(

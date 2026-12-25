@@ -851,3 +851,20 @@ fn test_only_a_call_of_the_real_eval_by_name_is_direct() {
         "mine"
     );
 }
+
+/// A label may not label a statement inside a statement it already
+/// labels (ES5 12.12), though a function starts afresh and siblings may
+/// share one.
+#[test]
+fn test_duplicate_nested_labels_are_early_errors() {
+    let mut cx = Context::new();
+    for source in ["a: { a: ; }", "a: while (0) { a: ; }", "a: b: a: ;"] {
+        let r = eval_in(
+            &mut cx,
+            &format!("try {{ eval('{source}'); 'ran' }} catch (e) {{ e.name }}"),
+        );
+        assert_eq!(r.unwrap(), "SyntaxError", "{source}");
+    }
+    let ok = "a: { } a: { b: { break a; } } a: { (function () { a: ; })(); } 'ok'";
+    assert_eq!(eval_in(&mut cx, ok).unwrap(), "ok");
+}

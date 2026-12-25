@@ -73,6 +73,7 @@ pub(crate) mod heap;
 pub(crate) mod host;
 pub(crate) mod interp;
 pub mod interrupt;
+pub(crate) mod module;
 pub(crate) mod object;
 pub(crate) mod promise;
 pub(crate) mod property;
@@ -102,6 +103,7 @@ pub(crate) use host::{
 };
 pub use interp::ScriptOrigin;
 pub use interrupt::{InterruptHandle, InterruptHandler};
+pub use module::{LoadedModule, ModuleLoader};
 pub(crate) use object::{Object, ObjectKind, RegExpData};
 pub(crate) use property::{PropertyDescriptor, PropertyKey};
 pub(crate) use realm::Realm;

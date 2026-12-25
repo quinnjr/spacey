@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use spacey_satellite::{Engine, Error, InterruptHandle};
+use spacey_satellite::{Engine, Error, InterruptHandle, file_module_loader};
 
 use metadata::{Metadata, Phase};
 
@@ -239,6 +239,9 @@ pub enum Mode {
     Strict,
     /// The test source alone, with no harness (the `raw` flag).
     Raw,
+    /// Module code (the `module` flag): the harness runs as a script, then
+    /// the test as a module, its imports loaded from its directory.
+    Module,
 }
 
 impl fmt::Display for Mode {
@@ -247,6 +250,7 @@ impl fmt::Display for Mode {
             Mode::Sloppy => "sloppy",
             Mode::Strict => "strict",
             Mode::Raw => "raw",
+            Mode::Module => "module",
         })
     }
 }
@@ -265,8 +269,6 @@ pub enum SkipReason {
     NotEs5,
     /// `--es2015` and the test needs a feature outside ES2015.
     NotEs2015,
-    /// The test is a module.
-    Module,
     /// The test needs shared memory and blocking agents.
     CanBlock,
 }
@@ -276,7 +278,6 @@ impl fmt::Display for SkipReason {
         f.write_str(match self {
             SkipReason::NotEs5 => "not an ES5 test",
             SkipReason::NotEs2015 => "needs a feature outside ES2015",
-            SkipReason::Module => "module",
             SkipReason::CanBlock => "needs blocking agents",
         })
     }
@@ -401,9 +402,6 @@ fn is_test_file(path: &Path) -> bool {
 
 /// Why a test is skipped, or `None` to run it.
 pub fn skip_reason(meta: &Metadata, subset: Subset) -> Option<SkipReason> {
-    if meta.has_flag("module") {
-        return Some(SkipReason::Module);
-    }
     if meta.has_flag("CanBlockIsTrue") {
         return Some(SkipReason::CanBlock);
     }
@@ -427,7 +425,9 @@ pub fn skip_reason(meta: &Metadata, subset: Subset) -> Option<SkipReason> {
 
 /// The modes `meta` asks the test to run in.
 pub fn modes(meta: &Metadata) -> Vec<Mode> {
-    if meta.has_flag("raw") {
+    if meta.has_flag("module") {
+        vec![Mode::Module]
+    } else if meta.has_flag("raw") {
         vec![Mode::Raw]
     } else if meta.has_flag("onlyStrict") {
         vec![Mode::Strict]
@@ -440,7 +440,8 @@ pub fn modes(meta: &Metadata) -> Vec<Mode> {
 
 /// The script to run for a test: the harness and the test's includes,
 /// then the test itself (`$262` is installed natively, see [`host`]); strict mode puts a `"use strict";`
-/// directive first so all of it is strict.
+/// directive first so all of it is strict. For a module test it is the
+/// harness alone: the test runs after it, as a module.
 ///
 /// # Errors
 ///
@@ -453,6 +454,9 @@ pub fn build_source(
 ) -> Result<String, String> {
     if mode == Mode::Raw {
         return Ok(test.to_owned());
+    }
+    if mode == Mode::Module && meta.has_flag("raw") {
+        return Ok(String::new());
     }
     let mut source = String::new();
     if mode == Mode::Strict {
@@ -470,7 +474,9 @@ pub fn build_source(
         source.push_str(harness.get(name)?);
         source.push('\n');
     }
-    source.push_str(test);
+    if mode != Mode::Module {
+        source.push_str(test);
+    }
     Ok(source)
 }
 
@@ -554,12 +560,26 @@ fn phase_name(phase: Phase) -> &'static str {
 /// The test a worker is running, for the watchdog.
 type Slot = Mutex<Option<(Instant, InterruptHandle)>>;
 
+/// A test that runs as a module: its source, and the canonical path that
+/// names it, against which its imports are loaded.
+struct ModuleTest<'a> {
+    source: &'a str,
+    name: &'a str,
+}
+
 /// Checks and judges `source`, whose first `prelude` bytes are the harness,
 /// in a fresh engine, publishing its interrupt handle in `slot` meanwhile.
+/// For a module test, `source` is the harness alone and `module` the test.
 /// A parse-phase negative test fails when the harness itself does not
 /// parse, which would satisfy it. A panic in the engine becomes a failure
 /// rather than ending the run.
-fn evaluate(meta: &Metadata, source: &str, prelude: usize, slot: &Slot) -> Outcome {
+fn evaluate(
+    meta: &Metadata,
+    source: &str,
+    prelude: usize,
+    module: Option<&ModuleTest<'_>>,
+    slot: &Slot,
+) -> Outcome {
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut engine = Engine::new();
         let printed = engine.context().scope(|s| {
@@ -580,11 +600,18 @@ fn evaluate(meta: &Metadata, source: &str, prelude: usize, slot: &Slot) -> Outco
         let outcome = match harness {
             Err(e) => Outcome::Fail(format!("the harness does not parse: {e}")),
             Ok(()) => {
-                let early = engine.check(source);
+                let early = match module {
+                    Some(module) => engine.check_module(module.source),
+                    None => engine.check(source),
+                };
                 judge(meta, early, || {
                     // `eval` runs the jobs too, so an asynchronous test has
                     // finished, or never will, when it returns.
                     engine.eval(source)?;
+                    if let Some(module) = module {
+                        engine.set_module_loader(file_module_loader());
+                        engine.eval_module(module.source, module.name)?;
+                    }
                     if !meta.has_flag("async") {
                         return Ok(());
                     }
@@ -656,9 +683,20 @@ fn run_file(
         .into_iter()
         .map(|mode| {
             let outcome = match build_source(harness, &meta, &test, mode) {
+                Ok(source) if mode == Mode::Module => match fs::canonicalize(path) {
+                    Ok(name) => {
+                        let name = name.display().to_string();
+                        let module = ModuleTest {
+                            source: &test,
+                            name: &name,
+                        };
+                        evaluate(&meta, &source, source.len(), Some(&module), slot)
+                    }
+                    Err(e) => Outcome::Fail(format!("cannot resolve the test's path: {e}")),
+                },
                 Ok(source) => {
                     let prelude = source.len() - test.len();
-                    evaluate(&meta, &source, prelude, slot)
+                    evaluate(&meta, &source, prelude, None, slot)
                 }
                 Err(e) => Outcome::Fail(e),
             };
