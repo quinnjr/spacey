@@ -124,17 +124,17 @@ fn is_lone_function(cx: &Context, source: &str) -> bool {
 /// list, the body a function body; the function is compiled as global code,
 /// so it sees only the global scope.
 fn function_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    create_dynamic_function(cx, args, false)
+    create_dynamic_function(cx, args, "function")
 }
 
-/// CreateDynamicFunction (ES2015 19.2.1.1.1) for `Function` and, if
-/// `generator`, %GeneratorFunction% (25.2.1.1).
+/// CreateDynamicFunction (ES2015 19.2.1.1.1) for `Function` (`keyword`
+/// `function`), %GeneratorFunction% (`function*`, 25.2.1.1) and
+/// %AsyncFunction% (`async function`, ES2017 25.5.1.1).
 pub(crate) fn create_dynamic_function(
     cx: &mut Context,
     args: &CallArgs,
-    generator: bool,
+    keyword: &str,
 ) -> JsResult<Value> {
-    let keyword = if generator { "function*" } else { "function" };
     // Converted to Rust strings at once, so nothing needs rooting. The
     // source is the parts, a comma between parameters, and a few units more.
     let mut length = 32usize;

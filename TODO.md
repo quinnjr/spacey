@@ -5,8 +5,8 @@
 gated by `test_es5_compliance_full`). Test262 ES5 subset: 15221/15221 (100%),
 gated in CI against `tests/test262-es5-expected.txt`; see
 [Remaining ES5 Gaps](#remaining-es5-gaps-test262).  
-**Next**: ES2015 (Stage E), see [Stage E: ES2015](#stage-e-es2015). Test262
-ES2015 subset: 48870/50304 (97.15%), gated in CI against
+→ ES2015 (Stage E): every slice done, see [Stage E: ES2015](#stage-e-es2015).
+Test262 ES2015 subset: 49654/50304 (98.71%), gated in CI against
 `tests/test262-es2015-expected.txt`.  
 **Reference**: [ECMA-262 5.1 Edition](https://262.ecma-international.org/5.1/)
 
@@ -374,7 +374,10 @@ a section to `tests/es6_compliance.js` (gated by `test_es6_compliance_full`).
   evaluation, namespace objects, a host loader hook, `.mjs`/`--module` in
   the CLI and Test262 `module` tests
   ([spec](docs/specs/2026-12-24-es2015-slice10-modules.md))
-- [ ] 11. Async functions
+- [x] 11. Async functions: `async function`, `await`, async arrows and
+  methods, `%AsyncFunction%`, with trailing commas, `globalThis` and
+  Annex B call assignment targets
+  ([spec](docs/specs/2026-12-24-es2015-slice11-async-functions.md))
 
 ```bash
 # Run the ES2015 Test262 subset against its known failures (CI does the same)

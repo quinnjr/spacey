@@ -3,7 +3,8 @@
 //! `new.target`, function names and kinds) and the iteration of slice 3
 //! (`for`-`of`, destructuring, spread), the standard library of slice 6,
 //! the promises and job queue of slice 7, the proxies, realms and host
-//! hooks of slice 8 and the binary data of slice 9. The
+//! hooks of slice 8, the binary data of slice 9 and the async functions of
+//! slice 11. The
 //! behaviours script can check for itself are in `tests/es6_compliance.js`;
 //! these need several scripts of one realm, garbage collection or the
 //! completion value.
@@ -2646,4 +2647,167 @@ fn test_typed_array_proto_from_new_target_realm() {
         s.to_rust_string(v).unwrap()
     });
     assert_eq!(result, "true,2,true");
+}
+
+#[test]
+fn test_await_takes_one_job_for_a_promise() {
+    // ES2019's Await: a native promise is awaited directly, a thenable
+    // through PromiseResolveThenableJob; returning a promise from an
+    // async function resolves with a thenable.
+    assert_eq!(
+        after_jobs(
+            "var log = []; \
+             async function a() { log.push('a1'); await undefined; log.push('a2'); \
+                 await Promise.resolve(); log.push('a3'); } \
+             async function b() { await { then: function (r) { log.push('then'); r(); } }; \
+                 log.push('b'); } \
+             async function c() { return Promise.resolve('c'); } \
+             a(); b(); c().then(function (v) { log.push(v); }); \
+             Promise.resolve().then(function () { log.push('p1'); }) \
+                 .then(function () { log.push('p2'); }) \
+                 .then(function () { log.push('p3'); }) \
+                 .then(function () { log.push('p4'); }); \
+             log.push('sync');",
+            "log.join();",
+            false
+        ),
+        "a1,sync,a2,then,p1,a3,b,p2,c,p3,p4"
+    );
+}
+
+#[test]
+fn test_async_functions_under_gc_zeal() {
+    assert_eq!(
+        after_jobs(
+            "var out = [], all; \
+             async function step(o) { var held = {n: o.n}; await null; \
+                 var more = [held, {n: held.n + 1}]; await more; return more[1].n; } \
+             async function run() { for (var i = 0; i < 10; i++) { out.push(await step({n: i})); } \
+                 try { await Promise.reject({e: 'r'}); } catch (e) { out.push(e.e); } \
+                 return out.join(); } \
+             var result; run().then(function (v) { result = v; }); \
+             Promise.all([1, 2, 3].map(async function (n) { await n; return {n: n}; })) \
+                 .then(function (vs) { all = vs.map(function (v) { return v.n; }).join('|'); });",
+            "result + ';' + all;",
+            true
+        ),
+        "1,2,3,4,5,6,7,8,9,10,r;1|2|3"
+    );
+}
+
+#[test]
+fn test_async_function_rejections_are_tracked() {
+    let mut cx = Context::new();
+    cx.scope(|s| s.set_rejection_tracking(true));
+    eval_in(
+        &mut cx,
+        "async function thrower() { throw 'thrown'; } \
+         async function catcher() { try { await Promise.reject('awaited'); } catch (e) {} } \
+         async function params(a = missing) {} \
+         thrower(); catcher(); params().catch(function () {});",
+    )
+    .unwrap();
+    let texts = cx.scope(|s| {
+        s.run_jobs().unwrap();
+        let unhandled = s.take_unhandled_rejections();
+        unhandled
+            .iter()
+            .map(|&p| match s.promise_state(p) {
+                Some(crate::machine::PromiseStatus::Rejected(r)) => s.to_rust_string(r).unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(texts, ["thrown"]);
+}
+
+#[test]
+fn test_async_calls_from_native_code_and_deep_awaits() {
+    assert_eq!(
+        after_jobs(
+            "var log = []; \
+             async function depth(n) { if (n > 0) { return 1 + await depth(n - 1); } return 0; } \
+             depth(500).then(function (v) { log.push(v); }); \
+             var mapped = [1, 2].map(async function (x) { return x * 2; }); \
+             log.push(mapped.every(function (p) { return p instanceof Promise; })); \
+             Promise.all(mapped).then(function (v) { log.push(v.join('+')); });",
+            "log.join();",
+            false
+        ),
+        "true,2+4,500"
+    );
+}
+
+#[test]
+fn test_async_function_kinds() {
+    assert_eq!(
+        ok("async function f() {} var g = async () => {}; \
+            var o = { async m() {} }; class C { async m() {} } \
+            var P = Object.getPrototypeOf(f); \
+            [f, g, o.m, C.prototype.m].every(function (h) { \
+                return Object.getPrototypeOf(h) === P && !h.hasOwnProperty('prototype'); }) \
+            && P.constructor.name + ':' + Object.getPrototypeOf(P.constructor).name \
+            + ':' + String(Object.getPrototypeOf(f()) === Promise.prototype);"),
+        "AsyncFunction:Function:true"
+    );
+    assert!(err("async function f() {} new f();").contains("is not a constructor"));
+    assert_eq!(ok("String(globalThis === this);"), "true");
+}
+
+#[test]
+fn test_call_assignment_targets_throw_after_the_call() {
+    assert_eq!(
+        ok(
+            "var calls = 0, rhs = 0; function f() { calls++; return {}; } \
+            var names = []; \
+            [function () { f() = rhs++; }, function () { f() += 1; }, function () { f()++; }, \
+             function () { for (f() in {a: 1}) {} }].forEach(function (t) { \
+                try { t(); } catch (e) { names.push(e.name); } }); \
+            names.join() + ':' + calls + ':' + rhs;"
+        ),
+        "ReferenceError,ReferenceError,ReferenceError,ReferenceError:4:0"
+    );
+}
+
+#[test]
+fn test_termination_in_an_async_resumption_leaves_nothing_behind() {
+    use std::time::Duration;
+
+    let mut cx = Context::new();
+    eval_in(
+        &mut cx,
+        "var reached = false; \
+         async function spin() { await 0; reached = true; while (true) {} } \
+         var p = spin();",
+    )
+    .unwrap();
+    cx.set_interrupt_handler(Some(Box::new(|_s| false)));
+    let handle = cx.interrupt_handle();
+    let thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        handle.request();
+    });
+    let ran = cx.scope(|s| s.run_jobs());
+    thread.join().unwrap();
+    assert!(ran.is_err(), "the job was not terminated");
+    assert!(cx.was_terminated());
+    assert!(cx.vm.frames.is_empty());
+    assert!(cx.vm.stack.is_empty());
+    assert!(cx.vm.locals.is_empty());
+    assert_eq!(cx.vm.rust_depth, 0);
+    cx.set_interrupt_handler(None);
+    assert_eq!(eval_in(&mut cx, "String(reached);").unwrap(), "true");
+    let pending = cx.scope(|s| {
+        let global = s.global_object();
+        let p = s.get(global, "p").unwrap();
+        let p = s.to_object_local(p).expect("a promise");
+        matches!(
+            s.promise_state(p),
+            Some(crate::machine::PromiseStatus::Pending)
+        )
+    });
+    assert!(
+        pending,
+        "a terminated async function's promise stays pending"
+    );
 }

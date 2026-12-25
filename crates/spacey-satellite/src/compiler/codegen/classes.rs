@@ -68,6 +68,7 @@ impl Compiler<'_> {
         let source = FunctionSource {
             span: class.span,
             generator: false,
+            is_async: false,
         };
         let template = match &class.constructor {
             Some(constructor) => self.compile_function(

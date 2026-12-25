@@ -150,6 +150,7 @@ fn expression(expr: &Expression) -> bool {
             d.pattern.any_expression(expression) || expression(&d.value)
         }
         Expression::Yield(y) => y.argument.as_ref().is_some_and(expression),
+        Expression::Await(e) => expression(e),
     }
 }
 

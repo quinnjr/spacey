@@ -273,6 +273,7 @@ fn expression(expr: &Expression, in_arrow: bool, uses: &mut ArrowUses) {
             expression(&d.value, in_arrow, uses);
         }
         Expression::Yield(y) => optional(y.argument.as_ref(), in_arrow, uses),
+        Expression::Await(e) => expression(e, in_arrow, uses),
     }
 }
 

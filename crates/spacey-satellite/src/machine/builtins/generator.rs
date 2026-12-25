@@ -1,5 +1,6 @@
 //! %GeneratorFunction%, %Generator% and %GeneratorPrototype% (ES2015 25.2,
-//! 25.3). The machinery is in [`crate::machine::generator`].
+//! 25.3), and %AsyncFunction% and %AsyncFunctionPrototype% (ES2017 25.5).
+//! The machinery is in [`crate::machine::generator`].
 
 use crate::machine::builtins::define_method;
 use crate::machine::builtins::function::create_dynamic_function;
@@ -9,6 +10,34 @@ use crate::machine::{
     CallArgs, Context, Gc, JsResult, Object, ObjectKind, PropertyDescriptor, PropertyKey, Value,
     WellKnown,
 };
+
+/// Installs %AsyncFunction% and %AsyncFunctionPrototype% (ES2017 25.5),
+/// which, like %GeneratorFunction%, are no globals.
+pub(crate) fn install_async(cx: &mut Context) {
+    let function_prototype = cx.realm.intrinsic(Intrinsic::FunctionPrototype);
+    let prototype = cx
+        .heap
+        .alloc(Object::new(Some(function_prototype), ObjectKind::Ordinary));
+    cx.realm
+        .set_intrinsic(Intrinsic::AsyncFunctionPrototype, prototype);
+    define_tag(cx, prototype, "AsyncFunction");
+    let constructor = cx.new_native_function("AsyncFunction", 1, async_function, &[]);
+    constructor.set_prototype(Some(cx.realm.intrinsic(Intrinsic::Function)));
+    let key = cx.key("prototype");
+    let defined = constructor.define_own_property(
+        key,
+        PropertyDescriptor::data(Value::object(prototype), false, false, false),
+    );
+    debug_assert!(defined, "a fresh function accepts new properties");
+    define_readonly(cx, prototype, "constructor", Value::object(constructor));
+    cx.realm
+        .set_intrinsic(Intrinsic::AsyncFunction, constructor);
+}
+
+/// `AsyncFunction(p1, ..., pn, body)` (ES2017 25.5.1.1).
+fn async_function(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    create_dynamic_function(cx, args, "async function")
+}
 
 /// Installs the generator intrinsics. %GeneratorFunction% is no global; it
 /// is reached as `Object.getPrototypeOf(function* () {}).constructor`.
@@ -79,7 +108,7 @@ fn define_tag(cx: &mut Context, object: Gc<Object>, tag: &str) {
 
 /// `GeneratorFunction(p1, ..., pn, body)` (ES2015 25.2.1.1).
 fn generator_function(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    create_dynamic_function(cx, args, true)
+    create_dynamic_function(cx, args, "function*")
 }
 
 /// `%GeneratorPrototype%.next(value)` (ES2015 25.3.1.2).

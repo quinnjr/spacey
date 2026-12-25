@@ -1,19 +1,29 @@
-//! Generators (ES2015 14.4, 25.3): suspended frames, generator objects and
-//! their resumption.
+//! Generators (ES2015 14.4, 25.3) and async functions (ES2017 14.6, 25.5):
+//! suspended frames, generator objects and their resumption.
 //!
 //! A generator suspends by moving its frame out of the VM, with its slice of
 //! the operand stack, its locals and its `with` objects, into its generator
 //! object, and resumes by moving them back on top of whatever is running.
 //! Script calls keep their frames in `VmState`, not on the Rust stack, so
 //! nothing else needs to change (see docs/specs/2026-12-24-es2015-slice4-generators.md).
+//!
+//! An async function's frame suspends the same way at each `await`, into a
+//! generator object that script never sees, which also holds the promise
+//! its call returned; the job that settles the awaited promise resumes it
+//! (see docs/specs/2026-12-24-es2015-slice11-async-functions.md).
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use crate::compiler::bytecode::{FunctionTemplate, OpCode};
 use crate::machine::builtins::iterator::iter_result;
+use crate::machine::builtins::promise::{
+    new_promise, perform_await, promise_resolve_with, reject_promise, resolve_promise,
+};
 use crate::machine::builtins::type_error;
 use crate::machine::function::STACK_OVERFLOW;
 use crate::machine::interp::{Flow, Frame, LocalSlot};
+use crate::machine::promise::ReactionKind;
 use crate::machine::realm::Intrinsic;
 use crate::machine::{Context, ErrorKind, Gc, JsResult, Object, ObjectKind, Tracer, Value};
 use crate::stack_budget::StackScope;
@@ -90,6 +100,9 @@ pub(crate) struct GeneratorData {
     pub(crate) state: GeneratorState,
     /// The suspended frame, while the state is a suspended one.
     frame: Option<SuspendedFrame>,
+    /// For an async function's frame, the promise its call returned, which
+    /// its code settles.
+    promise: Option<Gc<Object>>,
 }
 
 impl std::fmt::Debug for GeneratorData {
@@ -97,6 +110,7 @@ impl std::fmt::Debug for GeneratorData {
         f.debug_struct("GeneratorData")
             .field("state", &self.state)
             .field("suspended", &self.frame.is_some())
+            .field("async", &self.promise.is_some())
             .finish()
     }
 }
@@ -105,6 +119,9 @@ impl GeneratorData {
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
         if let Some(frame) = &self.frame {
             frame.trace(tracer);
+        }
+        if let Some(promise) = self.promise {
+            tracer.mark(promise);
         }
     }
 
@@ -121,6 +138,24 @@ fn generator_state(value: Value) -> Option<(Gc<Object>, GeneratorState)> {
         _ => return None,
     };
     Some((o, state))
+}
+
+/// The promise of `generator` if it runs an async function's frame.
+pub(crate) fn async_promise(generator: Gc<Object>) -> Option<Gc<Object>> {
+    match &*generator.kind() {
+        ObjectKind::Generator(data) => data.promise,
+        _ => None,
+    }
+}
+
+/// `value` if it is the generator object of an async function's frame,
+/// suspended at an `await`: the handler of the reactions that resume it.
+pub(crate) fn awaiting(value: Value) -> Option<Gc<Object>> {
+    let o = value.as_object()?;
+    match &*o.kind() {
+        ObjectKind::Generator(data) if data.promise.is_some() => Some(o),
+        _ => None,
+    }
 }
 
 /// Marks `generator` completed, dropping any frame it holds: its frame
@@ -218,6 +253,7 @@ impl Context {
             ObjectKind::Generator(Box::new(GeneratorData {
                 state: GeneratorState::SuspendedStart,
                 frame: None,
+                promise: None,
             })),
         ));
         self.vm
@@ -456,6 +492,13 @@ impl Context {
                     .resume = mode;
                 Ok(Flow::Jump(pc))
             }
+            OpCode::Await => match mode {
+                ResumeMode::Next => {
+                    self.push(value);
+                    Ok(Flow::Jump(pc + 1))
+                }
+                ResumeMode::Throw | ResumeMode::Return => Err(self.throw(value)),
+            },
             OpCode::Yield => match mode {
                 ResumeMode::Next => {
                     self.push(value);
@@ -479,5 +522,134 @@ impl Context {
             ResumeMode::Return => Ok(Value::object(iter_result(self, value, true))),
             ResumeMode::Throw => Err(self.throw(value)),
         }
+    }
+
+    /// `AsyncStart`: makes the promise the running async function's call
+    /// returns, %Promise% of its realm (ES2017 14.6.11 step 1), and the
+    /// generator object that holds it and, at each `await`, its frame.
+    pub(crate) fn op_async_start(&mut self) {
+        let promise = new_promise(self);
+        // Allocation never collects: the promise is in no slot until the
+        // generator holds it.
+        let generator = self.heap.alloc(Object::new(
+            None,
+            ObjectKind::Generator(Box::new(GeneratorData {
+                state: GeneratorState::Executing,
+                frame: None,
+                promise: Some(promise),
+            })),
+        ));
+        self.vm
+            .frames
+            .last_mut()
+            .expect("a function frame")
+            .generator = Some(generator);
+    }
+
+    /// `Await`: Await(value) (ES2017 6.2.3.1, with ES2019's
+    /// PromiseResolve): the promise for the value on top of the stack
+    /// resumes the frame when it settles; the frame suspends, and its call
+    /// returns the async function's promise if it has not yet.
+    pub(crate) fn op_await(&mut self) -> JsResult<Flow> {
+        // The value stays on the stack, a root, while PromiseResolve may
+        // run script (a `constructor` getter).
+        let value = self.peek(0);
+        let constructor = Value::object(self.realm.intrinsic(Intrinsic::Promise));
+        let promise = promise_resolve_with(self, constructor, value)?;
+        self.pop();
+        let promise = promise
+            .as_object()
+            .expect("PromiseResolve of %Promise% makes a promise");
+        let generator = self
+            .current_frame()
+            .generator
+            .expect("an async function's frame");
+        // Allocation never collects: the promise is in no slot until its
+        // reactions are added.
+        perform_await(self, promise, generator);
+        self.suspend_frame(GeneratorState::SuspendedYield);
+        let result = async_promise(generator).expect("an async function's generator");
+        Ok(Flow::Suspend(Value::object(result)))
+    }
+
+    /// `AsyncReject`: the async function's code threw the error on top of
+    /// the stack, which rejects its promise (ES2017 14.6.11 step 4,
+    /// 25.5.5.2 step 3.g); its frame ends, and its call returns the promise
+    /// if it has not yet.
+    pub(crate) fn op_async_reject(&mut self) -> Flow {
+        let error = self.pop();
+        let generator = self
+            .current_frame()
+            .generator
+            .expect("an async function's frame");
+        let promise = async_promise(generator).expect("an async function's generator");
+        // Rejecting runs no script; nothing collects before the promise is
+        // returned.
+        self.pop_frame();
+        reject_promise(self, promise, error);
+        Flow::Suspend(Value::object(promise))
+    }
+
+    /// The return of `value` from the async function's frame on top, which
+    /// resolves its promise (ES2017 25.5.5.2 step 3.f) once the frame is
+    /// gone. Returns the promise, which the call returns if it has not
+    /// yet. Resolving reads `value.then`, which may run script; only a
+    /// termination comes out of it.
+    pub(crate) fn async_return(&mut self, value: Value) -> JsResult<Value> {
+        let generator = self
+            .current_frame()
+            .generator
+            .expect("an async function's frame");
+        let promise = async_promise(generator).expect("an async function's generator");
+        self.root_scope(|cx| {
+            cx.root(value);
+            cx.root(Value::object(promise));
+            cx.pop_frame();
+            resolve_promise(cx, promise, value)
+        })?;
+        Ok(Value::object(promise))
+    }
+
+    /// Runs the async function's frame suspended in `generator` from its
+    /// `await`, for the reaction of `kind` to the awaited promise with
+    /// `value` (ES2017 6.2.3.1 steps 3-4, AsyncFunctionAwait's closures),
+    /// until it awaits again, returns or throws. Its call has returned; the
+    /// promise it settles is its result. Only a termination comes out.
+    ///
+    /// A job runs it, as an entry from Rust into the VM of its own, which
+    /// ends a termination and restores the VM after a panic, as a call
+    /// from Rust does.
+    pub(crate) fn async_resume(
+        &mut self,
+        generator: Gc<Object>,
+        kind: ReactionKind,
+        value: Value,
+    ) -> JsResult<()> {
+        let mode = match kind {
+            ReactionKind::Fulfill => ResumeMode::Next,
+            ReactionKind::Reject => ResumeMode::Throw,
+        };
+        let entry = self.begin_entry();
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.async_resume_inner(generator, mode, value)
+        }));
+        self.end_entry(entry, result)
+    }
+
+    /// [`Context::async_resume`] without the bookkeeping of an entry.
+    fn async_resume_inner(
+        &mut self,
+        generator: Gc<Object>,
+        mode: ResumeMode,
+        value: Value,
+    ) -> JsResult<()> {
+        let _scope = StackScope::enter();
+        self.enter_rust_call()?;
+        let entry = self.vm.frames.len();
+        let (template, pc) = self.resume_frame(generator);
+        let start = self.resume_start(&template, pc, mode, value);
+        let result = self.run_resumed(entry, start);
+        self.leave_rust_call();
+        result.map(|_| ())
     }
 }
