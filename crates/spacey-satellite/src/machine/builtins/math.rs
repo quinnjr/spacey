@@ -122,7 +122,7 @@ unary! {
     /// `Math.tan(x)` (ES5 15.8.2.18).
     tan => f64::tan;
     /// `Math.acosh(x)` (ES2015 20.2.2.3).
-    acosh => f64::acosh;
+    acosh => acosh_wide;
     /// `Math.asinh(x)` (ES2015 20.2.2.5).
     asinh => asinh_exact;
     /// `Math.atanh(x)` (ES2015 20.2.2.7).
@@ -151,10 +151,29 @@ unary! {
     trunc => f64::trunc;
 }
 
+/// Above this, `asinh` and `acosh` are `ln(2x)` to within a rounding,
+/// and the library formulas, which square or add to `x`, overflow.
+const LARGE: f64 = 1e300;
+
 /// `Math.asinh`, keeping `-0` (which some `asinh` implementations turn
-/// into `+0`).
+/// into `+0`) and finite for the largest finite numbers.
 fn asinh_exact(x: f64) -> f64 {
-    if x == 0.0 { x } else { x.asinh() }
+    if x == 0.0 {
+        x
+    } else if x.abs() > LARGE && x.is_finite() {
+        (std::f64::consts::LN_2 + x.abs().ln()).copysign(x)
+    } else {
+        x.asinh()
+    }
+}
+
+/// `Math.acosh`, finite for the largest finite numbers.
+fn acosh_wide(x: f64) -> f64 {
+    if x > LARGE && x.is_finite() {
+        std::f64::consts::LN_2 + x.ln()
+    } else {
+        x.acosh()
+    }
 }
 
 /// `Math.sign`: NaN and the zeros are themselves.

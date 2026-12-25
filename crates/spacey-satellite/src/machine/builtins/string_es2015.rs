@@ -6,7 +6,7 @@ use crate::machine::builtins::{
     define_method, is_regexp, new_string_from_units, range_error, to_integer, to_length, type_error,
 };
 use crate::machine::unicode::{NormalizationForm, normalize};
-use crate::machine::{CallArgs, Context, Gc, JsResult, NativeFn, Object, PropertyKey, Value};
+use crate::machine::{CallArgs, Context, Gc, JsResult, NativeFn, Object, Value};
 
 /// Defines the ES2015 functions of `String` and methods of its prototype.
 pub(crate) fn install(cx: &mut Context, string: Gc<Object>, proto: Gc<Object>) {
@@ -84,7 +84,7 @@ fn raw(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let mut units = Vec::new();
     let mut next = 0u64;
     while next < length {
-        let key = index_key(cx, next);
+        let key = super::array::index_key(cx, next);
         let segment = cx.get(raw, key)?;
         let segment = rooted_string(cx, segment)?;
         units.extend_from_slice(segment.code_units());
@@ -100,14 +100,6 @@ fn raw(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         next += 1;
     }
     Ok(new_string_from_units(cx, &units))
-}
-
-/// The property key of index `i`, which past `u32::MAX - 1` is a string.
-fn index_key(cx: &mut Context, i: u64) -> PropertyKey {
-    match u32::try_from(i) {
-        Ok(i) if i != u32::MAX => PropertyKey::Index(i),
-        _ => cx.key(&i.to_string()),
-    }
 }
 
 /// `String.prototype.codePointAt(pos)` (ES2015 21.1.3.3).

@@ -1923,3 +1923,33 @@ fn test_well_known_symbol_hooks_are_in_place() {
          [object Custom]"
     );
 }
+
+#[test]
+fn test_regexp_exec_reads_the_pattern_after_last_index() {
+    // Annex B `compile` run from lastIndex's valueOf or the argument's
+    // toString swaps the pattern before the match (ES2015 21.2.5.2.2).
+    assert_eq!(
+        ok(
+            "var r = /a/g; r.lastIndex = {valueOf() { r.compile('b', 'g'); return 0; }}; \
+            String(r.exec('b'));"
+        ),
+        "b"
+    );
+    assert_eq!(
+        ok("var r = /a/; String(r.exec({toString() { r.compile('c'); return 'c'; }}));"),
+        "c"
+    );
+}
+
+#[test]
+fn test_math_asinh_acosh_stay_finite_for_large_numbers() {
+    assert_eq!(
+        ok(
+            "[Math.asinh(1e308), Math.asinh(-1e308), Math.acosh(1e308), \
+             Math.asinh(Number.MAX_VALUE) < Infinity, Math.asinh(-Infinity), \
+             Object.is(Math.asinh(-0), -0)].map(function (x) { \
+                return typeof x === 'number' ? Math.round(x * 1000) / 1000 : x; }).join();"
+        ),
+        "709.889,-709.889,709.889,true,-Infinity,true"
+    );
+}

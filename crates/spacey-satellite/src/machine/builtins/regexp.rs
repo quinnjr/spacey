@@ -689,16 +689,19 @@ pub(crate) fn advance_string_index(units: &[u16], index: u64, unicode: bool) -> 
 /// global or sticky regexp writes `lastIndex`): a global or sticky regexp
 /// matches from ToLength(`lastIndex`) (a sticky one only there) and moves
 /// `lastIndex` to the end of the match, or to 0 when there is none; any
-/// other matches from 0. `s` must be rooted; `used` counts the matcher's
-/// steps for this built-in call.
+/// other matches from 0. `r` must be a `RegExp` object and `s` rooted;
+/// `used` counts the matcher's steps for this built-in call. The pattern
+/// is read after `lastIndex`, whose `valueOf` may recompile it (Annex B
+/// `compile`).
 fn builtin_exec(
     cx: &mut Context,
     r: Gc<Object>,
-    regex: &Regex,
     s: Gc<JsString>,
     used: &mut u64,
 ) -> JsResult<Option<Captures>> {
     let last_index = get_last_index(cx, r)?;
+    let regex = regexp_of(Value::object(r)).expect("builtin_exec is given a RegExp");
+    let regex = &*regex;
     let writes = regex.global || regex.sticky;
     let from = if writes { last_index } else { 0 };
     if from > s.len() as u64 {
@@ -786,8 +789,8 @@ fn regexp_exec(
     let key = cx.key("exec");
     let exec = cx.get(r, key)?;
     let builtin = exec.as_object() == Some(cx.realm.intrinsic(Intrinsic::RegExpProtoExec));
-    if builtin && let Some(regex) = regexp_of(Value::object(r)) {
-        return Ok(builtin_exec(cx, r, &regex, s, used)?.map(Found::Native));
+    if builtin && regexp_of(Value::object(r)).is_some() {
+        return Ok(builtin_exec(cx, r, s, used)?.map(Found::Native));
     }
     if cx.is_callable(exec) {
         let result = cx.call(exec, Value::object(r), &[Value::string(s)])?;
@@ -800,13 +803,13 @@ fn regexp_exec(
         cx.root(result);
         return Ok(Some(Found::Object(o)));
     }
-    let Some(regex) = regexp_of(Value::object(r)) else {
+    if regexp_of(Value::object(r)).is_none() {
         return Err(type_error(
             cx,
             "RegExp exec method called on an object that is not a RegExp",
         ));
-    };
-    Ok(builtin_exec(cx, r, &regex, s, used)?.map(Found::Native))
+    }
+    Ok(builtin_exec(cx, r, s, used)?.map(Found::Native))
 }
 
 /// ToString(Get(`result`, "0")): the matched text of a RegExpExec result.
@@ -877,9 +880,9 @@ fn match_parts(cx: &mut Context, found: &Found, s: Gc<JsString>) -> JsResult<Mat
 /// `RegExp.prototype.exec(string)` (ES2015 21.2.5.2).
 fn exec(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
-        let (r, regex) = this_regexp(cx, args.this, "exec")?;
+        let (r, _) = this_regexp(cx, args.this, "exec")?;
         let s = rooted_string(cx, args.get(0))?;
-        Ok(match builtin_exec(cx, r, &regex, s, &mut 0)? {
+        Ok(match builtin_exec(cx, r, s, &mut 0)? {
             Some(caps) => exec_result(cx, s, &caps),
             None => Value::NULL,
         })

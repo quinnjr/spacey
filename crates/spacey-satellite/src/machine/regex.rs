@@ -1911,7 +1911,7 @@ impl Exec<'_> {
             return true;
         }
         let (s, e) = (s as usize, e as usize);
-        if !self.re.ignore_case {
+        if !self.re.ignore_case && !self.re.unicode {
             let len = e - s;
             let ok = self.input.get(*pos..*pos + len) == Some(&self.input[s..e]);
             if ok {
@@ -1919,14 +1919,17 @@ impl Exec<'_> {
             }
             return ok;
         }
-        // Character by character, canonicalised; under `u` a folded pair
-        // may match a character of another width.
+        // Character by character (ES2015 21.2.2.9), canonicalised under
+        // `i`: under `u` a folded pair may match a character of another
+        // width, and a captured lone surrogate must not match half a pair.
         let (mut i, mut at) = (s, *pos);
         while i < e {
             let (Some((a, wa)), Some((b, wb))) = (self.char_at(i), self.char_at(at)) else {
                 return false;
             };
-            if a != b && canonical(a, self.re.unicode) != canonical(b, self.re.unicode) {
+            let folded = self.re.ignore_case
+                && canonical(a, self.re.unicode) == canonical(b, self.re.unicode);
+            if a != b && !folded {
                 return false;
             }
             i += wa;
@@ -2535,6 +2538,16 @@ mod tests {
             Some("\u{10400}\u{10428}".into())
         );
         assert_eq!(whole("[^\u{10400}]", "iu", "\u{10428}"), None);
+        // A captured lone surrogate does not match half of a pair.
+        let input: Vec<u16> = vec![0xD834, 0xD834, 0xDF06];
+        let re = compile("^(.)\\1", "u");
+        assert!(re.search(&input, 0, &mut |_| true).unwrap().is_none());
+        let re = compile("^(.)\\1", "");
+        assert!(re.search(&input, 0, &mut |_| true).unwrap().is_some());
+        assert_eq!(
+            whole("(.)\\1", "u", "\u{1D306}\u{1D306}"),
+            Some("\u{1D306}\u{1D306}".into())
+        );
         // Status S entries between letters with the same full folding.
         assert_eq!(whole("\u{390}", "iu", "\u{1FD3}"), Some("\u{1FD3}".into()));
         assert_eq!(
