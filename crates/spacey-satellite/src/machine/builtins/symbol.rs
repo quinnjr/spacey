@@ -82,6 +82,8 @@ pub(crate) fn install(cx: &mut Context) {
         Intrinsic::SymbolPrototype,
         Intrinsic::Symbol,
     );
+    define_method(cx, constructor, "for", 1, symbol_for);
+    define_method(cx, constructor, "keyFor", 1, key_for);
     for which in WellKnown::ALL {
         let key = cx.key(which.name());
         let symbol = Value::symbol(cx.well_known(which));
@@ -110,6 +112,37 @@ pub(crate) fn install(cx: &mut Context) {
     let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
     let defined = proto.define_own_property(key, PropertyDescriptor::data(tag, false, false, true));
     debug_assert!(defined, "a built-in object accepts its properties");
+}
+
+/// `Symbol.for(key)` (ES2015 19.4.2.1): the registered symbol whose
+/// description is ToString(key), made the first time it is asked for.
+fn symbol_for(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let key = cx.to_string(args.get(0))?;
+    let units = key.code_units().to_vec();
+    if let Some(&symbol) = cx.symbol_registry.get(&units) {
+        return Ok(Value::symbol(symbol));
+    }
+    // Allocation never collects: `key` stays valid until the symbol holds
+    // it.
+    let symbol = cx.heap.alloc(Symbol {
+        description: Some(key),
+    });
+    cx.symbol_registry.insert(units, symbol);
+    Ok(Value::symbol(symbol))
+}
+
+/// `Symbol.keyFor(sym)` (ES2015 19.4.2.5): the key a registered symbol was
+/// made for, or `undefined`.
+fn key_for(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let Some(symbol) = args.get(0).as_symbol() else {
+        return Err(type_error(cx, "Symbol.keyFor: not a symbol"));
+    };
+    let registered = symbol.description.filter(|description| {
+        cx.symbol_registry
+            .get(description.code_units())
+            .is_some_and(|&s| s == symbol)
+    });
+    Ok(registered.map_or(Value::UNDEFINED, Value::string))
 }
 
 /// `Symbol([description])` (ES2015 19.4.1.1): a new symbol; not a
@@ -219,7 +252,11 @@ mod tests {
             )),
             "2,true,symbol"
         );
-        assert_eq!(error_name("Object.getOwnPropertySymbols(1);"), "TypeError");
+        assert_eq!(ok("Object.getOwnPropertySymbols(1).length;"), "0");
+        assert_eq!(
+            error_name("Object.getOwnPropertySymbols(null);"),
+            "TypeError"
+        );
     }
 
     #[test]

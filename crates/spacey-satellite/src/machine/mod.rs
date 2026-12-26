@@ -63,6 +63,7 @@
 pub(crate) mod bigint;
 pub(crate) mod builtins;
 pub(crate) mod class;
+pub(crate) mod collection;
 pub(crate) mod context;
 pub(crate) mod convert;
 pub(crate) mod exception;
@@ -79,6 +80,7 @@ mod regex;
 pub(crate) mod roots;
 pub mod scope;
 pub(crate) mod string;
+pub(crate) mod unicode;
 pub(crate) mod value;
 
 pub(crate) use bigint::BigInt;

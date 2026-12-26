@@ -13,7 +13,8 @@
 //! `RangeError` for an invalid one).
 
 use crate::machine::builtins::{
-    define_constructor, define_method, require_object, root_key, to_property_key, type_error,
+    define_accessor, define_constructor, define_method, require_object, root_key, to_property_key,
+    type_error,
 };
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
@@ -32,7 +33,10 @@ pub(crate) fn install(cx: &mut Context) {
         Intrinsic::ObjectPrototype,
         Intrinsic::Object,
     );
-    let functions: [(&str, u32, NativeFn); 14] = [
+    let functions: [(&str, u32, NativeFn); 17] = [
+        ("assign", 2, assign),
+        ("is", 2, is),
+        ("setPrototypeOf", 2, set_prototype_of),
         ("getPrototypeOf", 1, get_prototype_of),
         ("getOwnPropertyDescriptor", 2, get_own_property_descriptor),
         ("getOwnPropertyNames", 1, get_own_property_names),
@@ -52,17 +56,185 @@ pub(crate) fn install(cx: &mut Context) {
         define_method(cx, object, name, arity, f);
     }
     let proto = cx.realm.object_prototype();
-    let methods: [(&str, u32, NativeFn); 6] = [
+    let methods: [(&str, u32, NativeFn); 10] = [
         ("toString", 0, to_string),
         ("toLocaleString", 0, to_locale_string),
         ("valueOf", 0, value_of),
         ("hasOwnProperty", 1, has_own_property),
         ("isPrototypeOf", 1, is_prototype_of),
         ("propertyIsEnumerable", 1, property_is_enumerable),
+        // Annex B.2.2.
+        ("__defineGetter__", 2, define_getter),
+        ("__defineSetter__", 2, define_setter),
+        ("__lookupGetter__", 1, lookup_getter),
+        ("__lookupSetter__", 1, lookup_setter),
     ];
     for (name, arity, f) in methods {
         define_method(cx, proto, name, arity, f);
     }
+    define_accessor(cx, proto, "__proto__", Some(get_proto), Some(set_proto));
+}
+
+/// ToObject of `v`, rooted for the rest of the native call.
+fn to_object_rooted(cx: &mut Context, v: Value) -> JsResult<Gc<Object>> {
+    let o = cx.to_object(v)?;
+    cx.root(Value::object(o));
+    Ok(o)
+}
+
+/// `Object.assign(target, ...sources)` (ES2015 19.1.2.1): copies the own
+/// enumerable properties of each source, by `[[Get]]` and `[[Set]]`.
+fn assign(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let to = to_object_rooted(cx, args.get(0))?;
+    for &source in args.args.iter().skip(1) {
+        if source.is_nullish() {
+            continue;
+        }
+        let from = to_object_rooted(cx, source)?;
+        let keys = cx.own_keys(from)?;
+        for &key in &keys {
+            root_key(cx, key);
+        }
+        for key in keys {
+            let enumerable = cx
+                .get_own_property(from, key)?
+                .is_some_and(|desc| desc.enumerable == Some(true));
+            if !enumerable {
+                continue;
+            }
+            let value = cx.get(from, key)?;
+            if !cx.set(to, key, value)? {
+                return Err(type_error(cx, "Cannot assign to read only property"));
+            }
+        }
+    }
+    Ok(Value::object(to))
+}
+
+/// `Object.is(value1, value2)` (ES2015 19.1.2.10): SameValue.
+fn is(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    Ok(Value::boolean(crate::machine::value::same_value(
+        args.get(0),
+        args.get(1),
+    )))
+}
+
+/// `Object.setPrototypeOf(O, proto)` (ES2015 19.1.2.20).
+fn set_prototype_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let (o, proto) = (args.get(0), args.get(1));
+    if o.is_nullish() {
+        return Err(type_error(
+            cx,
+            "Object.setPrototypeOf called on null or undefined",
+        ));
+    }
+    if !proto.is_object() && !proto.is_null() {
+        return Err(type_error(
+            cx,
+            "Object prototype may only be an Object or null",
+        ));
+    }
+    let Some(object) = o.as_object() else {
+        return Ok(o);
+    };
+    if !object.set_prototype(proto.as_object()) {
+        return Err(type_error(cx, "Cannot set the prototype of this object"));
+    }
+    Ok(o)
+}
+
+/// `get Object.prototype.__proto__` (Annex B.2.2.1.1).
+fn get_proto(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let o = cx.to_object(args.this)?;
+    Ok(o.prototype().map_or(Value::NULL, Value::object))
+}
+
+/// `set Object.prototype.__proto__` (Annex B.2.2.1.2).
+fn set_proto(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let (this, proto) = (args.this, args.get(0));
+    if this.is_nullish() {
+        return Err(type_error(
+            cx,
+            "Object.prototype.__proto__ called on null or undefined",
+        ));
+    }
+    if !proto.is_object() && !proto.is_null() {
+        return Ok(Value::UNDEFINED);
+    }
+    let Some(object) = this.as_object() else {
+        return Ok(Value::UNDEFINED);
+    };
+    if !object.set_prototype(proto.as_object()) {
+        return Err(type_error(cx, "Cannot set the prototype of this object"));
+    }
+    Ok(Value::UNDEFINED)
+}
+
+/// `__defineGetter__` and `__defineSetter__` (Annex B.2.2.2-3).
+fn define_accessor_method(cx: &mut Context, args: &CallArgs, getter: bool) -> JsResult<Value> {
+    let o = to_object_rooted(cx, args.this)?;
+    let function = args.get(1);
+    if !cx.is_callable(function) {
+        let message = if getter {
+            "Object.prototype.__defineGetter__: Expecting function"
+        } else {
+            "Object.prototype.__defineSetter__: Expecting function"
+        };
+        return Err(type_error(cx, message));
+    }
+    let key = to_property_key(cx, args.get(0))?;
+    root_key(cx, key);
+    let desc = PropertyDescriptor {
+        get: getter.then_some(function),
+        set: (!getter).then_some(function),
+        enumerable: Some(true),
+        configurable: Some(true),
+        ..PropertyDescriptor::default()
+    };
+    define_or_throw(cx, o, key, desc)?;
+    Ok(Value::UNDEFINED)
+}
+
+/// `Object.prototype.__defineGetter__(P, getter)` (Annex B.2.2.2).
+fn define_getter(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    define_accessor_method(cx, args, true)
+}
+
+/// `Object.prototype.__defineSetter__(P, setter)` (Annex B.2.2.3).
+fn define_setter(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    define_accessor_method(cx, args, false)
+}
+
+/// `__lookupGetter__` and `__lookupSetter__` (Annex B.2.2.4-5): the
+/// accessor function of the nearest property named `P` on the prototype
+/// chain, or `undefined`.
+fn lookup_accessor(cx: &mut Context, args: &CallArgs, getter: bool) -> JsResult<Value> {
+    let mut o = to_object_rooted(cx, args.this)?;
+    let key = to_property_key(cx, args.get(0))?;
+    root_key(cx, key);
+    loop {
+        if let Some(desc) = cx.get_own_property(o, key)? {
+            if !desc.is_accessor_descriptor() {
+                return Ok(Value::UNDEFINED);
+            }
+            let f = if getter { desc.get } else { desc.set };
+            return Ok(f.unwrap_or(Value::UNDEFINED));
+        }
+        match o.prototype() {
+            Some(proto) => o = proto,
+            None => return Ok(Value::UNDEFINED),
+        }
+    }
+}
+
+/// `Object.prototype.__lookupGetter__(P)` (Annex B.2.2.4).
+fn lookup_getter(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    lookup_accessor(cx, args, true)
+}
+
+/// `Object.prototype.__lookupSetter__(P)` (Annex B.2.2.5).
+fn lookup_setter(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    lookup_accessor(cx, args, false)
 }
 
 /// The `[[Class]]` of `o` (ES5 8.6.2), as `Object.prototype.toString`
@@ -74,7 +246,12 @@ pub(crate) fn class_of(o: Gc<Object>) -> &'static str {
         | ObjectKind::Global(_)
         | ObjectKind::ArrayIterator(_)
         | ObjectKind::StringIterator(_)
-        | ObjectKind::Generator(_) => "Object",
+        | ObjectKind::Generator(_)
+        | ObjectKind::Map(_)
+        | ObjectKind::Set(_)
+        | ObjectKind::WeakMap(_)
+        | ObjectKind::WeakSet(_)
+        | ObjectKind::CollectionIterator(_) => "Object",
         ObjectKind::Host(data) => data.class().name,
         ObjectKind::Array => "Array",
         ObjectKind::Function(_) => "Function",
@@ -302,15 +479,15 @@ fn test_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> JsResult<Val
     Ok(Value::TRUE)
 }
 
-/// `Object.getPrototypeOf(O)` (ES5 15.2.3.2).
+/// `Object.getPrototypeOf(O)` (ES2015 19.1.2.9): ToObject(O).
 fn get_prototype_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let o = require_object(cx, args.get(0), "Object.getPrototypeOf")?;
+    let o = to_object_rooted(cx, args.get(0))?;
     Ok(o.prototype().map_or(Value::NULL, Value::object))
 }
 
-/// `Object.getOwnPropertyDescriptor(O, P)` (ES5 15.2.3.3).
+/// `Object.getOwnPropertyDescriptor(O, P)` (ES2015 19.1.2.6): ToObject(O).
 fn get_own_property_descriptor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let o = require_object(cx, args.get(0), "Object.getOwnPropertyDescriptor")?;
+    let o = to_object_rooted(cx, args.get(0))?;
     let key = to_property_key(cx, args.get(1))?;
     Ok(cx
         .get_own_property(o, key)?
@@ -319,16 +496,16 @@ fn get_own_property_descriptor(cx: &mut Context, args: &CallArgs) -> JsResult<Va
         }))
 }
 
-/// `Object.getOwnPropertyNames(O)` (ES5 15.2.3.4).
+/// `Object.getOwnPropertyNames(O)` (ES2015 19.1.2.7): ToObject(O).
 fn get_own_property_names(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let o = require_object(cx, args.get(0), "Object.getOwnPropertyNames")?;
+    let o = to_object_rooted(cx, args.get(0))?;
     own_names(cx, o, false)
 }
 
 /// `Object.getOwnPropertySymbols(O)` (ES2015 19.1.2.8): the own symbol
 /// keys, in creation order.
 fn get_own_property_symbols(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let o = require_object(cx, args.get(0), "Object.getOwnPropertySymbols")?;
+    let o = to_object_rooted(cx, args.get(0))?;
     let symbols: Vec<Value> = cx
         .own_keys(o)?
         .into_iter()
@@ -340,9 +517,9 @@ fn get_own_property_symbols(cx: &mut Context, args: &CallArgs) -> JsResult<Value
     Ok(Value::object(cx.new_array(&symbols)))
 }
 
-/// `Object.keys(O)` (ES5 15.2.3.14).
+/// `Object.keys(O)` (ES2015 19.1.2.14): ToObject(O).
 fn keys(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let o = require_object(cx, args.get(0), "Object.keys")?;
+    let o = to_object_rooted(cx, args.get(0))?;
     own_names(cx, o, true)
 }
 
@@ -386,40 +563,53 @@ fn define_properties(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     Ok(Value::object(o))
 }
 
-/// `Object.seal(O)` (ES5 15.2.3.8).
+/// `Object.seal(O)` (ES2015 19.1.2.17): a primitive is returned as it is.
 fn seal(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let o = require_object(cx, args.get(0), "Object.seal")?;
+    let Some(o) = args.get(0).as_object() else {
+        return Ok(args.get(0));
+    };
     set_integrity(cx, o, false)
 }
 
-/// `Object.freeze(O)` (ES5 15.2.3.9).
+/// `Object.freeze(O)` (ES2015 19.1.2.5): a primitive is returned as it is.
 fn freeze(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let o = require_object(cx, args.get(0), "Object.freeze")?;
+    let Some(o) = args.get(0).as_object() else {
+        return Ok(args.get(0));
+    };
     set_integrity(cx, o, true)
 }
 
-/// `Object.preventExtensions(O)` (ES5 15.2.3.10).
-fn prevent_extensions(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let o = require_object(cx, args.get(0), "Object.preventExtensions")?;
+/// `Object.preventExtensions(O)` (ES2015 19.1.2.15): a primitive is
+/// returned as it is.
+fn prevent_extensions(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let Some(o) = args.get(0).as_object() else {
+        return Ok(args.get(0));
+    };
     o.prevent_extensions();
     Ok(Value::object(o))
 }
 
-/// `Object.isSealed(O)` (ES5 15.2.3.11).
+/// `Object.isSealed(O)` (ES2015 19.1.2.13): a primitive is.
 fn is_sealed(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let o = require_object(cx, args.get(0), "Object.isSealed")?;
+    let Some(o) = args.get(0).as_object() else {
+        return Ok(Value::TRUE);
+    };
     test_integrity(cx, o, false)
 }
 
-/// `Object.isFrozen(O)` (ES5 15.2.3.12).
+/// `Object.isFrozen(O)` (ES2015 19.1.2.12): a primitive is.
 fn is_frozen(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let o = require_object(cx, args.get(0), "Object.isFrozen")?;
+    let Some(o) = args.get(0).as_object() else {
+        return Ok(Value::TRUE);
+    };
     test_integrity(cx, o, true)
 }
 
-/// `Object.isExtensible(O)` (ES5 15.2.3.13).
-fn is_extensible(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let o = require_object(cx, args.get(0), "Object.isExtensible")?;
+/// `Object.isExtensible(O)` (ES2015 19.1.2.11): a primitive is not.
+fn is_extensible(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let Some(o) = args.get(0).as_object() else {
+        return Ok(Value::FALSE);
+    };
     Ok(Value::boolean(o.is_extensible()))
 }
 
@@ -668,8 +858,10 @@ mod tests {
             "true"
         );
         assert_eq!(ok("Object.getPrototypeOf(Object.create(null));"), "null");
-        assert_eq!(error_name("Object.getPrototypeOf(1);"), "TypeError");
+        // ES2015 19.1.2.9: ToObject, so a primitive gives its wrapper's.
+        assert_eq!(ok("Object.getPrototypeOf(1) === Number.prototype;"), "true");
         assert_eq!(error_name("Object.getPrototypeOf();"), "TypeError");
+        assert_eq!(error_name("Object.getPrototypeOf(null);"), "TypeError");
     }
 
     #[test]
@@ -691,11 +883,11 @@ mod tests {
             ok("Object.getOwnPropertyNames(new String(\"ab\")).join();"),
             "0,1,length"
         );
-        assert_eq!(error_name("Object.keys(1);"), "TypeError");
-        assert_eq!(
-            error_name("Object.getOwnPropertyNames(\"s\");"),
-            "TypeError"
-        );
+        assert_eq!(ok("Object.keys(1).length;"), "0");
+        assert_eq!(ok("Object.keys(\"ab\").join();"), "0,1");
+        assert_eq!(error_name("Object.keys(undefined);"), "TypeError");
+        assert_eq!(ok("Object.getOwnPropertyNames(\"s\").join();"), "0,length");
+        assert_eq!(error_name("Object.getOwnPropertyNames(null);"), "TypeError");
         assert_eq!(
             ok("Object.prototype.toString.call(Object.keys({}));"),
             "[object Array]"
@@ -824,7 +1016,15 @@ mod tests {
             "2"
         );
         assert_eq!(
-            error_name("Object.getOwnPropertyDescriptor(1, \"a\");"),
+            ok("Object.getOwnPropertyDescriptor(1, \"a\");"),
+            "undefined"
+        );
+        assert_eq!(
+            ok("Object.getOwnPropertyDescriptor(\"ab\", \"1\").value;"),
+            "b"
+        );
+        assert_eq!(
+            error_name("Object.getOwnPropertyDescriptor(null, \"a\");"),
             "TypeError"
         );
     }
@@ -861,9 +1061,10 @@ mod tests {
         assert_eq!(ok(src), "5:true");
         let src = "var a = [1, 2]; Object.freeze(a); a[0] = 9; a.length = 0; a[0] + a.length;";
         assert_eq!(ok(src), "3");
+        // ES2015 19.1.2.5, 15, 17: a primitive is returned as it is.
         for f in ["freeze", "seal", "preventExtensions"] {
-            assert_eq!(error_name(&format!("Object.{f}();")), "TypeError", "{f}");
-            assert_eq!(error_name(&format!("Object.{f}(1);")), "TypeError", "{f}");
+            assert_eq!(ok(&format!("Object.{f}(1);")), "1", "{f}");
+            assert_eq!(ok(&format!("Object.{f}();")), "undefined", "{f}");
         }
     }
 
@@ -891,14 +1092,11 @@ mod tests {
                    Object.preventExtensions(o); Object.isFrozen(o);";
         assert_eq!(ok(src), "true");
         assert_eq!(ok("Object.isFrozen(Object.freeze([1]));"), "true");
-        for f in ["isFrozen", "isSealed", "isExtensible"] {
-            assert_eq!(error_name(&format!("Object.{f}();")), "TypeError", "{f}");
-            assert_eq!(
-                error_name(&format!("Object.{f}(\"s\");")),
-                "TypeError",
-                "{f}"
-            );
-        }
+        // ES2015 19.1.2.11-13: a primitive is frozen, sealed and not
+        // extensible.
+        assert_eq!(ok("Object.isFrozen(\"s\");"), "true");
+        assert_eq!(ok("Object.isSealed();"), "true");
+        assert_eq!(ok("Object.isExtensible(1);"), "false");
     }
 
     #[test]

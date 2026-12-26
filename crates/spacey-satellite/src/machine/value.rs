@@ -84,6 +84,13 @@ impl Value {
     /// The example is the unit test `tests::doc_value_false`.
     pub const FALSE: Value = Value::from_bits(TAG_BOOLEAN);
 
+    /// The value's 64-bit encoding, for hashing by identity (equal for
+    /// values that are the same, but not for strings and BigInts equal by
+    /// content).
+    pub(crate) fn bits(self) -> u64 {
+        self.0
+    }
+
     const fn from_bits(bits: u64) -> Value {
         Value(bits, PhantomData)
     }

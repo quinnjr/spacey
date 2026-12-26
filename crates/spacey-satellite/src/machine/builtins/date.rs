@@ -1114,10 +1114,11 @@ mod tests {
             ok("Object.getPrototypeOf(new Date(0)) === Date.prototype;"),
             "true"
         );
-        assert_eq!(ok("Date.prototype.getTime();"), "NaN");
+        // ES2015 20.3.4: the prototype is an ordinary object, not a Date.
+        assert!(eval("Date.prototype.getTime();").is_err());
         assert_eq!(
             ok("Object.prototype.toString.call(Date.prototype);"),
-            "[object Date]"
+            "[object Object]"
         );
         assert_eq!(ok("new Date(0) + 0;"), "Thu Jan 01 1970 00:00:00 GMT+00000");
         assert_eq!(ok("new Date(5) - 0;"), "5");

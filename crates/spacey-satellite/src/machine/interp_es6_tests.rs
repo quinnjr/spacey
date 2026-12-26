@@ -1,7 +1,8 @@
 //! Script-level tests of ES2015 syntax and semantics: lexical scoping, the
 //! syntax of slice 2 (templates, object literals, rest parameters,
 //! `new.target`, function names and kinds) and the iteration of slice 3
-//! (`for`-`of`, destructuring, spread). The
+//! (`for`-`of`, destructuring, spread), and the standard library of slice
+//! 6. The
 //! behaviours script can check for itself are in `tests/es6_compliance.js`;
 //! these need several scripts of one realm, garbage collection or the
 //! completion value.
@@ -1228,5 +1229,730 @@ fn test_super_references_as_assignment_targets() {
             var o = { __proto__: proto, f() { (() => { [super.p] = ['v']; })(); return this.got; } }; \
             o.f();"),
         "v"
+    );
+}
+
+#[test]
+fn test_es2015_object_functions() {
+    assert_eq!(
+        ok(
+            "var t = Object.assign({a: 1}, null, {b: 2}, 'cd', undefined); \
+            [t.a, t.b, t[0], t[1], Object.keys(t).join('')].join();"
+        ),
+        "1,2,c,d,01ab"
+    );
+    // Only own enumerable properties, read with [[Get]] in key order.
+    assert_eq!(
+        ok("var log = []; var s = Object.create({inherited: 1}); \
+            Object.defineProperty(s, 'hidden', {value: 1}); \
+            Object.defineProperty(s, 'g', {get: function () { log.push('g'); return 2; }, \
+              enumerable: true}); \
+            var t = Object.assign({}, s); \
+            [t.g, 'inherited' in t, 'hidden' in t, log.join()].join();"),
+        "2,false,false,g"
+    );
+    assert_eq!(
+        err("Object.assign(Object.freeze({a: 1}), {a: 2});"),
+        "TypeError: Cannot assign to read only property"
+    );
+    assert_eq!(
+        err("Object.assign(null);").split(':').next().unwrap(),
+        "TypeError"
+    );
+    assert_eq!(
+        ok(
+            "[Object.is(NaN, NaN), Object.is(0, -0), Object.is('a', 'a'), Object.is({}, {})].join();"
+        ),
+        "true,false,true,false"
+    );
+    assert_eq!(
+        ok("var p = {x: 1}; var o = Object.setPrototypeOf({}, p); \
+            [o.x, Object.setPrototypeOf(1, null), Object.getPrototypeOf(o) === p].join();"),
+        "1,1,true"
+    );
+    assert!(err("Object.setPrototypeOf(undefined, null);").starts_with("TypeError"));
+    assert!(err("Object.setPrototypeOf({}, 1);").starts_with("TypeError"));
+    assert!(
+        err("Object.setPrototypeOf(Object.preventExtensions({}), {});").starts_with("TypeError")
+    );
+    assert!(
+        err("var a = {}; var b = Object.create(a); Object.setPrototypeOf(a, b);")
+            .starts_with("TypeError")
+    );
+}
+
+#[test]
+fn test_annex_b_object_prototype_accessors() {
+    assert_eq!(
+        ok("var p = {x: 1}; var o = {}; o.__proto__ = p; \
+            [o.x, o.__proto__ === p, ({}).__proto__ === Object.prototype, \
+             Object.create(null).__proto__].join();"),
+        "1,true,true,"
+    );
+    // A non-object value is ignored; a primitive `this` is left alone.
+    assert_eq!(
+        ok("var o = {}; o.__proto__ = 5; var n = 1; n.__proto__ = {}; \
+            [Object.getPrototypeOf(o) === Object.prototype, (1).__proto__ === Number.prototype].join();"),
+        "true,true"
+    );
+    let d = "Object.getOwnPropertyDescriptor(Object.prototype, '__proto__')";
+    assert_eq!(
+        ok(&format!(
+            "var d = {d}; [typeof d.get, typeof d.set, d.enumerable, d.configurable].join();"
+        )),
+        "function,function,false,true"
+    );
+    assert_eq!(
+        ok(
+            "var o = {}; o.__defineGetter__('g', function () { return 7; }); \
+            var v; o.__defineSetter__('s', function (x) { v = x; }); o.s = 3; \
+            var d = Object.getOwnPropertyDescriptor(o, 'g'); \
+            [o.g, v, d.enumerable, d.configurable, \
+             o.__lookupGetter__('g') === d.get, typeof o.__lookupSetter__('s'), \
+             o.__lookupGetter__('s'), Object.create(o).__lookupGetter__('g') === d.get, \
+             ({x: 1}).__lookupGetter__('x')].join();"
+        ),
+        "7,3,true,true,true,function,,true,"
+    );
+    assert!(err("({}).__defineGetter__('g', 1);").starts_with("TypeError"));
+    assert!(
+        err("Object.prototype.__defineSetter__.call(undefined, 's', function () {});")
+            .starts_with("TypeError")
+    );
+}
+
+#[test]
+fn test_es2015_number_and_math() {
+    assert_eq!(
+        ok(
+            "[Number.EPSILON === Math.pow(2, -52), Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, \
+             Number.parseInt === parseInt, Number.parseFloat === parseFloat].join();"
+        ),
+        "true,9007199254740991,-9007199254740991,true,true"
+    );
+    assert_eq!(
+        ok(
+            "[Number.isFinite(1), Number.isFinite('1'), Number.isFinite(Infinity), \
+             Number.isNaN(NaN), Number.isNaN('x'), Number.isInteger(5), Number.isInteger(5.5), \
+             Number.isInteger(Infinity), Number.isSafeInteger(Math.pow(2, 53)), \
+             Number.isSafeInteger(Math.pow(2, 53) - 1), Number.isSafeInteger('1')].join();"
+        ),
+        "true,false,false,true,false,true,false,false,false,true,false"
+    );
+    assert_eq!(
+        ok(
+            "[Math.clz32(1), Math.clz32(0), Math.clz32(-1), Math.imul(0xffffffff, 5), \
+             Math.imul(3, 4), Math.sign(-3), Math.sign(2), 1 / Math.sign(-0), \
+             Math.trunc(-4.7), Math.cbrt(27), Math.log2(8), Math.log10(1000), \
+             Math.hypot(3, 4), Math.hypot(), Math.hypot(NaN, Infinity), \
+             Math.fround(5.5), Math.fround(5.05) === 5.05, 1 / Math.asinh(-0), \
+             Math.expm1(0), Math.log1p(0), Math.cosh(0), Math.tanh(Infinity), \
+             Math.acosh(1), Math.atanh(0), Math.sinh(0)].join();"
+        ),
+        "31,32,0,-5,12,-1,1,-Infinity,-4,3,3,3,5,0,Infinity,5.5,false,-Infinity,0,0,1,1,0,0,0"
+    );
+    // Every argument converts before the result is decided.
+    assert_eq!(
+        ok("var n = 0; Math.hypot(Infinity, {valueOf: function () { n++; return 1; }}); n;"),
+        "1"
+    );
+}
+
+#[test]
+fn test_es2015_string_functions() {
+    assert_eq!(
+        ok(
+            "[String.fromCodePoint(65, 0x1F600).length, String.fromCodePoint().length, \
+             '\u{1F600}'.codePointAt(0), '\u{1F600}'.codePointAt(1), 'a'.codePointAt(1), \
+             '\\uD800'.codePointAt(0)].join();"
+        ),
+        "3,0,128512,56832,,55296"
+    );
+    assert!(err("String.fromCodePoint(-1);").starts_with("RangeError"));
+    assert!(err("String.fromCodePoint(1.5);").starts_with("RangeError"));
+    assert!(err("String.fromCodePoint(0x110000);").starts_with("RangeError"));
+    assert_eq!(
+        ok(
+            "[String.raw`a\\n${1}b`, String.raw({raw: ['x', 'y', 'z']}, 1), \
+             String.raw({raw: {length: 0}}, 1), String.raw({raw: 'abc'}, '-', '+')].join('|');"
+        ),
+        "a\\n1b|x1yz||a-b+c"
+    );
+    assert_eq!(
+        ok(
+            "['abc'.includes('b'), 'abc'.includes('b', 2), 'abc'.startsWith('ab'), \
+             'abc'.startsWith('c', 2), 'abc'.endsWith('bc'), 'abc'.endsWith('a', 1), \
+             'ab'.repeat(3), 'x'.repeat(0)].join();"
+        ),
+        "true,false,true,true,true,true,ababab,"
+    );
+    assert!(err("'a'.includes(/a/);").starts_with("TypeError"));
+    assert!(err("'a'.repeat(-1);").starts_with("RangeError"));
+    assert!(err("'a'.repeat(Infinity);").starts_with("RangeError"));
+    assert!(err("String.prototype.startsWith.call(null, 'a');").starts_with("TypeError"));
+    // An object with a false Symbol.match is not a RegExp for these.
+    assert_eq!(
+        ok("var r = /a/; r[Symbol.match] = false; '/a/'.startsWith(r);"),
+        "true"
+    );
+    assert_eq!(
+        ok("['\\u1E9B\\u0323'.normalize('NFKC') === '\\u1E69', \
+             'e\\u0301'.normalize() === '\\u00E9', '\\u00E9'.normalize('NFD').length].join();"),
+        "true,true,2"
+    );
+    assert!(err("'a'.normalize('nfc');").starts_with("RangeError"));
+    assert_eq!(
+        ok(
+            "['a'.anchor('x\"y'), 'b'.big(), 'c'.fontcolor('red'), 'd'.link('u'), 'e'.sub()].join();"
+        ),
+        "<a name=\"x&quot;y\">a</a>,<big>b</big>,<font color=\"red\">c</font>,\
+         <a href=\"u\">d</a>,<sub>e</sub>"
+    );
+}
+
+#[test]
+fn test_symbol_registry() {
+    assert_eq!(
+        ok("var a = Symbol.for('k'); \
+            [a === Symbol.for('k'), Symbol.keyFor(a), Symbol.keyFor(Symbol('k')), \
+             Symbol.keyFor(Symbol.iterator), a.toString(), Symbol.for().toString()].join();"),
+        "true,k,,,Symbol(k),Symbol(undefined)"
+    );
+    assert!(err("Symbol.keyFor('k');").starts_with("TypeError"));
+    assert_eq!(
+        ok(
+            "[typeof Symbol.match, typeof Symbol.replace, typeof Symbol.search, \
+             typeof Symbol.split, typeof Symbol.isConcatSpreadable, \
+             Symbol.match.toString()].join();"
+        ),
+        "symbol,symbol,symbol,symbol,symbol,Symbol(Symbol.match)"
+    );
+    // A registered symbol outlives collections, though no script holds it.
+    assert_eq!(
+        scripts(&[
+            "Symbol.for('kept').toString();",
+            "for (var n = 0; n < 100000; n++) { ({}); } \
+             var s = Symbol.for('kept'); Symbol.keyFor(s) + (s === Symbol.for('kept'));",
+        ])[1],
+        "kepttrue"
+    );
+}
+
+#[test]
+fn test_es2015_array_functions() {
+    assert_eq!(
+        ok("var a = Array.of(7); var b = Array.of(1, 2, 3); \
+            function C(n) { this.n = n; } var c = Array.of.call(C, 'x', 'y'); \
+            [a.length, a[0], b.join(''), c instanceof C, c.n, c.length, c[1], \
+             Array.of.call(undefined, 1).length].join();"),
+        "1,7,123,true,2,2,y,1"
+    );
+    assert_eq!(
+        ok(
+            "var seen = []; var r = [1, , 3].find(function (v, i) { seen.push(i); return v === 3; }); \
+            [r, seen.join(''), [5, 6].findIndex(function (v) { return v === 6; }), \
+             [5].findIndex(function () { return false; }), \
+             [1].find(function () { return this.x; }, {x: 1})].join();"
+        ),
+        "3,012,1,-1,1"
+    );
+    assert!(err("[].find(1);").starts_with("TypeError"));
+    assert_eq!(
+        ok(
+            "[[1, 2, 3].fill(0).join(''), [1, 2, 3].fill(9, 1).join(''), \
+             [1, 2, 3].fill(9, -1).join(''), [1, 2, 3].fill(9, 0, -2).join(''), \
+             Array.prototype.fill.call({length: 2}, 'z')[1]].join();"
+        ),
+        "000,199,129,923,z"
+    );
+    assert_eq!(
+        ok(
+            "[[1, 2, 3, 4, 5].copyWithin(0, 3).join(''), [1, 2, 3, 4, 5].copyWithin(1, 0).join(''), \
+             [1, 2, 3, 4, 5].copyWithin(-2, -4, -3).join(''), \
+             [1, , 3].copyWithin(0, 1).hasOwnProperty(0)].join();"
+        ),
+        "45345,11234,12325,false"
+    );
+}
+
+#[test]
+fn test_array_methods_use_to_length() {
+    // ToLength, not ToUint32: negative is 0, and 2^32 + 1 stays.
+    assert_eq!(
+        ok("var o = {length: -1, 0: 'a'}; \
+            [Array.prototype.join.call(o), Array.prototype.indexOf.call({length: 4294967297, \
+             4294967296: 'x'}, 'x')].join();"),
+        ",4294967296"
+    );
+    // Indices past 2^32 - 2 are found among string keys.
+    assert_eq!(
+        ok(
+            "var big = {length: 9007199254740991, 9007199254740990: 'last', 4294967295: 'mid'}; \
+            [Array.prototype.lastIndexOf.call(big, 'last'), \
+             Array.prototype.lastIndexOf.call(big, 'mid'), \
+             Array.prototype.pop.call(big), big.length, 9007199254740990 in big].join();"
+        ),
+        "9007199254740990,4294967295,last,9007199254740990,false"
+    );
+    assert_eq!(
+        ok("var o = {length: 4294967296, 4294967295: 'z'}; \
+            var r = Array.prototype.slice.call(o, 4294967295); [r.length, r[0]].join();"),
+        "1,z"
+    );
+    assert_eq!(
+        ok(
+            "var o = {length: 4294967297, 4294967296: 1, 4294967295: 2}; \
+            var seen = []; Array.prototype.forEach.call(o, function (v, i) { seen.push(i + ':' + v); }); \
+            seen.join();"
+        ),
+        "4294967295:2,4294967296:1"
+    );
+    // The length stays at most 2^53 - 1.
+    assert!(
+        err("Array.prototype.push.call({length: 9007199254740991}, 1);").starts_with("TypeError")
+    );
+    assert!(
+        err("Array.prototype.unshift.call({length: 9007199254740991}, 1);")
+            .starts_with("TypeError")
+    );
+    assert!(
+        err("Array.prototype.splice.call({length: 9007199254740991}, 0, 0, 1);")
+            .starts_with("TypeError")
+    );
+    assert_eq!(
+        ok("var o = {length: 9007199254740991}; Array.prototype.push.call(o); o.length;"),
+        "9007199254740991"
+    );
+    // `apply` and JSON take ToLength too.
+    assert_eq!(
+        ok(
+            "[Math.max.apply(null, {length: -1, 0: 5}), JSON.stringify(Object.defineProperty([1, 2], \
+             'length', {value: 2}))].join();"
+        ),
+        "-Infinity,[1,2]"
+    );
+}
+
+#[test]
+fn test_map_and_set_basics() {
+    assert_eq!(
+        ok("var m = new Map([[1, 'a'], ['1', 'b'], [NaN, 'n']]); \
+            m.set(-0, 'z').set(1, 'A'); \
+            [m.size, m.get(1), m.get('1'), m.get(NaN), m.get(0), Object.is(m.keys().next().value, 1), \
+             m.has(+0), m.delete(0), m.has(-0), m.size].join();"),
+        "4,A,b,n,z,true,true,true,false,3"
+    );
+    assert_eq!(
+        ok("var s = new Set('abca'); s.add(-0); \
+            var out = []; s.forEach(function (v, k, set) { out.push(v === k && set === s ? v : '?'); }); \
+            [s.size, out.join(''), Object.is([...s][3], 0), s.has(0), \
+             Set.prototype.keys === Set.prototype.values, \
+             Set.prototype[Symbol.iterator] === Set.prototype.values, \
+             Map.prototype[Symbol.iterator] === Map.prototype.entries].join();"),
+        "4,abc0,true,true,true,true,true"
+    );
+    assert_eq!(
+        ok("var m = new Map([[1, 2]]); var s = new Set([1]); \
+            [String(m), String(s), String(m.entries()), String(s.values()), \
+             JSON.stringify([...m.entries()]), JSON.stringify([...s.entries()]), \
+             Object.getPrototypeOf(Object.getPrototypeOf(m.keys())) === \
+               Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())), \
+             Map[Symbol.species] === Map, Map.length, Set.length].join(' ');"),
+        "[object Map] [object Set] [object Map Iterator] [object Set Iterator] \
+         [[1,2]] [[1,1]] true true 0 0"
+    );
+    assert!(err("Map();").starts_with("TypeError"));
+    assert!(err("Map.prototype.get.call({}, 1);").starts_with("TypeError"));
+    assert!(err("Map.prototype.get.call(new Set(), 1);").starts_with("TypeError"));
+    assert!(
+        err("Object.getOwnPropertyDescriptor(Map.prototype, 'size').get.call(new Set());")
+            .starts_with("TypeError")
+    );
+    assert!(err("new Map([1]);").starts_with("TypeError"));
+    assert!(err("new Set().forEach(1);").starts_with("TypeError"));
+}
+
+#[test]
+fn test_map_iteration_sees_mutation() {
+    // Entries added during iteration are visited; deleted ones are not;
+    // compaction and `clear` keep the iterator's place.
+    assert_eq!(
+        ok("var m = new Map([[1, 1], [2, 2], [3, 3]]); var seen = []; \
+            for (var [k] of m) { seen.push(k); if (k === 1) { m.delete(2); m.set(4, 4); } } \
+            seen.join();"),
+        "1,3,4"
+    );
+    assert_eq!(
+        ok(
+            "var s = new Set(); for (var i = 0; i < 100; i++) { s.add(i); } \
+            var it = s.values(); it.next(); it.next(); \
+            for (var i = 0; i < 90; i++) { s.delete(i); } \
+            var rest = []; for (var v of it) { rest.push(v); } rest.join();"
+        ),
+        "90,91,92,93,94,95,96,97,98,99"
+    );
+    assert_eq!(
+        ok(
+            "var s = new Set([1, 2, 3]); var it = s.values(); it.next(); \
+            s.clear(); s.add(7); var a = it.next(), b = it.next(); \
+            [a.value, a.done, b.value, b.done, s.size, it.next().done].join();"
+        ),
+        "7,false,,true,1,true"
+    );
+    // A finished iterator stays finished, even if entries are added.
+    assert_eq!(
+        ok("var m = new Map(); var it = m.keys(); it.next(); m.set(1, 1); it.next().done;"),
+        "true"
+    );
+    // forEach visits additions and skips deletions.
+    assert_eq!(
+        ok("var s = new Set([1, 2, 3]); var out = []; \
+            s.forEach(function (v) { out.push(v); if (v === 1) { s.delete(2); s.add(5); } }); \
+            out.join();"),
+        "1,3,5"
+    );
+}
+
+#[test]
+fn test_collection_constructors_use_adder_and_close_iterators() {
+    assert_eq!(
+        ok(
+            "var calls = []; class M extends Map { set(k, v) { calls.push(k); return super.set(k, v); } } \
+            var m = new M([[1, 2], [3, 4]]); \
+            [calls.join(), m instanceof M, m instanceof Map, m.get(3), \
+             Object.getPrototypeOf(m) === M.prototype].join();"
+        ),
+        "1,3,true,true,4,true"
+    );
+    assert_eq!(
+        ok("var closed = false; \
+            var iterable = {[Symbol.iterator]() { return { \
+              next() { return {value: 1, done: false}; }, \
+              return() { closed = true; return {}; } }; }}; \
+            try { new Map(iterable); } catch (e) { [closed, e instanceof TypeError].join(); }"),
+        "true,true"
+    );
+    assert!(
+        err("var s = Set.prototype.add; Set.prototype.add = 1; \
+                 try { new Set([1]); } finally { Set.prototype.add = s; }")
+        .starts_with("TypeError")
+    );
+    // The adder is read once, and not at all without an iterable.
+    assert_eq!(
+        ok("var n = 0; var add = Set.prototype.add; \
+            Object.defineProperty(Set.prototype, 'add', {get() { n++; return add; }, configurable: true}); \
+            new Set([1, 2, 3]); new Set(); new Set(null); \
+            Object.defineProperty(Set.prototype, 'add', {value: add, writable: true, configurable: true}); n;"),
+        "1"
+    );
+}
+
+#[test]
+fn test_weak_collections() {
+    assert_eq!(
+        ok(
+            "var k = {}, j = function () {}; var wm = new WeakMap([[k, 1]]); wm.set(j, 2); \
+            var ws = new WeakSet([k]); \
+            [wm.get(k), wm.get(j), wm.has({}), wm.get(1), wm.has(1), wm.delete(1), \
+             wm.delete(k), wm.has(k), ws.has(k), ws.has(j), ws.add(j) === ws, ws.has(j), \
+             ws.delete(k), ws.has(k), String(wm), String(ws), WeakMap.length].join();"
+        ),
+        "1,2,false,,false,false,true,false,true,false,true,true,true,false,\
+         [object WeakMap],[object WeakSet],0"
+    );
+    assert!(err("new WeakMap().set(1, 1);").starts_with("TypeError"));
+    assert!(err("new WeakSet().add('s');").starts_with("TypeError"));
+    assert!(err("new WeakSet([Symbol()]);").starts_with("TypeError"));
+    assert!(err("WeakMap.prototype.set.call(new Map(), {}, 1);").starts_with("TypeError"));
+    assert!(err("WeakMap();").starts_with("TypeError"));
+    assert_eq!(ok("typeof WeakMap.prototype.clear;"), "undefined");
+}
+
+/// The entries of the `WeakMap` or `WeakSet` held by the global `name`.
+fn weak_len(cx: &mut Context, name: &str) -> usize {
+    use crate::machine::ObjectKind;
+    let global = cx.global();
+    let key = cx.key(name);
+    let v = cx.get(global, key).expect("global exists");
+    let o = v.as_object().expect("an object");
+    match &*o.kind() {
+        ObjectKind::WeakMap(d) | ObjectKind::WeakSet(d) => d.len(),
+        _ => panic!("{name} is not a weak collection"),
+    }
+}
+
+#[test]
+fn test_weak_map_entries_are_ephemerons() {
+    let mut cx = Context::new();
+    // `kept` lives; `dead` does not; `chain` is reachable only through the
+    // value of `kept`'s entry; `cycle`'s value refers back to its key.
+    eval_in(
+        &mut cx,
+        "var wm = new WeakMap(); var ws = new WeakSet(); var kept = {}; \
+         (function () { \
+           var chain = {}; var dead = {}; var cycle = {}; \
+           wm.set(kept, chain); wm.set(chain, {payload: 1}); \
+           wm.set(dead, {payload: 2}); wm.set(cycle, {back: cycle}); \
+           ws.add(kept); ws.add(dead); \
+         })();",
+    )
+    .expect("setup runs");
+    assert_eq!(weak_len(&mut cx, "wm"), 4);
+    cx.collect_garbage();
+    assert_eq!(weak_len(&mut cx, "wm"), 2);
+    assert_eq!(weak_len(&mut cx, "ws"), 1);
+    assert_eq!(
+        eval_in(
+            &mut cx,
+            "wm.get(wm.get(kept)).payload + ',' + ws.has(kept);"
+        )
+        .expect("runs"),
+        "1,true"
+    );
+    // A key whose only reference is the value of its own entry dies too.
+    eval_in(&mut cx, "kept = null;").expect("runs");
+    cx.collect_garbage();
+    assert_eq!(weak_len(&mut cx, "wm"), 0);
+    assert_eq!(weak_len(&mut cx, "ws"), 0);
+}
+
+#[test]
+fn test_map_forgets_dropped_iterators() {
+    use crate::machine::ObjectKind;
+    let mut cx = Context::new();
+    // Under zeal the setup's own collections would forget the dropped
+    // iterators before the first count.
+    cx.set_gc_zeal(0);
+    eval_in(
+        &mut cx,
+        "var m = new Map([[1, 1]]); var kept = m.keys(); \
+         for (var i = 0; i < 50; i++) { m.values(); } \
+         var done = m.keys(); done.next(); done.next();",
+    )
+    .expect("setup runs");
+    let iterators = |cx: &mut Context| {
+        let global = cx.global();
+        let key = cx.key("m");
+        let m = cx
+            .get(global, key)
+            .expect("m")
+            .as_object()
+            .expect("an object");
+        match &*m.kind() {
+            ObjectKind::Map(d) => d.iterator_count(),
+            _ => panic!("m is not a Map"),
+        }
+    };
+    assert_eq!(iterators(&mut cx), 51);
+    cx.collect_garbage();
+    assert_eq!(iterators(&mut cx), 1);
+    assert_eq!(eval_in(&mut cx, "kept.next().value;").expect("runs"), "1");
+}
+
+#[test]
+fn test_regexp_sticky_and_unicode_flags() {
+    assert_eq!(
+        ok(
+            "var r = /a/y; var out = [r.test('ba'), r.lastIndex]; r.lastIndex = 1; \
+            out.push(r.test('ba'), r.lastIndex, r.test('ba'), r.lastIndex); out.join();"
+        ),
+        "false,0,true,2,false,0"
+    );
+    assert_eq!(
+        ok(
+            "var r = /b/gy; JSON.stringify(['bbab'.match(r), 'bbab'.replace(r, 'x'), \
+            'aba'.search(/b/y), 'bab'.search(/b/y)]);"
+        ),
+        "[[\"b\",\"b\"],\"xxab\",-1,0]"
+    );
+    assert_eq!(
+        ok(
+            "var s = '\\u{1F600}x'; [/^.x$/u.test(s), /^.x$/.test(s), s.match(/./gu).length, \
+            s.match(/./g).length, s.replace(/(?:)/gu, '-'), s.split(/(?:)/u).length, \
+            /\\u{1F600}/u.source, /a/giu.flags, /a/y.sticky, /a/u.unicode, /a/.sticky].join();"
+        ),
+        "true,false,2,3,-\u{1F600}-x-,2,\\u{1F600},giu,true,true,false"
+    );
+    assert!(err("new RegExp('\\\\a', 'u');").starts_with("SyntaxError"));
+    assert!(err("new RegExp('a', 'uu');").starts_with("SyntaxError"));
+}
+
+#[test]
+fn test_regexp_prototype_accessors() {
+    assert_eq!(
+        ok(
+            "[RegExp.prototype.global, RegExp.prototype.source, RegExp.prototype.flags, \
+            Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call( \
+              {global: 1, sticky: 'y', unicode: 0, multiline: true})].join();"
+        ),
+        ",(?:),,gmy"
+    );
+    assert!(
+        err("Object.getOwnPropertyDescriptor(RegExp.prototype, 'global').get.call({});")
+            .starts_with("TypeError")
+    );
+    assert!(
+        err("Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(1);")
+            .starts_with("TypeError")
+    );
+}
+
+#[test]
+fn test_regexp_constructor_es2015() {
+    assert_eq!(
+        ok("var o = {source: 'b+', flags: 'g', [Symbol.match]: true}; \
+            var r = new RegExp(o); var s = RegExp(o, 'i'); \
+            [String(r), String(s), RegExp(o) === o, \
+             (o.constructor = RegExp, RegExp(o) === o)].join();"),
+        "/b+/g,/b+/i,false,true"
+    );
+    // `Symbol.match` false makes a RegExp read as a plain pattern for
+    // IsRegExp, but its own slots still give the source.
+    assert_eq!(
+        ok("var r = /a/g; r[Symbol.match] = false; var s = RegExp(r); \
+            [s === r, String(s)].join();"),
+        "false,/a/g"
+    );
+    assert_eq!(
+        ok(
+            "class R extends RegExp { exec(s) { this.calls = (this.calls || 0) + 1; \
+              return super.exec(s); } } \
+            var r = new R('a', 'g'); \
+            [r instanceof R, r.test('xa'), r.calls, 'aXa'.replace(r, 'b'), r.calls, \
+             R[Symbol.species] === R, Object.getPrototypeOf(r) === R.prototype].join();"
+        ),
+        "true,true,1,bXb,4,true,true"
+    );
+    assert_eq!(
+        ok("var r = /a/g; r.lastIndex = 2; r.compile('b', 'i'); \
+            [String(r), r.lastIndex, String(r.compile(/c/m))].join();"),
+        "/b/i,0,/c/m"
+    );
+    assert!(err("/a/.compile(/b/, 'g');").starts_with("TypeError"));
+}
+
+#[test]
+fn test_regexp_symbol_methods_and_string_delegation() {
+    // The String methods call the symbol method of any object.
+    assert_eq!(
+        ok(
+            "var o = {[Symbol.match]: function (s) { return 'm:' + s; }, \
+                     [Symbol.search]: function (s) { return 's:' + s; }, \
+                     [Symbol.replace]: function (s, v) { return 'r:' + s + v; }, \
+                     [Symbol.split]: function (s, l) { return 'p:' + s + l; }}; \
+            ['ab'.match(o), 'ab'.search(o), 'ab'.replace(o, 1), 'ab'.split(o, 2)].join();"
+        ),
+        "m:ab,s:ab,r:ab1,p:ab2"
+    );
+    // `this` reaches the method as it is, before ToString.
+    assert_eq!(
+        ok(
+            "var seen; var o = {[Symbol.split]: function (s) { seen = typeof s; return []; }}; \
+            String.prototype.split.call(5, o); seen;"
+        ),
+        "number"
+    );
+    // A script `exec` drives the generic algorithms.
+    assert_eq!(
+        ok("var r = /x/g; var n = 0; \
+            r.exec = function (s) { \
+              if (n++ > 1) { return null; } \
+              return {0: 'b', index: n, length: 2, 1: 'c'}; \
+            }; \
+            [RegExp.prototype[Symbol.replace].call(r, 'abcd', '[$1$&]'), n].join();"),
+        "a[cb][cb]d,3"
+    );
+    assert!(
+        err("var r = /x/; r.exec = function () { return 1; }; r.test('x');")
+            .starts_with("TypeError")
+    );
+    // Symbol.search restores lastIndex.
+    assert_eq!(
+        ok("var r = /b/g; r.lastIndex = 2; ['abc'.search(r), r.lastIndex].join();"),
+        "1,2"
+    );
+    // Symbol.split goes through the species constructor.
+    assert_eq!(
+        ok("var made; class R extends RegExp { \
+              static get [Symbol.species]() { return function (p, f) { made = f; return new RegExp(p, f); }; } } \
+            var parts = 'a1b2c'.split(new R('\\\\d', 'g')); [parts.join(), made].join();"),
+        "a,b,c,gy"
+    );
+    // $' and $` and out-of-range captures.
+    assert_eq!(
+        ok("'abc'.replace(/b/, \"[$`|$'|$0|$1|$$]\");"),
+        "a[a|c|$0|$1|$]c"
+    );
+}
+
+#[test]
+fn test_concat_is_concat_spreadable() {
+    assert_eq!(
+        ok(
+            "var o = {length: 2, 0: 'a', 1: 'b', [Symbol.isConcatSpreadable]: true}; \
+            var arr = [1, 2]; arr[Symbol.isConcatSpreadable] = false; \
+            var r = [0].concat(o, arr, 'x'); \
+            [r.length, r[1], r[2], r[3] === arr, r[4]].join();"
+        ),
+        "5,a,b,true,x"
+    );
+    // A falsy value keeps an array whole; a getter runs once per item.
+    assert_eq!(
+        ok("var n = 0; var a = [1]; \
+            Object.defineProperty(a, Symbol.isConcatSpreadable, {get() { n++; return 0; }}); \
+            var r = [].concat(a, a); [r.length, n].join();"),
+        "2,2"
+    );
+    // The receiver is checked too.
+    assert_eq!(
+        ok("var a = [1, 2]; a[Symbol.isConcatSpreadable] = false; \
+            Array.prototype.concat.call(a, 3).length;"),
+        "2"
+    );
+}
+
+#[test]
+fn test_well_known_symbol_hooks_are_in_place() {
+    assert_eq!(
+        ok("var t = Symbol.toStringTag; \
+            [Symbol.prototype[t], Math[t], JSON[t], Map.prototype[t], Set.prototype[t], \
+             WeakMap.prototype[t], WeakSet.prototype[t], \
+             Object.prototype.toString.call(new Map().keys()), \
+             typeof Date.prototype[Symbol.toPrimitive], \
+             typeof Function.prototype[Symbol.hasInstance], \
+             Array.prototype[Symbol.unscopables].keys, \
+             Object.prototype.toString.call(Object.assign({}, {[t]: 'Custom'}))].join();"),
+        "Symbol,Math,JSON,Map,Set,WeakMap,WeakSet,[object Map Iterator],function,function,true,\
+         [object Custom]"
+    );
+}
+
+#[test]
+fn test_regexp_exec_reads_the_pattern_after_last_index() {
+    // Annex B `compile` run from lastIndex's valueOf or the argument's
+    // toString swaps the pattern before the match (ES2015 21.2.5.2.2).
+    assert_eq!(
+        ok(
+            "var r = /a/g; r.lastIndex = {valueOf() { r.compile('b', 'g'); return 0; }}; \
+            String(r.exec('b'));"
+        ),
+        "b"
+    );
+    assert_eq!(
+        ok("var r = /a/; String(r.exec({toString() { r.compile('c'); return 'c'; }}));"),
+        "c"
+    );
+}
+
+#[test]
+fn test_math_asinh_acosh_stay_finite_for_large_numbers() {
+    assert_eq!(
+        ok(
+            "[Math.asinh(1e308), Math.asinh(-1e308), Math.acosh(1e308), \
+             Math.asinh(Number.MAX_VALUE) < Infinity, Math.asinh(-Infinity), \
+             Object.is(Math.asinh(-0), -0)].map(function (x) { \
+                return typeof x === 'number' ? Math.round(x * 1000) / 1000 : x; }).join();"
+        ),
+        "709.889,-709.889,709.889,true,-Infinity,true"
     );
 }

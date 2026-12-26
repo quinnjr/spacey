@@ -32,8 +32,9 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 
 use crate::machine::builtins::iterator::{ArrayIteratorData, StringIteratorData};
+use crate::machine::collection::{CollectionIteratorData, MapData, WeakMapData};
 use crate::machine::generator::GeneratorData;
-use crate::machine::heap::report_external_growth;
+use crate::machine::heap::{Marks, report_external_growth};
 use crate::machine::regex::Regex;
 use crate::machine::{
     ArgumentsData, ErrorData, FunctionData, Gc, HostData, JsString, PropertyDescriptor,
@@ -101,6 +102,16 @@ pub(crate) enum ObjectKind {
     StringIterator(StringIteratorData),
     /// A generator object (ES2015 25.3), with its suspended frame.
     Generator(Box<GeneratorData>),
+    /// A `Map` (ES2015 23.1).
+    Map(Box<MapData>),
+    /// A `Set` (ES2015 23.2), its values as the keys of its entries.
+    Set(Box<MapData>),
+    /// A `WeakMap` (ES2015 23.3).
+    WeakMap(Box<WeakMapData>),
+    /// A `WeakSet` (ES2015 23.4), its values as the keys of its entries.
+    WeakSet(Box<WeakMapData>),
+    /// A `Map` or `Set` iterator (ES2015 23.1.5, 23.2.5).
+    CollectionIterator(Box<CollectionIteratorData>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -869,6 +880,8 @@ impl Trace for Object {
             Ok(ObjectKind::Function(f)) => f.heap_size(),
             Ok(ObjectKind::Arguments(a)) => a.heap_size(),
             Ok(ObjectKind::Generator(g)) => g.heap_size(),
+            Ok(ObjectKind::Map(m) | ObjectKind::Set(m)) => m.heap_size(),
+            Ok(ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m)) => m.heap_size(),
             Ok(ObjectKind::Error(e)) => e.origin.capacity() + e.stack.capacity(),
             Ok(ObjectKind::Host(h)) => h.heap_size(),
             Ok(ObjectKind::RegExp(r)) => r.regex.heap_size() / std::rc::Rc::strong_count(&r.regex),
@@ -899,6 +912,14 @@ impl Trace for Object {
                 }
             }
             ObjectKind::Generator(data) => data.trace(tracer),
+            ObjectKind::Map(data) | ObjectKind::Set(data) => data.trace(tracer),
+            ObjectKind::CollectionIterator(data) => {
+                if let Some(o) = data.collection {
+                    tracer.mark(o);
+                }
+            }
+            // Their entries are ephemerons: see `trace_weak`.
+            ObjectKind::WeakMap(_) | ObjectKind::WeakSet(_) => {}
             ObjectKind::Ordinary
             | ObjectKind::Array
             | ObjectKind::Error(_)
@@ -926,6 +947,28 @@ impl Trace for Object {
                     tracer.mark_value(set);
                 }
             }
+        }
+    }
+
+    fn has_weak(&self) -> bool {
+        match &*self.kind.borrow() {
+            ObjectKind::Map(data) | ObjectKind::Set(data) => data.has_weak(),
+            ObjectKind::WeakMap(data) | ObjectKind::WeakSet(data) => data.has_weak(),
+            _ => false,
+        }
+    }
+
+    fn trace_weak(&self, tracer: &mut Tracer) {
+        if let ObjectKind::WeakMap(data) | ObjectKind::WeakSet(data) = &*self.kind.borrow() {
+            data.trace_weak(tracer);
+        }
+    }
+
+    fn prune_weak(&self, marks: &Marks) {
+        match &mut *self.kind.borrow_mut() {
+            ObjectKind::Map(data) | ObjectKind::Set(data) => data.prune_weak(marks),
+            ObjectKind::WeakMap(data) | ObjectKind::WeakSet(data) => data.prune_weak(marks),
+            _ => {}
         }
     }
 }

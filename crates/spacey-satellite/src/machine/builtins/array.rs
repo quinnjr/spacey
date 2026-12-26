@@ -33,9 +33,10 @@
 //! Anything a method allocates and keeps across script (results,
 //! accumulators, sort buffers) is rooted.
 
+use crate::machine::builtins::number::MAX_SAFE_INTEGER;
 use crate::machine::builtins::object::class_of;
 use crate::machine::builtins::{
-    define_constructor, define_method, range_error, root_key, to_integer, type_error,
+    define_constructor, define_method, range_error, root_key, to_integer, to_length, type_error,
 };
 use crate::machine::host::host_class_of;
 use crate::machine::realm::Intrinsic;
@@ -90,6 +91,7 @@ pub(crate) fn install(cx: &mut Context) {
     for (name, arity, f) in methods {
         define_method(cx, proto, name, arity, f);
     }
+    crate::machine::builtins::array_es2015::install(cx, array, proto);
 }
 
 // ---------------------------------------------------------------------------
@@ -110,21 +112,39 @@ pub(crate) fn index_key(cx: &mut Context, i: u64) -> PropertyKey {
 
 /// ToObject(`this`), rooted in the caller's scope (a primitive gives a
 /// fresh wrapper).
-fn this_object(cx: &mut Context, args: &CallArgs) -> JsResult<Gc<Object>> {
+pub(super) fn this_object(cx: &mut Context, args: &CallArgs) -> JsResult<Gc<Object>> {
     let o = cx.to_object(args.this)?;
     cx.root(Value::object(o));
     Ok(o)
 }
 
 /// ToUint32(`o.length`).
-fn length_of(cx: &mut Context, o: Gc<Object>) -> JsResult<u32> {
+fn length_of(cx: &mut Context, o: Gc<Object>) -> JsResult<u64> {
     let key = cx.key("length");
     let len = cx.get(o, key)?;
-    cx.to_uint32(len)
+    to_length(cx, len)
+}
+
+/// `o[i]`, for an index up to 2^53 - 1.
+fn get_index(cx: &mut Context, o: Gc<Object>, i: u64) -> JsResult<Value> {
+    let key = index_key(cx, i);
+    cx.get(o, key)
+}
+
+/// A `TypeError` unless a length of `len` stays at most 2^53 - 1 (ES2015
+/// 22.1.3.17 step 7, 22.1.3.25 step 16, 22.1.3.28 step 6).
+fn check_length(cx: &mut Context, len: u64, method: &str) -> JsResult<()> {
+    if len as f64 > MAX_SAFE_INTEGER {
+        return Err(type_error(
+            cx,
+            &format!("Array.prototype.{method}: the length would exceed 2^53 - 1"),
+        ));
+    }
+    Ok(())
 }
 
 /// `[[Put]]` with `Throw` true: a refused assignment is a `TypeError`.
-fn put(cx: &mut Context, o: Gc<Object>, key: PropertyKey, v: Value) -> JsResult<()> {
+pub(super) fn put(cx: &mut Context, o: Gc<Object>, key: PropertyKey, v: Value) -> JsResult<()> {
     if cx.set(o, key, v)? {
         return Ok(());
     }
@@ -140,7 +160,7 @@ fn put(cx: &mut Context, o: Gc<Object>, key: PropertyKey, v: Value) -> JsResult<
 }
 
 /// `[[Delete]]` with `Throw` true: a refused deletion is a `TypeError`.
-fn delete(cx: &mut Context, o: Gc<Object>, key: PropertyKey) -> JsResult<()> {
+pub(super) fn delete(cx: &mut Context, o: Gc<Object>, key: PropertyKey) -> JsResult<()> {
     if cx.delete(o, key)? {
         return Ok(());
     }
@@ -148,7 +168,7 @@ fn delete(cx: &mut Context, o: Gc<Object>, key: PropertyKey) -> JsResult<()> {
 }
 
 /// Puts `len` as `o.length`, throwing when refused.
-fn put_length(cx: &mut Context, o: Gc<Object>, len: f64) -> JsResult<()> {
+pub(super) fn put_length(cx: &mut Context, o: Gc<Object>, len: f64) -> JsResult<()> {
     let key = cx.key("length");
     put(cx, o, key, Value::number(len))
 }
@@ -242,71 +262,127 @@ fn has_hooked_host(o: Gc<Object>) -> bool {
 /// The smallest index in `from..end` that `o` or a prototype has. With a
 /// hooked host object on the chain, each index is asked about in turn
 /// (which may run script).
-fn next_present(cx: &mut Context, o: Gc<Object>, from: u64, end: u64) -> JsResult<Option<u32>> {
+fn next_present(cx: &mut Context, o: Gc<Object>, from: u64, end: u64) -> JsResult<Option<u64>> {
     // Every element walk asks for its next element here: poll once per
     // element, and once per index asked about below.
     cx.check_interrupt()?;
-    let Ok(from) = u32::try_from(from) else {
+    if from >= end {
         return Ok(None);
-    };
+    }
     if has_hooked_host(o) {
         // One `[[HasProperty]]` (host hooks, maybe script) per index.
-        for k in u64::from(from)..end {
+        for k in from..end {
             cx.check_interrupt()?;
-            let k = u32::try_from(k).expect("array indices are below 2^32 - 1");
-            if cx.has(o, PropertyKey::Index(k))? {
+            if cx.root_scope(|cx| {
+                let key = index_key(cx, k);
+                cx.has(o, key)
+            })? {
                 return Ok(Some(k));
             }
         }
         return Ok(None);
     }
-    let mut best: Option<u32> = None;
-    let mut cursor = Some(o);
-    while let Some(obj) = cursor {
-        if let Some(i) = obj.next_own_index(from)
-            && u64::from(i) < end
-            && best.is_none_or(|b| i < b)
-        {
-            best = Some(i);
+    let mut best: Option<u64> = None;
+    if from < INDEX_END {
+        let mut cursor = Some(o);
+        while let Some(obj) = cursor {
+            if let Some(i) = obj.next_own_index(from as u32)
+                && u64::from(i) < end
+                && best.is_none_or(|b| u64::from(i) < b)
+            {
+                best = Some(u64::from(i));
+            }
+            cursor = obj.prototype();
         }
-        cursor = obj.prototype();
+    }
+    if best.is_none() && end > INDEX_END {
+        let from = from.max(INDEX_END);
+        let mut cursor = Some(o);
+        while let Some(obj) = cursor {
+            for i in large_indices(obj, from, end) {
+                if best.is_none_or(|b| i < b) {
+                    best = Some(i);
+                }
+            }
+            cursor = obj.prototype();
+        }
     }
     Ok(best)
 }
 
+/// The first integer index past the array indices: 2^32 - 1. A length
+/// from ToLength reaches 2^53 - 1, and the indices from here on are
+/// string keys.
+const INDEX_END: u64 = u32::MAX as u64;
+
+/// The own string keys of `obj` that are integer indices (canonical
+/// numeric strings of integers) in `from..end`, all past [`INDEX_END`].
+fn large_indices(obj: Gc<Object>, from: u64, end: u64) -> Vec<u64> {
+    obj.own_keys()
+        .into_iter()
+        .filter_map(|key| match key {
+            PropertyKey::String(s) => {
+                let text = s.to_rust_string_lossy();
+                let i: u64 = text.parse().ok()?;
+                (i.to_string() == text && (from..end).contains(&i)).then_some(i)
+            }
+            PropertyKey::Index(_) | PropertyKey::Symbol(_) => None,
+        })
+        .collect()
+}
+
 /// The largest index in `start..=to` that `o` or a prototype has; as
 /// [`next_present`] with a hooked host object on the chain.
-fn prev_present(cx: &mut Context, o: Gc<Object>, to: u64, start: u64) -> JsResult<Option<u32>> {
+fn prev_present(cx: &mut Context, o: Gc<Object>, to: u64, start: u64) -> JsResult<Option<u64>> {
     cx.check_interrupt()?;
-    let to = u32::try_from(to).unwrap_or(u32::MAX - 1);
+    if to < start {
+        return Ok(None);
+    }
     if has_hooked_host(o) {
         // One `[[HasProperty]]` (host hooks, maybe script) per index.
-        for k in (start..=u64::from(to)).rev() {
+        for k in (start..=to).rev() {
             cx.check_interrupt()?;
-            let k = u32::try_from(k).expect("array indices are below 2^32 - 1");
-            if cx.has(o, PropertyKey::Index(k))? {
+            if cx.root_scope(|cx| {
+                let key = index_key(cx, k);
+                cx.has(o, key)
+            })? {
                 return Ok(Some(k));
             }
         }
         return Ok(None);
     }
-    let mut best: Option<u32> = None;
-    let mut cursor = Some(o);
-    while let Some(obj) = cursor {
-        if let Some(i) = obj.prev_own_index(to)
-            && u64::from(i) >= start
-            && best.is_none_or(|b| i > b)
-        {
-            best = Some(i);
+    let mut best: Option<u64> = None;
+    if to >= INDEX_END {
+        let from = start.max(INDEX_END);
+        let mut cursor = Some(o);
+        while let Some(obj) = cursor {
+            for i in large_indices(obj, from, to + 1) {
+                if best.is_none_or(|b| i > b) {
+                    best = Some(i);
+                }
+            }
+            cursor = obj.prototype();
         }
-        cursor = obj.prototype();
+    }
+    if best.is_none() && start < INDEX_END {
+        let to = to.min(INDEX_END - 1) as u32;
+        let mut cursor = Some(o);
+        while let Some(obj) = cursor {
+            if let Some(i) = obj.prev_own_index(to)
+                && u64::from(i) >= start
+                && best.is_none_or(|b| u64::from(i) > b)
+            {
+                best = Some(u64::from(i));
+            }
+            cursor = obj.prototype();
+        }
     }
     Ok(best)
 }
 
 /// The callback argument of an iteration method, which must be callable
 /// (ES5 15.4.4.16-22 step 4).
-fn callback(cx: &mut Context, args: &CallArgs, method: &str) -> JsResult<Value> {
+pub(super) fn callback(cx: &mut Context, args: &CallArgs, method: &str) -> JsResult<Value> {
     let f = args.get(0);
     if !cx.is_callable(f) {
         return Err(type_error(
@@ -321,7 +397,13 @@ fn callback(cx: &mut Context, args: &CallArgs, method: &str) -> JsResult<Value> 
 /// `unshift` and `splice` do: for each, the value is put if the source index
 /// is present, the target deleted if not. Upward moves run from the top
 /// down so that no element is overwritten before it moves.
-fn move_elements(cx: &mut Context, o: Gc<Object>, src: u64, dst: u64, count: u64) -> JsResult<()> {
+pub(super) fn move_elements(
+    cx: &mut Context,
+    o: Gc<Object>,
+    src: u64,
+    dst: u64,
+    count: u64,
+) -> JsResult<()> {
     let move_one = |cx: &mut Context, j: u64| -> JsResult<()> {
         cx.check_interrupt()?;
         cx.root_scope(|cx| {
@@ -342,8 +424,8 @@ fn move_elements(cx: &mut Context, o: Gc<Object>, src: u64, dst: u64, count: u64
         // Only positions where the source or the target is present matter.
         let mut j = 0;
         while j < count {
-            let a = next_present(cx, o, src + j, src + count)?.map(|i| u64::from(i) - src);
-            let b = next_present(cx, o, dst + j, dst + count)?.map(|i| u64::from(i) - dst);
+            let a = next_present(cx, o, src + j, src + count)?.map(|i| i - src);
+            let b = next_present(cx, o, dst + j, dst + count)?.map(|i| i - dst);
             let Some(next) = a.into_iter().chain(b).min() else {
                 break;
             };
@@ -352,17 +434,10 @@ fn move_elements(cx: &mut Context, o: Gc<Object>, src: u64, dst: u64, count: u64
         }
         return Ok(());
     }
-    // Targets past the index range have string keys, which the present
-    // index search does not see: visit those positions one by one.
     let mut j = count;
-    let index_limit = u64::from(u32::MAX);
-    while j > 0 && dst + j > index_limit {
-        j -= 1;
-        move_one(cx, j)?;
-    }
     while j > 0 {
-        let a = prev_present(cx, o, src + j - 1, src)?.map(|i| u64::from(i) - src);
-        let b = prev_present(cx, o, dst + j - 1, dst)?.map(|i| u64::from(i) - dst);
+        let a = prev_present(cx, o, src + j - 1, src)?.map(|i| i - src);
+        let b = prev_present(cx, o, dst + j - 1, dst)?.map(|i| i - dst);
         let Some(next) = a.into_iter().chain(b).max() else {
             break;
         };
@@ -374,17 +449,17 @@ fn move_elements(cx: &mut Context, o: Gc<Object>, src: u64, dst: u64, count: u64
 
 /// ToInteger(`v`) as a position in `0..=len`, counting from the end when
 /// negative (`slice`, `splice`); `default` when `v` is `undefined`.
-fn relative_index(cx: &mut Context, v: Value, len: u32, default: u32) -> JsResult<u32> {
+fn relative_index(cx: &mut Context, v: Value, len: u64, default: u64) -> JsResult<u64> {
     if v.is_undefined() {
         return Ok(default);
     }
     let n = to_integer(cx, v)?;
-    let len = f64::from(len);
+    let len = len as f64;
     Ok(if n < 0.0 {
         (len + n).max(0.0)
     } else {
         n.min(len)
-    } as u32)
+    } as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -446,23 +521,23 @@ fn to_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 fn join_with(
     cx: &mut Context,
     o: Gc<Object>,
-    len: u32,
+    len: u64,
     separator: &[u16],
     render: fn(&mut Context, Value) -> JsResult<Gc<JsString>>,
 ) -> JsResult<Value> {
     if len == 0 {
         return Ok(Value::string(cx.intern("")));
     }
-    let separators = (len as usize - 1).saturating_mul(separator.len());
-    cx.check_string_length(separators)?;
+    let separators = (len - 1).saturating_mul(separator.len() as u64);
+    cx.check_string_length(usize::try_from(separators).unwrap_or(usize::MAX))?;
     let mut out: Vec<u16> = Vec::new();
     // The index whose separator comes next: separators before absent
     // elements are added in bulk.
     let mut k: u64 = 0;
     loop {
-        let next = next_present(cx, o, k, u64::from(len))?;
+        let next = next_present(cx, o, k, len)?;
         // The separators before indices `max(k, 1)..=next` (or to the end).
-        let last = next.map_or(u64::from(len) - 1, u64::from);
+        let last = next.unwrap_or(len - 1);
         let count = (last + 1).saturating_sub(k.max(1)) as usize;
         if !separator.is_empty() && count > 0 {
             cx.check_string_length(out.len() + count * separator.len())?;
@@ -473,13 +548,13 @@ fn join_with(
         let Some(i) = next else {
             break;
         };
-        let element = cx.get(o, PropertyKey::Index(i))?;
+        let element = get_index(cx, o, i)?;
         if !element.is_nullish() {
             let s = render(cx, element)?;
             cx.check_string_length(out.len() + s.len())?;
             out.extend_from_slice(s.code_units());
         }
-        k = u64::from(i) + 1;
+        k = i + 1;
     }
     Ok(Value::string(cx.heap.alloc(JsString::from_vec(out))))
 }
@@ -535,11 +610,11 @@ fn pop(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             put_length(cx, o, 0.0)?;
             return Ok(Value::UNDEFINED);
         }
-        let index = PropertyKey::Index(len - 1);
+        let index = index_key(cx, len - 1);
         let element = cx.get(o, index)?;
         cx.root(element);
         delete(cx, o, index)?;
-        put_length(cx, o, f64::from(len - 1))?;
+        put_length(cx, o, (len - 1) as f64)?;
         Ok(element)
     })
 }
@@ -548,7 +623,8 @@ fn pop(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 fn push(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
         let o = this_object(cx, args)?;
-        let mut n = u64::from(length_of(cx, o)?);
+        let mut n = length_of(cx, o)?;
+        check_length(cx, n + args.args.len() as u64, "push")?;
         for &item in args.args {
             let key = index_key(cx, n);
             put(cx, o, key, item)?;
@@ -564,14 +640,13 @@ fn push(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 fn reverse(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
         let o = this_object(cx, args)?;
-        let len = u64::from(length_of(cx, o)?);
+        let len = length_of(cx, o)?;
         let middle = len / 2;
         let mut lower = 0;
         while lower < middle {
             // The next pair with a present index on either side.
-            let a = next_present(cx, o, lower, middle)?.map(u64::from);
-            let b =
-                prev_present(cx, o, len - 1 - lower, len - middle)?.map(|i| len - 1 - u64::from(i));
+            let a = next_present(cx, o, lower, middle)?;
+            let b = prev_present(cx, o, len - 1 - lower, len - middle)?.map(|i| len - 1 - i);
             let Some(next) = a.into_iter().chain(b).min() else {
                 break;
             };
@@ -626,9 +701,10 @@ fn shift(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         }
         let first = cx.get(o, PropertyKey::Index(0))?;
         cx.root(first);
-        move_elements(cx, o, 1, 0, u64::from(len) - 1)?;
-        delete(cx, o, PropertyKey::Index(len - 1))?;
-        put_length(cx, o, f64::from(len - 1))?;
+        move_elements(cx, o, 1, 0, len - 1)?;
+        let last = index_key(cx, len - 1);
+        delete(cx, o, last)?;
+        put_length(cx, o, (len - 1) as f64)?;
         Ok(first)
     })
 }
@@ -637,8 +713,11 @@ fn shift(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 fn unshift(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
         let o = this_object(cx, args)?;
-        let len = u64::from(length_of(cx, o)?);
+        let len = length_of(cx, o)?;
         let count = args.args.len() as u64;
+        if count > 0 {
+            check_length(cx, len + count, "unshift")?;
+        }
         move_elements(cx, o, 0, count, len)?;
         for (j, &item) in args.args.iter().enumerate() {
             let key = index_key(cx, j as u64);
@@ -661,22 +740,23 @@ fn splice(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let delete_count = match args.args.len() {
             0 => 0,
             1 => len - start,
-            _ => to_integer(cx, args.get(1))?.clamp(0.0, f64::from(len - start)) as u32,
+            _ => to_integer(cx, args.get(1))?.clamp(0.0, (len - start) as f64) as u64,
         };
-        let removed = array_species_create(cx, o, u64::from(delete_count))?;
-        let (start64, end) = (u64::from(start), u64::from(start) + u64::from(delete_count));
-        let mut k = start64;
-        while let Some(i) = next_present(cx, o, k, end)? {
-            let v = cx.get(o, PropertyKey::Index(i))?;
-            define_element(cx, removed, u64::from(i) - start64, v)?;
-            k = u64::from(i) + 1;
-        }
-        put_length(cx, removed, f64::from(delete_count))?;
         let items = args.args.get(2..).unwrap_or(&[]);
         let item_count = items.len() as u64;
-        let len64 = u64::from(len);
+        check_length(cx, len + item_count - delete_count, "splice")?;
+        let removed = array_species_create(cx, o, delete_count)?;
+        let (start64, end) = (start, start + delete_count);
+        let mut k = start64;
+        while let Some(i) = next_present(cx, o, k, end)? {
+            let v = get_index(cx, o, i)?;
+            define_element(cx, removed, i - start64, v)?;
+            k = i + 1;
+        }
+        put_length(cx, removed, delete_count as f64)?;
+        let len64 = len;
         let tail = len64 - end;
-        let dc = u64::from(delete_count);
+        let dc = delete_count;
         move_elements(cx, o, end, start64 + item_count, tail)?;
         if item_count < dc {
             // Delete what is left past the new end, from the top down.
@@ -686,8 +766,9 @@ fn splice(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
                 let Some(i) = prev_present(cx, o, top - 1, new_end)? else {
                     break;
                 };
-                delete(cx, o, PropertyKey::Index(i))?;
-                top = u64::from(i);
+                let key = index_key(cx, i);
+                delete(cx, o, key)?;
+                top = i;
             }
         }
         for (j, &item) in items.iter().enumerate() {
@@ -757,15 +838,15 @@ fn sort(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let mut values = Vec::new();
         let mut undefineds = 0u64;
         let mut k = 0;
-        while let Some(i) = next_present(cx, o, k, u64::from(len))? {
-            let v = cx.get(o, PropertyKey::Index(i))?;
+        while let Some(i) = next_present(cx, o, k, len)? {
+            let v = get_index(cx, o, i)?;
             if v.is_undefined() {
                 undefineds += 1;
             } else {
                 cx.root(v);
                 values.push(v);
             }
-            k = u64::from(i) + 1;
+            k = i + 1;
         }
         if comparefn.is_undefined() {
             // Compare by ToString, converting each value once.
@@ -806,15 +887,18 @@ fn sort(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         }
         let defined = values.len() as u64;
         for (i, v) in values.into_iter().enumerate() {
-            put(cx, o, PropertyKey::Index(i as u32), v)?;
+            let key = index_key(cx, i as u64);
+            put(cx, o, key, v)?;
         }
         for i in defined..defined + undefineds {
-            put(cx, o, PropertyKey::Index(i as u32), Value::UNDEFINED)?;
+            let key = index_key(cx, i);
+            put(cx, o, key, Value::UNDEFINED)?;
         }
         let mut k = defined + undefineds;
-        while let Some(i) = next_present(cx, o, k, u64::from(len))? {
-            delete(cx, o, PropertyKey::Index(i))?;
-            k = u64::from(i) + 1;
+        while let Some(i) = next_present(cx, o, k, len)? {
+            let key = index_key(cx, i);
+            delete(cx, o, key)?;
+            k = i + 1;
         }
         Ok(Value::object(o))
     })
@@ -823,7 +907,24 @@ fn sort(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 // ---------------------------------------------------------------------------
 // Accessors
 
-/// `Array.prototype.concat(...items)` (ES5 15.4.4.4).
+/// IsConcatSpreadable (ES2015 22.1.3.1.1): an object whose
+/// `Symbol.isConcatSpreadable` is defined goes by its truthiness; otherwise
+/// an array is spread.
+fn concat_spreadable(cx: &mut Context, item: Value) -> JsResult<Option<Gc<Object>>> {
+    let Some(o) = item.as_object() else {
+        return Ok(None);
+    };
+    let key = PropertyKey::Symbol(cx.well_known(crate::machine::WellKnown::IsConcatSpreadable));
+    let spreadable = cx.get(o, key)?;
+    let spread = if spreadable.is_undefined() {
+        matches!(*o.kind(), ObjectKind::Array)
+    } else {
+        cx.to_boolean(spreadable)
+    };
+    Ok(spread.then_some(o))
+}
+
+/// `Array.prototype.concat(...items)` (ES2015 22.1.3.1).
 fn concat(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     cx.root_scope(|cx| {
         let o = this_object(cx, args)?;
@@ -831,20 +932,19 @@ fn concat(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let mut n: u64 = 0;
         let items = std::iter::once(Value::object(o)).chain(args.args.iter().copied());
         for item in items {
-            let spread = item
-                .as_object()
-                .filter(|e| matches!(*e.kind(), ObjectKind::Array));
-            let Some(e) = spread else {
+            let Some(e) = concat_spreadable(cx, item)? else {
+                check_length(cx, n + 1, "concat")?;
                 define_element(cx, a, n, item)?;
                 n += 1;
                 continue;
             };
-            let len = u64::from(length_of(cx, e)?);
+            let len = length_of(cx, e)?;
+            check_length(cx, n + len, "concat")?;
             let mut k = 0;
             while let Some(i) = next_present(cx, e, k, len)? {
-                let v = cx.get(e, PropertyKey::Index(i))?;
-                define_element(cx, a, n + u64::from(i), v)?;
-                k = u64::from(i) + 1;
+                let v = get_index(cx, e, i)?;
+                define_element(cx, a, n + i, v)?;
+                k = i + 1;
             }
             n += len;
         }
@@ -860,14 +960,15 @@ fn slice(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let len = length_of(cx, o)?;
         let start = relative_index(cx, args.get(0), len, 0)?;
         let end = relative_index(cx, args.get(1), len, len)?;
-        let a = array_species_create(cx, o, u64::from(end.saturating_sub(start)))?;
-        let mut k = u64::from(start);
-        while let Some(i) = next_present(cx, o, k, u64::from(end))? {
-            let v = cx.get(o, PropertyKey::Index(i))?;
-            define_element(cx, a, u64::from(i - start), v)?;
-            k = u64::from(i) + 1;
+        let count = end.saturating_sub(start);
+        let a = array_species_create(cx, o, count)?;
+        let mut k = start;
+        while let Some(i) = next_present(cx, o, k, end)? {
+            let v = get_index(cx, o, i)?;
+            define_element(cx, a, i - start, v)?;
+            k = i + 1;
         }
-        put_length(cx, a, f64::from(end.saturating_sub(start)))?;
+        put_length(cx, a, count as f64)?;
         Ok(Value::object(a))
     })
 }
@@ -885,21 +986,21 @@ fn index_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         } else {
             0.0
         };
-        if n >= f64::from(len) {
+        if n >= len as f64 {
             return Ok(Value::number(-1.0));
         }
         let mut k = if n >= 0.0 {
             n as u64
         } else {
-            (f64::from(len) + n).max(0.0) as u64
+            (len as f64 + n).max(0.0) as u64
         };
         let target = args.get(0);
-        while let Some(i) = next_present(cx, o, k, u64::from(len))? {
-            let element = cx.get(o, PropertyKey::Index(i))?;
+        while let Some(i) = next_present(cx, o, k, len)? {
+            let element = get_index(cx, o, i)?;
             if cx.strict_equals(target, element) {
-                return Ok(Value::number(f64::from(i)));
+                return Ok(Value::number(i as f64));
             }
-            k = u64::from(i) + 1;
+            k = i + 1;
         }
         Ok(Value::number(-1.0))
     })
@@ -917,12 +1018,12 @@ fn last_index_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let n = if args.args.len() > 1 {
             to_integer(cx, args.get(1))?
         } else {
-            f64::from(len) - 1.0
+            len as f64 - 1.0
         };
         let k = if n >= 0.0 {
-            n.min(f64::from(len) - 1.0)
+            n.min(len as f64 - 1.0)
         } else {
-            f64::from(len) + n
+            len as f64 + n
         };
         if k < 0.0 {
             return Ok(Value::number(-1.0));
@@ -933,11 +1034,11 @@ fn last_index_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             let Some(i) = prev_present(cx, o, top - 1, 0)? else {
                 break;
             };
-            let element = cx.get(o, PropertyKey::Index(i))?;
+            let element = get_index(cx, o, i)?;
             if cx.strict_equals(target, element) {
-                return Ok(Value::number(f64::from(i)));
+                return Ok(Value::number(i as f64));
             }
-            top = u64::from(i);
+            top = i;
         }
         Ok(Value::number(-1.0))
     })
@@ -964,8 +1065,8 @@ fn iterate(
     cx: &mut Context,
     args: &CallArgs,
     method: &str,
-    start: impl FnOnce(&mut Context, Gc<Object>, u32) -> JsResult<()>,
-    mut each: impl FnMut(&mut Context, u32, Value, Value) -> JsResult<Step>,
+    start: impl FnOnce(&mut Context, Gc<Object>, u64) -> JsResult<()>,
+    mut each: impl FnMut(&mut Context, u64, Value, Value) -> JsResult<Step>,
     done: impl FnOnce(&mut Context) -> JsResult<Value>,
 ) -> JsResult<Value> {
     cx.root_scope(|cx| {
@@ -975,22 +1076,18 @@ fn iterate(
         let this_arg = args.get(1);
         start(cx, o, len)?;
         let mut k = 0;
-        while let Some(i) = next_present(cx, o, k, u64::from(len))? {
-            let v = cx.get(o, PropertyKey::Index(i))?;
+        while let Some(i) = next_present(cx, o, k, len)? {
+            let v = get_index(cx, o, i)?;
             let r = cx.root_scope(|cx| {
                 // The callback may delete the element; `each` still needs it.
                 cx.root(v);
-                let r = cx.call(
-                    f,
-                    this_arg,
-                    &[v, Value::number(f64::from(i)), Value::object(o)],
-                )?;
+                let r = cx.call(f, this_arg, &[v, Value::number(i as f64), Value::object(o)])?;
                 each(cx, i, v, r)
             })?;
             if let Step::Return(result) = r {
                 return Ok(result);
             }
-            k = u64::from(i) + 1;
+            k = i + 1;
         }
         done(cx)
     })
@@ -1054,12 +1151,12 @@ fn map(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             args,
             "map",
             |cx, o, len| {
-                a.set(Some(array_species_create(cx, o, u64::from(len))?));
+                a.set(Some(array_species_create(cx, o, len)?));
                 Ok(())
             },
             |cx, i, _, r| {
                 let a = a.get().expect("made at the start");
-                define_element(cx, a, u64::from(i), r)?;
+                define_element(cx, a, i, r)?;
                 Ok(Step::Continue)
             },
             |_| Ok(Value::object(a.get().expect("made at the start"))),
@@ -1098,24 +1195,18 @@ fn reduce_from(cx: &mut Context, args: &CallArgs, right: bool) -> JsResult<Value
     let method = if right { "reduceRight" } else { "reduce" };
     cx.root_scope(|cx| {
         let o = this_object(cx, args)?;
-        let len = u64::from(length_of(cx, o)?);
+        let len = length_of(cx, o)?;
         let f = callback(cx, args, method)?;
         // The next present index in iteration order, from `k` on (`k` is
         // one past the next candidate when going right).
-        let next = |cx: &mut Context, k: u64| -> JsResult<Option<u32>> {
+        let next = |cx: &mut Context, k: u64| -> JsResult<Option<u64>> {
             match k.checked_sub(1) {
                 Some(top) if right => prev_present(cx, o, top, 0),
                 None if right => Ok(None),
                 _ => next_present(cx, o, k, len),
             }
         };
-        let advance = |i: u32| {
-            if right {
-                u64::from(i)
-            } else {
-                u64::from(i) + 1
-            }
-        };
+        let advance = |i: u64| if right { i } else { i + 1 };
         let mut k = if right { len } else { 0 };
         let accumulator = if args.args.len() > 1 {
             args.get(1)
@@ -1127,16 +1218,16 @@ fn reduce_from(cx: &mut Context, args: &CallArgs, right: bool) -> JsResult<Value
                 ));
             };
             k = advance(i);
-            cx.get(o, PropertyKey::Index(i))?
+            get_index(cx, o, i)?
         };
         let acc = cx.root(accumulator);
         while let Some(i) = next(cx, k)? {
-            let v = cx.get(o, PropertyKey::Index(i))?;
+            let v = get_index(cx, o, i)?;
             let previous = cx.rooted(acc);
             let r = cx.call(
                 f,
                 Value::UNDEFINED,
-                &[previous, v, Value::number(f64::from(i)), Value::object(o)],
+                &[previous, v, Value::number(i as f64), Value::object(o)],
             )?;
             cx.set_rooted(acc, r);
             k = advance(i);

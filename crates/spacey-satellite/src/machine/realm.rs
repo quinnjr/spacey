@@ -15,7 +15,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use rustc_hash::FxHashMap;
@@ -26,11 +25,9 @@ use crate::machine::Context;
 use crate::machine::function::{FunctionImpl, NativeCode, NativeFn};
 use crate::machine::interp::VarCell;
 use crate::machine::property::PropertyKey;
-use crate::machine::regex::Regex;
 use crate::machine::scope::{EMBEDDER_DATA_SLOTS, RegistrySlot};
 use crate::machine::{
-    ErrorData, ErrorKind, FunctionData, Gc, Heap, JsString, Object, ObjectKind, RegExpData, Trace,
-    Tracer, Value,
+    ErrorKind, FunctionData, Gc, Heap, JsString, Object, ObjectKind, Trace, Tracer, Value,
 };
 
 /// Every error kind, in [`Intrinsic::error_prototype`] order.
@@ -165,11 +162,30 @@ pub(crate) enum Intrinsic {
     GeneratorThrow,
     /// %GeneratorPrototype%.return.
     GeneratorReturn,
+    /// `Map` and `Map.prototype` (ES2015 23.1).
+    Map,
+    MapPrototype,
+    /// `Set` and `Set.prototype` (ES2015 23.2).
+    Set,
+    SetPrototype,
+    /// `WeakMap` and `WeakMap.prototype` (ES2015 23.3).
+    WeakMap,
+    WeakMapPrototype,
+    /// `WeakSet` and `WeakSet.prototype` (ES2015 23.4).
+    WeakSet,
+    WeakSetPrototype,
+    /// %MapIteratorPrototype% (ES2015 23.1.5.2).
+    MapIteratorPrototype,
+    /// %SetIteratorPrototype% (ES2015 23.2.5.2).
+    SetIteratorPrototype,
+    /// `RegExp.prototype.exec`, which RegExpExec runs directly when a
+    /// `RegExp`'s `exec` is still it.
+    RegExpProtoExec,
 }
 
 impl Intrinsic {
     /// The last variant; the table has one entry per variant up to it.
-    const LAST: Intrinsic = Intrinsic::GeneratorReturn;
+    const LAST: Intrinsic = Intrinsic::RegExpProtoExec;
     /// The number of intrinsics.
     const COUNT: usize = Intrinsic::LAST as usize + 1;
 
@@ -409,12 +425,10 @@ impl Realm {
         ));
         realm.set_intrinsic(Intrinsic::ObjectPrototype, object_prototype);
         realm.set_intrinsic(Intrinsic::FunctionPrototype, function_prototype);
-        let error = |heap: &mut Heap, proto| {
-            heap.alloc(Object::new(
-                Some(proto),
-                ObjectKind::Error(ErrorData::default()),
-            ))
-        };
+        // ES2015 19.5.3, 19.5.6.3: the error prototypes are ordinary
+        // objects, not error instances.
+        let error =
+            |heap: &mut Heap, proto| heap.alloc(Object::new(Some(proto), ObjectKind::Ordinary));
         let error_prototype = error(heap, object_prototype);
         for kind in ERROR_KINDS {
             let proto = if kind == ErrorKind::Error {
@@ -424,22 +438,17 @@ impl Realm {
             };
             realm.set_intrinsic(Intrinsic::error_prototype(kind), proto);
         }
-        // ES5 15.4.4, 15.5.4, 15.6.4, 15.7.4, 15.9.5, 15.10.6: each
-        // prototype is an instance of its kind.
+        // ES5 15.4.4, 15.5.4, 15.6.4, 15.7.4: each prototype is an
+        // instance of its kind; `Date.prototype` and `RegExp.prototype`
+        // are ordinary objects (ES2015 20.3.4, 21.2.5).
         let empty = heap.alloc(JsString::default());
-        let empty_regex = Regex::new(&[], &[]).expect("the empty pattern compiles");
         for (which, kind) in [
             (Intrinsic::ArrayPrototype, ObjectKind::Array),
             (Intrinsic::StringPrototype, ObjectKind::String(empty)),
             (Intrinsic::BooleanPrototype, ObjectKind::Boolean(false)),
             (Intrinsic::NumberPrototype, ObjectKind::Number(0.0)),
-            (Intrinsic::DatePrototype, ObjectKind::Date(f64::NAN)),
-            (
-                Intrinsic::RegExpPrototype,
-                ObjectKind::RegExp(RegExpData {
-                    regex: Rc::new(empty_regex),
-                }),
-            ),
+            (Intrinsic::DatePrototype, ObjectKind::Ordinary),
+            (Intrinsic::RegExpPrototype, ObjectKind::Ordinary),
         ] {
             let proto = heap.alloc(Object::new(Some(object_prototype), kind));
             realm.set_intrinsic(which, proto);
@@ -568,9 +577,10 @@ mod tests {
         assert_eq!(error.prototype(), Some(realm.object_prototype()));
         for kind in ERROR_KINDS.into_iter().skip(1) {
             assert_eq!(realm.error_prototype(kind).prototype(), Some(error));
+            // ES2015 19.5.6.3: an ordinary object, not an error.
             assert!(matches!(
                 *realm.error_prototype(kind).kind(),
-                ObjectKind::Error(_)
+                ObjectKind::Ordinary
             ));
         }
         assert_eq!(error_kind_index(ErrorKind::Uri), 6);

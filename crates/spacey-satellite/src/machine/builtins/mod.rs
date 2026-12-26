@@ -26,12 +26,14 @@
 
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
-    Context, ErrorKind, Gc, JsResult, NativeFn, Object, PropertyDescriptor, PropertyKey, Thrown,
-    Value, WellKnown,
+    Context, ErrorKind, Gc, JsResult, NativeFn, Object, ObjectKind, PropertyDescriptor,
+    PropertyKey, Thrown, Value, WellKnown,
 };
 
 pub(crate) mod array;
+pub(crate) mod array_es2015;
 pub(crate) mod boolean;
+pub(crate) mod collection;
 pub(crate) mod console;
 pub(crate) mod date;
 pub(crate) mod error;
@@ -45,6 +47,7 @@ pub(crate) mod number;
 pub(crate) mod object;
 pub(crate) mod regexp;
 pub(crate) mod string;
+pub(crate) mod string_es2015;
 pub(crate) mod symbol;
 pub(crate) mod yaml;
 
@@ -63,6 +66,7 @@ pub(crate) fn install(cx: &mut Context) {
     symbol::install(cx);
     iterator::install(cx);
     generator::install(cx);
+    collection::install(cx);
     math::install(cx);
     json::install(cx);
     date::install(cx);
@@ -230,6 +234,73 @@ pub(crate) fn range_error(cx: &mut Context, message: &str) -> Thrown {
 pub(crate) fn to_integer(cx: &mut Context, v: Value) -> JsResult<f64> {
     let n = cx.to_number(v)?;
     Ok(if n.is_nan() { 0.0 } else { n.trunc() })
+}
+
+/// ToLength (ES2015 7.1.15): ToInteger, clamped to `0..=2^53 - 1`.
+pub(crate) fn to_length(cx: &mut Context, v: Value) -> JsResult<u64> {
+    let n = to_integer(cx, v)?;
+    Ok(n.clamp(0.0, crate::machine::builtins::number::MAX_SAFE_INTEGER) as u64)
+}
+
+/// IsRegExp (ES2015 7.2.8): an object whose `Symbol.match` is defined and
+/// truthy, or, when it is `undefined`, a RegExp object.
+pub(crate) fn is_regexp(cx: &mut Context, v: Value) -> JsResult<bool> {
+    let Some(o) = v.as_object() else {
+        return Ok(false);
+    };
+    let key = PropertyKey::Symbol(cx.well_known(WellKnown::Match));
+    let matcher = cx.get(o, key)?;
+    if !matcher.is_undefined() {
+        return Ok(cx.to_boolean(matcher));
+    }
+    Ok(matches!(*o.kind(), ObjectKind::RegExp(_)))
+}
+
+/// GetMethod (ES2015 7.3.9): `value[key]`, `undefined` for `undefined`
+/// or `null`, and a `TypeError` for anything else that is not callable.
+pub(crate) fn get_method(cx: &mut Context, value: Value, key: PropertyKey) -> JsResult<Value> {
+    let method = cx.get_value(value, key)?;
+    if method.is_nullish() {
+        return Ok(Value::UNDEFINED);
+    }
+    if !cx.is_callable(method) {
+        return Err(type_error(cx, "the method is not callable"));
+    }
+    Ok(method)
+}
+
+/// SpeciesConstructor (ES2015 7.3.20): `o.constructor[Symbol.species]`,
+/// `default` when the constructor or its species is `undefined` (or the
+/// species `null`); a `TypeError` when the constructor is not an object
+/// or the species not a constructor.
+pub(crate) fn species_constructor(
+    cx: &mut Context,
+    o: Gc<Object>,
+    default: Gc<Object>,
+) -> JsResult<Value> {
+    cx.root_scope(|cx| {
+        let key = cx.key("constructor");
+        let c = cx.get(o, key)?;
+        if c.is_undefined() {
+            return Ok(Value::object(default));
+        }
+        let Some(c) = c.as_object() else {
+            return Err(type_error(cx, "object.constructor is not an object"));
+        };
+        cx.root(Value::object(c));
+        let key = PropertyKey::Symbol(cx.well_known(WellKnown::Species));
+        let s = cx.get(c, key)?;
+        if s.is_nullish() {
+            return Ok(Value::object(default));
+        }
+        if !crate::machine::context::is_constructor(s) {
+            return Err(type_error(
+                cx,
+                "object.constructor[Symbol.species] is not a constructor",
+            ));
+        }
+        Ok(s)
+    })
 }
 
 /// A new string value holding `units`.

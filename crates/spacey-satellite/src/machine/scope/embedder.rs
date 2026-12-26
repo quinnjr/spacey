@@ -1597,6 +1597,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "runs out of memory only after the 10 s wall-clock safety net fires under Miri"
+    )]
     fn test_heap_limit_counts_external_string_bytes() {
         let mut cx = Context::new();
         let limit = cx.heap_bytes() + (1 << 20);

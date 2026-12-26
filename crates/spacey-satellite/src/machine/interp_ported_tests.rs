@@ -822,14 +822,10 @@ fn test_ported_builtins_object() {
         ("typeof null;", "object"),
     ]);
     throws(&[
-        // ES5 15.2.3: the Object functions throw for a non-object argument
-        // (the old stubs accepted a missing one).
+        // ES2015 19.1.2: ToObject(undefined) throws, and `create` needs an
+        // object or null.
         ("Object.keys();", "TypeError"),
         ("Object.create();", "TypeError"),
-        ("Object.isFrozen();", "TypeError"),
-        ("Object.isSealed();", "TypeError"),
-        ("Object.freeze();", "TypeError"),
-        ("Object.seal();", "TypeError"),
         // ES5 15.2.4.4: ToObject(undefined) throws (the old stub returned
         // undefined).
         ("Object.prototype.valueOf.call(undefined);", "TypeError"),

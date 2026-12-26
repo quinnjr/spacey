@@ -10,7 +10,8 @@ use num_bigint::BigUint;
 use num_traits::{One, Zero};
 
 use crate::machine::builtins::{
-    define_constant, define_constructor, define_method, range_error, to_integer, type_error,
+    define_constant, define_constructor, define_hidden, define_method, range_error, to_integer,
+    type_error,
 };
 use crate::machine::convert::number_to_string;
 use crate::machine::realm::Intrinsic;
@@ -33,8 +34,32 @@ pub(crate) fn install(cx: &mut Context) {
         ("NaN", f64::NAN),
         ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
         ("POSITIVE_INFINITY", f64::INFINITY),
+        // ES2015 20.1.2.
+        ("EPSILON", f64::EPSILON),
+        ("MAX_SAFE_INTEGER", MAX_SAFE_INTEGER),
+        ("MIN_SAFE_INTEGER", -MAX_SAFE_INTEGER),
     ] {
         define_constant(cx, number, name, Value::number(value));
+    }
+    let functions: [(&str, u32, NativeFn); 4] = [
+        ("isFinite", 1, is_finite),
+        ("isInteger", 1, is_integer),
+        ("isNaN", 1, is_nan),
+        ("isSafeInteger", 1, is_safe_integer),
+    ];
+    for (name, arity, f) in functions {
+        define_method(cx, number, name, arity, f);
+    }
+    // `Number.parseFloat` and `Number.parseInt` are the global functions
+    // (ES2015 20.1.2.12-13), which are installed first.
+    let global = cx.global();
+    for name in ["parseFloat", "parseInt"] {
+        let key = cx.key(name);
+        let function = global
+            .get_own_property(key)
+            .and_then(|d| d.value)
+            .expect("the global functions are installed first");
+        define_hidden(cx, number, name, function);
     }
     let proto = cx.realm.intrinsic(Intrinsic::NumberPrototype);
     let methods: [(&str, u32, NativeFn); 6] = [
@@ -48,6 +73,42 @@ pub(crate) fn install(cx: &mut Context) {
     for (name, arity, f) in methods {
         define_method(cx, proto, name, arity, f);
     }
+}
+
+/// 2^53 - 1: every integer up to it, and none above, has a number of its
+/// own.
+pub(crate) const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// `Number.isFinite(number)` (ES2015 20.1.2.2): no conversion.
+fn is_finite(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    Ok(Value::boolean(
+        args.get(0).as_number().is_some_and(f64::is_finite),
+    ))
+}
+
+/// `Number.isInteger(number)` (ES2015 20.1.2.3).
+fn is_integer(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let integer = args
+        .get(0)
+        .as_number()
+        .is_some_and(|n| n.is_finite() && n.trunc() == n);
+    Ok(Value::boolean(integer))
+}
+
+/// `Number.isNaN(number)` (ES2015 20.1.2.4): no conversion.
+fn is_nan(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    Ok(Value::boolean(
+        args.get(0).as_number().is_some_and(f64::is_nan),
+    ))
+}
+
+/// `Number.isSafeInteger(number)` (ES2015 20.1.2.5).
+fn is_safe_integer(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let safe = args
+        .get(0)
+        .as_number()
+        .is_some_and(|n| n.is_finite() && n.trunc() == n && n.abs() <= MAX_SAFE_INTEGER);
+    Ok(Value::boolean(safe))
 }
 
 /// `Number(value)` converts (ES5 15.7.1.1, `+0` without an argument);

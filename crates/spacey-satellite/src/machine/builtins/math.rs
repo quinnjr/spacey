@@ -36,25 +36,42 @@ pub(crate) fn install(cx: &mut Context) {
     ] {
         define_constant(cx, math, name, Value::number(value));
     }
-    let functions: [(&str, u32, NativeFn); 18] = [
+    let functions: [(&str, u32, NativeFn); 35] = [
         ("abs", 1, abs),
         ("acos", 1, acos),
+        ("acosh", 1, acosh),
         ("asin", 1, asin),
+        ("asinh", 1, asinh),
         ("atan", 1, atan),
+        ("atanh", 1, atanh),
         ("atan2", 2, atan2),
+        ("cbrt", 1, cbrt),
         ("ceil", 1, ceil),
+        ("clz32", 1, clz32),
         ("cos", 1, cos),
+        ("cosh", 1, cosh),
         ("exp", 1, exp),
+        ("expm1", 1, expm1),
         ("floor", 1, floor),
+        ("fround", 1, fround),
+        ("hypot", 2, hypot),
+        ("imul", 2, imul),
         ("log", 1, log),
+        ("log1p", 1, log1p),
+        ("log10", 1, log10),
+        ("log2", 1, log2),
         ("max", 2, max),
         ("min", 2, min),
         ("pow", 2, pow),
         ("random", 0, random),
         ("round", 1, round),
+        ("sign", 1, sign),
         ("sin", 1, sin),
+        ("sinh", 1, sinh),
         ("sqrt", 1, sqrt),
         ("tan", 1, tan),
+        ("tanh", 1, tanh),
+        ("trunc", 1, trunc),
     ];
     for (name, arity, f) in functions {
         define_method(cx, math, name, arity, f);
@@ -104,6 +121,106 @@ unary! {
     sqrt => f64::sqrt;
     /// `Math.tan(x)` (ES5 15.8.2.18).
     tan => f64::tan;
+    /// `Math.acosh(x)` (ES2015 20.2.2.3).
+    acosh => acosh_wide;
+    /// `Math.asinh(x)` (ES2015 20.2.2.5).
+    asinh => asinh_exact;
+    /// `Math.atanh(x)` (ES2015 20.2.2.7).
+    atanh => f64::atanh;
+    /// `Math.cbrt(x)` (ES2015 20.2.2.9).
+    cbrt => f64::cbrt;
+    /// `Math.cosh(x)` (ES2015 20.2.2.13).
+    cosh => f64::cosh;
+    /// `Math.expm1(x)` (ES2015 20.2.2.15).
+    expm1 => f64::exp_m1;
+    /// `Math.fround(x)` (ES2015 20.2.2.17): rounded to single precision.
+    fround => |x| f64::from(x as f32);
+    /// `Math.log1p(x)` (ES2015 20.2.2.21).
+    log1p => f64::ln_1p;
+    /// `Math.log10(x)` (ES2015 20.2.2.22).
+    log10 => f64::log10;
+    /// `Math.log2(x)` (ES2015 20.2.2.23).
+    log2 => f64::log2;
+    /// `Math.sign(x)` (ES2015 20.2.2.29).
+    sign => sign_of;
+    /// `Math.sinh(x)` (ES2015 20.2.2.31).
+    sinh => f64::sinh;
+    /// `Math.tanh(x)` (ES2015 20.2.2.34).
+    tanh => f64::tanh;
+    /// `Math.trunc(x)` (ES2015 20.2.2.35).
+    trunc => f64::trunc;
+}
+
+/// Above this, `asinh` and `acosh` are `ln(2x)` to within a rounding,
+/// and the library formulas, which square or add to `x`, overflow.
+const LARGE: f64 = 1e300;
+
+/// `Math.asinh`, keeping `-0` (which some `asinh` implementations turn
+/// into `+0`) and finite for the largest finite numbers.
+fn asinh_exact(x: f64) -> f64 {
+    if x == 0.0 {
+        x
+    } else if x.abs() > LARGE && x.is_finite() {
+        (std::f64::consts::LN_2 + x.abs().ln()).copysign(x)
+    } else {
+        x.asinh()
+    }
+}
+
+/// `Math.acosh`, finite for the largest finite numbers.
+fn acosh_wide(x: f64) -> f64 {
+    if x > LARGE && x.is_finite() {
+        std::f64::consts::LN_2 + x.ln()
+    } else {
+        x.acosh()
+    }
+}
+
+/// `Math.sign`: NaN and the zeros are themselves.
+fn sign_of(x: f64) -> f64 {
+    if x.is_nan() || x == 0.0 {
+        x
+    } else {
+        x.signum()
+    }
+}
+
+/// `Math.clz32(x)` (ES2015 20.2.2.11): the leading zero bits of
+/// ToUint32(x).
+fn clz32(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let n = cx.to_uint32(args.get(0))?;
+    Ok(Value::number(f64::from(n.leading_zeros())))
+}
+
+/// `Math.imul(x, y)` (ES2015 20.2.2.19): the low 32 bits of the product of
+/// ToUint32(x) and ToUint32(y), as a signed integer.
+fn imul(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let a = cx.to_uint32(args.get(0))?;
+    let b = cx.to_uint32(args.get(1))?;
+    Ok(Value::number(f64::from(a.wrapping_mul(b) as i32)))
+}
+
+/// `Math.hypot(...values)` (ES2015 20.2.2.18): every argument is converted
+/// first; an infinity wins over NaN, and no argument gives `+0`.
+fn hypot(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    let mut values = Vec::with_capacity(args.args.len());
+    for &v in args.args {
+        values.push(cx.to_number(v)?);
+    }
+    if values.iter().any(|n| n.is_infinite()) {
+        return Ok(Value::number(f64::INFINITY));
+    }
+    if values.iter().any(|n| n.is_nan()) {
+        return Ok(Value::number(f64::NAN));
+    }
+    // Scaled by the largest magnitude, so the squares neither overflow nor
+    // underflow.
+    let largest = values.iter().fold(0.0f64, |m, n| m.max(n.abs()));
+    if largest == 0.0 {
+        return Ok(Value::number(0.0));
+    }
+    let sum: f64 = values.iter().map(|n| (n / largest) * (n / largest)).sum();
+    Ok(Value::number(largest * sum.sqrt()))
 }
 
 /// ES5 15.8.2.15: the integer closest to `x`, the one toward `+Infinity`
