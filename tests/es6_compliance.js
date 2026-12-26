@@ -519,6 +519,94 @@ line2`, "line1\nline2", "templates may span lines");
 })();
 
 // =============================================================================
+// Section 5: Classes (14.5, 12.3.5)
+// =============================================================================
+
+(function () {
+    class Point {
+        constructor(x, y) { this.x = x; this.y = y; }
+        get length() { return Math.sqrt(this.x * this.x + this.y * this.y); }
+        toString() { return "(" + this.x + ", " + this.y + ")"; }
+        static origin() { return new Point(0, 0); }
+    }
+    var p = new Point(3, 4);
+    assertEqual(p.length, 5, "getters run on instances");
+    assertEqual(String(p), "(3, 4)", "methods are on the prototype");
+    assertEqual(Point.origin().x, 0, "static methods are on the constructor");
+    assertEqual(Object.keys(Point.prototype).length, 0, "methods are not enumerable");
+    assertEqual(typeof Point, "function", "a class is a function");
+    var called = "no error";
+    try { Point(1, 2); } catch (err) { called = err.name; }
+    assertEqual(called, "TypeError", "a class needs new");
+
+    class Point3 extends Point {
+        constructor(x, y, z) { super(x, y); this.z = z; }
+        toString() { return super.toString() + "+" + this.z; }
+        static origin() { var o = super.origin(); o.z = 0; return o; }
+    }
+    var q = new Point3(1, 2, 3);
+    assertEqual(String(q), "(1, 2)+3", "super.method() calls the parent's");
+    assertEqual(q instanceof Point && q instanceof Point3, true, "subclass instances are instances of both");
+    assertEqual(Object.getPrototypeOf(Point3), Point, "the subclass inherits the constructor");
+    assertEqual(Point3.origin().z, 0, "static methods reach super too");
+
+    class Quiet extends Point {}
+    assertEqual(new Quiet(7, 8).y, 8, "the default constructor passes its arguments on");
+
+    var early;
+    class Eager extends Point { constructor() { try { this.x = 1; } catch (err) { early = err.name; } super(0, 0); } }
+    new Eager();
+    assertEqual(early, "ReferenceError", "this is unbound before super()");
+
+    class Arrowed extends Point { constructor() { var init = () => super(5, 6); init(); } }
+    assertEqual(new Arrowed().x, 5, "arrow functions can call super()");
+
+    var Named = class Inner { self() { return Inner; } };
+    assertEqual(new Named().self(), Named, "a class expression binds its name inside");
+    assertEqual(Named.name, "Inner", "a named class expression keeps its name");
+    var Anonymous = class {};
+    assertEqual(Anonymous.name, "Anonymous", "an anonymous class takes its binding's name");
+
+    var tdz;
+    try { new Later(); } catch (err) { tdz = err.name; }
+    class Later {}
+    assertEqual(tdz, "ReferenceError", "class declarations are not hoisted like functions");
+
+    var key = "dyn";
+    class Computed { [key + "amic"]() { return 1; } static ["s" + key]() { return 2; } }
+    assertEqual(new Computed().dynamic() + Computed.sdyn(), 3, "computed member names");
+
+    var proto = { hello() { return "proto"; } };
+    var obj = { __proto__: proto, hello() { return "own+" + super.hello(); } };
+    assertEqual(obj.hello(), "own+proto", "object literal methods have super");
+
+    class List extends Array {}
+    var list = new List();
+    list.push(1, 2, 3);
+    assertEqual(list.length, 3, "a subclass of Array keeps array length");
+    assertEqual(list.map(function (v) { return v * 2; }) instanceof List, true,
+        "map makes the subclass through Symbol.species");
+    assertEqual(Array[Symbol.species], Array, "Array[Symbol.species] is Array");
+
+    class MyError extends Error {}
+    var e = new MyError("oops");
+    assertEqual(e instanceof MyError && e instanceof Error, true, "Error can be subclassed");
+    assertEqual(e.message, "oops", "the parent constructor initialises the instance");
+
+    var src = String(class Shown { m() {} });
+    assertEqual(src, "class Shown { m() {} }", "a class's source text is its definition");
+
+    var errors = [];
+    ["class A { constructor() {} constructor() {} }", "class A { static prototype() {} }",
+     "function f() { super.x; }", "class A { m() { super(); } }", "class A extends B { m() { super(); } }",
+     "class A { get constructor() {} }", "super.x;"].forEach(function (s) {
+        try { eval(s); errors.push("ok"); } catch (err) { errors.push(err.name); }
+    });
+    assertEqual(errors.join(), "SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError",
+        "classes and super have their early errors");
+})();
+
+// =============================================================================
 // Final Summary
 // =============================================================================
 console.log("\n============================================================");

@@ -163,16 +163,20 @@ pub enum WellKnown {
     /// `Symbol.unscopables`, the names a `with` statement's object does not
     /// bind (ES2015 8.1.1.2.1).
     Unscopables,
+    /// `Symbol.species`, the constructor derived objects are made with
+    /// (ES2015 9.4.2.3 ArraySpeciesCreate).
+    Species,
 }
 
 impl WellKnown {
     /// Every well-known symbol, in index order.
-    pub(crate) const ALL: [WellKnown; 5] = [
+    pub(crate) const ALL: [WellKnown; 6] = [
         WellKnown::Iterator,
         WellKnown::ToStringTag,
         WellKnown::HasInstance,
         WellKnown::ToPrimitive,
         WellKnown::Unscopables,
+        WellKnown::Species,
     ];
     /// The number of well-known symbols.
     pub(crate) const COUNT: usize = WellKnown::ALL.len();
@@ -185,6 +189,7 @@ impl WellKnown {
             WellKnown::HasInstance => "hasInstance",
             WellKnown::ToPrimitive => "toPrimitive",
             WellKnown::Unscopables => "unscopables",
+            WellKnown::Species => "species",
         }
     }
 

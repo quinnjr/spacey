@@ -167,6 +167,24 @@ pub(crate) fn define_accessor(
     );
 }
 
+/// Defines `constructor[Symbol.species]`, a getter named `get
+/// [Symbol.species]` that returns its `this` (ES2015 22.1.2.5, 21.2.4.2),
+/// not enumerable and configurable.
+pub(crate) fn define_species(cx: &mut Context, constructor: Gc<Object>) {
+    let get = cx.new_native_method("get [Symbol.species]", 0, species_getter, &[]);
+    let key = PropertyKey::Symbol(cx.well_known(WellKnown::Species));
+    let defined = constructor.define_own_property(
+        key,
+        PropertyDescriptor::accessor(Value::object(get), Value::UNDEFINED, false, true),
+    );
+    debug_assert!(defined, "a built-in constructor accepts its properties");
+}
+
+/// `get [Symbol.species]`: the `this` value.
+fn species_getter(_cx: &mut Context, args: &crate::machine::CallArgs) -> JsResult<Value> {
+    Ok(args.this)
+}
+
 /// Creates the built-in constructor `name`: a native function `f` with
 /// `length` `arity` and `slots` (see [`Context::new_native_function`]),
 /// whose `prototype` is the intrinsic `prototype` (neither writable,

@@ -89,6 +89,16 @@ fn statement(stmt: &Statement) -> bool {
     }
 }
 
+/// Whether the parts of a class evaluated in the code around it, its
+/// heritage and computed keys, call `eval`.
+fn class_definition(class: &crate::ast::Class) -> bool {
+    class.super_class.as_deref().is_some_and(expression)
+        || class
+            .members
+            .iter()
+            .any(|m| matches!(&m.key, PropertyKey::Computed(k) if expression(k)))
+}
+
 fn for_left(left: &ForInLeft) -> bool {
     match left {
         ForInLeft::Declaration(decl) => declaration(decl),
@@ -104,7 +114,10 @@ fn expression(expr: &Expression) -> bool {
         | Expression::This
         | Expression::NewTarget
         | Expression::Function(_)
-        | Expression::Arrow(_) => false,
+        | Expression::Arrow(_)
+        | Expression::Super => false,
+        Expression::Class(class) => class_definition(class),
+        Expression::SuperCall(arguments) => arguments.iter().any(expression),
         Expression::Array(a) => a.elements.iter().any(|e| optional(e.as_ref())),
         Expression::Object(o) => o.properties.iter().any(|p| {
             matches!(&p.key, PropertyKey::Computed(k) if expression(k)) || expression(&p.value)

@@ -489,7 +489,36 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
             | Expression::Binary(_)
             | Expression::Member(_)
             | Expression::Call(_) => self.expression(expression),
-            Expression::Literal(_) | Expression::This | Expression::NewTarget => Ok(()),
+            Expression::Literal(_)
+            | Expression::This
+            | Expression::NewTarget
+            | Expression::Super => Ok(()),
+            Expression::SuperCall(arguments) => self.expressions(arguments),
+            Expression::Class(class) => {
+                if let Some(heritage) = &mut class.super_class {
+                    self.expression(heritage)?;
+                }
+                // The class binds its name inside itself.
+                let mut scope = HashSet::new();
+                if let Some(id) = &class.id {
+                    scope.insert(id.name.clone());
+                }
+                self.scoped(scope, |this| {
+                    if let Some(constructor) = &mut class.constructor {
+                        this.function(&constructor.params, &mut constructor.body)?;
+                    }
+                    for member in &mut class.members {
+                        if let PropertyKey::Computed(key) = &mut member.key {
+                            this.expression(key)?;
+                        }
+                        this.function(&member.value.params, &mut member.value.body)?;
+                    }
+                    for field in &mut class.static_fields {
+                        this.expression(&mut field.value)?;
+                    }
+                    Ok(())
+                })
+            }
             Expression::Array(array) => {
                 for element in array.elements.iter_mut().flatten() {
                     self.expression(element)?;

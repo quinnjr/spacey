@@ -1825,3 +1825,160 @@ fn test_generator_declaration_rules() {
         assert!(compile_source(src).is_ok(), "{src}");
     }
 }
+
+#[test]
+fn test_class_definitions_compile_to_create_class() {
+    let bytecode = compile_ok("class C extends B { m() {} static s() {} get [k]() {} }");
+    let ops = opcodes(&bytecode);
+    let create = ops
+        .iter()
+        .position(|op| *op == OpCode::CreateDerivedClass)
+        .expect("a CreateDerivedClass");
+    assert_eq!(
+        ops[create - 1],
+        OpCode::Closure,
+        "the constructor comes first"
+    );
+    assert!(!ops.contains(&OpCode::CreateClass));
+    let defines: Vec<_> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                OpCode::DefineMethod | OpCode::DefineMethodGetter | OpCode::DefineMethodSetter
+            )
+        })
+        .collect();
+    assert_eq!(
+        defines,
+        [
+            &OpCode::DefineMethod,
+            &OpCode::DefineMethod,
+            &OpCode::DefineMethodGetter
+        ]
+    );
+    // No member uses `super`, so none gets a home object.
+    assert!(!ops.contains(&OpCode::SetHomeObject));
+    let kinds: Vec<_> = templates(&bytecode).iter().map(|t| t.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            TemplateKind::DerivedConstructor,
+            TemplateKind::Method,
+            TemplateKind::Method,
+            TemplateKind::Method
+        ]
+    );
+    assert!(templates(&compile_ok("(class {});"))[0].kind == TemplateKind::BaseConstructor);
+}
+
+#[test]
+fn test_home_objects_are_set_only_where_super_may_be_used() {
+    let count = |src: &str| {
+        opcodes(&compile_ok(src))
+            .iter()
+            .filter(|op| **op == OpCode::SetHomeObject)
+            .count()
+    };
+    assert_eq!(
+        count("class C { a() {} b() { super.x; } c() { () => super.y; } }"),
+        2
+    );
+    assert_eq!(
+        count("class C { a() { eval(s); } b() { function f() {} } }"),
+        1
+    );
+    assert_eq!(
+        count("({ a() { super.x; }, b() {}, get [k]() { return super.k; } });"),
+        2
+    );
+}
+
+#[test]
+fn test_derived_constructors_keep_this_in_a_local() {
+    let bytecode = compile_ok("class C extends B { constructor() { super(); this.x = 1; } }");
+    let template = &templates(&bytecode)[0];
+    assert_eq!(template.kind, TemplateKind::DerivedConstructor);
+    let slot = template.this_slot.expect("a this slot");
+    let ops = opcodes(&template.code);
+    assert!(!ops.contains(&OpCode::LoadThis), "{ops:?}");
+    assert!(ops.contains(&OpCode::SuperCall));
+    assert!(ops.contains(&OpCode::ThrowIfInitialized));
+    assert!(
+        template.code.instructions.iter().any(|i| {
+            i.opcode == OpCode::ResetLexical && i.operand == Some(Operand::Local(slot))
+        })
+    );
+    // The default derived constructor forwards its arguments.
+    let default = &templates(&compile_ok("class C extends B {}"))[0];
+    assert!(opcodes(&default.code).contains(&OpCode::SuperCallForward));
+    let base = &templates(&compile_ok("class C {}"))[0];
+    assert_eq!(base.this_slot, None);
+    assert!(!opcodes(&base.code).contains(&OpCode::SuperCallForward));
+}
+
+#[test]
+fn test_super_is_allowed_only_in_methods_and_constructors() {
+    for src in [
+        "super.x;",
+        "super();",
+        "function f() { super.x; }",
+        "function f() { super(); }",
+        "class C { m() { super(); } }",
+        "class C { constructor() { super(); } }",
+        "class C extends B { m() { super(); } }",
+        "class C extends B { constructor() { function f() { super(); } } }",
+        "class C { m() { function f() { super.x; } } }",
+        "({ m() { super(); } });",
+        "({ f: function () { super.x; } });",
+        "() => super.x;",
+        "delete super;",
+    ] {
+        assert!(
+            matches!(compile_source(src), Err(Error::SyntaxError(_))),
+            "{src}"
+        );
+    }
+    for src in [
+        "class C { m() { super.x; } static s() { super.y = 1; } get g() { return super.z; } }",
+        "class C { constructor() { super.x; } }",
+        "class C extends B { constructor() { super(); () => super(); () => () => super.x; } }",
+        "class C extends B { constructor() { eval('super()'); } }",
+        "({ m() { super.x++; delete super[y]; super.z(); } });",
+        "class C { m() { ({ n() { super.x; } }); } }",
+    ] {
+        assert!(compile_source(src).is_ok(), "{src}");
+    }
+}
+
+#[test]
+fn test_class_declaration_rules() {
+    for src in [
+        "class C {} class C {}",
+        "class C {} var C;",
+        "let C; class C {}",
+        "while (0) class C {}",
+        "if (1) class C {}",
+        "l: class C {}",
+        "class C { m() { C = 1; } }",
+        // All of a class is strict code, its heritage included.
+        "class C { m() { with (a) {} } }",
+        "class C extends (function () { with (a) {} }) {}",
+        "class C { m(a, a) {} }",
+        "class C { constructor() { arguments = 1; } }",
+        "class C { m() { var yield; } }",
+        "class let {}",
+        "class yield {}",
+        "class C { m() { var static; } }",
+    ] {
+        let result = compile_source(src);
+        // Assigning to the class's inner binding is a TypeError at run
+        // time; the rest are early errors.
+        if src.contains("C = 1") {
+            assert!(result.is_ok(), "{src}");
+        } else {
+            assert!(matches!(result, Err(Error::SyntaxError(_))), "{src}");
+        }
+    }
+    assert!(compile_source("{ class C {} } class C {}").is_ok());
+}

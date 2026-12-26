@@ -50,6 +50,8 @@ enum TargetReference<'a> {
     Named(&'a str),
     /// `[obj, key]`, for a computed `SetProperty`.
     Computed,
+    /// `[this, key, base]`, for `SuperSet`.
+    Super,
 }
 
 impl Compiler<'_> {
@@ -137,30 +139,12 @@ impl Compiler<'_> {
         mode: PatternMode,
         fetch: &mut dyn FnMut(&mut Self, usize) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let reference = match &element.target {
-            Pattern::Expression(target) => {
-                let Expression::Member(member) = target.as_ref() else {
-                    return Err(Error::SyntaxError(
-                        "Invalid destructuring assignment target".into(),
-                    ));
-                };
-                self.compile_expression(&member.object)?;
-                match &member.property {
-                    MemberProperty::Identifier(id) => TargetReference::Named(&id.name),
-                    // The key becomes a property key when the value is
-                    // stored, after it is fetched (as Test262 has it).
-                    MemberProperty::Expression(key) => {
-                        self.compile_expression(key)?;
-                        TargetReference::Computed
-                    }
-                }
-            }
-            _ => TargetReference::None,
-        };
+        let reference = self.compile_target_reference(&element.target)?;
         let above = match reference {
             TargetReference::None => 0,
             TargetReference::Named(_) => 1,
             TargetReference::Computed => 2,
+            TargetReference::Super => 3,
         };
         fetch(self, above)?;
         if let Some(default) = &element.default {
@@ -196,7 +180,46 @@ impl Compiler<'_> {
                 self.emit(Instruction::simple(OpCode::Pop));
                 Ok(())
             }
+            TargetReference::Super => {
+                // [this, key, base, value] -> [value] -> []
+                self.emit(Instruction::simple(OpCode::SuperSet));
+                self.emit(Instruction::simple(OpCode::Pop));
+                Ok(())
+            }
         }
+    }
+
+    /// The reference of a pattern element's member target, evaluated
+    /// before its value is fetched (see `compile_pattern_element`).
+    #[inline(never)]
+    fn compile_target_reference<'p>(
+        &mut self,
+        target: &'p Pattern,
+    ) -> Result<TargetReference<'p>, Error> {
+        let Pattern::Expression(target) = target else {
+            return Ok(TargetReference::None);
+        };
+        let Expression::Member(member) = target.as_ref() else {
+            return Err(Error::SyntaxError(
+                "Invalid destructuring assignment target".into(),
+            ));
+        };
+        if matches!(member.object.as_ref(), Expression::Super) {
+            // A super reference converts a computed key at once, as the
+            // other super references do.
+            self.compile_super_reference(&member.property)?;
+            return Ok(TargetReference::Super);
+        }
+        self.compile_expression(&member.object)?;
+        Ok(match &member.property {
+            MemberProperty::Identifier(id) => TargetReference::Named(&id.name),
+            // The key becomes a property key when the value is stored,
+            // after it is fetched (as Test262 has it).
+            MemberProperty::Expression(key) => {
+                self.compile_expression(key)?;
+                TargetReference::Computed
+            }
+        })
     }
 
     /// An object pattern (ES2015 12.14.5.2, 13.3.3.5): `[value] -> []`.

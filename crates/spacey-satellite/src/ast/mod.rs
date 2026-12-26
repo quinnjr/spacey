@@ -612,6 +612,58 @@ pub enum Expression {
     /// `yield`, `yield value` or `yield* iterable` in a generator (ES2015
     /// 14.4)
     Yield(Box<YieldExpression>),
+    /// A class expression (ES2015 14.5)
+    Class(Box<Class>),
+    /// `super`, only as the object of a member expression: `super.x` or
+    /// `super[x]` (ES2015 12.3.5)
+    Super,
+    /// `super(arguments)` in a derived constructor (ES2015 12.3.5.1); an
+    /// argument may be a spread element
+    SuperCall(Vec<Expression>),
+}
+
+/// A class declaration or expression (ES2015 14.5): all of it is strict
+/// code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Class {
+    /// The class's name: always present in a declaration
+    pub id: Option<Identifier>,
+    /// The heritage, `extends` this
+    pub super_class: Option<Box<Expression>>,
+    /// The explicit `constructor(...) { ... }`, if any
+    pub constructor: Option<FunctionExpression>,
+    /// The other methods, getters and setters, in source order
+    pub members: Vec<ClassMember>,
+    /// TypeScript's initialized static fields, `static x = value;`, which
+    /// are assigned to the class after its members are defined, as `tsc`
+    /// emits them for an ES2015 target. (Initialized instance fields and
+    /// parameter properties become assignments in the constructor.)
+    pub static_fields: Vec<ClassField>,
+    /// The byte range of the class's source text, from `class` to the
+    /// closing `}`
+    pub span: Span,
+}
+
+/// A TypeScript initialized static field: `static key = value;`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassField {
+    /// The field's name: never computed
+    pub key: PropertyKey,
+    /// The initializer, evaluated with `this` the class
+    pub value: Expression,
+}
+
+/// A method, getter or setter of a class body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassMember {
+    /// The property key
+    pub key: PropertyKey,
+    /// The function; `is_generator` for `*m() {}`
+    pub value: FunctionExpression,
+    /// A method (`Init`), getter or setter
+    pub kind: PropertyKind,
+    /// Whether it is defined on the constructor rather than the prototype
+    pub is_static: bool,
 }
 
 /// A YieldExpression: its value is what the generator is resumed with, or

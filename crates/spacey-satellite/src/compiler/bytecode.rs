@@ -147,13 +147,33 @@ pub enum TemplateKind {
     /// A generator function, expression or method (ES2015 14.4): no
     /// constructor; its `prototype` inherits from %GeneratorPrototype%.
     Generator,
+    /// The constructor of a class without `extends` (ES2015 14.5): a
+    /// constructor that only `new` may call, whose `prototype` the class
+    /// definition makes.
+    BaseConstructor,
+    /// The constructor of a class with `extends`: as
+    /// [`TemplateKind::BaseConstructor`], but its `this` is uninitialized
+    /// until `super(...)` binds it (ES2015 9.2.2).
+    DerivedConstructor,
 }
 
 impl TemplateKind {
     /// Whether its functions are constructors (ES2015 9.2.8
     /// MakeConstructor): only those of [`TemplateKind::Normal`] code.
     pub fn is_constructor(self) -> bool {
-        self == TemplateKind::Normal
+        matches!(
+            self,
+            TemplateKind::Normal | TemplateKind::BaseConstructor | TemplateKind::DerivedConstructor
+        )
+    }
+
+    /// Whether its functions are class constructors, which a call without
+    /// `new` rejects (ES2015 9.2.1 step 2).
+    pub fn is_class_constructor(self) -> bool {
+        matches!(
+            self,
+            TemplateKind::BaseConstructor | TemplateKind::DerivedConstructor
+        )
     }
 
     /// Whether its code takes `new.target` from the code that made the
@@ -253,6 +273,8 @@ pub struct BindingFlags {
 ///     strict: false,
 ///     lexical_this: false,
 ///     new_target: false,
+///     super_property: false,
+///     super_call: false,
 /// };
 /// assert_eq!(scope.binding("x").map(|b| b.capture.index), Some(0));
 /// assert!(scope.binding("y").is_none());
@@ -282,6 +304,14 @@ pub struct EvalScope {
     /// Whether the eval code may use `new.target`: the call site is inside
     /// a function that is not an arrow (ES2015 18.2.1.1 step 7).
     pub new_target: bool,
+    /// Whether the eval code may use `super.x`: the call site is in a
+    /// method or constructor, or an arrow function inside one. It finds the
+    /// home object through the binding `#home`.
+    pub super_property: bool,
+    /// Whether the eval code may call `super(...)`: the call site is in a
+    /// derived constructor, or an arrow function inside one. It finds the
+    /// constructor through the binding `#fn`.
+    pub super_call: bool,
 }
 
 impl EvalScope {
@@ -396,6 +426,9 @@ pub struct FunctionTemplate {
     /// The byte range of the function's source text in the compiled source
     /// (see [`crate::ast::FunctionExpression::span`]); `None` for a script.
     pub source: Option<crate::lexer::Span>,
+    /// For a derived constructor, the local that holds its `this`, which a
+    /// return of `undefined` gives (ES2015 9.2.2 step 15).
+    pub this_slot: Option<u16>,
 }
 
 impl FunctionTemplate {
@@ -1142,6 +1175,68 @@ pub enum OpCode {
     /// and runs again when resumed, the resumption's kind recorded in the
     /// frame (ES2015 14.4.14).
     YieldDelegate,
+
+    // Classes (ES2015 14.5, 12.3.5)
+    /// Define a class without `extends`: `[F] -> [F, proto]`. `F` is the
+    /// constructor's closure. Makes `proto` (inheriting from
+    /// %ObjectPrototype%), links `F.prototype` (not writable, enumerable or
+    /// configurable) and `proto.constructor` (hidden), and makes `proto`
+    /// the home object of `F`.
+    CreateClass,
+    /// Define a class with `extends`: `[heritage, F] -> [F, proto]`, as
+    /// [`OpCode::CreateClass`] with the parents ES2015 14.5.14 step 6
+    /// takes from the heritage: `null` gives `proto` no prototype, and
+    /// otherwise the heritage must be a constructor whose `prototype` is an
+    /// object or `null`, and becomes `F`'s prototype.
+    CreateDerivedClass,
+    /// Make the object `ArgCount(n)` slots below the top a function's
+    /// `[[HomeObject]]`: `[home, .., f] -> [home, .., f]`.
+    SetHomeObject,
+    /// Define a method of a class (ES2015 14.5.14): as
+    /// [`OpCode::DefineField`], but the property is not enumerable.
+    DefineMethod,
+    /// Define a getter of a class: as [`OpCode::DefineGetter`], but the
+    /// property is not enumerable.
+    DefineMethodGetter,
+    /// Define a setter of a class: as [`OpCode::DefineSetter`], but the
+    /// property is not enumerable.
+    DefineMethodSetter,
+    /// Push the running function's `[[HomeObject]]`: `[] -> [home]`.
+    LoadHomeObject,
+    /// `[F] -> [F.[[GetPrototypeOf]]()]`: the parent constructor of the
+    /// derived constructor `F` (ES2015 12.3.5.2 GetSuperConstructor).
+    GetSuperConstructor,
+    /// `super(args)`: `ArgCount(n)`, `[parent, arg1..argn] -> [this]`.
+    /// Constructs `parent` with the frame's `new.target`, after checking it
+    /// is a constructor (ES2015 12.3.5.1). The caller binds the result.
+    SuperCall,
+    /// `super(...)` with spread arguments: `[parent, args] -> [this]`.
+    SuperCallSpread,
+    /// The default derived constructor's `super(...args)`:
+    /// `[parent] -> [this]`, passing the frame's own arguments as they are.
+    SuperCallForward,
+    /// `[value, current] -> [value]`: throws a `ReferenceError` unless
+    /// `current`, the derived constructor's `this` binding, is still
+    /// uninitialized, as `super()` may bind it only once.
+    ThrowIfInitialized,
+    /// `[home] -> [home.[[GetPrototypeOf]]()]`: the base of a `super`
+    /// property reference (ES2015 8.1.1.3.5 GetSuperBase).
+    SuperBase,
+    /// `super[key]`: `[this, key, base] -> [value]`, `base.[[Get]](key,
+    /// this)`; a `null` or `undefined` base is a `TypeError`.
+    SuperGet,
+    /// `super[key] = value`: `[this, key, base, value] -> [value]`,
+    /// `base.[[Set]](key, value, this)`, which throws in strict code when
+    /// it fails.
+    SuperSet,
+    /// `delete super[key]`: `[this, key, base] -> !`, a `ReferenceError`
+    /// (ES2015 12.5.4.2).
+    DeleteSuper,
+    /// Duplicate the top three values: `[a, b, c] -> [a, b, c, a, b, c]`.
+    Dup3,
+    /// Move the top value under the four below it:
+    /// `[a, b, c, d, e] -> [e, a, b, c, d]`.
+    Rot5,
 
     // Logical short-circuit
     /// Logical AND (short-circuit)

@@ -882,6 +882,74 @@ mod tests {
         assert_eq!(v, OwnedValue::Number(5.0));
     }
 
+    /// Evaluates TypeScript `src` to the string it ends with.
+    fn ts_string(src: &str) -> String {
+        match Engine::new().eval_typescript(src) {
+            Ok(OwnedValue::String(s)) => s,
+            other => panic!("{src:?} gave {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_eval_typescript_class_syntax_is_erased() {
+        // Modifiers, field declarations, index signatures, overloads,
+        // abstract members, generic heritage and `implements`.
+        let src = "interface I { m(): string; } \
+            class B<T> { protected b: T; } \
+            abstract class A<T> extends B<T> implements I { \
+              [key: string]: unknown; \
+              public static readonly s?: number; \
+              declare d: string; \
+              private x!: number; \
+              abstract a(): void; \
+              m(): string; \
+              m(n?: number): string { return 'm' + (n || ''); } \
+              static override get g(): string { return 'g'; } \
+            } \
+            class C extends A<number> { a(): void {} } \
+            var c = new C(); \
+            [c.m(), C.g, 'x' in c, 'd' in c, 's' in C, \
+             Object.getOwnPropertyNames(A.prototype).join('/')].join();";
+        assert_eq!(ts_string(src), "m,g,false,false,false,constructor/m");
+    }
+
+    #[test]
+    fn test_eval_typescript_parameter_properties_and_fields() {
+        let src = "class P { \
+              n = 1; \
+              'q' = this.n + 1; \
+              constructor(public a: number, private b = a * 2, readonly c?: string) { \
+                this.log = [this.n, this.a, this.b].join('/'); \
+              } \
+              log: string; \
+            } \
+            var p = new P(5); \
+            [p.a, p.b, p.c, p.n, p.q, p.log].join();";
+        assert_eq!(ts_string(src), "5,10,,1,2,1/5/10");
+        // In a derived class, after `super(...)`; one made when missing.
+        let src = "class B { constructor(public k: string) {} } \
+            class D extends B { f = this.k + '!'; constructor(public j: string) { \
+              super('k'); } } \
+            class E extends B { g = this.k + '?'; } \
+            var d = new D('j'); var e = new E('e'); \
+            [d.k, d.j, d.f, e.k, e.g, E.length].join();";
+        assert_eq!(ts_string(src), "k,j,k!,e,e?,0");
+        // Static fields see the class as `this`, and `super`.
+        let src = "class B { static who() { return 'B'; } } \
+            class S extends B { static t = this.name; static w = super.who() + 1; } \
+            S.t + S.w;";
+        assert_eq!(ts_string(src), "SB1");
+        for bad in [
+            "class D extends Object { f = 1; constructor() { if (1) { super(); } } }",
+            "class C { constructor(private {a}: any) {} }",
+            "class C { constructor = 1; }",
+            "class C { ['k'] = 1; }",
+            "class C { declare d = 1; }",
+        ] {
+            assert!(Engine::new().eval_typescript(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn test_eval_typescript_passes_boundary_collection_point() {
         let mut engine = Engine::new();

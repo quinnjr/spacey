@@ -929,3 +929,304 @@ fn test_nested_generator_resumptions_are_bounded() {
         "{\"value\":1,\"done\":false}"
     );
 }
+
+#[test]
+fn test_class_object_shape() {
+    assert_eq!(
+        ok(
+            "class C { m() {} static s() {} get g() { return 1; } set g(v) {} } \
+            var d = Object.getOwnPropertyDescriptor; var p = d(C, 'prototype'); \
+            var m = d(C.prototype, 'm'); var g = d(C.prototype, 'g'); \
+            var c = d(C.prototype, 'constructor'); \
+            [p.writable, p.enumerable, p.configurable, m.writable, m.enumerable, \
+             m.configurable, typeof g.get, typeof g.set, g.enumerable, c.value === C, \
+             c.enumerable, Object.getPrototypeOf(C) === Function.prototype, \
+             Object.getPrototypeOf(C.prototype) === Object.prototype, \
+             C.prototype.m.hasOwnProperty('prototype'), C.name, C.length, \
+             d(C, 's').enumerable].join();"
+        ),
+        "false,false,false,true,false,true,function,function,false,true,false,true,true,\
+         false,C,0,false"
+    );
+    assert_eq!(
+        ok(
+            "class B {} class C extends B { constructor(a, b) { super(); } } \
+            [Object.getPrototypeOf(C) === B, \
+             Object.getPrototypeOf(C.prototype) === B.prototype, C.length].join();"
+        ),
+        "true,true,2"
+    );
+    assert_eq!(
+        ok("class N extends null {} \
+            [Object.getPrototypeOf(N) === Function.prototype, \
+             Object.getPrototypeOf(N.prototype)].join();"),
+        "true,"
+    );
+    assert_eq!(
+        ok("var C = class {}; var D = class Named {}; [C.name, D.name].join();"),
+        "C,Named"
+    );
+    assert_eq!(
+        ok("String(class  A  extends  Object { m() {} });"),
+        "class  A  extends  Object { m() {} }"
+    );
+}
+
+#[test]
+fn test_class_definition_errors() {
+    assert_eq!(
+        err("class C { constructor() {} } C();"),
+        "TypeError: Class constructor C cannot be invoked without 'new'"
+    );
+    assert_eq!(
+        err("class C extends 1 {}"),
+        "TypeError: Class extends value number is not a constructor or null"
+    );
+    assert_eq!(
+        err("function F() {} F.prototype = 1; class C extends F {}"),
+        "TypeError: Class extends value does not have valid prototype property"
+    );
+    assert_eq!(
+        err("class C extends C {}"),
+        "ReferenceError: Cannot access 'C' before initialization"
+    );
+    assert_eq!(
+        err("class C { m() { C = 1; } } new C().m();"),
+        "TypeError: Assignment to constant variable 'C'"
+    );
+    assert_eq!(
+        err("class C { static ['prototype']() {} }"),
+        "TypeError: Cannot redefine a non-configurable property of a class"
+    );
+    // The outer binding is a `let`: in its dead zone before the class.
+    assert_eq!(
+        err("new C(); class C {}"),
+        "ReferenceError: Cannot access 'C' before initialization"
+    );
+    // The inner binding keeps the class when the outer one changes.
+    assert_eq!(
+        ok(
+            "class C { who() { return C; } } var c = new C(); var K = C; C = 0; \
+            c.who() === K;"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn test_derived_constructor_this() {
+    let unbound = "ReferenceError: Must call super constructor in derived class before \
+                   accessing 'this' or returning from derived constructor";
+    assert_eq!(
+        err("class B {} class C extends B { constructor() { this.x = 1; super(); } } new C();"),
+        unbound
+    );
+    assert_eq!(
+        err("class B {} class C extends B { constructor() {} } new C();"),
+        unbound
+    );
+    assert_eq!(
+        err("class B {} class C extends B { constructor() { super(); super(); } } new C();"),
+        "ReferenceError: Super constructor may only be called once"
+    );
+    assert_eq!(
+        err("class B {} class C extends B { constructor() { super(); return 1; } } new C();"),
+        "TypeError: Derived constructors may only return object or undefined"
+    );
+    assert_eq!(
+        ok("class B {} class C extends B { constructor() { return {r: 1}; } } new C().r;"),
+        "1"
+    );
+    assert_eq!(
+        ok("class B { constructor() { this.b = new.target; } } \
+            class C extends B { constructor() { var f = () => super(); f(); this.c = 2; } } \
+            var c = new C(); [c.b === C, c.c, c instanceof C].join();"),
+        "true,2,true"
+    );
+    assert_eq!(
+        ok(
+            "class B { constructor(...a) { this.a = a; } } class C extends B {} \
+            new C(1, 2, 3).a.join();"
+        ),
+        "1,2,3"
+    );
+    assert_eq!(
+        ok("class B { constructor(a) { this.a = a; } } \
+            class C extends B { constructor() { super(...[4, 5]); } } new C().a;"),
+        "4"
+    );
+    // The error of a derived result is thrown in the caller, where a
+    // `try` around `new` catches it.
+    assert_eq!(
+        ok(
+            "class B {} class C extends B { constructor() { return 1; } } \
+            var r; try { new C(); } catch (e) { r = e instanceof TypeError; } r;"
+        ),
+        "true"
+    );
+    assert_eq!(
+        ok(
+            "class B {} class C extends B { constructor() { try { this; } catch (e) {} \
+            super(); this.same = this === eval('this'); } } \
+            new C().same;"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn test_super_property_references() {
+    assert_eq!(
+        ok(
+            "class A { m() { return 'A' + this.t; } get g() { return this.t; } \
+                    static s() { return 'sA'; } } \
+            class B extends A { m() { return super.m() + '|' + super.g; } \
+                                static s() { return super.s() + 'B'; } } \
+            var b = new B(); b.t = 1; [b.m(), B.s()].join();"
+        ),
+        "A1|1,sAB"
+    );
+    assert_eq!(
+        ok("var proto = { set v(x) { this.got = x; } }; \
+            var o = { __proto__: proto, m() { super.v = 3; super.w = 4; return this; } }; \
+            var r = o.m(); [r.got, r.w, proto.w].join();"),
+        "3,4,"
+    );
+    // `super.n` reads the prototype's `n` and stores on `this`.
+    assert_eq!(
+        ok(
+            "var o = { __proto__: { n: 1 }, m() { super.n += 2; var a = this.n; \
+            super['n']++; return [a, this.n]; } }; o.m().join();"
+        ),
+        "3,2"
+    );
+    assert_eq!(
+        ok(
+            "var o = { __proto__: { n: 5 }, m() { var r = super.n--; return [r, this.n]; } }; \
+            o.m().join();"
+        ),
+        "5,4"
+    );
+    assert_eq!(
+        err("var o = { m() { delete super.x; } }; o.m();"),
+        "ReferenceError: Unsupported reference to 'super'"
+    );
+    assert_eq!(
+        err("var o = { __proto__: null, m() { return super.x; } }; o.m();"),
+        "TypeError: Cannot read properties of null through 'super'"
+    );
+    // The home object is fixed: a method moved to another object still
+    // looks up from its own.
+    assert_eq!(
+        ok(
+            "var a = { __proto__: { w: 'a' }, m() { return super.w; } }; \
+            var b = { __proto__: { w: 'b' }, m: a.m }; b.m();"
+        ),
+        "a"
+    );
+    assert_eq!(
+        ok("class A { m() { return 'A'; } } \
+            class B extends A { m() { return eval('super.m()') + (() => super.m())(); } } \
+            new B().m();"),
+        "AA"
+    );
+    // Assignment through `super` fails quietly in sloppy object methods
+    // and throws in class code.
+    assert_eq!(
+        ok("var p = {}; Object.defineProperty(p, 'r', { value: 1 }); \
+            var o = { __proto__: p, m() { super.r = 2; return this.r; } }; o.m();"),
+        "1"
+    );
+    assert_eq!(
+        err(
+            "class A {} Object.defineProperty(A.prototype, 'r', { value: 1 }); \
+             class B extends A { m() { super.r = 2; } } new B().m();"
+        ),
+        "TypeError: Cannot assign to property 'r' through 'super'"
+    );
+}
+
+#[test]
+fn test_subclassing_built_ins() {
+    assert_eq!(
+        ok("class A extends Array {} var a = new A(3); a.push(1); \
+            [a.length, a instanceof A, Array.isArray(a), a.map(x => x) instanceof A, \
+             a.filter(x => x).constructor === A, a.slice(0, 1) instanceof A, \
+             a.concat([]) instanceof A, a.splice(0, 1) instanceof A].join();"),
+        "4,true,true,true,true,true,true,true"
+    );
+    assert_eq!(
+        ok(
+            "class E extends TypeError { constructor(m) { super(m); this.extra = 1; } } \
+            var e = new E('boom'); \
+            [e instanceof E, e instanceof TypeError, e.message, e.extra, \
+             Object.prototype.toString.call(e)].join();"
+        ),
+        "true,true,boom,1,[object Error]"
+    );
+    assert_eq!(
+        ok(
+            "class R extends RegExp {} class F extends Function {} class Bo extends Boolean {} \
+            class N extends Number {} class S extends String {} class D extends Date {} \
+            class O extends Object { constructor() { super(5); } } \
+            [new R('a+').test('aa'), new R('x') instanceof R, new F('return 7')(), \
+             new F('') instanceof F, new Bo(false).valueOf(), new Bo(1) instanceof Bo, \
+             new N(3) + 1, new N(0) instanceof N, new S('ab').length, new S('') instanceof S, \
+             new D(0).getTime(), new D(0) instanceof D, new O() instanceof O, \
+             typeof new O()].join();"
+        ),
+        "true,true,7,true,false,true,4,true,2,true,0,true,true,object"
+    );
+    assert_eq!(
+        ok("var calls = 0; class A extends Array {} \
+            Object.defineProperty(A, Symbol.species, { get() { calls++; return Array; } }); \
+            var r = new A(1, 2).map(x => x); \
+            [r instanceof A, r instanceof Array, calls, \
+             Array[Symbol.species] === Array, RegExp[Symbol.species] === RegExp, \
+             Object.getOwnPropertyDescriptor(Array, Symbol.species).get.name].join();"),
+        "false,true,1,true,true,get [Symbol.species]"
+    );
+    assert_eq!(
+        err("var a = [1]; a.constructor = { [Symbol.species]: 1 }; a.map(x => x);"),
+        "TypeError: object.constructor[Symbol.species] is not a constructor"
+    );
+}
+
+#[test]
+fn test_classes_survive_garbage_collection() {
+    assert_eq!(
+        scripts(&[
+            "class A { m() { return 'm'; } } \
+             class B extends A { m() { return super.m() + 'b'; } } \
+             var o = { __proto__: { x: 'x' }, f() { return super.x; } }; \
+             for (var n = 0; n < 100000; n++) { ({}); }",
+            "for (var n = 0; n < 100000; n++) { [n]; } new B().m() + o.f();",
+        ])[1],
+        "mbx"
+    );
+}
+
+#[test]
+fn test_super_references_as_assignment_targets() {
+    assert_eq!(
+        ok(
+            "class A { set x(v) { this.log = (this.log || '') + 'x' + v; } \
+                    set y(v) { this.log += 'y' + v; } \
+                    set z(v) { this.log += 'z' + v; } \
+                    set w(v) { this.log += 'w' + v; } } \
+            class B extends A { m() { \
+              [super.x] = [1]; ({a: super.y = 2} = {}); \
+              for (super.z of [3]) {} for (super['w'] in {k: 1}) {} \
+              return this.log; } } \
+            new B().m();"
+        ),
+        "x1y2z3wk"
+    );
+    // In an object literal method, and from an arrow.
+    assert_eq!(
+        ok("var proto = { set p(v) { this.got = v; } }; \
+            var o = { __proto__: proto, f() { (() => { [super.p] = ['v']; })(); return this.got; } }; \
+            o.f();"),
+        "v"
+    );
+}

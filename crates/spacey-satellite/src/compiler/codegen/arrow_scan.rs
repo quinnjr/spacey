@@ -8,8 +8,8 @@
 //! locals that the arrows capture (see `Compiler::compile_function_body`).
 
 use crate::ast::{
-    ArrowBody, Expression, ForInLeft, ForInit, MemberProperty, Pattern, PropertyKey, Statement,
-    VariableDeclaration,
+    ArrowBody, Class, Expression, ForInLeft, ForInit, MemberProperty, Pattern, PropertyKey,
+    Statement, VariableDeclaration,
 };
 
 /// What the arrow functions of a body, outside its nested functions, use
@@ -23,6 +23,15 @@ pub(super) struct ArrowUses {
     /// An assignment to the name `arguments`, in the arrows or the body
     /// itself, outside its nested functions.
     pub(super) assigns_arguments: bool,
+    /// `super.x` or `super[x]` in the arrows, or direct eval code
+    /// anywhere, which may use the home object of the function around it.
+    pub(super) super_property: bool,
+    /// `super(...)` in the arrows, or direct eval code anywhere, which
+    /// call the parent of the constructor around them.
+    pub(super) super_call: bool,
+    /// `super.x` or `super[x]` anywhere, or direct eval code: the function
+    /// needs its `[[HomeObject]]`.
+    pub(super) home: bool,
 }
 
 /// What the arrow functions in `body`, outside its nested functions, use.
@@ -155,7 +164,17 @@ fn for_left(left: &ForInLeft, in_arrow: bool, uses: &mut ArrowUses) {
 
 fn expression(expr: &Expression, in_arrow: bool, uses: &mut ArrowUses) {
     match expr {
-        Expression::Literal(_) | Expression::Function(_) | Expression::NewTarget => {}
+        Expression::Literal(_)
+        | Expression::Function(_)
+        | Expression::NewTarget
+        | Expression::Super => {}
+        Expression::Class(class) => class_definition(class, in_arrow, uses),
+        Expression::SuperCall(arguments) => {
+            uses.super_call |= in_arrow;
+            for argument in arguments {
+                expression(argument, in_arrow, uses);
+            }
+        }
         Expression::This => uses.this |= in_arrow,
         Expression::Identifier(id) => uses.arguments |= in_arrow && id.name == "arguments",
         // An arrow's body, and those of the arrows in it, use the code
@@ -188,12 +207,17 @@ fn expression(expr: &Expression, in_arrow: bool, uses: &mut ArrowUses) {
             expression(&a.right, in_arrow, uses);
         }
         Expression::Call(c) => {
-            // Eval code called in an arrow may use either.
-            if in_arrow
-                && matches!(c.callee.as_ref(), Expression::Identifier(id) if id.name == "eval")
-            {
-                uses.this = true;
-                uses.arguments = true;
+            if matches!(c.callee.as_ref(), Expression::Identifier(id) if id.name == "eval") {
+                // Eval code called in an arrow may use either.
+                if in_arrow {
+                    uses.this = true;
+                    uses.arguments = true;
+                }
+                // Eval code may use `super`, which it finds through the
+                // function's locals, as arrows do.
+                uses.super_property = true;
+                uses.super_call = true;
+                uses.home = true;
             }
             expression(&c.callee, in_arrow, uses);
             for argument in &c.arguments {
@@ -201,6 +225,12 @@ fn expression(expr: &Expression, in_arrow: bool, uses: &mut ArrowUses) {
             }
         }
         Expression::Member(m) => {
+            if matches!(m.object.as_ref(), Expression::Super) {
+                uses.home = true;
+                uses.super_property |= in_arrow;
+                // A derived constructor's arrow reads its `this` too.
+                uses.this |= in_arrow;
+            }
             expression(&m.object, in_arrow, uses);
             if let MemberProperty::Expression(property) = &m.property {
                 expression(property, in_arrow, uses);
@@ -246,6 +276,19 @@ fn expression(expr: &Expression, in_arrow: bool, uses: &mut ArrowUses) {
     }
 }
 
+/// The parts of a class evaluated in the code around it: the heritage and
+/// the computed keys. Its methods are functions of their own.
+fn class_definition(class: &Class, in_arrow: bool, uses: &mut ArrowUses) {
+    if let Some(heritage) = &class.super_class {
+        expression(heritage, in_arrow, uses);
+    }
+    for member in &class.members {
+        if let PropertyKey::Computed(key) = &member.key {
+            expression(key, in_arrow, uses);
+        }
+    }
+}
+
 /// Whether `expr` is the name `arguments`.
 fn is_arguments(expr: &Expression) -> bool {
     matches!(expr, Expression::Identifier(id) if id.name == "arguments")
@@ -283,6 +326,9 @@ mod tests {
             ArrowUses {
                 this: true,
                 arguments: true,
+                super_property: true,
+                super_call: true,
+                home: true,
                 ..ArrowUses::default()
             }
         );

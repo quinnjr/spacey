@@ -34,6 +34,7 @@
 //! `WithBase`, which searches only those `with` objects.
 
 mod arrow_scan;
+mod classes;
 pub(crate) mod declarations;
 mod eval_scan;
 mod generators;
@@ -142,6 +143,17 @@ struct FunctionState {
     /// Whether this is an arrow function's code, whose `this` and
     /// `arguments` are those of the code around it (see [`LEXICAL_THIS`]).
     is_arrow: bool,
+    /// Whether `super.x` may appear here: a method, accessor or
+    /// constructor (ES2015 14.3, 14.5), or code inside one that takes it
+    /// from there (see [`Compiler::super_allowed`]).
+    super_property: bool,
+    /// Whether `super(...)` may appear here: a derived constructor.
+    super_call: bool,
+    /// Whether `this` is the [`LEXICAL_THIS`] local of this very function:
+    /// a derived constructor's, which `super()` binds.
+    this_from_local: bool,
+    /// A derived constructor's [`LEXICAL_THIS`] slot.
+    this_slot: Option<u16>,
     /// The line table (see [`FunctionTemplate::lines`])
     lines: Vec<(u32, u32)>,
     /// Whether expression statements store their value as the completion
@@ -250,7 +262,7 @@ enum Modify<'a> {
 
 /// The local in which a function or script keeps its `this` for the arrow
 /// functions in it, which capture it: a name no source code can spell.
-const LEXICAL_THIS: &str = "#this";
+pub(crate) const LEXICAL_THIS: &str = "#this";
 
 /// The kind of statement whose body [`Compiler::compile_substatement`]
 /// compiles.
@@ -293,8 +305,12 @@ enum FunctionKind {
     Declaration,
     Expression,
     Arrow,
-    /// A method, getter or setter of an object literal.
+    /// A method, getter or setter of an object literal or a class.
     Method,
+    /// The constructor of a class without `extends`.
+    BaseConstructor,
+    /// The constructor of a class with `extends`.
+    DerivedConstructor,
 }
 
 impl FunctionKind {
@@ -304,6 +320,8 @@ impl FunctionKind {
             FunctionKind::Declaration | FunctionKind::Expression => TemplateKind::Normal,
             FunctionKind::Arrow => TemplateKind::Arrow,
             FunctionKind::Method => TemplateKind::Method,
+            FunctionKind::BaseConstructor => TemplateKind::BaseConstructor,
+            FunctionKind::DerivedConstructor => TemplateKind::DerivedConstructor,
         }
     }
 }
@@ -314,6 +332,7 @@ impl FunctionKind {
 fn is_anonymous_function(expr: &Expression) -> bool {
     matches!(expr, Expression::Function(f) if f.id.is_none())
         || matches!(expr, Expression::Arrow(_))
+        || matches!(expr, Expression::Class(c) if c.id.is_none())
 }
 
 /// The name a function defined as the property `key` of an object literal
@@ -370,6 +389,9 @@ pub struct Compiler<'i> {
     /// For direct eval code, the call site's scope: the script frame then
     /// compiles as a closure of the calling function.
     eval_scope: Option<Arc<EvalScope>>,
+    /// Set for the next function compiled, the default constructor of a
+    /// derived class, which forwards its arguments to `super`.
+    forward_super: bool,
 }
 
 impl<'i> Compiler<'i> {
@@ -394,6 +416,7 @@ impl<'i> Compiler<'i> {
             eval_code: false,
             dynamic_function: false,
             eval_scope: None,
+            forward_super: false,
         }
     }
 
@@ -1160,6 +1183,7 @@ impl<'i> Compiler<'i> {
             simple_parameters: !state.has_defaults && !state.has_rest,
             lines: state.lines,
             source,
+            this_slot: state.this_slot,
         }
     }
 
@@ -1194,6 +1218,7 @@ impl<'i> Compiler<'i> {
         });
         self.state.is_function = true;
         self.state.is_arrow = kind == FunctionKind::Arrow;
+        self.set_super_flags(kind);
         self.state.kind = if generator {
             TemplateKind::Generator
         } else {
@@ -1339,8 +1364,9 @@ impl<'i> Compiler<'i> {
             }
             _ => arrow_scan::ArrowUses::default(),
         };
-        if arrow_uses.this {
-            self.declare_lexical_this()?;
+        if arrow_uses.this || arrow_uses.home || arrow_uses.super_call || self.state.this_from_local
+        {
+            self.declare_this_and_super(&arrow_uses)?;
         }
         if (calls_eval || arrow_uses.arguments || arrow_uses.assigns_arguments)
             && kind != FunctionKind::Arrow
@@ -1584,6 +1610,7 @@ impl<'i> Compiler<'i> {
                 self.compile_function_expr(func, Some(name), FunctionKind::Expression)
             }
             Expression::Arrow(arrow) => self.compile_arrow(arrow, Some(name)),
+            Expression::Class(class) if class.id.is_none() => self.compile_class(class, Some(name)),
             _ => self.compile_expression(value),
         }
     }
@@ -1613,7 +1640,7 @@ impl<'i> Compiler<'i> {
     }
 
     /// Declares [`LEXICAL_THIS`] here, holding this code's `this`.
-    fn declare_lexical_this(&mut self) -> Result<(), Error> {
+    pub(super) fn declare_lexical_this(&mut self) -> Result<(), Error> {
         let slot = self
             .scope
             .declare(LEXICAL_THIS.to_owned(), LocalKind::Implicit)?;
@@ -3031,8 +3058,9 @@ impl<'i> Compiler<'i> {
             Expression::Assignment(assign) => self.compile_assignment(assign),
             Expression::Call(call) => self.compile_call(call),
             Expression::Member(member) => self.compile_member(member),
-            // An arrow function's `this` is that of the code around it.
-            Expression::This if self.state.is_arrow => {
+            // An arrow function's `this` is that of the code around it, and a
+            // derived constructor's is a binding of its own.
+            Expression::This if self.state.is_arrow || self.state.this_from_local => {
                 let (binding, _) = self.resolve(LEXICAL_THIS)?;
                 match binding {
                     Binding::Global => {
@@ -3067,6 +3095,9 @@ impl<'i> Compiler<'i> {
                 Ok(())
             }
             Expression::New(new_expr) => self.compile_new(new_expr),
+            Expression::Class(_) | Expression::SuperCall(_) | Expression::Super => {
+                self.compile_class_expression(expr)
+            }
             Expression::Spread(_)
             | Expression::DestructuringAssignment(_)
             | Expression::Yield(_) => self.compile_pattern_expression(expr),
@@ -3104,6 +3135,9 @@ impl<'i> Compiler<'i> {
         match assign.left.as_ref() {
             Expression::Identifier(id) => {
                 self.compile_name_assignment(&id.name, &assign.right, true, !assign.parenthesized)?;
+            }
+            Expression::Member(member) if matches!(member.object.as_ref(), Expression::Super) => {
+                return self.compile_super_assignment(member, &assign.right);
             }
             Expression::Member(member) => {
                 self.compile_expression(&member.object)?;
@@ -3166,6 +3200,9 @@ impl<'i> Compiler<'i> {
                     self.emit_modify(modify, 1)?;
                     self.emit_store_to_with_base(binding, name)?;
                 }
+            }
+            Expression::Member(member) if matches!(member.object.as_ref(), Expression::Super) => {
+                return self.compile_super_modify(member, modify);
             }
             Expression::Member(member) => {
                 self.compile_expression(&member.object)?;
@@ -3232,8 +3269,11 @@ impl<'i> Compiler<'i> {
                     1 => {
                         self.emit(Instruction::simple(OpCode::Rot3));
                     }
-                    _ => {
+                    2 => {
                         self.emit(Instruction::simple(OpCode::Rot4));
+                    }
+                    _ => {
+                        self.emit(Instruction::simple(OpCode::Rot5));
                     }
                 }
                 self.emit_one();
@@ -3256,6 +3296,9 @@ impl<'i> Compiler<'i> {
     /// that holds a name.
     fn compile_callee(&mut self, callee: &Expression) -> Result<OpCode, Error> {
         Ok(match callee {
+            Expression::Member(member) if matches!(member.object.as_ref(), Expression::Super) => {
+                return self.compile_super_callee(member);
+            }
             Expression::Member(member) => {
                 // [receiver] -> [receiver, receiver] -> [receiver, callee]
                 self.compile_expression(&member.object)?;
@@ -3445,8 +3488,10 @@ impl<'i> Compiler<'i> {
             withs: with_count(withs),
             var_object: var_object.map(with_count),
             strict: self.state.strict,
-            lexical_this: self.state.is_arrow,
+            lexical_this: self.state.is_arrow || self.state.this_from_local,
             new_target: self.new_target_allowed(),
+            super_property: self.super_allowed(false),
+            super_call: self.super_allowed(true),
         })
     }
 
@@ -3463,6 +3508,9 @@ impl<'i> Compiler<'i> {
     }
 
     fn compile_member(&mut self, member: &MemberExpression) -> Result<(), Error> {
+        if matches!(member.object.as_ref(), Expression::Super) {
+            return self.compile_super_member(member);
+        }
         self.compile_expression(&member.object)?;
         self.compile_property_get(&member.property)
     }
@@ -3599,7 +3647,7 @@ impl<'i> Compiler<'i> {
     fn compile_property_value(&mut self, prop: &Property, name: Option<&str>) -> Result<(), Error> {
         match &prop.value {
             Expression::Function(func) if prop.method || prop.kind != PropertyKind::Init => {
-                self.compile_function_expr(func, name, FunctionKind::Method)
+                self.compile_method_value(func, name, &prop.key)
             }
             value => self.compile_value_named(value, name),
         }
@@ -3746,6 +3794,9 @@ impl<'i> Compiler<'i> {
     /// Compile delete expression (ES3 Section 11.4.1)
     fn compile_delete(&mut self, argument: &Expression) -> Result<(), Error> {
         match argument {
+            Expression::Member(member) if matches!(member.object.as_ref(), Expression::Super) => {
+                return self.compile_super_delete(member);
+            }
             Expression::Member(member) => {
                 self.compile_expression(&member.object)?;
                 match &member.property {
@@ -3913,7 +3964,11 @@ impl<'i> Compiler<'i> {
             .chain(self.enclosing.iter().rev().map(|frame| frame.state.kind));
         for kind in kinds {
             match kind {
-                TemplateKind::Normal | TemplateKind::Method | TemplateKind::Generator => {
+                TemplateKind::Normal
+                | TemplateKind::Method
+                | TemplateKind::Generator
+                | TemplateKind::BaseConstructor
+                | TemplateKind::DerivedConstructor => {
                     return true;
                 }
                 TemplateKind::Arrow => {}
