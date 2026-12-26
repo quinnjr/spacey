@@ -373,6 +373,9 @@ enum Target {
     /// A host object's `call` or `construct` hook, the class name and the
     /// object's realm.
     Host(NativeFn, &'static str, Gc<Realm>),
+    /// A proxy's `[[Call]]` or `[[Construct]]` (ES2015 9.5.12-13): its
+    /// target and handler, `None` once revoked.
+    Proxy(Option<crate::machine::proxy::Parts>),
 }
 
 impl Context {
@@ -898,6 +901,14 @@ impl Context {
                         };
                         hook.map(|f| Target::Host(f, class.name, data.realm()))
                     }
+                    ObjectKind::Proxy(data) => {
+                        let able = if construct {
+                            data.constructor
+                        } else {
+                            data.callable
+                        };
+                        able.then(|| Target::Proxy(data.parts()))
+                    }
                     _ => None,
                 },
                 None => None,
@@ -934,9 +945,10 @@ impl Context {
                     // For a subclass `new.target`, the prototype a built-in
                     // constructor's own object takes (see below).
                     let mut subclass_proto = None;
-                    if construct {
+                    if construct && !realm.makes_own_object(callee) {
                         let target = new_target.unwrap_or(callee);
-                        let (this, proto) = self.construct_this_proto(target, realm)?;
+                        let default = realm.default_prototype_of(callee);
+                        let (this, proto) = self.native_this(target, realm, default)?;
                         self.vm.stack[base] = this;
                         if target != callee {
                             subclass_proto = proto;
@@ -994,12 +1006,24 @@ impl Context {
                     self.vm.stack.truncate(base);
                     return Ok(Called::Returned(result));
                 }
+                Target::Proxy(parts) => {
+                    let args = self.vm.stack[base + 2..].to_vec();
+                    let result = if construct {
+                        let target = new_target.unwrap_or(callee);
+                        self.proxy_construct(parts, &args, target)?
+                    } else {
+                        let this = self.vm.stack[base];
+                        self.proxy_call(parts, this, &args)?
+                    };
+                    self.vm.stack.truncate(base);
+                    return Ok(Called::Returned(result));
+                }
                 Target::Script(template, script, realm, lexical) => {
                     let frame_new_target = if construct {
                         let target = new_target.unwrap_or(callee);
                         // A derived constructor's `this` waits for `super()`.
                         if template.kind != TemplateKind::DerivedConstructor {
-                            let this = self.construct_this(target, realm)?;
+                            let this = self.construct_this(target, Intrinsic::ObjectPrototype)?;
                             self.vm.stack[base] = this;
                         }
                         Value::object(target)
@@ -1065,8 +1089,6 @@ impl Context {
         }
     }
 
-    /// The fresh object `new` passes as `this` (ES5 13.2.2 steps 1-7); its
-    /// prototype defaults to `Object.prototype` of the callee's `realm`.
     /// The `TypeError` of calling the class constructor `name` without
     /// `new`.
     #[inline(never)]
@@ -1080,25 +1102,56 @@ impl Context {
         self.throw_error(ErrorKind::Type, &message)
     }
 
-    fn construct_this(&mut self, callee: Gc<Object>, realm: Gc<Realm>) -> JsResult<Value> {
-        Ok(self.construct_this_proto(callee, realm)?.0)
-    }
-
-    /// [`Context::construct_this`], and `callee.prototype` if that is an
-    /// object.
-    fn construct_this_proto(
-        &mut self,
-        callee: Gc<Object>,
-        realm: Gc<Realm>,
-    ) -> JsResult<(Value, Option<Gc<Object>>)> {
-        // The getter, if any, may run script; the callee is on the stack.
-        let key = self.key("prototype");
-        let found = self.get(callee, key)?.as_object();
-        let proto = found.unwrap_or(realm.object_prototype());
+    /// The fresh object `new` passes as `this`: OrdinaryCreateFromConstructor
+    /// (ES2015 9.1.13) of `new_target`, with `default` as the intrinsic
+    /// default prototype.
+    fn construct_this(&mut self, new_target: Gc<Object>, default: Intrinsic) -> JsResult<Value> {
+        let proto = self.prototype_from_constructor(new_target, default)?;
         let this = self
             .heap
             .alloc(Object::new(Some(proto), ObjectKind::Ordinary));
-        Ok((Value::object(this), found))
+        Ok(Value::object(this))
+    }
+
+    /// The `this` a native constructor of `realm` is given, and the
+    /// prototype its own object takes when `new_target` is not the callee:
+    /// GetPrototypeFromConstructor with the built-in's `default`. An
+    /// embedder's constructor (no `default`) picks its own fallback, so a
+    /// non-object `prototype` gives no prototype for it.
+    fn native_this(
+        &mut self,
+        new_target: Gc<Object>,
+        realm: Gc<Realm>,
+        default: Option<Intrinsic>,
+    ) -> JsResult<(Value, Option<Gc<Object>>)> {
+        let proto = match default {
+            Some(default) => Some(self.prototype_from_constructor(new_target, default)?),
+            None => {
+                let key = self.key("prototype");
+                self.get(new_target, key)?.as_object()
+            }
+        };
+        let this_proto = proto.unwrap_or(realm.object_prototype());
+        let this = self
+            .heap
+            .alloc(Object::new(Some(this_proto), ObjectKind::Ordinary));
+        Ok((Value::object(this), proto))
+    }
+
+    /// GetPrototypeFromConstructor (ES2015 9.1.14): `new_target.prototype`
+    /// if it is an object, else the intrinsic `default` of `new_target`'s
+    /// realm (GetFunctionRealm). The caller keeps `new_target` alive; the
+    /// getter, if any, may run script.
+    pub(crate) fn prototype_from_constructor(
+        &mut self,
+        new_target: Gc<Object>,
+        default: Intrinsic,
+    ) -> JsResult<Gc<Object>> {
+        let key = self.key("prototype");
+        if let Some(proto) = self.get(new_target, key)?.as_object() {
+            return Ok(proto);
+        }
+        Ok(self.function_realm(new_target)?.intrinsic(default))
     }
 
     /// The `this` a script function of `realm` sees (ES5 10.4.3): the
@@ -1314,14 +1367,24 @@ impl Context {
                 "Function has non-object prototype in instanceof check",
             ));
         };
-        let mut cursor = object.prototype();
-        while let Some(p) = cursor {
-            if p == proto {
-                return Ok(true);
+        // A proxy on the chain runs its `getPrototypeOf` trap, which may
+        // collect and may make the chain endless.
+        self.root_scope(|cx| {
+            cx.root(Value::object(proto));
+            // One root slot, reused: an endless chain must not grow the
+            // roots.
+            let slot = cx.root(Value::UNDEFINED);
+            let mut cursor = cx.get_prototype_of(object)?;
+            while let Some(p) = cursor {
+                if p == proto {
+                    return Ok(true);
+                }
+                cx.check_interrupt()?;
+                cx.set_rooted(slot, Value::object(p));
+                cursor = cx.get_prototype_of(p)?;
             }
-            cursor = p.prototype();
-        }
-        Ok(false)
+            Ok(false)
+        })
     }
 
     /// The cell of capture `index` of the running closure.
@@ -2276,6 +2339,10 @@ mod tests {
             define: None,
             call: Some(native_root_leak),
             construct: Some(native_root_leak),
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
         let mut cx = Context::new();
         // SAFETY: a static class whose hooks never read the (null) private.

@@ -16,6 +16,7 @@ use crate::machine::builtins::{
     define_accessor, define_constructor, define_method, require_object, root_key, to_property_key,
     type_error,
 };
+use crate::machine::proxy::is_proxy;
 use crate::machine::realm::Intrinsic;
 use crate::machine::{
     CallArgs, Context, Gc, JsResult, NativeFn, Object, ObjectKind, PropertyDescriptor, PropertyKey,
@@ -137,7 +138,7 @@ fn set_prototype_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let Some(object) = o.as_object() else {
         return Ok(o);
     };
-    if !object.set_prototype(proto.as_object()) {
+    if !cx.set_prototype_of(object, proto.as_object())? {
         return Err(type_error(cx, "Cannot set the prototype of this object"));
     }
     Ok(o)
@@ -145,8 +146,8 @@ fn set_prototype_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 
 /// `get Object.prototype.__proto__` (Annex B.2.2.1.1).
 fn get_proto(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let o = cx.to_object(args.this)?;
-    Ok(o.prototype().map_or(Value::NULL, Value::object))
+    let o = to_object_rooted(cx, args.this)?;
+    Ok(cx.get_prototype_of(o)?.map_or(Value::NULL, Value::object))
 }
 
 /// `set Object.prototype.__proto__` (Annex B.2.2.1.2).
@@ -164,7 +165,7 @@ fn set_proto(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let Some(object) = this.as_object() else {
         return Ok(Value::UNDEFINED);
     };
-    if !object.set_prototype(proto.as_object()) {
+    if !cx.set_prototype_of(object, proto.as_object())? {
         return Err(type_error(cx, "Cannot set the prototype of this object"));
     }
     Ok(Value::UNDEFINED)
@@ -212,7 +213,11 @@ fn lookup_accessor(cx: &mut Context, args: &CallArgs, getter: bool) -> JsResult<
     let mut o = to_object_rooted(cx, args.this)?;
     let key = to_property_key(cx, args.get(0))?;
     root_key(cx, key);
+    // One root slot, reused: an endless chain must not grow the roots.
+    let slot = cx.root(Value::UNDEFINED);
     loop {
+        // A proxy's trap can make the chain endless.
+        cx.check_interrupt()?;
         if let Some(desc) = cx.get_own_property(o, key)? {
             if !desc.is_accessor_descriptor() {
                 return Ok(Value::UNDEFINED);
@@ -220,8 +225,11 @@ fn lookup_accessor(cx: &mut Context, args: &CallArgs, getter: bool) -> JsResult<
             let f = if getter { desc.get } else { desc.set };
             return Ok(f.unwrap_or(Value::UNDEFINED));
         }
-        match o.prototype() {
-            Some(proto) => o = proto,
+        match cx.get_prototype_of(o)? {
+            Some(proto) => {
+                cx.set_rooted(slot, Value::object(proto));
+                o = proto;
+            }
             None => return Ok(Value::UNDEFINED),
         }
     }
@@ -254,6 +262,10 @@ pub(crate) fn class_of(o: Gc<Object>) -> &'static str {
         | ObjectKind::CollectionIterator(_)
         | ObjectKind::Promise(_)
         | ObjectKind::PromiseRecord(_) => "Object",
+        // ES2015 19.1.3.6: a proxy's builtinTag is `Array` (see
+        // `object_to_string`), `Function` or `Object`.
+        ObjectKind::Proxy(data) if data.callable => "Function",
+        ObjectKind::Proxy(_) => "Object",
         ObjectKind::Host(data) => data.class().name,
         ObjectKind::Array => "Array",
         ObjectKind::Function(_) => "Function",
@@ -293,7 +305,7 @@ fn object_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 /// Throws a `TypeError` when `v` is not an object, a getter or setter is
 /// neither callable nor `undefined`, or accessor and data fields are mixed;
 /// propagates what reading the fields throws.
-fn to_property_descriptor(cx: &mut Context, v: Value) -> JsResult<PropertyDescriptor> {
+pub(crate) fn to_property_descriptor(cx: &mut Context, v: Value) -> JsResult<PropertyDescriptor> {
     let Some(attributes) = v.as_object() else {
         return Err(type_error(cx, "Property description must be an object"));
     };
@@ -335,7 +347,7 @@ fn to_property_descriptor(cx: &mut Context, v: Value) -> JsResult<PropertyDescri
 
 /// FromPropertyDescriptor (ES5 8.10.4): a new object with the fields of the
 /// complete descriptor `desc`.
-fn from_property_descriptor(cx: &mut Context, desc: PropertyDescriptor) -> Gc<Object> {
+pub(crate) fn from_property_descriptor(cx: &mut Context, desc: PropertyDescriptor) -> Gc<Object> {
     // Nothing here runs script or collects, so `desc`'s values (which a
     // host hook may just have made) need no rooting.
     let result = cx.new_object();
@@ -423,6 +435,11 @@ fn own_names(cx: &mut Context, o: Gc<Object>, only_enumerable: bool) -> JsResult
         // the loop polls for interrupts.
         for key in keys {
             cx.check_interrupt()?;
+            // Symbols are skipped before their descriptor is asked for
+            // (ES2017 EnumerableOwnProperties step 4.a), as a proxy sees.
+            if matches!(key, PropertyKey::Symbol(_)) {
+                continue;
+            }
             if only_enumerable
                 && cx
                     .own_property_listed(o, key, &listed)?
@@ -442,11 +459,43 @@ fn own_names(cx: &mut Context, o: Gc<Object>, only_enumerable: bool) -> JsResult
     })
 }
 
-/// SetIntegrityLevel: makes every own property non-configurable (and every
-/// data property read-only if `frozen`), then `o` non-extensible (ES5
-/// 15.2.3.8, 15.2.3.9). The properties a host object's hooks provide are
-/// left to the hooks.
+/// SetIntegrityLevel (ES2015 7.3.13): makes `o` non-extensible, then every
+/// own property non-configurable (and every data property read-only if
+/// `frozen`). On a proxy every step goes through its traps; on another
+/// object the properties a host object's hooks provide are left to the
+/// hooks.
 pub(crate) fn set_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> JsResult<Value> {
+    if !cx.prevent_extensions(o)? {
+        return Err(type_error(cx, "Cannot prevent extensions of this object"));
+    }
+    if is_proxy(o) {
+        cx.root_scope(|cx| {
+            cx.root(Value::object(o));
+            let keys = cx.own_keys(o)?;
+            for &key in &keys {
+                root_key(cx, key);
+            }
+            for key in keys {
+                let writable = if frozen {
+                    match cx.get_own_property(o, key)? {
+                        Some(current) if current.is_data_descriptor() => Some(false),
+                        Some(_) => None,
+                        None => continue,
+                    }
+                } else {
+                    None
+                };
+                let desc = PropertyDescriptor {
+                    configurable: Some(false),
+                    writable,
+                    ..PropertyDescriptor::default()
+                };
+                define_or_throw(cx, o, key, desc)?;
+            }
+            Ok(())
+        })?;
+        return Ok(Value::object(o));
+    }
     for key in cx.ordinary_own_keys(o) {
         let Some(current) = cx.ordinary_own_property(o, key) else {
             continue;
@@ -458,17 +507,34 @@ pub(crate) fn set_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> Js
         };
         define_or_throw(cx, o, key, desc)?;
     }
-    o.prevent_extensions();
     Ok(Value::object(o))
 }
 
-/// TestIntegrityLevel: whether `o` is non-extensible and every own property
-/// non-configurable (and every data property read-only if `frozen`) (ES5
-/// 15.2.3.11, 15.2.3.12). As with `set_integrity`, the properties a host
-/// object's hooks provide are not considered.
+/// TestIntegrityLevel (ES2015 7.3.14): whether `o` is non-extensible and
+/// every own property non-configurable (and every data property read-only
+/// if `frozen`). As with `set_integrity`, a proxy is asked through its
+/// traps, and the properties a host object's hooks provide are not
+/// considered.
 fn test_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> JsResult<Value> {
-    if o.is_extensible() {
+    if cx.is_extensible(o)? {
         return Ok(Value::FALSE);
+    }
+    if is_proxy(o) {
+        return cx.root_scope(|cx| {
+            cx.root(Value::object(o));
+            let keys = cx.own_keys(o)?;
+            for &key in &keys {
+                root_key(cx, key);
+            }
+            for key in keys {
+                if let Some(desc) = cx.get_own_property(o, key)?
+                    && (desc.configurable == Some(true) || (frozen && desc.writable == Some(true)))
+                {
+                    return Ok(Value::FALSE);
+                }
+            }
+            Ok(Value::TRUE)
+        });
     }
     for key in cx.ordinary_own_keys(o) {
         let Some(desc) = cx.ordinary_own_property(o, key) else {
@@ -484,7 +550,7 @@ fn test_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> JsResult<Val
 /// `Object.getPrototypeOf(O)` (ES2015 19.1.2.9): ToObject(O).
 fn get_prototype_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let o = to_object_rooted(cx, args.get(0))?;
-    Ok(o.prototype().map_or(Value::NULL, Value::object))
+    Ok(cx.get_prototype_of(o)?.map_or(Value::NULL, Value::object))
 }
 
 /// `Object.getOwnPropertyDescriptor(O, P)` (ES2015 19.1.2.6): ToObject(O).
@@ -583,11 +649,13 @@ fn freeze(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 
 /// `Object.preventExtensions(O)` (ES2015 19.1.2.15): a primitive is
 /// returned as it is.
-fn prevent_extensions(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+fn prevent_extensions(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let Some(o) = args.get(0).as_object() else {
         return Ok(args.get(0));
     };
-    o.prevent_extensions();
+    if !cx.prevent_extensions(o)? {
+        return Err(type_error(cx, "Cannot prevent extensions of this object"));
+    }
     Ok(Value::object(o))
 }
 
@@ -608,11 +676,11 @@ fn is_frozen(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 }
 
 /// `Object.isExtensible(O)` (ES2015 19.1.2.11): a primitive is not.
-fn is_extensible(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+fn is_extensible(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     let Some(o) = args.get(0).as_object() else {
         return Ok(Value::FALSE);
     };
-    Ok(Value::boolean(o.is_extensible()))
+    Ok(Value::boolean(cx.is_extensible(o)?))
 }
 
 /// `Object.prototype.toString()` (ES5 15.2.4.2).
@@ -625,8 +693,15 @@ fn to_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         // A primitive `this` is wrapped in a fresh object, which only this
         // function holds until the string is made.
         let o = cx.to_object(args.this)?;
-        // ES2015 19.1.3.6 steps 15-17: a string `@@toStringTag` wins over
-        // the built-in class.
+        // ES2015 19.1.3.6 steps 4-5: IsArray first, which throws for a
+        // revoked proxy.
+        let builtin = if cx.is_array_value(Value::object(o))? {
+            "Array"
+        } else {
+            class_of(o)
+        };
+        // Steps 15-17: a string `@@toStringTag` wins over the built-in
+        // class.
         let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
         let tag = cx.root_scope(|cx| {
             cx.root(Value::object(o));
@@ -634,7 +709,7 @@ fn to_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         })?;
         match tag.as_string() {
             Some(s) => s.to_rust_string_lossy(),
-            None => class_of(o).to_owned(),
+            None => builtin.to_owned(),
         }
     };
     Ok(cx.new_string(&format!("[object {tag}]")))
@@ -686,14 +761,22 @@ fn is_prototype_of(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         return Ok(Value::FALSE);
     };
     let o = cx.to_object(args.this)?;
-    let mut cursor = v.prototype();
-    while let Some(p) = cursor {
-        if p == o {
-            return Ok(Value::TRUE);
+    cx.root_scope(|cx| {
+        cx.root(Value::object(o));
+        // One root slot, reused: an endless chain must not grow the roots.
+        let slot = cx.root(Value::UNDEFINED);
+        let mut cursor = cx.get_prototype_of(v)?;
+        while let Some(p) = cursor {
+            // A proxy's trap can make the chain endless.
+            cx.check_interrupt()?;
+            if p == o {
+                return Ok(Value::TRUE);
+            }
+            cx.set_rooted(slot, Value::object(p));
+            cursor = cx.get_prototype_of(p)?;
         }
-        cursor = p.prototype();
-    }
-    Ok(Value::FALSE)
+        Ok(Value::FALSE)
+    })
 }
 
 /// `Object.prototype.propertyIsEnumerable(V)` (ES5 15.2.4.7).

@@ -353,7 +353,7 @@ impl Reflector {
 ///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
 ///     let text = text.reflector().get_jsobject(s);
 ///     let proto = interface_prototype(s, &TEXT).unwrap();
-///     let actual = s.prototype_of(text).unwrap();
+///     let actual = s.prototype_of(text).unwrap().unwrap();
 ///     assert!(s.strict_equals(proto.value(), actual.value()));
 /// });
 /// ```
@@ -411,7 +411,7 @@ pub fn reflect_dom_object<T: DomObject>(s: &mut Scope<'_>, object: Box<T>) -> Js
 ///     let text = Box::new(Text { reflector: Reflector::new() });
 ///     let text = reflect_dom_object_with_proto(s, text, proto).unwrap();
 ///     let text = text.reflector().get_jsobject(s);
-///     let actual = s.prototype_of(text).unwrap();
+///     let actual = s.prototype_of(text).unwrap().unwrap();
 ///     assert!(s.strict_equals(proto.value(), actual.value()));
 /// });
 /// ```
@@ -522,7 +522,7 @@ pub fn create_global<T: DomObject>(
     let root = link_reflector::<T>(s, global);
     s.enter_realm(&realm, |n| {
         let proto = interface_prototype(n, T::INTERFACE)?;
-        let changed = n.set_prototype_of(global, Some(proto));
+        let changed = n.set_prototype_of(global, Some(proto))?;
         debug_assert!(changed, "a new global's prototype can be set");
         define_unforgeables(n, global, T::INTERFACE)
     })?;
@@ -2179,7 +2179,7 @@ mod tests {
             let v = s.evaluate("t instanceof Thing;", &ORIGIN).unwrap();
             assert_eq!(s.to_rust_string(v).unwrap(), "true");
             let proto = interface_prototype(s, &THING).unwrap();
-            let actual = s.prototype_of(t).unwrap();
+            let actual = s.prototype_of(t).unwrap().unwrap();
             assert!(s.strict_equals(proto.value(), actual.value()));
         });
     }
@@ -2363,7 +2363,7 @@ mod tests {
                 .unwrap()
                 .reflector()
                 .get_jsobject(s);
-            let actual = s.prototype_of(t).unwrap();
+            let actual = s.prototype_of(t).unwrap().unwrap();
             let theirs = s.enter_realm(&realm, |n| {
                 let p = interface_prototype(n, &THING).unwrap();
                 n.global(p)
@@ -2607,7 +2607,7 @@ mod global_tests {
             let img = interface_object(s, &IMG).unwrap();
             let made = s.construct_with_new_target(img, &[], target).unwrap();
             let made = s.to_object_local(made).unwrap();
-            let actual = s.prototype_of(made).unwrap();
+            let actual = s.prototype_of(made).unwrap().unwrap();
             assert!(s.strict_equals(custom, actual.value()));
             assert!(with_dom::<Img, _>(s, made, |_| ()).is_some());
 
@@ -2616,7 +2616,7 @@ mod global_tests {
             s.set(target, "prototype", undef).unwrap();
             let made = s.construct_with_new_target(img, &[], target).unwrap();
             let made = s.to_object_local(made).unwrap();
-            let actual = s.prototype_of(made).unwrap();
+            let actual = s.prototype_of(made).unwrap().unwrap();
             let own = interface_prototype(s, &IMG).unwrap();
             assert!(s.strict_equals(own.value(), actual.value()));
         });
@@ -2681,7 +2681,7 @@ mod global_tests {
             });
             let root = reflect_dom_object_with_proto(s, img, proto).unwrap();
             let obj = root.reflector().get_jsobject(s);
-            let actual = s.prototype_of(obj).unwrap();
+            let actual = s.prototype_of(obj).unwrap().unwrap();
             assert!(s.strict_equals(proto.value(), actual.value()));
             assert!(s.has_own(obj, "tag").unwrap());
             assert!(s.has_own(obj, "kind").unwrap());

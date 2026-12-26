@@ -28,6 +28,7 @@ use crate::machine::function::FunctionImpl;
 use crate::machine::host::{host_class_of, is_host_global};
 use crate::machine::interp::VmState;
 use crate::machine::interrupt::InterruptState;
+use crate::machine::proxy::proxy_parts;
 use crate::machine::realm::{EmbedderData, Intrinsic, Realm};
 use crate::machine::roots::{
     ContextId, Handle, HandleTable, Persistent, PersistentRoots, RootStack,
@@ -82,6 +83,7 @@ pub(crate) fn is_callable(v: Value) -> bool {
     v.as_object().is_some_and(|o| match &*o.kind() {
         ObjectKind::Function(_) => true,
         ObjectKind::Host(data) => data.class().call.is_some(),
+        ObjectKind::Proxy(data) => data.callable,
         _ => false,
     })
 }
@@ -103,6 +105,7 @@ pub(crate) fn is_constructor(v: Value) -> bool {
                 FunctionImpl::Script { template, .. } => return template.kind.is_constructor(),
             },
             ObjectKind::Host(data) => return data.class().construct.is_some(),
+            ObjectKind::Proxy(data) => return data.constructor,
             _ => return false,
         };
         o = next;
@@ -432,7 +435,7 @@ impl Context {
     /// let mut cx = Context::new();
     /// cx.scope(|s| {
     ///     let global = s.global_object();
-    ///     assert!(s.prototype_of(global).is_some());
+    ///     assert!(s.prototype_of(global).unwrap().is_some());
     /// });
     /// ```
     pub(crate) fn global(&self) -> Gc<Object> {
@@ -618,9 +621,130 @@ impl Context {
                 ObjectKind::Function(data) => return data.realm,
                 ObjectKind::Host(data) => return data.realm(),
                 ObjectKind::Global(realm) => return *realm,
+                // A revoked proxy: see `function_realm`.
+                ObjectKind::Proxy(data) => match data.target {
+                    Some(target) => target,
+                    None => return self.realm,
+                },
                 _ => return self.realm,
             };
             f = next;
+        }
+    }
+
+    /// GetFunctionRealm (ES2015 7.3.22): [`Context::realm_of`], but a
+    /// `TypeError` for a revoked proxy on the way.
+    pub(crate) fn function_realm(&mut self, function: Gc<Object>) -> JsResult<Gc<Realm>> {
+        let mut f = function;
+        loop {
+            let next = match &*f.kind() {
+                ObjectKind::Function(FunctionData {
+                    imp: FunctionImpl::Bound { target, .. },
+                    ..
+                }) => Some(*target),
+                ObjectKind::Proxy(data) => data.target,
+                _ => return Ok(self.realm_of(f)),
+            };
+            let Some(next) = next else {
+                return Err(self.throw_error(
+                    ErrorKind::Type,
+                    "Cannot perform 'GetFunctionRealm' on a proxy that has been revoked",
+                ));
+            };
+            f = next;
+        }
+    }
+
+    /// `[[GetPrototypeOf]]` of `o`: a proxy's trap, a host object's hook,
+    /// or the ordinary prototype.
+    ///
+    /// # Errors
+    ///
+    /// Propagates what a trap or hook throws, and a proxy's invariant
+    /// `TypeError`s.
+    pub(crate) fn get_prototype_of(&mut self, o: Gc<Object>) -> JsResult<Option<Gc<Object>>> {
+        if let Some(parts) = proxy_parts(o) {
+            return self.proxy_get_prototype_of(parts);
+        }
+        if let Some(proto) = self.host_get_prototype_of(o)? {
+            return Ok(proto);
+        }
+        Ok(o.prototype())
+    }
+
+    /// `[[SetPrototypeOf]]` of `o`: false when refused (a cycle, a
+    /// non-extensible object, or a trap or hook that says so).
+    ///
+    /// # Errors
+    ///
+    /// As [`Context::get_prototype_of`].
+    pub(crate) fn set_prototype_of(
+        &mut self,
+        o: Gc<Object>,
+        proto: Option<Gc<Object>>,
+    ) -> JsResult<bool> {
+        if let Some(parts) = proxy_parts(o) {
+            return self.proxy_set_prototype_of(parts, proto);
+        }
+        if let Some(set) = self.host_set_prototype_of(o, proto)? {
+            return Ok(set);
+        }
+        Ok(o.set_prototype(proto))
+    }
+
+    /// `[[IsExtensible]]` of `o`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Context::get_prototype_of`].
+    pub(crate) fn is_extensible(&mut self, o: Gc<Object>) -> JsResult<bool> {
+        if let Some(parts) = proxy_parts(o) {
+            return self.proxy_is_extensible(parts);
+        }
+        if let Some(extensible) = self.host_extensibility(o, false)? {
+            return Ok(extensible);
+        }
+        Ok(o.is_extensible())
+    }
+
+    /// `[[PreventExtensions]]` of `o`: whether `o` is now non-extensible.
+    ///
+    /// # Errors
+    ///
+    /// As [`Context::get_prototype_of`].
+    pub(crate) fn prevent_extensions(&mut self, o: Gc<Object>) -> JsResult<bool> {
+        if let Some(parts) = proxy_parts(o) {
+            return self.proxy_prevent_extensions(parts);
+        }
+        if let Some(prevented) = self.host_extensibility(o, true)? {
+            return Ok(prevented);
+        }
+        o.prevent_extensions();
+        Ok(true)
+    }
+
+    /// IsArray (ES2015 7.2.2): an array, or a proxy whose target is one.
+    ///
+    /// # Errors
+    ///
+    /// A `TypeError` for a revoked proxy.
+    pub(crate) fn is_array_value(&mut self, v: Value) -> JsResult<bool> {
+        let Some(mut o) = v.as_object() else {
+            return Ok(false);
+        };
+        loop {
+            let next = match &*o.kind() {
+                ObjectKind::Array => return Ok(true),
+                ObjectKind::Proxy(data) => data.target,
+                _ => return Ok(false),
+            };
+            let Some(next) = next else {
+                return Err(self.throw_error(
+                    ErrorKind::Type,
+                    "Cannot perform 'IsArray' on a proxy that has been revoked",
+                ));
+            };
+            o = next;
         }
     }
 
@@ -688,7 +812,7 @@ impl Context {
     /// let mut cx = Context::new();
     /// cx.scope(|s| {
     ///     let (a, b) = (s.new_object(), s.new_object());
-    ///     let (pa, pb) = (s.prototype_of(a).unwrap(), s.prototype_of(b).unwrap());
+    ///     let (pa, pb) = (s.prototype_of(a).unwrap().unwrap(), s.prototype_of(b).unwrap().unwrap());
     ///     assert!(s.strict_equals(pa.value(), pb.value()));
     /// });
     /// ```
@@ -767,6 +891,9 @@ impl Context {
     ) -> JsResult<Value> {
         let mut cursor = Some(start);
         while let Some(o) = cursor {
+            if let Some(parts) = proxy_parts(o) {
+                return self.proxy_get(parts, key, receiver);
+            }
             // A host global's own properties come before its hook.
             let own_first = is_host_global(o);
             if !own_first && let Some(v) = self.host_get(o, key, receiver)? {
@@ -785,7 +912,7 @@ impl Context {
             if own_first && let Some(v) = self.host_get(o, key, receiver)? {
                 return Ok(v);
             }
-            cursor = o.prototype();
+            cursor = self.walk_prototype(o, receiver, key, Value::UNDEFINED)?;
         }
         Ok(Value::UNDEFINED)
     }
@@ -819,6 +946,9 @@ impl Context {
         obj: Gc<Object>,
         key: PropertyKey,
     ) -> JsResult<Option<PropertyDescriptor>> {
+        if let Some(parts) = proxy_parts(obj) {
+            return self.proxy_get_own_property(parts, key);
+        }
         if is_host_global(obj)
             && let Some(desc) = self.ordinary_own_property(obj, key)
         {
@@ -839,6 +969,9 @@ impl Context {
         key: PropertyKey,
         listed: &HashSet<PropertyKey>,
     ) -> JsResult<Option<PropertyDescriptor>> {
+        if let Some(parts) = proxy_parts(obj) {
+            return self.proxy_get_own_property(parts, key);
+        }
         if is_host_global(obj)
             && let Some(desc) = self.ordinary_own_property(obj, key)
         {
@@ -854,6 +987,9 @@ impl Context {
     /// ordinary one, or one its `get_own` or `get` hook answers. Never
     /// calls an `own_keys` hook.
     pub(crate) fn has_own_property(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
+        if let Some(parts) = proxy_parts(obj) {
+            return Ok(self.proxy_get_own_property(parts, key)?.is_some());
+        }
         if self.ordinary_own_property(obj, key).is_some() || self.host_get_own(obj, key)?.is_some()
         {
             return Ok(true);
@@ -928,6 +1064,9 @@ impl Context {
         let mut found = None;
         let mut cursor = Some(start);
         while let Some(o) = cursor {
+            if let Some(parts) = proxy_parts(o) {
+                return self.proxy_set(parts, key, value, receiver);
+            }
             if o.string_unit(key).is_some() {
                 // A `String` wrapper's index is read-only.
                 return Ok(false);
@@ -946,7 +1085,7 @@ impl Context {
                 found = Some((o, desc));
                 break;
             }
-            cursor = o.prototype();
+            cursor = self.walk_prototype(o, receiver, key, value)?;
         }
         match found {
             Some((_, desc)) if desc.is_accessor_descriptor() => {
@@ -968,9 +1107,51 @@ impl Context {
             }
             _ => {
                 let obj = receiver.as_object().expect("an object receiver");
+                // ES2015 9.1.9 step 5.c: a receiver other than the object
+                // the walk began at (`Reflect.set`, a proxy's target) may
+                // have the property already.
+                if obj != start {
+                    let existing = self.root_scope(|cx| {
+                        cx.root(receiver);
+                        cx.root(value);
+                        cx.get_own_property(obj, key)
+                    })?;
+                    if let Some(existing) = existing {
+                        if existing.is_accessor_descriptor() || existing.writable == Some(false) {
+                            return Ok(false);
+                        }
+                        let update = PropertyDescriptor {
+                            value: Some(value),
+                            ..PropertyDescriptor::default()
+                        };
+                        return self.define_property(obj, key, update);
+                    }
+                }
                 self.define_property(obj, key, PropertyDescriptor::data(value, true, true, true))
             }
         }
+    }
+
+    /// The next object of a `[[Get]]` or `[[Set]]` walk after `o`, rooting
+    /// `o`, `receiver`, `key` and a `[[Set]]`'s `value` while a host hook
+    /// reads it: the walk's caller may hold them nowhere else.
+    fn walk_prototype(
+        &mut self,
+        o: Gc<Object>,
+        receiver: Value,
+        key: PropertyKey,
+        value: Value,
+    ) -> JsResult<Option<Gc<Object>>> {
+        if host_class_of(o).is_none_or(|c| c.get_prototype_of.is_none()) {
+            return Ok(o.prototype());
+        }
+        self.root_scope(|cx| {
+            cx.root(Value::object(o));
+            cx.root(receiver);
+            cx.root(value);
+            crate::machine::builtins::root_key(cx, key);
+            cx.get_prototype_of(o)
+        })
     }
 
     /// `[[HasProperty]]`: whether `key` is on `obj` or its prototype chain.
@@ -1010,6 +1191,9 @@ impl Context {
         let mut cursor = Some(obj);
         let mut receiver_rooted = false;
         while let Some(o) = cursor {
+            if let Some(parts) = proxy_parts(o) {
+                return self.proxy_has(parts, key);
+            }
             // A host global's own properties come before its hooks.
             if is_host_global(o) && o.get_own_property(key).is_some() {
                 return Ok(true);
@@ -1028,7 +1212,7 @@ impl Context {
             {
                 return Ok(true);
             }
-            cursor = o.prototype();
+            cursor = self.walk_prototype(o, Value::object(obj), key, Value::UNDEFINED)?;
         }
         Ok(false)
     }
@@ -1056,6 +1240,9 @@ impl Context {
     /// });
     /// ```
     pub(crate) fn delete(&mut self, obj: Gc<Object>, key: PropertyKey) -> JsResult<bool> {
+        if let Some(parts) = proxy_parts(obj) {
+            return self.proxy_delete(parts, key);
+        }
         // A host global's own properties come before its hook.
         let own_first = is_host_global(obj) && obj.get_own_property(key).is_some();
         if !own_first && let Some(deleted) = self.host_delete(obj, key)? {
@@ -1098,6 +1285,9 @@ impl Context {
         key: PropertyKey,
         mut desc: PropertyDescriptor,
     ) -> JsResult<bool> {
+        if let Some(parts) = proxy_parts(obj) {
+            return self.proxy_define_own_property(parts, key, desc);
+        }
         // A host global's own properties come before its hook.
         let own_first = is_host_global(obj) && obj.get_own_property(key).is_some();
         if !own_first && let Some(defined) = self.host_define(obj, key, desc)? {
@@ -1184,6 +1374,9 @@ impl Context {
         &mut self,
         obj: Gc<Object>,
     ) -> JsResult<(Vec<PropertyKey>, HashSet<PropertyKey>)> {
+        if let Some(parts) = proxy_parts(obj) {
+            return Ok((self.proxy_own_keys(parts)?, HashSet::new()));
+        }
         let Some(mut keys) = self.host_own_keys(obj)? else {
             return Ok((self.ordinary_own_keys(obj), HashSet::new()));
         };

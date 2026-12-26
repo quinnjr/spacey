@@ -519,11 +519,16 @@ fn promise_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     if !cx.is_callable(executor) {
         return Err(type_error(cx, "Promise resolver is not a function"));
     }
-    let Some(promise) = args.this.as_object() else {
-        return Err(type_error(cx, "Promise: no object to initialize"));
-    };
-    *promise.kind_mut() = ObjectKind::Promise(Box::default());
+    // It makes its own object (see `Realm::makes_own_object`): the
+    // executor is checked before `newTarget.prototype` is read.
+    let new_target = args.new_target.expect("checked above");
+    let proto = cx.prototype_from_constructor(new_target, Intrinsic::PromisePrototype)?;
+    let promise = cx.heap.alloc(Object::new(
+        Some(proto),
+        ObjectKind::Promise(Box::default()),
+    ));
     cx.root_scope(|cx| {
+        cx.root(Value::object(promise));
         let (resolve, reject) = create_resolving_functions(cx, promise);
         cx.root(Value::object(resolve));
         cx.root(Value::object(reject));
@@ -535,7 +540,7 @@ fn promise_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         if let Err(e) = completion(cx, called)? {
             cx.call(Value::object(reject), Value::UNDEFINED, &[e])?;
         }
-        Ok(args.this)
+        Ok(Value::object(promise))
     })
 }
 

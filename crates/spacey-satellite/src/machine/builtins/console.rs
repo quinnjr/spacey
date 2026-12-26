@@ -330,6 +330,8 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         | ObjectKind::CollectionIterator(_)
         | ObjectKind::Promise(_)
         | ObjectKind::PromiseRecord(_) => Shape::Plain,
+        // Shown without running a trap.
+        ObjectKind::Proxy(_) => Shape::Text("Proxy {}".to_owned()),
     };
     match shape {
         Shape::Text(text) if !text.is_empty() => text,

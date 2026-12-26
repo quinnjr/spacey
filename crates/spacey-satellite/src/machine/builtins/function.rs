@@ -254,35 +254,47 @@ fn function_apply(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     if array.is_nullish() {
         return cx.call(function, this, &[]);
     }
-    let Some(array) = array.as_object() else {
+    if !array.is_object() {
         return Err(type_error(
             cx,
             "second argument to Function.prototype.apply must be an array-like object",
         ));
-    };
-    // Getters may run script and collect: each argument read is rooted
-    // until the call has taken it onto the stack.
+    }
     cx.root_scope(|cx| {
-        let key = cx.key("length");
-        let length = cx.get(array, key)?;
-        // ToLength (ES2015 7.3.17 CreateListFromArrayLike).
-        let length = crate::machine::builtins::to_length(cx, length)?;
-        if length > u64::from(MAX_APPLY_ARGUMENTS) {
-            return Err(cx.throw_error(
-                ErrorKind::Range,
-                "too many arguments provided for a function call",
-            ));
-        }
-        let length = length as u32;
-        let mut list = Vec::with_capacity(length as usize);
-        for i in 0..length {
-            cx.check_interrupt()?;
-            let v = cx.get(array, PropertyKey::Index(i))?;
-            cx.root(v);
-            list.push(v);
-        }
+        let list = create_list_from_array_like(cx, array)?;
         cx.call(function, this, &list)
     })
+}
+
+/// CreateListFromArrayLike (ES2015 7.3.17) of the object `array`: its
+/// elements up to ToLength(`length`), each rooted in the caller's root
+/// scope until the list is used. A `TypeError` when `array` is not an
+/// object, and a `RangeError` past the most arguments a call takes.
+pub(crate) fn create_list_from_array_like(cx: &mut Context, array: Value) -> JsResult<Vec<Value>> {
+    let Some(array) = array.as_object() else {
+        return Err(type_error(
+            cx,
+            "CreateListFromArrayLike called on non-object",
+        ));
+    };
+    let key = cx.key("length");
+    let length = cx.get(array, key)?;
+    let length = crate::machine::builtins::to_length(cx, length)?;
+    if length > u64::from(MAX_APPLY_ARGUMENTS) {
+        return Err(cx.throw_error(
+            ErrorKind::Range,
+            "too many arguments provided for a function call",
+        ));
+    }
+    let length = length as u32;
+    let mut list = Vec::with_capacity(length as usize);
+    for i in 0..length {
+        cx.check_interrupt()?;
+        let v = cx.get(array, PropertyKey::Index(i))?;
+        cx.root(v);
+        list.push(v);
+    }
+    Ok(list)
 }
 
 /// `Function.prototype.bind(thisArg, ...args)` (ES5 15.3.4.5): a bound

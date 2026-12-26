@@ -319,7 +319,7 @@ fn is_unshadowed(s: &mut Scope<'_>, holder: Local<'_, Obj>, name: &str) -> JsRes
     if s.get_ordinary_own_descriptor(holder, name).is_some() {
         return Ok(false);
     }
-    match s.prototype_of(holder) {
+    match s.prototype_of(holder)? {
         Some(proto) => Ok(!s.has(proto, name)?),
         None => Ok(true),
     }

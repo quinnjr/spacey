@@ -184,11 +184,46 @@ pub(crate) enum Intrinsic {
     /// `Promise` and `Promise.prototype` (ES2015 25.4).
     Promise,
     PromisePrototype,
+    /// %Proxy% (ES2015 26.2.1).
+    Proxy,
 }
+
+/// Each built-in constructor and the intrinsic its instances' prototype
+/// defaults to (the `intrinsicDefaultProto` of ES2015 9.1.13), for
+/// GetPrototypeFromConstructor.
+const DEFAULT_PROTOTYPES: [(Intrinsic, Intrinsic); 21] = [
+    (Intrinsic::Object, Intrinsic::ObjectPrototype),
+    (Intrinsic::Function, Intrinsic::FunctionPrototype),
+    (Intrinsic::Error, Intrinsic::ErrorPrototype),
+    (Intrinsic::EvalError, Intrinsic::EvalErrorPrototype),
+    (Intrinsic::RangeError, Intrinsic::RangeErrorPrototype),
+    (
+        Intrinsic::ReferenceError,
+        Intrinsic::ReferenceErrorPrototype,
+    ),
+    (Intrinsic::SyntaxError, Intrinsic::SyntaxErrorPrototype),
+    (Intrinsic::TypeError, Intrinsic::TypeErrorPrototype),
+    (Intrinsic::UriError, Intrinsic::UriErrorPrototype),
+    (Intrinsic::Array, Intrinsic::ArrayPrototype),
+    (Intrinsic::String, Intrinsic::StringPrototype),
+    (Intrinsic::Boolean, Intrinsic::BooleanPrototype),
+    (Intrinsic::Number, Intrinsic::NumberPrototype),
+    (Intrinsic::Date, Intrinsic::DatePrototype),
+    (Intrinsic::RegExp, Intrinsic::RegExpPrototype),
+    (
+        Intrinsic::GeneratorFunction,
+        Intrinsic::GeneratorFunctionPrototype,
+    ),
+    (Intrinsic::Map, Intrinsic::MapPrototype),
+    (Intrinsic::Set, Intrinsic::SetPrototype),
+    (Intrinsic::WeakMap, Intrinsic::WeakMapPrototype),
+    (Intrinsic::WeakSet, Intrinsic::WeakSetPrototype),
+    (Intrinsic::Promise, Intrinsic::PromisePrototype),
+];
 
 impl Intrinsic {
     /// The last variant; the table has one entry per variant up to it.
-    const LAST: Intrinsic = Intrinsic::PromisePrototype;
+    const LAST: Intrinsic = Intrinsic::Proxy;
     /// The number of intrinsics.
     const COUNT: usize = Intrinsic::LAST as usize + 1;
 
@@ -426,6 +461,7 @@ impl Realm {
                 realm,
             }),
         ));
+        object_prototype.make_prototype_immutable();
         realm.set_intrinsic(Intrinsic::ObjectPrototype, object_prototype);
         realm.set_intrinsic(Intrinsic::FunctionPrototype, function_prototype);
         // ES2015 19.5.3, 19.5.6.3: the error prototypes are ordinary
@@ -469,6 +505,26 @@ impl Realm {
     /// The example is the unit test `tests::doc_realm_global`.
     pub fn global(&self) -> Gc<Object> {
         self.global
+    }
+
+    /// Whether the realm's native constructor `constructor` makes its own
+    /// object, so `[[Construct]]` gives it no `this` and reads no
+    /// `prototype` first: `Proxy` (which has none) and `Promise` (which
+    /// checks its executor first, ES2015 25.4.3.1 steps 2-3).
+    pub(crate) fn makes_own_object(&self, constructor: Gc<Object>) -> bool {
+        [Intrinsic::Proxy, Intrinsic::Promise]
+            .iter()
+            .any(|&c| self.intrinsics[c as usize].get() == Some(constructor))
+    }
+
+    /// The intrinsic default prototype of the realm's built-in constructor
+    /// `constructor` (see `DEFAULT_PROTOTYPES`); `None` for any other
+    /// native constructor (an embedder's, which picks its own fallback).
+    pub(crate) fn default_prototype_of(&self, constructor: Gc<Object>) -> Option<Intrinsic> {
+        DEFAULT_PROTOTYPES
+            .iter()
+            .find(|(c, _)| self.intrinsics[*c as usize].get() == Some(constructor))
+            .map(|&(_, proto)| proto)
     }
 
     /// The intrinsic `which`.
@@ -1074,6 +1130,10 @@ mod tests {
             define: None,
             call: Some(global_of_current_realm),
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
         let mut cx = Context::new();
         let (a, b) = two_realms(&mut cx);
@@ -1124,6 +1184,10 @@ mod tests {
             define: None,
             call: None,
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
         let mut cx = Context::new();
         cx.collect_garbage();

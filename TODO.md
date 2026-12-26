@@ -6,7 +6,7 @@ gated by `test_es5_compliance_full`). Test262 ES5 subset: 15221/15221 (100%),
 gated in CI against `tests/test262-es5-expected.txt`; see
 [Remaining ES5 Gaps](#remaining-es5-gaps-test262).  
 **Next**: ES2015 (Stage E), see [Stage E: ES2015](#stage-e-es2015). Test262
-ES2015 subset: 44270/49996 (88.55%), gated in CI against
+ES2015 subset: 45535/49996 (91.08%), gated in CI against
 `tests/test262-es2015-expected.txt`.  
 **Reference**: [ECMA-262 5.1 Edition](https://262.ecma-international.org/5.1/)
 
@@ -365,7 +365,9 @@ a section to `tests/es6_compliance.js` (gated by `test_es6_compliance_full`).
   ([spec](docs/specs/2026-12-24-es2015-slice6-stdlib.md))
 - [x] 7. Promises and the job queue, with embedder hooks and Test262
   `async` tests ([spec](docs/specs/2026-12-24-es2015-slice7-promises.md))
-- [ ] 8. `Proxy` and `Reflect`
+- [x] 8. `Proxy` and `Reflect`, GetPrototypeFromConstructor's realm
+  fallback, and the host class prototype and extensibility hooks
+  ([spec](docs/specs/2026-12-24-es2015-slice8-proxy-reflect.md))
 - [ ] 9. `ArrayBuffer`, typed arrays, `DataView`
 - [ ] 10. Modules
 - [ ] 11. Async functions

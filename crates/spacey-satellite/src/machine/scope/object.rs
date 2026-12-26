@@ -271,7 +271,7 @@ impl<'s> Scope<'s> {
     ///     let bare = s.new_object_with_prototype(None);
     ///     assert!(!s.has(bare, "toString").unwrap());
     ///     let child = s.new_object_with_prototype(Some(bare));
-    ///     assert!(s.prototype_of(child).is_some());
+    ///     assert!(s.prototype_of(child).unwrap().is_some());
     /// });
     /// ```
     pub fn new_object_with_prototype(&mut self, proto: Option<Local<'_, Obj>>) -> Local<'s, Obj> {
@@ -673,26 +673,44 @@ impl<'s> Scope<'s> {
         }
     }
 
-    /// The prototype of `obj`, if it has one.
+    /// The prototype of `obj`, if it has one: `[[GetPrototypeOf]]`, which
+    /// runs a proxy's `getPrototypeOf` trap or a host class's
+    /// `get_prototype_of` hook.
+    ///
+    /// # Errors
+    ///
+    /// Propagates what a trap or hook throws, and a proxy's `TypeError`s
+    /// (revoked, or a result that breaks the trap's invariant).
     ///
     /// # Examples
     ///
     /// ```
-    /// use spacey_satellite::machine::Context;
+    /// use spacey_satellite::machine::{Context, ScriptOrigin};
     ///
     /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
     /// cx.scope(|s| {
     ///     let o = s.new_object_with_prototype(None);
-    ///     assert!(s.prototype_of(o).is_none());
+    ///     assert!(s.prototype_of(o).unwrap().is_none());
+    ///     let p = s.evaluate("new Proxy({}, { getPrototypeOf() { return Array.prototype; } })", &origin);
+    ///     let p = s.to_object_local(p.unwrap()).unwrap();
+    ///     assert!(s.prototype_of(p).unwrap().is_some());
     /// });
     /// ```
-    pub fn prototype_of(&mut self, obj: Local<'_, Obj>) -> Option<Local<'s, Obj>> {
-        let proto = self.object(obj).prototype()?;
-        Some(self.root_local(Value::object(proto)))
+    pub fn prototype_of(&mut self, obj: Local<'_, Obj>) -> JsResult<Option<Local<'s, Obj>>> {
+        let o = self.object(obj);
+        let proto = self.cx.get_prototype_of(o);
+        let proto = self.boundary_then(proto)?;
+        Ok(proto.map(|p| self.root_local(Value::object(p))))
     }
 
-    /// Sets the prototype of `obj`; `false` if `obj` is not extensible or
-    /// the change would make a cycle.
+    /// Sets the prototype of `obj` (`[[SetPrototypeOf]]`); `false` if `obj`
+    /// is not extensible, the change would make a cycle, or a proxy's trap
+    /// or a host class's hook refuses it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Scope::prototype_of`].
     ///
     /// # Examples
     ///
@@ -702,13 +720,19 @@ impl<'s> Scope<'s> {
     /// let mut cx = Context::new();
     /// cx.scope(|s| {
     ///     let (a, b) = (s.new_object(), s.new_object());
-    ///     assert!(s.set_prototype_of(b, Some(a)));
-    ///     assert!(!s.set_prototype_of(a, Some(b)));
+    ///     assert!(s.set_prototype_of(b, Some(a)).unwrap());
+    ///     assert!(!s.set_prototype_of(a, Some(b)).unwrap());
     /// });
     /// ```
-    pub fn set_prototype_of(&mut self, obj: Local<'_, Obj>, proto: Option<Local<'_, Obj>>) -> bool {
+    pub fn set_prototype_of(
+        &mut self,
+        obj: Local<'_, Obj>,
+        proto: Option<Local<'_, Obj>>,
+    ) -> JsResult<bool> {
         let proto = proto.map(|p| self.object(p));
-        self.object(obj).set_prototype(proto)
+        let o = self.object(obj);
+        let set = self.cx.set_prototype_of(o, proto);
+        self.boundary_then(set)
     }
 
     /// Whether `v` can be called.
@@ -745,6 +769,8 @@ impl<'s> Scope<'s> {
     /// });
     /// ```
     pub fn is_array(&self, obj: Local<'_, Obj>) -> bool {
+        // An embedder asks about storage; script's IsArray (which looks
+        // through proxies) is `Array.isArray`.
         matches!(*self.object(obj).kind(), ObjectKind::Array)
     }
 
@@ -841,7 +867,7 @@ impl<'s> Scope<'s> {
     ///     let o = s.construct_with_new_target(p, &[], other).unwrap();
     ///     let o = s.to_object_local(o).unwrap();
     ///     let expected = s.get(other, "prototype").unwrap();
-    ///     let actual = s.prototype_of(o).unwrap();
+    ///     let actual = s.prototype_of(o).unwrap().unwrap();
     ///     assert!(s.strict_equals(expected, actual.value()));
     /// });
     /// ```
@@ -1229,7 +1255,7 @@ mod tests {
             assert_eq!(s.as_number(x), Some(5.0));
             let po = s.to_object_local(p).unwrap();
             let proto = s.get(po, "prototype").unwrap();
-            let got = s.prototype_of(inst).unwrap();
+            let got = s.prototype_of(inst).unwrap().unwrap();
             assert!(s.strict_equals(proto, got.value()));
         });
     }
@@ -1262,12 +1288,12 @@ mod tests {
         let mut cx = Context::new();
         cx.scope(|s| {
             let bare = s.new_object_with_prototype(None);
-            assert!(s.prototype_of(bare).is_none());
+            assert!(s.prototype_of(bare).unwrap().is_none());
             let child = s.new_object_with_prototype(Some(bare));
-            let got = s.prototype_of(child).unwrap();
+            let got = s.prototype_of(child).unwrap().unwrap();
             assert!(s.strict_equals(got.value(), bare.value()));
-            assert!(s.set_prototype_of(bare, None));
-            assert!(!s.set_prototype_of(bare, Some(child)));
+            assert!(s.set_prototype_of(bare, None).unwrap());
+            assert!(!s.set_prototype_of(bare, Some(child)).unwrap());
             let (a, b) = (s.string("a"), s.number(2.0));
             let arr = s.new_array(&[a.value(), b]);
             let len = s.get(arr, "length").unwrap();

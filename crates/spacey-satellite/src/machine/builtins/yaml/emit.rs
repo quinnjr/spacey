@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 use super::compose::{Scalar, resolve_plain};
 use super::scanner::is_printable;
-use crate::machine::builtins::{range_error, root_key, to_integer, type_error};
+use crate::machine::builtins::{key_value, range_error, root_key, to_integer, type_error};
 use crate::machine::context::is_callable;
 use crate::machine::convert::number_to_string;
 use crate::machine::{
@@ -138,7 +138,7 @@ fn read_replacer(cx: &mut Context, replacer: Value) -> JsResult<Replacer> {
     let Some(array) = replacer.as_object() else {
         return Ok(Replacer::None);
     };
-    if !matches!(*array.kind(), ObjectKind::Array) {
+    if !cx.is_array_value(replacer)? {
         return Ok(Replacer::None);
     }
     let length_key = cx.key("length");
@@ -336,10 +336,11 @@ impl Serializer {
         // What a collection roots (its keys, the values it resolves, the
         // objects nested in it) is released when it is written, so roots
         // stay proportional to the nesting depth, not to everything visited.
+        let is_array = cx.is_array_value(Value::object(object))?;
         let written = cx.root_scope(|cx| {
             cx.root(Value::object(object));
             self.stack.push(object);
-            let written = if matches!(*object.kind(), ObjectKind::Array) {
+            let written = if is_array {
                 self.write_array_entries(cx, object, place)
             } else {
                 self.write_mapping_entries(cx, object, place)
@@ -348,11 +349,7 @@ impl Serializer {
             written
         })?;
         if !written {
-            let empty = if matches!(*object.kind(), ObjectKind::Array) {
-                "[]"
-            } else {
-                "{}"
-            };
+            let empty = if is_array { "[]" } else { "{}" };
             self.write_inline(cx, empty, place)?;
         }
         Ok(())
@@ -479,15 +476,6 @@ impl Serializer {
             },
         )?;
         Ok(true)
-    }
-}
-
-/// A property key as the string `toJSON` and the replacer receive.
-fn key_value(cx: &mut Context, key: PropertyKey) -> Value {
-    match key {
-        PropertyKey::String(s) => Value::string(s),
-        PropertyKey::Index(i) => cx.new_string(&i.to_string()),
-        PropertyKey::Symbol(s) => Value::symbol(s),
     }
 }
 

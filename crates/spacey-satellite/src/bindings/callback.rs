@@ -1148,7 +1148,7 @@ mod tests {
             });
             let thrown = s.local(&thrown);
             let thrown = s.to_object_local(thrown).unwrap();
-            let proto = s.prototype_of(thrown).unwrap();
+            let proto = s.prototype_of(thrown).unwrap().unwrap();
             assert!(s.strict_equals(proto.value(), type_error_b));
             assert!(!s.strict_equals(proto.value(), type_error_a));
             let message = s.get(thrown, "message").unwrap();

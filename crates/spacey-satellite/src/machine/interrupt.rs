@@ -724,6 +724,10 @@ mod tests {
             define: None,
             call: None,
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
         let mut cx = Context::new();
         let proto = cx.new_object();
@@ -1069,6 +1073,10 @@ mod tests {
             define: None,
             call: None,
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
         let mut cx = Context::new();
         // SAFETY: a static class whose hooks never read the (null) private.
@@ -1176,6 +1184,10 @@ mod tests {
             define: None,
             call: None,
             construct: None,
+            get_prototype_of: None,
+            set_prototype_of: None,
+            is_extensible: None,
+            prevent_extensions: None,
         };
         let mut cx = Context::new();
         define(&mut cx, "swallowThenEvaluate", swallow_then_evaluate);

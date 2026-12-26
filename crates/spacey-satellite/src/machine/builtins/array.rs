@@ -39,12 +39,13 @@ use crate::machine::builtins::{
     define_constructor, define_method, range_error, root_key, to_integer, to_length, type_error,
 };
 use crate::machine::host::host_class_of;
+use crate::machine::proxy::is_proxy;
 use crate::machine::realm::Intrinsic;
 #[cfg(doc)]
 use crate::machine::string::MAX_STRING_LENGTH;
 use crate::machine::{
-    CallArgs, Context, Gc, JsResult, JsString, NativeFn, Object, ObjectKind, PropertyDescriptor,
-    PropertyKey, Value,
+    CallArgs, Context, Gc, JsResult, JsString, NativeFn, Object, PropertyDescriptor, PropertyKey,
+    Value,
 };
 
 /// How many comparisons of a sort without a comparison function pass
@@ -193,14 +194,14 @@ fn define_element(cx: &mut Context, a: Gc<Object>, i: u64, v: Value) -> JsResult
 #[inline(never)]
 fn array_species_create(cx: &mut Context, o: Gc<Object>, length: u64) -> JsResult<Gc<Object>> {
     let mut c = Value::UNDEFINED;
-    if matches!(*o.kind(), ObjectKind::Array) {
+    if cx.is_array_value(Value::object(o))? {
         let key = cx.key("constructor");
         c = cx.get(o, key)?;
         if let Some(constructor) = c.as_object()
             && crate::machine::context::is_constructor(c)
         {
             // Another realm's `Array` stands for this one's.
-            let realm = cx.realm_of(constructor);
+            let realm = cx.function_realm(constructor)?;
             if realm != cx.realm && constructor == realm.intrinsic(Intrinsic::Array) {
                 c = Value::UNDEFINED;
             }
@@ -243,14 +244,19 @@ fn new_result_array(cx: &mut Context) -> Gc<Object> {
     a
 }
 
-/// Whether `o` or a prototype is a host object with property hooks, whose
-/// indices the hole-skipping search cannot see: only `[[HasProperty]]`
-/// can tell which of them are present.
+/// Whether `o` or a prototype is a proxy or a host object with property
+/// (or prototype) hooks, whose indices the hole-skipping search cannot
+/// see: only `[[HasProperty]]` can tell which of them are present.
 fn has_hooked_host(o: Gc<Object>) -> bool {
     let mut cursor = Some(o);
     while let Some(obj) = cursor {
-        if host_class_of(obj)
-            .is_some_and(|c| c.get.is_some() || c.has.is_some() || c.own_keys.is_some())
+        if is_proxy(obj)
+            || host_class_of(obj).is_some_and(|c| {
+                c.get.is_some()
+                    || c.has.is_some()
+                    || c.own_keys.is_some()
+                    || c.get_prototype_of.is_some()
+            })
         {
             return true;
         }
@@ -490,12 +496,8 @@ fn array_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 }
 
 /// `Array.isArray(arg)` (ES5 15.4.3.2).
-fn is_array(_cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
-    let array = args
-        .get(0)
-        .as_object()
-        .is_some_and(|o| matches!(*o.kind(), ObjectKind::Array));
-    Ok(Value::boolean(array))
+fn is_array(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    Ok(Value::boolean(cx.is_array_value(args.get(0))?))
 }
 
 // ---------------------------------------------------------------------------
@@ -895,6 +897,17 @@ fn sort(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             put(cx, o, key, Value::UNDEFINED)?;
         }
         let mut k = defined + undefineds;
+        if has_hooked_host(o) {
+            // ES2023 23.1.3.30 step 9: every index past the sorted ones is
+            // deleted, with no `[[HasProperty]]` first (a proxy sees it).
+            while k < len {
+                cx.check_interrupt()?;
+                let key = index_key(cx, k);
+                delete(cx, o, key)?;
+                k += 1;
+            }
+            return Ok(Value::object(o));
+        }
         while let Some(i) = next_present(cx, o, k, len)? {
             let key = index_key(cx, i);
             delete(cx, o, key)?;
@@ -917,7 +930,7 @@ fn concat_spreadable(cx: &mut Context, item: Value) -> JsResult<Option<Gc<Object
     let key = PropertyKey::Symbol(cx.well_known(crate::machine::WellKnown::IsConcatSpreadable));
     let spreadable = cx.get(o, key)?;
     let spread = if spreadable.is_undefined() {
-        matches!(*o.kind(), ObjectKind::Array)
+        cx.is_array_value(item)?
     } else {
         cx.to_boolean(spreadable)
     };
