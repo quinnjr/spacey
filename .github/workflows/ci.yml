@@ -159,9 +159,11 @@ jobs:
 
       - name: Run the ES5 tests against the known failures
         # Fails on any failure not in the list, and names the listed
-        # failures that now pass so the list can shrink.
+        # failures that now pass so the list can shrink. The runners are
+        # slow enough that the decodeURI A2.5 tests (a million calls each)
+        # come near the default 10 s timeout, so it is 30 s here.
         run: >-
-          cargo run --release -- --test262 --es5 --quiet
+          cargo run --release -- --test262 --es5 --quiet --timeout 30
           --expect tests/test262-es5-expected.txt
           tests/test262/test/built-ins tests/test262/test/language
 
@@ -171,7 +173,7 @@ jobs:
         # the ES5 step failed, so both lists' news is reported.
         if: ${{ !cancelled() }}
         run: >-
-          cargo run --release -- --test262 --es2015 --quiet
+          cargo run --release -- --test262 --es2015 --quiet --timeout 30
           --expect tests/test262-es2015-expected.txt
           tests/test262/test/built-ins tests/test262/test/language
           tests/test262/test/annexB
