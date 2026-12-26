@@ -2164,12 +2164,16 @@ mod tests {
     fn test_is_constructor_walks_long_bound_chains_without_recursing() {
         let mut ctx = Context::new();
         let origin = crate::machine::ScriptOrigin { name: "t", line: 1 };
+        // Under zeal each bind collects a heap that grows with the chain,
+        // so a long chain takes hours in a debug build; a short one still
+        // checks what bind roots.
+        let length = if cfg!(spacey_gc_zeal) { 2_000 } else { 200_000 };
         let build = |base: &str| {
             // Each bound function is named after its target (ES2015
             // 19.2.3.2), so a chain of n would hold names of n²/2 code units
             // in all: deleting each name keeps them "bound ".
             format!(
-                "var f = {base}; for (var i = 0; i < 200000; i++) \
+                "var f = {base}; for (var i = 0; i < {length}; i++) \
                  {{ f = f.bind(null); delete f.name; }} f"
             )
         };
