@@ -1320,13 +1320,18 @@ mod tests {
         (hook, seen)
     }
 
-    /// Runs `src` with a safety net: an interrupt after ten seconds, so a
+    /// How long [`evaluate_guarded`] lets a script run. Generous, so an
+    /// instrumented or loaded build is never cut short; a limit that never
+    /// fires still fails within it.
+    const SAFETY_NET: Duration = Duration::from_secs(60);
+
+    /// Runs `src` with a safety net: an interrupt after [`SAFETY_NET`], so a
     /// limit that never fires fails the test instead of hanging it.
     fn evaluate_guarded(cx: &mut Context, src: &str) -> JsResult<Value> {
         let handle = cx.interrupt_handle();
         let (done, wait) = mpsc::channel::<()>();
         let net = std::thread::spawn(move || {
-            if let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_secs(10)) {
+            if let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(SAFETY_NET) {
                 handle.request();
             }
         });
@@ -1421,7 +1426,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         miri,
-        ignore = "runs out of memory only after the 10 s wall-clock safety net fires under Miri"
+        ignore = "too slow under Miri to run out of memory within the wall-clock safety net"
     )]
     fn test_heap_limit_terminates_runaway_allocation() {
         let mut cx = Context::new();
@@ -1436,7 +1441,7 @@ mod tests {
         cx.scope(|s| s.set_heap_limit(Some(limit)));
         let start = Instant::now();
         let r = evaluate_guarded(&mut cx, "var a=[]; while(true) a.push({})");
-        assert!(start.elapsed() < Duration::from_secs(10), "not the net");
+        assert!(start.elapsed() < SAFETY_NET, "not the net");
         assert_out_of_memory(&mut cx, r);
         // Neither `catch` nor `finally` sees the termination.
         let r = evaluate_guarded(
@@ -1453,11 +1458,11 @@ mod tests {
     #[test]
     #[cfg_attr(
         miri,
-        ignore = "runs out of memory only after the 10 s wall-clock safety net fires under Miri"
+        ignore = "too slow under Miri to run out of memory within the wall-clock safety net"
     )]
     #[cfg_attr(
         spacey_gc_zeal,
-        ignore = "a collection per loop iteration over 100,000 live objects outlasts the 10 s watchdog under zeal"
+        ignore = "a collection per loop iteration over 100,000 live objects outlasts the safety net under zeal"
     )]
     fn test_oom_hook_can_raise_limit() {
         let mut cx = Context::new();
@@ -1495,11 +1500,11 @@ mod tests {
     #[test]
     #[cfg_attr(
         miri,
-        ignore = "runs out of memory only after the 10 s wall-clock safety net fires under Miri"
+        ignore = "too slow under Miri to run out of memory within the wall-clock safety net"
     )]
     #[cfg_attr(
         spacey_gc_zeal,
-        ignore = "a collection per loop iteration over 100,000 live objects outlasts the 10 s watchdog under zeal"
+        ignore = "a collection per loop iteration over 100,000 live objects outlasts the safety net under zeal"
     )]
     fn test_context_usable_after_out_of_memory() {
         let mut cx = Context::new();
@@ -1539,7 +1544,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         miri,
-        ignore = "runs out of memory only after the 10 s wall-clock safety net fires under Miri"
+        ignore = "too slow under Miri to run out of memory within the wall-clock safety net"
     )]
     fn test_is_terminating_after_out_of_memory_peeks_flag() {
         let mut cx = Context::new();
@@ -1599,7 +1604,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         miri,
-        ignore = "runs out of memory only after the 10 s wall-clock safety net fires under Miri"
+        ignore = "too slow under Miri to run out of memory within the wall-clock safety net"
     )]
     fn test_heap_limit_counts_external_string_bytes() {
         let mut cx = Context::new();

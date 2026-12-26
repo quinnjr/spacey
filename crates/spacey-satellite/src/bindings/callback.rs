@@ -858,12 +858,13 @@ mod tests {
     #[test]
     fn test_report_mode_does_not_report_out_of_memory() {
         let mut cx = Context::new();
-        // Safety net: an interrupt after ten seconds, so a heap limit that
-        // never fires fails the test instead of hanging it.
+        // Safety net: an interrupt after a minute (so an instrumented or
+        // loaded build is never cut short), so a heap limit that never
+        // fires fails the test instead of hanging it.
         let interrupt = cx.interrupt_handle();
         let (done, wait) = mpsc::channel::<()>();
         let net = std::thread::spawn(move || {
-            if let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_secs(10)) {
+            if let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_secs(60)) {
                 interrupt.request();
             }
         });

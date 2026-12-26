@@ -1068,9 +1068,10 @@ mod tests {
         assert_eq!(engine.eval("2;").unwrap(), OwnedValue::Number(2.0));
     }
 
-    /// Runs `source` with a safety net: an interrupt after ten seconds, so
-    /// a limit that never fires fails the test (as `Error::Terminated`)
-    /// instead of hanging it.
+    /// Runs `source` with a safety net: an interrupt after a minute (so an
+    /// instrumented or loaded build is never cut short), so a limit that
+    /// never fires fails the test (as `Error::Terminated`) instead of
+    /// hanging it.
     fn eval_guarded(engine: &mut Engine, source: &str) -> Result<OwnedValue, Error> {
         use std::sync::mpsc::{self, RecvTimeoutError};
         use std::time::Duration;
@@ -1078,7 +1079,7 @@ mod tests {
         let handle = engine.context().interrupt_handle();
         let (done, wait) = mpsc::channel::<()>();
         let net = std::thread::spawn(move || {
-            if let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_secs(10)) {
+            if let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_secs(60)) {
                 handle.request();
             }
         });
