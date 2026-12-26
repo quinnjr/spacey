@@ -609,6 +609,20 @@ pub enum Expression {
     Spread(Box<Expression>),
     /// A destructuring assignment, `[a, b] = xs` (ES2015 12.14.5)
     DestructuringAssignment(Box<DestructuringAssignment>),
+    /// `yield`, `yield value` or `yield* iterable` in a generator (ES2015
+    /// 14.4)
+    Yield(Box<YieldExpression>),
+}
+
+/// A YieldExpression: its value is what the generator is resumed with, or
+/// for `yield*` the delegate's return value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct YieldExpression {
+    /// The value yielded, or for `yield*` the iterable delegated to;
+    /// `None` for a bare `yield`.
+    pub argument: Option<Expression>,
+    /// Whether this is `yield*`.
+    pub delegate: bool,
 }
 
 /// A destructuring assignment, whose value is the value assigned.

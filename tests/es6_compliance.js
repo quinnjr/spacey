@@ -428,6 +428,97 @@ line2`, "line1\nline2", "templates may span lines");
 })();
 
 // =============================================================================
+// Section 4: Generators (14.4, 25.2, 25.3)
+// =============================================================================
+
+(function () {
+    function* count(n) { for (var i = 0; i < n; i++) { yield i; } return "done"; }
+    var it = count(2);
+    assertEqual(JSON.stringify(it.next()), '{"value":0,"done":false}', "next yields the first value");
+    it.next();
+    assertEqual(JSON.stringify(it.next()), '{"value":"done","done":true}', "the return value ends it");
+    assertEqual(JSON.stringify(it.next()), '{"done":true}', "a completed generator stays done");
+    assertEqual([...count(3)].join(), "0,1,2", "generators are iterable");
+    assertEqual(it[Symbol.iterator](), it, "a generator is its own iterator");
+
+    function* echo() { var a = yield 1; var b = yield a * 2; return a + b; }
+    var e = echo();
+    e.next("ignored");
+    assertEqual(e.next(5).value, 10, "next's argument is the value of yield");
+    assertEqual(e.next(1).value, 6, "the body sees each value given");
+
+    var log = [];
+    function* lazy(x = log.push("params")) { log.push("body"); }
+    var l = lazy();
+    log.push("made");
+    l.next();
+    assertEqual(log.join(), "params,made,body", "parameters bind at the call, the body runs at next");
+
+    function* guarded() { try { yield 1; } catch (err) { yield "caught " + err; } finally { log.push("finally"); } }
+    var g = guarded();
+    g.next();
+    assertEqual(g.throw("x").value, "caught x", "throw resumes with an exception");
+    log = [];
+    g = guarded();
+    g.next();
+    assertEqual(JSON.stringify(g.return(7)), '{"value":7,"done":true}', "return completes the generator");
+    assertEqual(log.join(), "finally", "return runs finally blocks");
+    var fresh = guarded();
+    assertEqual(fresh.return(3).value, 3, "return before the start never runs the body");
+    var threw;
+    try { guarded().throw("early"); } catch (err) { threw = err; }
+    assertEqual(threw, "early", "throw before the start throws out");
+
+    function* inner() { var x = yield "a"; return "inner " + x; }
+    function* outer() { var r = yield* inner(); yield r; yield* [1, 2]; }
+    var o = outer();
+    assertEqual(o.next().value, "a", "yield* yields the delegate's values");
+    assertEqual(o.next("v").value, "inner v", "yield* is the delegate's return value");
+    assertEqual([...outer()].join(), "a,inner undefined,1,2", "yield* takes any iterable");
+
+    var closed = false;
+    function* closing() { try { yield 1; yield 2; } finally { closed = true; } }
+    for (var v of closing()) { break; }
+    assertEqual(closed, true, "breaking out of for-of returns the generator");
+
+    var reentered;
+    var self;
+    function* reenter() { try { self.next(); } catch (err) { reentered = err instanceof TypeError; } }
+    self = reenter();
+    self.next();
+    assertEqual(reentered, true, "a running generator cannot be resumed");
+
+    var objectWithMethod = { *items() { yield this.v; }, v: 4 };
+    assertEqual(objectWithMethod.items().next().value, 4, "generator methods see this");
+
+    var GeneratorFunction = Object.getPrototypeOf(count).constructor;
+    var Generator = Object.getPrototypeOf(count);
+    assertEqual(GeneratorFunction.name, "GeneratorFunction", "%GeneratorFunction% is reachable");
+    assertEqual([...GeneratorFunction("a", "yield a; yield a + 1;")(1)].join(), "1,2",
+        "GeneratorFunction makes generators from source");
+    assertEqual(Object.getPrototypeOf(count.prototype), Generator.prototype,
+        "a generator function's prototype inherits from %GeneratorPrototype%");
+    assertEqual(Object.getPrototypeOf(count(0)), count.prototype,
+        "generator objects inherit from their function's prototype");
+    assertEqual(count.prototype.hasOwnProperty("constructor"), false,
+        "the prototype has no constructor");
+    assertEqual(Object.prototype.toString.call(count(0)), "[object Generator]", "generators are tagged");
+    var notConstructor = false;
+    try { new count(); } catch (err) { notConstructor = err instanceof TypeError; }
+    assertEqual(notConstructor, true, "generator functions are not constructors");
+
+    var yieldIsName = (function () { var yield = 1; return yield; })();
+    assertEqual(yieldIsName, 1, "yield is a name outside generators");
+    var early = [];
+    ["function* g() { var yield; }", "function* g(a = yield) {}",
+     "function* g() { (a = yield) => 0; }", "if (1) function* g() {}"].forEach(function (src) {
+        try { eval(src); early.push("ok"); } catch (err) { early.push(err.name); }
+    });
+    assertEqual(early.join(), "SyntaxError,SyntaxError,SyntaxError,SyntaxError",
+        "generators have their early errors");
+})();
+
+// =============================================================================
 // Final Summary
 // =============================================================================
 console.log("\n============================================================");

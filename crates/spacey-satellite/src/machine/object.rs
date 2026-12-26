@@ -32,6 +32,7 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 
 use crate::machine::builtins::iterator::{ArrayIteratorData, StringIteratorData};
+use crate::machine::generator::GeneratorData;
 use crate::machine::heap::report_external_growth;
 use crate::machine::regex::Regex;
 use crate::machine::{
@@ -98,6 +99,8 @@ pub(crate) enum ObjectKind {
     ArrayIterator(ArrayIteratorData),
     /// A string iterator (ES2015 21.1.5).
     StringIterator(StringIteratorData),
+    /// A generator object (ES2015 25.3), with its suspended frame.
+    Generator(Box<GeneratorData>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -865,6 +868,7 @@ impl Trace for Object {
         let kind = match self.kind.try_borrow().as_deref() {
             Ok(ObjectKind::Function(f)) => f.heap_size(),
             Ok(ObjectKind::Arguments(a)) => a.heap_size(),
+            Ok(ObjectKind::Generator(g)) => g.heap_size(),
             Ok(ObjectKind::Error(e)) => e.origin.capacity() + e.stack.capacity(),
             Ok(ObjectKind::Host(h)) => h.heap_size(),
             Ok(ObjectKind::RegExp(r)) => r.regex.heap_size() / std::rc::Rc::strong_count(&r.regex),
@@ -894,6 +898,7 @@ impl Trace for Object {
                     tracer.mark(s);
                 }
             }
+            ObjectKind::Generator(data) => data.trace(tracer),
             ObjectKind::Ordinary
             | ObjectKind::Array
             | ObjectKind::Error(_)

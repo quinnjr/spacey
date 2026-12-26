@@ -150,11 +150,26 @@ pub(crate) enum Intrinsic {
     /// %ArrayProto_values%, `Array.prototype.values`, also the
     /// `@@iterator` of arguments objects (ES2015 9.4.4.6).
     ArrayProtoValues,
+    /// %GeneratorFunction% (ES2015 25.2.1), the constructor.
+    GeneratorFunction,
+    /// %Generator% (%GeneratorFunction.prototype%, ES2015 25.2.3): the
+    /// prototype of every generator function.
+    GeneratorFunctionPrototype,
+    /// %GeneratorPrototype% (ES2015 25.3.1): the prototype of generator
+    /// functions' `prototype` objects.
+    GeneratorPrototype,
+    /// %GeneratorPrototype%.next, which `yield*` runs inline when a
+    /// delegate generator's `next` is still it.
+    GeneratorNext,
+    /// %GeneratorPrototype%.throw.
+    GeneratorThrow,
+    /// %GeneratorPrototype%.return.
+    GeneratorReturn,
 }
 
 impl Intrinsic {
     /// The last variant; the table has one entry per variant up to it.
-    const LAST: Intrinsic = Intrinsic::ArrayProtoValues;
+    const LAST: Intrinsic = Intrinsic::GeneratorReturn;
     /// The number of intrinsics.
     const COUNT: usize = Intrinsic::LAST as usize + 1;
 
@@ -942,6 +957,34 @@ mod tests {
         assert_eq!(
             eval_in(&mut cx, "[1].concat(2).length;"),
             Ok("2".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_a_generators_results_are_made_in_its_realm() {
+        // Resumed through another realm's `next`, a generator still makes
+        // its results, the last one too, in its own realm (ES2015 25.3.3.1).
+        let mut cx = Context::new();
+        let b = cx.create_realm();
+        let next = cx
+            .enter_realm(b, |cx| {
+                cx.evaluate(
+                    "Object.getPrototypeOf((function* () {}).prototype).next;",
+                    &ORIGIN,
+                )
+            })
+            .unwrap();
+        let first = cx.current_realm();
+        set_global(&mut cx, first, "otherNext", next);
+        assert_eq!(
+            eval_in(
+                &mut cx,
+                "function* g() { yield 0; return 1; } var it = g(); \
+                 [otherNext.call(it), otherNext.call(it)] \
+                 .map(function (r) { return Object.getPrototypeOf(r) === Object.prototype; }) \
+                 .join();"
+            ),
+            Ok("true,true".to_owned())
         );
     }
 

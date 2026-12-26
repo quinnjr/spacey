@@ -171,6 +171,10 @@ struct ParserSnapshot<'a> {
     in_allowed: bool,
     in_conditional_consequent: bool,
     strict: bool,
+    /// `in_generator`, `in_generator_parameters` and `last_yield_end`, which
+    /// a reading given up inside a function leaves as that function had
+    /// them.
+    generator: (bool, bool, usize),
 }
 
 /// A function's parameter names, and the statements that apply their
@@ -277,6 +281,16 @@ pub struct Parser<'a> {
     /// Whether the parser is in the consequent of a conditional, `c ? here
     /// : d`, outside any brackets or function there.
     in_conditional_consequent: bool,
+    /// Whether the innermost function being parsed is a generator, where
+    /// `yield` starts a YieldExpression and is no identifier (ES2015 14.4).
+    in_generator: bool,
+    /// Whether the parser is in a generator's parameters, where a
+    /// YieldExpression is a SyntaxError (ES2015 14.4.1).
+    in_generator_parameters: bool,
+    /// Where the last YieldExpression read in the innermost function ends
+    /// (0 for none), so that arrow parameters can tell whether they hold
+    /// one (ES2015 14.2.1): one ends after their `(`.
+    last_yield_end: usize,
     /// TypeScript: the names of the namespaces being parsed, outermost
     /// first.
     namespace_path: Vec<String>,
@@ -397,6 +411,9 @@ impl<'a> Parser<'a> {
             interrupt: InterruptPoll::default(),
             failed_typed_arrows: HashSet::new(),
             in_conditional_consequent: false,
+            in_generator: false,
+            in_generator_parameters: false,
+            last_yield_end: 0,
             namespace_path: Vec::new(),
             namespace_exports: HashMap::new(),
             declaration_scope: None,
@@ -448,6 +465,9 @@ impl<'a> Parser<'a> {
             interrupt: InterruptPoll::default(),
             failed_typed_arrows: HashSet::new(),
             in_conditional_consequent: false,
+            in_generator: false,
+            in_generator_parameters: false,
+            last_yield_end: 0,
             namespace_path: Vec::new(),
             namespace_exports: HashMap::new(),
             declaration_scope: None,
@@ -999,6 +1019,11 @@ impl<'a> Parser<'a> {
                         id.name
                     )));
                 }
+                // SingleNameBinding's BindingIdentifier[?Yield] (ES2015
+                // 13.3.3), however `yield` is spelled.
+                if self.in_generator && is_yield(id) {
+                    return Err(yield_in_generator());
+                }
                 let target = Pattern::Identifier(id.clone());
                 let default = if self.check(&TokenKind::Equal) {
                     self.advance();
@@ -1024,12 +1049,25 @@ impl<'a> Parser<'a> {
     fn parse_function_declaration(&mut self) -> Result<Statement, Error> {
         let start = self.current.span.start;
         self.advance(); // consume 'function'
+        let generator = self.eat_star();
 
         // TypeScript: skip type parameters (<T, U>)
         self.skip_type_parameters()?;
 
+        // The name is read as the code around it reads `yield`.
         let id = self.expect_identifier()?;
+        self.in_function(generator, |this| {
+            this.parse_function_declaration_rest(start, id, generator)
+        })
+    }
 
+    /// The rest of a function declaration after its name.
+    fn parse_function_declaration_rest(
+        &mut self,
+        start: usize,
+        id: Identifier,
+        generator: bool,
+    ) -> Result<Statement, Error> {
         // TypeScript: skip type parameters after name
         self.skip_type_parameters()?;
 
@@ -1065,9 +1103,19 @@ impl<'a> Parser<'a> {
             params,
             body,
             is_async: false,
-            is_generator: false,
+            is_generator: generator,
             span: self.span_from(start),
         }))
+    }
+
+    /// Consumes a `*` if it comes next, as after `function` in a generator
+    /// declaration or expression, or before a generator method's name.
+    fn eat_star(&mut self) -> bool {
+        let star = self.check(&TokenKind::Star);
+        if star {
+            self.advance();
+        }
+        star
     }
 
     /// TypeScript: a declaration that only TypeScript has, lowered or
@@ -1158,8 +1206,17 @@ impl<'a> Parser<'a> {
         Span::new(start, self.previous.span.end)
     }
 
-    /// Parses a parameter list, up to the `)`: see [`Parameters`].
+    /// Parses a parameter list, up to the `)`: see [`Parameters`]. A
+    /// generator's may hold no YieldExpression (ES2015 14.4.1).
     fn parse_parameters(&mut self) -> Result<Parameters, Error> {
+        let outer = self.in_generator_parameters;
+        self.in_generator_parameters = self.in_generator;
+        let parameters = self.parse_parameter_list();
+        self.in_generator_parameters = outer;
+        parameters
+    }
+
+    fn parse_parameter_list(&mut self) -> Result<Parameters, Error> {
         let mut params = Vec::new();
         let mut defaults = Vec::new();
         let mut rest = false;
@@ -1982,6 +2039,14 @@ impl<'a> Parser<'a> {
         matches!(&self.current.kind, TokenKind::Identifier(s) if s == name)
     }
 
+    /// Whether the current token is the name `yield`, however spelled,
+    /// in a generator, where it is no name (ES2015 12.1.1). Out of line,
+    /// keeping the recursive callers' frames small.
+    #[inline(never)]
+    fn at_yield_in_generator(&self) -> bool {
+        self.in_generator && self.check_identifier("yield")
+    }
+
     /// Whether the current token is the contextual keyword `name` spelled
     /// without escapes, which a keyword may not have (ES2015 11.6.2).
     fn check_contextual(&self, name: &str) -> bool {
@@ -2074,7 +2139,11 @@ impl<'a> Parser<'a> {
             // Peek ahead to see if next token is colon
             let next = self.scanner.peek_token();
             if next.kind == TokenKind::Colon {
-                // This is a labeled statement
+                // This is a labeled statement; `yield` is no label in a
+                // generator, however it is spelled.
+                if self.in_generator && label_name == "yield" {
+                    return Err(yield_in_generator());
+                }
                 self.advance(); // consume identifier
                 self.advance(); // consume colon
                 let body = self.parse_substatement()?;
@@ -2127,6 +2196,9 @@ impl<'a> Parser<'a> {
         self.guard_stack()?;
         // A name that starts with `(` is in parentheses.
         let opens_paren = self.check(&TokenKind::LeftParen);
+        if self.in_generator && self.check_contextual("yield") {
+            return self.parse_yield();
+        }
         let mut expr = self.parse_conditional()?;
 
         if self.check(&TokenKind::Equal) && is_pattern_literal(&expr) {
@@ -2164,6 +2236,87 @@ impl<'a> Parser<'a> {
     fn parse_spread(&mut self) -> Result<Expression, Error> {
         self.advance(); // `...`
         Ok(Expression::Spread(Box::new(self.parse_assignment()?)))
+    }
+
+    /// A YieldExpression (ES2015 14.4), at the `yield` of a generator:
+    /// `yield`, `yield value` or `yield* iterable`. A line break after
+    /// `yield` ends it, and so does a token that starts no expression. Out
+    /// of line, keeping [`Parser::parse_assignment`]'s frame small.
+    #[inline(never)]
+    fn parse_yield(&mut self) -> Result<Expression, Error> {
+        if self.in_generator_parameters {
+            return Err(Error::SyntaxError(
+                "Yield expression not allowed in formal parameter".into(),
+            ));
+        }
+        self.last_yield_end = self.current.span.end;
+        self.advance(); // `yield`
+        let delegate = !self.newline_before() && self.check(&TokenKind::Star);
+        if delegate {
+            self.advance();
+        }
+        let ends = self.newline_before()
+            || matches!(
+                self.current.kind,
+                TokenKind::RightParen
+                    | TokenKind::RightBracket
+                    | TokenKind::RightBrace
+                    | TokenKind::Comma
+                    | TokenKind::Semicolon
+                    | TokenKind::Colon
+                    | TokenKind::Question
+                    | TokenKind::In
+                    | TokenKind::Eof
+            );
+        let argument = if delegate || !ends {
+            Some(self.parse_assignment()?)
+        } else {
+            None
+        };
+        Ok(Expression::Yield(Box::new(YieldExpression {
+            argument,
+            delegate,
+        })))
+    }
+
+    /// Runs `parse` for the parameters and body of a function, a generator
+    /// if `generator`: `yield` is read as that function has it, and the
+    /// YieldExpressions it holds are not counted as the outer function's.
+    /// The outer state comes back however `parse` ends (a TypeScript
+    /// reading that is given up also restores it from its snapshot).
+    fn in_function<R>(
+        &mut self,
+        generator: bool,
+        parse: impl FnOnce(&mut Self) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let outer = self.enter_function(generator);
+        let result = parse(self);
+        self.leave_function(outer);
+        result
+    }
+
+    /// Enters a function, a generator if `generator`; returns the state
+    /// [`Parser::leave_function`] restores.
+    #[inline(always)]
+    fn enter_function(&mut self, generator: bool) -> (bool, bool, usize) {
+        let outer = (
+            self.in_generator,
+            self.in_generator_parameters,
+            self.last_yield_end,
+        );
+        self.in_generator = generator;
+        self.in_generator_parameters = false;
+        outer
+    }
+
+    /// Leaves the function [`Parser::enter_function`] entered.
+    #[inline(always)]
+    fn leave_function(&mut self, outer: (bool, bool, usize)) {
+        (
+            self.in_generator,
+            self.in_generator_parameters,
+            self.last_yield_end,
+        ) = outer;
     }
 
     /// `pattern = value` where the object or array literal `target` (which
@@ -2493,6 +2646,9 @@ impl<'a> Parser<'a> {
                 Ok(Expression::Literal(Literal::Null))
             }
             TokenKind::Identifier(name) => {
+                if self.at_yield_in_generator() {
+                    return Err(yield_in_generator());
+                }
                 let id = Identifier { name: name.clone() };
                 let start = self.current.span.start;
                 self.advance();
@@ -2548,18 +2704,27 @@ impl<'a> Parser<'a> {
     fn parse_function_expression(&mut self) -> Result<Expression, Error> {
         let start = self.current.span.start;
         self.advance(); // consume 'function'
+        let generator = self.eat_star();
 
         // TypeScript: skip type parameters
         self.skip_type_parameters()?;
 
-        // Optional function name
+        // Optional function name; a generator expression's may not be
+        // `yield` (ES2015 14.4.1).
         let id = if let TokenKind::Identifier(name) = &self.current.kind {
+            if generator && name == "yield" {
+                return Err(yield_in_generator());
+            }
             let id = Identifier { name: name.clone() };
             self.advance();
             Some(id)
         } else {
             None
         };
+
+        // A reading given up inside the function restores the outer
+        // state from its snapshot; any other error ends the parse.
+        let outer = self.enter_function(generator);
 
         // TypeScript: skip type parameters after name
         self.skip_type_parameters()?;
@@ -2583,13 +2748,14 @@ impl<'a> Parser<'a> {
             self.is_typescript_mode(),
         )?;
         self.expect(&TokenKind::RightBrace)?;
+        self.leave_function(outer);
 
         Ok(Expression::Function(FunctionExpression {
             id,
             params,
             body,
             is_async: false,
-            is_generator: false,
+            is_generator: generator,
             span: self.span_from(start),
         }))
     }
@@ -2963,6 +3129,11 @@ impl<'a> Parser<'a> {
             in_allowed: self.in_allowed,
             in_conditional_consequent: self.in_conditional_consequent,
             strict: self.strict,
+            generator: (
+                self.in_generator,
+                self.in_generator_parameters,
+                self.last_yield_end,
+            ),
         }
     }
 
@@ -2975,6 +3146,7 @@ impl<'a> Parser<'a> {
         self.in_allowed = snapshot.in_allowed;
         self.in_conditional_consequent = snapshot.in_conditional_consequent;
         self.strict = snapshot.strict;
+        self.leave_function(snapshot.generator);
     }
 
     /// Parses `=> body` of an arrow function whose source starts at byte
@@ -2986,6 +3158,11 @@ impl<'a> Parser<'a> {
         defaults: Vec<Statement>,
         is_async: bool,
     ) -> Result<Expression, Error> {
+        // ES2015 14.2.1: no YieldExpression in the parameters, which are
+        // all after `start`.
+        if self.last_yield_end > start {
+            return Err(yield_in_arrow_parameters());
+        }
         // TypeScript: skip return type annotation before '=>'
         self.skip_return_type()?;
         reject_duplicate_names(&params, &defaults)?;
@@ -2999,6 +3176,11 @@ impl<'a> Parser<'a> {
         self.advance(); // consume '=>'
         self.note_parameters(&params);
 
+        // An arrow is no generator, even in one (ES2015 14.2: its
+        // ConciseBody has no [Yield] parameter). Outside a generator no
+        // `yield` expression is counted, nor are generator parameters
+        // looked at, so only the flag is set aside.
+        let in_generator = std::mem::replace(&mut self.in_generator, false);
         let body = if self.check(&TokenKind::LeftBrace) {
             // Block body
             self.advance();
@@ -3009,17 +3191,19 @@ impl<'a> Parser<'a> {
             let stmts = self.parse_function_body();
             self.in_allowed = in_allowed;
             self.in_conditional_consequent = in_consequent;
+            self.in_generator = in_generator;
             let stmts = stmts?;
             self.expect(&TokenKind::RightBrace)?;
             arrow_block_body(stmts, defaults, self.is_typescript_mode())?
         } else {
             // Expression body
             let expr = if self.is_typescript_mode() {
-                self.parse_arrow_expression_body_ts()?
+                self.parse_arrow_expression_body_ts()
             } else {
-                self.parse_assignment()?
+                self.parse_assignment()
             };
-            arrow_expression_body(expr, defaults)
+            self.in_generator = in_generator;
+            arrow_expression_body(expr?, defaults)
         };
 
         Ok(Expression::Arrow(ArrowFunctionExpression {
@@ -3266,6 +3450,9 @@ impl<'a> Parser<'a> {
     /// value`, a shorthand name, a method, or a getter or setter.
     fn parse_property_definition(&mut self) -> Result<Property, Error> {
         let start = self.current.span.start;
+        if self.check(&TokenKind::Star) {
+            return self.parse_generator_method(start);
+        }
         if self.is_typescript_mode() {
             self.ts_keyword_as_identifier();
         }
@@ -3305,7 +3492,7 @@ impl<'a> Parser<'a> {
         if self.check(&TokenKind::LeftParen)
             || (self.is_typescript_mode() && self.check(&TokenKind::LessThan))
         {
-            let value = self.parse_method_function(start)?;
+            let value = self.parse_method_function(start, false)?;
             return Ok(Property {
                 key,
                 value,
@@ -3329,6 +3516,9 @@ impl<'a> Parser<'a> {
 
         match key {
             PropertyKey::Identifier(id) if identifier => {
+                if self.in_generator && is_yield(&id) {
+                    return Err(yield_in_generator());
+                }
                 if self.check(&TokenKind::Equal) {
                     return self.parse_cover_initialized_name(id);
                 }
@@ -3405,14 +3595,36 @@ impl<'a> Parser<'a> {
     /// UniqueFormalParameters (ES2015 14.3.1): no name twice, even in
     /// sloppy code.
     #[inline(never)]
-    fn parse_method_function(&mut self, start: usize) -> Result<Expression, Error> {
-        // TypeScript: skip type parameters
-        self.skip_type_parameters()?;
-        self.expect(&TokenKind::LeftParen)?;
-        let (params, defaults) = self.parse_parameters()?.into_parts()?;
-        self.expect(&TokenKind::RightParen)?;
-        reject_duplicate_names(&params, &defaults)?;
-        self.parse_method_body(params, defaults, start)
+    fn parse_method_function(
+        &mut self,
+        start: usize,
+        generator: bool,
+    ) -> Result<Expression, Error> {
+        self.in_function(generator, |this| {
+            // TypeScript: skip type parameters
+            this.skip_type_parameters()?;
+            this.expect(&TokenKind::LeftParen)?;
+            let (params, defaults) = this.parse_parameters()?.into_parts()?;
+            this.expect(&TokenKind::RightParen)?;
+            reject_duplicate_names(&params, &defaults)?;
+            this.parse_method_body(params, defaults, start, generator)
+        })
+    }
+
+    /// A generator method, `*name(params) { body }` (ES2015 14.4), at the
+    /// `*`; `start` is its offset.
+    #[inline(never)]
+    fn parse_generator_method(&mut self, start: usize) -> Result<Property, Error> {
+        self.advance(); // `*`
+        let key = self.parse_property_name()?;
+        let value = self.parse_method_function(start, true)?;
+        Ok(Property {
+            key,
+            value,
+            shorthand: false,
+            method: true,
+            kind: PropertyKind::Init,
+        })
     }
 
     /// The body of a method, getter or setter whose parameters have been
@@ -3422,6 +3634,7 @@ impl<'a> Parser<'a> {
         params: Vec<Identifier>,
         defaults: Vec<Statement>,
         start: usize,
+        generator: bool,
     ) -> Result<Expression, Error> {
         // TypeScript: skip return type annotation
         self.skip_return_type()?;
@@ -3440,7 +3653,7 @@ impl<'a> Parser<'a> {
             params,
             body,
             is_async: false,
-            is_generator: false,
+            is_generator: generator,
             span: self.span_from(start),
         }))
     }
@@ -3451,6 +3664,14 @@ impl<'a> Parser<'a> {
     /// or `set`.
     #[inline(never)]
     fn parse_accessor_function(
+        &mut self,
+        kind: PropertyKind,
+        start: usize,
+    ) -> Result<Expression, Error> {
+        self.in_function(false, |this| this.parse_accessor_rest(kind, start))
+    }
+
+    fn parse_accessor_rest(
         &mut self,
         kind: PropertyKind,
         start: usize,
@@ -3473,7 +3694,7 @@ impl<'a> Parser<'a> {
                 ));
             }
         }
-        self.parse_method_body(params, defaults, start)
+        self.parse_method_body(params, defaults, start, false)
     }
 
     // Helper methods
@@ -3501,6 +3722,9 @@ impl<'a> Parser<'a> {
     fn expect_identifier(&mut self) -> Result<Identifier, Error> {
         self.ts_keyword_as_identifier();
         if let TokenKind::Identifier(name) = &self.current.kind {
+            if self.at_yield_in_generator() {
+                return Err(yield_in_generator());
+            }
             let id = Identifier { name: name.clone() };
             self.advance();
             Ok(id)
@@ -6481,6 +6705,27 @@ fn hidden_parameter(index: usize) -> Identifier {
     }
 }
 
+/// The SyntaxError for `yield` used as a name in a generator (ES2015
+/// 12.1.1).
+#[inline(never)]
+fn yield_in_generator() -> Error {
+    Error::SyntaxError("'yield' is not a name in a generator".into())
+}
+
+/// Whether `id` is `yield`, which is no shorthand property in a
+/// generator.
+#[inline(never)]
+fn is_yield(id: &Identifier) -> bool {
+    id.name == "yield"
+}
+
+/// The SyntaxError for a YieldExpression in an arrow function's parameters
+/// (ES2015 14.2.1).
+#[inline(never)]
+fn yield_in_arrow_parameters() -> Error {
+    Error::SyntaxError("Yield expression not allowed in arrow parameters".into())
+}
+
 /// Destructuring parameter `index`: the hidden name of its slot, with the
 /// [`Statement::ParameterPattern`] that binds `target` from it pushed to
 /// `statements`.
@@ -7937,6 +8182,65 @@ mod tests {
                 (PropertyKind::Init, false, true, false),
             ]
         );
+    }
+
+    #[test]
+    fn test_yield_expressions() {
+        let parsed = |src: &str| Parser::new(src).parse_program();
+        let Statement::FunctionDeclaration(f) =
+            &parsed("function* g() { yield* a; }").unwrap().body[0]
+        else {
+            panic!("a function declaration");
+        };
+        assert!(f.is_generator);
+        let Statement::Expression(statement) = &f.body[0] else {
+            panic!("an expression statement");
+        };
+        assert!(matches!(
+            &statement.expression,
+            Expression::Yield(y) if y.delegate && y.argument.is_some()
+        ));
+        for src in [
+            "function* g() { yield; }",
+            "function* g() { yield\n1; }",
+            "function* g() { [yield, yield 1]; }",
+            "function* g() { (yield) ? yield : yield; }",
+            "function* g() { f(yield, yield 1); }",
+            "function* g() { var o = { yield: 1, [yield]: 2 }; o.yield; }",
+            "function* g() { function f(yield) {} var h = function yield() {}; }",
+            "function* g() { function* h() { yield; } }",
+            "function* g() { () => { var yield; }; }",
+            "var o = { *g() { yield 1; }, *[k]() {} };",
+            "var yield = 1; yield; yield: ;",
+            "function f(yield) { yield = 2; }",
+            "function* g() { var of = 1; yield of; yield of + 1; }",
+            "function* g() { var { yield: y } = {}; }",
+        ] {
+            assert!(parsed(src).is_ok(), "{src}");
+        }
+        for src in [
+            "function* g() { var yield; }",
+            "function* g() { yield = 1; }",
+            "function* g() { yi\\u0065ld; }",
+            "function* g() { yield: ; }",
+            "function* g() { ({ yield }); }",
+            "function* g(yield) {}",
+            "function* g(a = yield) {}",
+            "function* g() { (a = yield) => 0; }",
+            "function* g() { (a = yield 1, b) => 0; }",
+            "function* g() { yield\n* 1; }",
+            "var g = function* yield() {};",
+            "function* g() { function* h(a = yield) {} }",
+            "function* g() { var { yield } = {}; }",
+            "function* g() { let { yield = 2 } = {}; }",
+            "function* g({ yield }) {}",
+            "function* g() { var { yi\\u0065ld } = {}; }",
+        ] {
+            assert!(parsed(src).is_err(), "{src}");
+        }
+        // A yield in a nested generator's body is no yield of the arrow's
+        // parameters.
+        assert!(parsed("function* g() { (a = function* () { yield; }) => 0; }").is_ok());
     }
 
     #[test]

@@ -321,7 +321,8 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         | ObjectKind::Json
         | ObjectKind::Global(_)
         | ObjectKind::ArrayIterator(_)
-        | ObjectKind::StringIterator(_) => Shape::Plain,
+        | ObjectKind::StringIterator(_)
+        | ObjectKind::Generator(_) => Shape::Plain,
     };
     match shape {
         Shape::Text(text) if !text.is_empty() => text,

@@ -66,6 +66,7 @@ pub(crate) mod context;
 pub(crate) mod convert;
 pub(crate) mod exception;
 pub(crate) mod function;
+pub(crate) mod generator;
 pub(crate) mod heap;
 pub(crate) mod host;
 pub(crate) mod interp;

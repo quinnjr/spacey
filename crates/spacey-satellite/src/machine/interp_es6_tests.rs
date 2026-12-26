@@ -799,3 +799,133 @@ fn test_for_of_var_may_redeclare_a_catch_parameter() {
         "1"
     );
 }
+
+#[test]
+fn test_generators_leave_no_operands_locals_or_frames() {
+    // `scripts` asserts the machine is empty after each script, also when
+    // generators are left suspended, completed or thrown out of.
+    assert_eq!(
+        scripts(&[
+            "function* g() { var a = 1; let b = 2; yield a + b; yield [a, b]; } var it = g(); \
+             it.next().value;",
+            "it.next().value.join();",
+            "function* t() { try { yield 1; } finally { yield 2; } } var u = t(); u.next(); \
+             u.return(9).value;",
+            "JSON.stringify([u.next(), u.next()]);",
+            "function* bad() { yield 1; throw new Error('boom'); } var b = bad(); b.next(); b.next();",
+            "JSON.stringify(b.next());",
+        ]),
+        [
+            "3",
+            "1,2",
+            "2",
+            "[{\"value\":9,\"done\":true},{\"done\":true}]",
+            "!Error: boom",
+            "{\"done\":true}"
+        ]
+    );
+}
+
+#[test]
+fn test_suspended_generators_survive_garbage_collection() {
+    assert_eq!(
+        crate::machine::interp::tests::ok_gc(
+            "function* g(o) { var local = { v: o.v + 1 }; yield 0; gc(); yield local.v + o.v; \
+             var inner = (function* () { var x = { w: 10 }; yield 0; yield x.w; })(); \
+             inner.next(); gc(); yield* inner; } \
+             var it = g({ v: 1 }); it.next(); gc(); \
+             [it.next().value, it.next().value, it.next().done].join();"
+        ),
+        "3,10,true"
+    );
+}
+
+#[test]
+fn test_yield_star_runs_generators_without_native_recursion() {
+    // Each level of a `yield*` chain of generators runs in the loop of the
+    // `next` call that resumed the outermost, so a chain deeper than the
+    // native call limit works.
+    let depth = crate::machine::function::MAX_RUST_DEPTH * 2;
+    assert_eq!(
+        ok(&format!(
+            "function* d(n) {{ if (n === 0) {{ var got = yield 'leaf'; return got; }} \
+             return yield* d(n - 1); }} var it = d({depth}); \
+             [it.next().value, JSON.stringify(it.next('x'))].join();"
+        )),
+        "leaf,{\"value\":\"x\",\"done\":true}"
+    );
+    // Throws and returns pass down the chain and unwind through it.
+    assert_eq!(
+        ok(&format!(
+            "var log = []; function* d(n) {{ try {{ if (n === 0) {{ yield 1; }} else {{ \
+             yield* d(n - 1); }} }} finally {{ if (n % 300 === 0) {{ log.push(n); }} }} }} \
+             var it = d({depth}); it.next(); var r; \
+             try {{ it.throw('t'); }} catch (e) {{ r = e; }} var it2 = d(600); it2.next(); \
+             [r, log.join(), JSON.stringify(it2.return(5)), log.join()].join(' ');"
+        )),
+        "t 0,300,600,900 {\"value\":5,\"done\":true} 0,300,600,900,0,300,600"
+    );
+}
+
+#[test]
+fn test_yield_star_delegates_to_non_generator_iterators() {
+    assert_eq!(
+        ok(
+            "var log = []; var iter = { [Symbol.iterator]() { return this; }, \
+            next(v) { log.push('next ' + v); return { value: log.length, done: log.length > 2 }; }, \
+            return(v) { log.push('return ' + v); return { value: 'r', done: true }; } }; \
+            function* g() { var r = yield* iter; log.push('got ' + r); } \
+            var it = g(); it.next('a'); it.next('b'); it.next('c'); log.join();"
+        ),
+        "next undefined,next b,next c,got 3"
+    );
+    assert_eq!(
+        err(
+            "var iter = { [Symbol.iterator]() { return this; }, next() { return { done: false }; }, \
+             return() { return {}; } }; function* g() { yield* iter; } var it = g(); it.next(); \
+             it.throw(1);"
+        ),
+        "TypeError: The iterator does not provide a 'throw' method"
+    );
+    // The delegate that cannot take the throw is closed first.
+    assert_eq!(
+        ok(
+            "var closed = false; var iter = { [Symbol.iterator]() { return this; }, \
+            next() { return { done: false }; }, return() { closed = true; return {}; } }; \
+            function* g() { yield* iter; } var it = g(); it.next(); \
+            try { it.throw(1); } catch (e) {} closed;"
+        ),
+        "true"
+    );
+    assert_eq!(
+        err(
+            "var iter = { [Symbol.iterator]() { return this; }, next() { return 1; } }; \
+             function* g() { yield* iter; } g().next();"
+        ),
+        "TypeError: Iterator result is not an object"
+    );
+}
+
+#[test]
+fn test_nested_generator_resumptions_are_bounded() {
+    // Each `next` from native code is a call from Rust: a deep chain of
+    // them is a RangeError, not an overflow of the thread's stack.
+    assert_eq!(
+        err("function* r(n) { if (n) { r(n - 1).next(); } yield; } r(100000).next();"),
+        "RangeError: Maximum call stack size exceeded"
+    );
+    assert_eq!(
+        ok(
+            "var gens = []; function* g(i) { if (i + 1 < gens.length) { gens[i + 1].next(); } \
+            yield i; } for (var i = 0; i < 50; i++) { gens.push(g(i)); } gens[0].next().value;"
+        ),
+        "0"
+    );
+    // A generator refused for depth stays suspended.
+    assert_eq!(
+        ok("var it = (function* () { yield 1; })(); \
+            function deep(n) { return n ? deep(n - 1) : it.next(); } \
+            try { deep(1e6); } catch (e) {} JSON.stringify(it.next());"),
+        "{\"value\":1,\"done\":false}"
+    );
+}

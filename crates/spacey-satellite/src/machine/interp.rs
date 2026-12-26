@@ -78,6 +78,7 @@ use crate::compiler::{
 use crate::machine::context::{WellKnown, is_length_key};
 use crate::machine::convert::{f64_to_int32, f64_to_uint32, number_to_string};
 use crate::machine::function::{Called, DEFAULT_STACK_LIMIT};
+use crate::machine::generator::ResumeMode;
 use crate::machine::realm::{GlobalLexical, Intrinsic};
 use crate::machine::{
     Context, ErrorData, ErrorKind, Gc, Hint, JsResult, JsString, Object, ObjectKind,
@@ -273,9 +274,36 @@ pub(crate) struct Frame {
     /// that of the code that made an arrow function or direct eval code,
     /// or `undefined`.
     pub(crate) new_target: Value,
+    /// The generator whose body the frame runs, once `GeneratorStart` has
+    /// made it.
+    pub(crate) generator: Option<Gc<Object>>,
+    /// How the generator was last resumed, for the `yield*` step it
+    /// resumes at (see [`OpCode::YieldDelegate`]); `Next` otherwise.
+    pub(crate) resume: ResumeMode,
+    /// Set while a `yield*` of this frame runs its delegate generator
+    /// inline, above it, for that resumption: the delegate's result is
+    /// then on top of the stack when the step runs again.
+    pub(crate) delegating: Option<ResumeMode>,
 }
 
 impl Frame {
+    /// Marks the values the frame holds outside the stack and locals.
+    pub(crate) fn trace(&self, tracer: &mut Tracer) {
+        tracer.mark(self.caller_realm);
+        tracer.mark_value(self.this);
+        tracer.mark_value(self.exception);
+        tracer.mark_value(self.new_target);
+        if let Some(callee) = self.callee {
+            tracer.mark(callee);
+        }
+        if let Some(arguments) = self.arguments {
+            tracer.mark(arguments);
+        }
+        if let Some(generator) = self.generator {
+            tracer.mark(generator);
+        }
+    }
+
     /// The absolute source line of the instruction at `pc`.
     pub(crate) fn line(&self) -> u32 {
         self.script.absolute_line(self.template.line_at(self.pc))
@@ -326,16 +354,7 @@ impl VmState {
     /// Marks the frames, the operand stack, the locals and the with-stack.
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
         for frame in &self.frames {
-            tracer.mark(frame.caller_realm);
-            tracer.mark_value(frame.this);
-            tracer.mark_value(frame.exception);
-            tracer.mark_value(frame.new_target);
-            if let Some(callee) = frame.callee {
-                tracer.mark(callee);
-            }
-            if let Some(arguments) = frame.arguments {
-                tracer.mark(arguments);
-            }
+            frame.trace(tracer);
         }
         for &v in &self.stack {
             tracer.mark_value(v);
@@ -361,7 +380,7 @@ impl VmState {
 }
 
 /// What the loop does after an instruction.
-enum Flow {
+pub(crate) enum Flow {
     /// Continue with the next instruction.
     Next,
     /// Continue at this instruction.
@@ -370,6 +389,12 @@ enum Flow {
     Enter,
     /// The top frame returns the value on top of its stack.
     Return,
+    /// The top frame was suspended into its generator, which gives this
+    /// value to the code that started or resumed it.
+    Suspend(Value),
+    /// A generator's frame was resumed on top of the running one; continue
+    /// in it at its pc.
+    Switch,
     /// The script has finished.
     Halt,
 }
@@ -824,6 +849,9 @@ impl Context {
             caller_realm: self.realm,
             refused_annex_b: None,
             new_target: Value::UNDEFINED,
+            generator: None,
+            resume: ResumeMode::Next,
+            delegating: None,
         });
     }
 
@@ -832,6 +860,10 @@ impl Context {
     /// returns it.
     pub(crate) fn pop_frame(&mut self) -> Frame {
         let frame = self.vm.frames.pop().expect("a frame to pop");
+        if let Some(generator) = frame.generator {
+            // A generator's frame ends when it returns or throws.
+            crate::machine::generator::complete(generator);
+        }
         self.realm = frame.caller_realm;
         self.vm.stack.truncate(frame.call_base);
         self.vm.locals.truncate(frame.locals_base);
@@ -848,8 +880,35 @@ impl Context {
     /// caller pushed the frame to run.
     pub(crate) fn run(&mut self, entry: usize) -> JsResult<Value> {
         let frame = self.current_frame();
+        let template = Arc::clone(&frame.template);
+        let pc = frame.pc;
+        self.run_loop(entry, template, pc)
+    }
+
+    /// [`Context::run`] for a generator frame just resumed on top, taking
+    /// `start` as the outcome of its current instruction instead of
+    /// running it: a generator resumed at a `yield` continues as `next`,
+    /// `throw` or `return` has it.
+    #[inline(never)]
+    pub(crate) fn run_resumed(&mut self, entry: usize, start: JsResult<Flow>) -> JsResult<Value> {
+        let frame = self.current_frame();
         let mut template = Arc::clone(&frame.template);
         let mut pc = frame.pc;
+        if let Some(done) = self.continue_slow(entry, start, &mut template, &mut pc) {
+            return done;
+        }
+        self.run_loop(entry, template, pc)
+    }
+
+    /// The loop of [`Context::run`], from `pc` of `template` in the top
+    /// frame.
+    #[inline(always)]
+    fn run_loop(
+        &mut self,
+        entry: usize,
+        mut template: Arc<FunctionTemplate>,
+        mut pc: usize,
+    ) -> JsResult<Value> {
         loop {
             // Kept current so that code re-entered from this instruction
             // (and the unwinder) sees where every frame is.
@@ -879,33 +938,6 @@ impl Context {
                     template = Arc::clone(&self.current_frame().template);
                     pc = 0;
                 }
-                Ok(Flow::Return) => {
-                    let value = self.pop();
-                    let frame = self.pop_frame();
-                    let value = if frame.construct && !value.is_object() {
-                        frame.this
-                    } else {
-                        value
-                    };
-                    if self.vm.frames.len() == entry {
-                        return Ok(value);
-                    }
-                    self.push(value);
-                    let caller = self.current_frame();
-                    template = Arc::clone(&caller.template);
-                    pc = caller.pc + 1;
-                }
-                Ok(Flow::Halt) => {
-                    let frame = self.current_frame();
-                    let value = if self.vm.stack.len() > frame.stack_base {
-                        *self.vm.stack.last().expect("a completion value")
-                    } else {
-                        Value::UNDEFINED
-                    };
-                    self.pop_frame();
-                    debug_assert_eq!(self.vm.frames.len(), entry, "Halt ends the entry frame");
-                    return Ok(value);
-                }
                 Err(Thrown) => {
                     let Some(target) = self.unwind(entry) else {
                         return Err(Thrown);
@@ -913,8 +945,105 @@ impl Context {
                     template = Arc::clone(&self.current_frame().template);
                     pc = target;
                 }
+                // Returns, generators and the end of the script, out of
+                // line, keeping this frame, which every call from native
+                // code repeats, small.
+                flow => {
+                    if let Some(done) = self.continue_slow(entry, flow, &mut template, &mut pc) {
+                        return done;
+                    }
+                }
             }
         }
+    }
+
+    /// Acts on the outcome `flow` of the instruction at `pc` of `template`,
+    /// moving both to what runs next, or returns the result of the run
+    /// that `entry` began when it ends.
+    #[inline(never)]
+    fn continue_slow(
+        &mut self,
+        entry: usize,
+        flow: JsResult<Flow>,
+        template: &mut Arc<FunctionTemplate>,
+        pc: &mut usize,
+    ) -> Option<JsResult<Value>> {
+        match flow {
+            Ok(Flow::Next) => *pc += 1,
+            Ok(Flow::Jump(target)) => *pc = target,
+            Ok(Flow::Enter) => {
+                *template = Arc::clone(&self.current_frame().template);
+                *pc = 0;
+            }
+            Ok(Flow::Return) => {
+                let mut value = self.pop();
+                if self.current_frame().generator.is_some() {
+                    // A generator's return is its last result (ES2015
+                    // 25.3.3.1 step 10), made in its realm, before its
+                    // frame is popped.
+                    value = Value::object(crate::machine::builtins::iterator::iter_result(
+                        self, value, true,
+                    ));
+                }
+                let frame = self.pop_frame();
+                let value = if frame.construct && !value.is_object() {
+                    frame.this
+                } else {
+                    value
+                };
+                return self.return_to_caller(entry, value, template, pc);
+            }
+            Ok(Flow::Switch) => {
+                // A generator was resumed above the running frame.
+                let frame = self.current_frame();
+                *template = Arc::clone(&frame.template);
+                *pc = frame.pc;
+            }
+            Ok(Flow::Suspend(value)) => {
+                // The frame is gone, as after a return.
+                return self.return_to_caller(entry, value, template, pc);
+            }
+            Ok(Flow::Halt) => {
+                let frame = self.current_frame();
+                let value = if self.vm.stack.len() > frame.stack_base {
+                    *self.vm.stack.last().expect("a completion value")
+                } else {
+                    Value::UNDEFINED
+                };
+                self.pop_frame();
+                debug_assert_eq!(self.vm.frames.len(), entry, "Halt ends the entry frame");
+                return Some(Ok(value));
+            }
+            Err(Thrown) => {
+                let Some(target) = self.unwind(entry) else {
+                    return Some(Err(Thrown));
+                };
+                *template = Arc::clone(&self.current_frame().template);
+                *pc = target;
+            }
+        }
+        None
+    }
+
+    /// Gives `value`, the result of the frame just popped or suspended, to
+    /// its caller, which continues after its call, or ends the run when
+    /// that frame was the run's entry.
+    #[inline(always)]
+    fn return_to_caller(
+        &mut self,
+        entry: usize,
+        value: Value,
+        template: &mut Arc<FunctionTemplate>,
+        pc: &mut usize,
+    ) -> Option<JsResult<Value>> {
+        if self.vm.frames.len() == entry {
+            return Some(Ok(value));
+        }
+        self.push(value);
+        let caller = self.current_frame();
+        *template = Arc::clone(&caller.template);
+        *pc = caller.pc + 1;
+        None
     }
 
     /// Handles an exception raised at the `pc` saved in the top frame (see
@@ -943,6 +1072,8 @@ impl Context {
                     .copied();
                 if let Some(handler) = handler {
                     let depth = frame.stack_base + self.handler_depth(&handler);
+                    // A `yield*` delegating inline was left by the throw.
+                    self.vm.frames.last_mut().expect("a frame").delegating = None;
                     self.vm.stack.truncate(depth);
                     // The value moves from the pending exception (a root)
                     // to the register or the stack (roots) without a
@@ -1107,7 +1238,7 @@ impl Context {
 
     /// `Return` of the value on top of the stack, at the running frame's
     /// `pc`: through the innermost enclosing `finally` block, if any.
-    fn op_return(&mut self, template: &FunctionTemplate) -> Flow {
+    pub(crate) fn op_return(&mut self, template: &FunctionTemplate) -> Flow {
         let frame = self.current_frame();
         let Some(handler) = Self::finally_handler(template, frame.pc, None) else {
             return Flow::Return;
@@ -1481,6 +1612,9 @@ impl Context {
             }
             OpCode::Nop => {}
             OpCode::Halt => return Ok(Flow::Halt),
+            OpCode::GeneratorStart => return self.op_generator_start(),
+            OpCode::Yield => return Ok(self.op_yield()),
+            OpCode::YieldDelegate => return self.op_yield_delegate(template),
 
             OpCode::Call | OpCode::New => {
                 // Insert the `this` slot under the callee: `undefined` for a
@@ -2146,22 +2280,22 @@ impl Context {
         }
     }
 
-    fn push(&mut self, v: Value) {
+    pub(crate) fn push(&mut self, v: Value) {
         self.vm.stack.push(v);
     }
 
-    fn pop(&mut self) -> Value {
+    pub(crate) fn pop(&mut self) -> Value {
         debug_assert!(self.vm.stack.len() > self.current_frame().stack_base);
         self.vm.stack.pop().expect("operand stack underflow")
     }
 
-    fn pop_n(&mut self, n: usize) {
+    pub(crate) fn pop_n(&mut self, n: usize) {
         let len = self.vm.stack.len();
         self.vm.stack.truncate(len - n);
     }
 
     /// The operand `depth` slots below the top (0 is the top).
-    fn peek(&self, depth: usize) -> Value {
+    pub(crate) fn peek(&self, depth: usize) -> Value {
         self.vm.stack[self.vm.stack.len() - 1 - depth]
     }
 

@@ -1760,3 +1760,68 @@ fn test_computed_keys_name_their_functions_at_run_time() {
     assert!(!opcodes(&compile_ok("var k; ({ [k]: 1 });")).contains(&OpCode::SetFunctionName));
     assert!(opcodes(&compile_ok("({ __proto__: null });")).contains(&OpCode::SetPrototypeLiteral));
 }
+
+#[test]
+fn test_generator_bodies_start_suspended_after_their_prologue() {
+    let bytecode = compile_ok("function* g(a = 1) { var b; yield a; yield* b; }");
+    let template = &templates(&bytecode)[0];
+    assert_eq!(template.kind, TemplateKind::Generator);
+    let ops = opcodes(&template.code);
+    let start = ops
+        .iter()
+        .position(|op| *op == OpCode::GeneratorStart)
+        .expect("a GeneratorStart");
+    assert_eq!(
+        ops.iter()
+            .filter(|op| **op == OpCode::GeneratorStart)
+            .count(),
+        1
+    );
+    let first_yield = ops
+        .iter()
+        .position(|op| *op == OpCode::Yield)
+        .expect("a Yield");
+    assert!(start < first_yield);
+    // `yield* e` is `e; GetIterator; LoadUndefined; YieldDelegate`.
+    let delegate = ops
+        .iter()
+        .position(|op| *op == OpCode::YieldDelegate)
+        .expect("a YieldDelegate");
+    assert_eq!(
+        &ops[delegate - 2..=delegate],
+        &[
+            OpCode::GetIterator,
+            OpCode::LoadUndefined,
+            OpCode::YieldDelegate
+        ]
+    );
+    // Plain functions and generator-free code have none of them.
+    let plain = compile_ok("function f() { var yield = 1; return yield; }");
+    let ops = opcodes(&templates(&plain)[0].code);
+    assert!(!ops.contains(&OpCode::GeneratorStart));
+    assert!(!ops.contains(&OpCode::Yield));
+}
+
+#[test]
+fn test_generator_declaration_rules() {
+    for src in [
+        "if (1) function* g() {}",
+        "while (0) function* g() {}",
+        "l: function* g() {}",
+        "{ function* g() {} var g; }",
+        "{ function* g() {} function g() {} }",
+        "'use strict'; { function* g() {} function* g() {} }",
+    ] {
+        assert!(
+            matches!(compile_source(src), Err(Error::SyntaxError(_))),
+            "{src}"
+        );
+    }
+    for src in [
+        "function* g() {} function* g() {}",
+        "{ function f() {} function f() {} }",
+        "function f() { function* g() {} var g; }",
+    ] {
+        assert!(compile_source(src).is_ok(), "{src}");
+    }
+}
