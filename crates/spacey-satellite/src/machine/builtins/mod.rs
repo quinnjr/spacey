@@ -45,6 +45,7 @@ pub(crate) mod json;
 pub(crate) mod math;
 pub(crate) mod number;
 pub(crate) mod object;
+pub(crate) mod promise;
 pub(crate) mod regexp;
 pub(crate) mod string;
 pub(crate) mod string_es2015;
@@ -67,6 +68,7 @@ pub(crate) fn install(cx: &mut Context) {
     iterator::install(cx);
     generator::install(cx);
     collection::install(cx);
+    promise::install(cx);
     math::install(cx);
     json::install(cx);
     date::install(cx);

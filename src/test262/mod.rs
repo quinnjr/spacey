@@ -19,7 +19,9 @@
 //!
 //! The `$262` host object is native (see [`host`]): `evalScript` runs its
 //! source as a separate script, `createRealm` makes a new realm with its
-//! own `$262`, and `gc` collects.
+//! own `$262`, and `gc` collects. An `async` test also gets
+//! `doneprintHandle.js` and a host `print`; after it runs, and its jobs
+//! have run, it passes when it printed `Test262:AsyncTestComplete`.
 //! A file of known failures (`--expect`) makes the run fail only on new
 //! failures and reports the ones that started passing, so the pass rate can
 //! be tracked as it improves.
@@ -265,8 +267,6 @@ pub enum SkipReason {
     NotEs2015,
     /// The test is a module.
     Module,
-    /// The test is asynchronous.
-    Async,
     /// The test needs shared memory and blocking agents.
     CanBlock,
 }
@@ -277,7 +277,6 @@ impl fmt::Display for SkipReason {
             SkipReason::NotEs5 => "not an ES5 test",
             SkipReason::NotEs2015 => "needs a feature outside ES2015",
             SkipReason::Module => "module",
-            SkipReason::Async => "async",
             SkipReason::CanBlock => "needs blocking agents",
         })
     }
@@ -405,9 +404,6 @@ pub fn skip_reason(meta: &Metadata, subset: Subset) -> Option<SkipReason> {
     if meta.has_flag("module") {
         return Some(SkipReason::Module);
     }
-    if meta.has_flag("async") {
-        return Some(SkipReason::Async);
-    }
     if meta.has_flag("CanBlockIsTrue") {
         return Some(SkipReason::CanBlock);
     }
@@ -466,6 +462,10 @@ pub fn build_source(
         source.push_str(harness.get(name)?);
         source.push('\n');
     }
+    if meta.has_flag("async") {
+        source.push_str(harness.get("doneprintHandle.js")?);
+        source.push('\n');
+    }
     for name in &meta.includes {
         source.push_str(harness.get(name)?);
         source.push('\n');
@@ -485,6 +485,7 @@ fn error_name(error: &Error) -> String {
         Error::Io(_) => "IoError".to_owned(),
         Error::Thrown(text) => text.split(':').next().unwrap_or(text).trim().to_owned(),
         Error::Terminated => "Terminated".to_owned(),
+        Error::UnhandledRejection(_) => "UnhandledRejection".to_owned(),
     }
 }
 
@@ -561,8 +562,9 @@ type Slot = Mutex<Option<(Instant, InterruptHandle)>>;
 fn evaluate(meta: &Metadata, source: &str, prelude: usize, slot: &Slot) -> Outcome {
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut engine = Engine::new();
-        engine.context().scope(|s| {
+        let printed = engine.context().scope(|s| {
             host::install(s);
+            host::install_print(s)
         });
         let handle = engine.context().interrupt_handle();
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), handle));
@@ -579,7 +581,24 @@ fn evaluate(meta: &Metadata, source: &str, prelude: usize, slot: &Slot) -> Outco
             Err(e) => Outcome::Fail(format!("the harness does not parse: {e}")),
             Ok(()) => {
                 let early = engine.check(source);
-                judge(meta, early, || engine.eval(source).map(drop))
+                judge(meta, early, || {
+                    // `eval` runs the jobs too, so an asynchronous test has
+                    // finished, or never will, when it returns.
+                    engine.eval(source)?;
+                    if !meta.has_flag("async") {
+                        return Ok(());
+                    }
+                    let line = engine.scope(|s| host::printed_line(s, &printed));
+                    match line.as_deref() {
+                        Some(host::ASYNC_COMPLETE) => Ok(()),
+                        Some(line) if line.starts_with(host::ASYNC_FAILURE) => {
+                            Err(Error::Thrown(line[host::ASYNC_FAILURE.len()..].to_owned()))
+                        }
+                        _ => Err(Error::Thrown(
+                            "Test262Error: the asynchronous test did not call $DONE".to_owned(),
+                        )),
+                    }
+                })
             }
         };
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;

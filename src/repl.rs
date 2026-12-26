@@ -644,6 +644,8 @@ enum CommandResult {
 fn new_engine() -> Engine {
     let mut engine = Engine::new();
     engine.set_replace_lexicals(true);
+    // An unhandled rejection is reported like an uncaught exception.
+    engine.set_unhandled_rejection_errors(true);
     engine
 }
 

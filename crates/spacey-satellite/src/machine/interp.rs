@@ -408,7 +408,8 @@ fn compile_error_message(error: &Error) -> &str {
         | Error::RangeError(m)
         | Error::InternalError(m)
         | Error::Io(m)
-        | Error::Thrown(m) => m,
+        | Error::Thrown(m)
+        | Error::UnhandledRejection(m) => m,
         Error::Terminated => "terminated",
     }
 }

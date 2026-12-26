@@ -103,7 +103,8 @@ async fn run_file(path: &str) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let engine = AsyncEngine::new();
+    // A rejection nobody handled fails the run, as an uncaught exception does.
+    let engine = AsyncEngine::with_setup(|e| e.set_unhandled_rejection_errors(true));
 
     match engine.eval_file(path).await {
         Ok(_) => ExitCode::SUCCESS,
@@ -134,7 +135,7 @@ async fn run_test262(args: Vec<String>) -> ExitCode {
 
 /// Evaluate JavaScript code from command line asynchronously.
 async fn run_eval(code: &str) -> ExitCode {
-    let engine = AsyncEngine::new();
+    let engine = AsyncEngine::with_setup(|e| e.set_unhandled_rejection_errors(true));
 
     match engine.eval(code).await {
         Ok(value) => {

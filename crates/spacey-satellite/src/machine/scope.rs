@@ -55,6 +55,7 @@ mod function;
 mod global;
 mod host_root;
 mod interface;
+mod jobs;
 mod object;
 mod view;
 
@@ -66,6 +67,7 @@ pub use function::{Args, HostFn};
 pub use global::{GlobalHandle, PinnedKey, WeakHandle};
 pub use host_root::{AnyHostRef, COLLECTED, HostRef, HostRoot};
 pub use interface::{AccessorSpec, ConstantSpec, ConstantValue, MethodSpec, RegistrySlot};
+pub use jobs::PromiseStatus;
 pub use object::{Descriptor, IntoKey, Key};
 pub use view::{HostView, ViewFn, exact_view};
 

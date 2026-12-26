@@ -35,6 +35,7 @@ use crate::machine::builtins::iterator::{ArrayIteratorData, StringIteratorData};
 use crate::machine::collection::{CollectionIteratorData, MapData, WeakMapData};
 use crate::machine::generator::GeneratorData;
 use crate::machine::heap::{Marks, report_external_growth};
+use crate::machine::promise::{PromiseData, PromiseRecord};
 use crate::machine::regex::Regex;
 use crate::machine::{
     ArgumentsData, ErrorData, FunctionData, Gc, HostData, JsString, PropertyDescriptor,
@@ -112,6 +113,11 @@ pub(crate) enum ObjectKind {
     WeakSet(Box<WeakMapData>),
     /// A `Map` or `Set` iterator (ES2015 23.1.5, 23.2.5).
     CollectionIterator(Box<CollectionIteratorData>),
+    /// A promise (ES2015 25.4.6).
+    Promise(Box<PromiseData>),
+    /// State the promise built-ins share between functions they make,
+    /// never seen by script.
+    PromiseRecord(Box<PromiseRecord>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -882,6 +888,8 @@ impl Trace for Object {
             Ok(ObjectKind::Generator(g)) => g.heap_size(),
             Ok(ObjectKind::Map(m) | ObjectKind::Set(m)) => m.heap_size(),
             Ok(ObjectKind::WeakMap(m) | ObjectKind::WeakSet(m)) => m.heap_size(),
+            Ok(ObjectKind::Promise(p)) => p.heap_size(),
+            Ok(ObjectKind::PromiseRecord(r)) => r.heap_size(),
             Ok(ObjectKind::Error(e)) => e.origin.capacity() + e.stack.capacity(),
             Ok(ObjectKind::Host(h)) => h.heap_size(),
             Ok(ObjectKind::RegExp(r)) => r.regex.heap_size() / std::rc::Rc::strong_count(&r.regex),
@@ -920,6 +928,8 @@ impl Trace for Object {
             }
             // Their entries are ephemerons: see `trace_weak`.
             ObjectKind::WeakMap(_) | ObjectKind::WeakSet(_) => {}
+            ObjectKind::Promise(data) => data.trace(tracer),
+            ObjectKind::PromiseRecord(data) => data.trace(tracer),
             ObjectKind::Ordinary
             | ObjectKind::Array
             | ObjectKind::Error(_)

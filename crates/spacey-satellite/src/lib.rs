@@ -104,8 +104,8 @@ pub use machine::{
     AccessorSpec, AnyValue, Args, Class, ConsoleLevel, ConsoleSink, ConstantSpec, ConstantValue,
     Context, DefineHook, Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, ErrorReport, GlobalHandle,
     HostFn, HostObject, InterruptHandle, InterruptHandler, IntoKey, JsResult, Key, Kind, Local,
-    MethodSpec, Obj, OwnPropertyHook, PinnedKey, RealmHandle, RegistrySlot, Scope, ScriptLocation,
-    ScriptOrigin, Str, Sym, Thrown, Tracer, ValueType, WeakHandle, WellKnown,
+    MethodSpec, Obj, OwnPropertyHook, PinnedKey, PromiseStatus, RealmHandle, RegistrySlot, Scope,
+    ScriptLocation, ScriptOrigin, Str, Sym, Thrown, Tracer, ValueType, WeakHandle, WellKnown,
 };
 
 #[cfg(feature = "async")]
@@ -220,6 +220,9 @@ impl std::fmt::Display for OwnedValue {
 /// ```
 pub struct Engine {
     context: Context,
+    /// Whether a rejection left unhandled after a script's jobs is the
+    /// script's error (see `Engine::set_unhandled_rejection_errors`).
+    unhandled_rejection_errors: bool,
 }
 
 impl Engine {
@@ -241,11 +244,13 @@ impl Engine {
     pub fn new() -> Engine {
         Engine {
             context: Context::new(),
+            unhandled_rejection_errors: false,
         }
     }
 
     /// Evaluates JavaScript source code as global code and returns its
     /// completion value, copied out of the engine (see [`OwnedValue`]).
+    /// Then it runs the queued jobs, as [`Engine::run_jobs`] does.
     ///
     /// # Errors
     ///
@@ -270,6 +275,10 @@ impl Engine {
     ///
     /// let mut engine = Engine::new();
     /// assert_eq!(engine.eval("2 + 2;").unwrap(), OwnedValue::Number(4.0));
+    ///
+    /// // Promise reactions run before `eval` returns.
+    /// engine.eval("var r; Promise.resolve(5).then(v => r = v);").unwrap();
+    /// assert_eq!(engine.eval("r;").unwrap(), OwnedValue::Number(5.0));
     ///
     /// assert!(matches!(engine.eval("var = ;"), Err(Error::SyntaxError(_))));
     /// assert!(matches!(engine.eval("nope;"), Err(Error::ReferenceError(_))));
@@ -422,6 +431,41 @@ impl Engine {
         self.context.scope(f)
     }
 
+    /// Runs the queued jobs (promise reactions and the jobs of
+    /// [`Scope::enqueue_job`]) until the queue is empty; see
+    /// [`Scope::run_jobs`]. [`Engine::eval`] and the other `eval` methods
+    /// do this after their script; embedders that run script through
+    /// [`Engine::scope`] call it themselves.
+    ///
+    /// # Errors
+    ///
+    /// The error of a job that throws, as [`Engine::eval`] reports it; the
+    /// jobs after it stay queued.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::{Engine, OwnedValue, ScriptOrigin};
+    ///
+    /// let mut engine = Engine::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// engine.scope(|s| {
+    ///     s.evaluate("var done = false; Promise.resolve().then(() => done = true);", &origin)
+    ///         .unwrap();
+    /// });
+    /// engine.run_jobs().unwrap();
+    /// assert_eq!(engine.eval("done;").unwrap(), OwnedValue::Boolean(true));
+    /// ```
+    pub fn run_jobs(&mut self) -> Result<(), Error> {
+        let rejection_errors = self.unhandled_rejection_errors;
+        let result = self.context.scope(|s| checkpoint(s, rejection_errors));
+        match result {
+            Ok(None) => Ok(()),
+            Ok(Some(error)) => Err(error),
+            Err(Thrown) => Err(self.take_error()),
+        }
+    }
+
     /// The engine's context, for its configuration (interrupts, stack
     /// limits, the console sink and the like).
     ///
@@ -490,6 +534,35 @@ impl Engine {
         self.context.replace_lexicals = replace;
     }
 
+    /// Sets whether a promise rejected with no handler, and still without
+    /// one once [`Engine::eval`] (or another `eval` method) has run the
+    /// script's jobs, makes the `eval` fail with
+    /// [`Error::UnhandledRejection`], as a shell reports it. Off by
+    /// default; an embedder with an event loop reports rejections itself
+    /// (see [`Scope::take_unhandled_rejections`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::{Engine, Error, OwnedValue};
+    ///
+    /// let mut engine = Engine::new();
+    /// assert!(engine.eval("Promise.reject(new Error('lost'));").is_ok());
+    ///
+    /// engine.set_unhandled_rejection_errors(true);
+    /// assert_eq!(
+    ///     engine.eval("Promise.reject(new Error('lost'));"),
+    ///     Err(Error::UnhandledRejection("Error: lost".to_owned()))
+    /// );
+    /// // A handler added by the script's jobs counts.
+    /// let src = "Promise.reject(1).catch(() => {}); 2;";
+    /// assert_eq!(engine.eval(src).unwrap(), OwnedValue::Number(2.0));
+    /// ```
+    pub fn set_unhandled_rejection_errors(&mut self, errors: bool) {
+        self.unhandled_rejection_errors = errors;
+        self.context.scope(|s| s.set_rejection_tracking(errors));
+    }
+
     /// Runs `source` and copies its completion value out of the engine.
     fn run(&mut self, source: &str, name: &str, typescript: bool) -> Result<OwnedValue, Error> {
         self.run_with(source, name, typescript, |s, v| s.to_owned_value(v))
@@ -505,17 +578,41 @@ impl Engine {
         f: impl for<'s> FnOnce(&mut Scope<'s>, Local<'s>) -> R,
     ) -> Result<R, Error> {
         let origin = ScriptOrigin { name, line: 1 };
+        let rejection_errors = self.unhandled_rejection_errors;
         let result = self.context.scope(|s| {
-            let v = if typescript {
+            let evaluated = if typescript {
                 let v = s.cx().evaluate_typescript(source, &origin);
                 let v = v.map(|v| s.root_local(v));
-                s.boundary_then(v)?
+                s.boundary_then(v)
             } else {
-                s.evaluate(source, &origin)?
+                s.evaluate(source, &origin)
             };
-            Ok(f(s, v))
+            let v = match evaluated {
+                Ok(v) => v,
+                // A terminated script's jobs wait for the next checkpoint.
+                Err(thrown) if s.cx().is_terminated() => return Err(thrown),
+                Err(thrown) => {
+                    // HTML runs the checkpoint after a script that threw
+                    // too; the script's exception is still its error.
+                    let Some(exception) = s.cx().take_exception() else {
+                        return Err(thrown);
+                    };
+                    let exception: Local<'_, AnyValue> = s.root_local(exception);
+                    checkpoint(s, false)?;
+                    s.take_unhandled_rejections();
+                    return Err(s.throw(exception));
+                }
+            };
+            // A microtask checkpoint, as a shell has after each script.
+            Ok(match checkpoint(s, rejection_errors)? {
+                Some(error) => Err(error),
+                None => Ok(f(s, v)),
+            })
         });
-        result.map_err(|Thrown| self.take_error())
+        match result {
+            Ok(r) => r,
+            Err(Thrown) => Err(self.take_error()),
+        }
     }
 
     /// The [`Error`] for a termination: an out-of-memory termination
@@ -542,15 +639,60 @@ impl Engine {
         if self.context.was_terminated() {
             return self.termination_error();
         }
-        match report.name.as_str() {
-            "SyntaxError" => Error::SyntaxError(report.message),
-            "TypeError" => Error::TypeError(report.message),
-            "ReferenceError" => Error::ReferenceError(report.message),
-            "RangeError" => Error::RangeError(report.message),
-            "InternalError" => Error::InternalError(report.message),
-            _ => Error::Thrown(report.text()),
+        error_of_report(report)
+    }
+}
+
+/// The [`Error`] an uncaught exception's report stands for.
+fn error_of_report(report: ErrorReport) -> Error {
+    match report.name.as_str() {
+        "SyntaxError" => Error::SyntaxError(report.message),
+        "TypeError" => Error::TypeError(report.message),
+        "ReferenceError" => Error::ReferenceError(report.message),
+        "RangeError" => Error::RangeError(report.message),
+        "InternalError" => Error::InternalError(report.message),
+        _ => Error::Thrown(report.text()),
+    }
+}
+
+/// An [`Engine`]'s microtask checkpoint: runs every queued job and, with
+/// `rejection_errors`, takes the rejections left unhandled. The first job
+/// that threw is the error (the jobs after it still run); failing that,
+/// the first unhandled rejection.
+///
+/// # Errors
+///
+/// A termination, with the jobs after the one it stopped still queued.
+fn checkpoint(s: &mut Scope<'_>, rejection_errors: bool) -> JsResult<Option<Error>> {
+    let mut first = None;
+    let ran = s.cx().run_jobs_with(&mut |cx, error| {
+        if first.is_none() {
+            first = Some(error_of_report(cx.error_report(error)));
+        }
+    });
+    s.boundary_then(ran)?;
+    if rejection_errors {
+        // Only an unhandled rejection is an error; the list of those handled
+        // late is dropped, as nothing reports them.
+        s.take_handled_rejections();
+    }
+    if first.is_some() {
+        if rejection_errors {
+            s.take_unhandled_rejections();
+        }
+        return Ok(first);
+    }
+    if rejection_errors {
+        let unhandled = s.take_unhandled_rejections();
+        if let Some(&promise) = unhandled.first()
+            && let Some(PromiseStatus::Rejected(reason)) = s.promise_state(promise)
+        {
+            return Ok(Some(Error::UnhandledRejection(
+                s.error_report(reason).text(),
+            )));
         }
     }
+    Ok(None)
 }
 
 impl Default for Engine {
@@ -593,6 +735,10 @@ pub enum Error {
     Thrown(String),
     /// The script was terminated through an [`InterruptHandle`].
     Terminated,
+    /// A promise the script rejected was left with no handler, as text
+    /// like [`Error::Thrown`]'s (see
+    /// [`Engine::set_unhandled_rejection_errors`]).
+    UnhandledRejection(String),
 }
 
 impl std::fmt::Display for Error {
@@ -606,6 +752,7 @@ impl std::fmt::Display for Error {
             Error::Io(msg) => write!(f, "IOError: {}", msg),
             Error::Thrown(msg) => write!(f, "Uncaught {}", msg),
             Error::Terminated => f.write_str("Terminated: the script was terminated"),
+            Error::UnhandledRejection(msg) => write!(f, "Uncaught (in promise) {}", msg),
         }
     }
 }

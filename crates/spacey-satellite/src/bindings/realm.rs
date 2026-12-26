@@ -144,7 +144,9 @@ impl From<Error> for ScriptError {
             Error::InternalError(message) | Error::Io(message) => {
                 (ScriptErrorKind::Internal, message)
             }
-            Error::Thrown(message) => (ScriptErrorKind::Thrown, message),
+            Error::Thrown(message) | Error::UnhandledRejection(message) => {
+                (ScriptErrorKind::Thrown, message)
+            }
             Error::Terminated => (
                 ScriptErrorKind::Terminated,
                 "the script was terminated".to_owned(),

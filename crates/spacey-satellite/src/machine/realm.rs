@@ -181,11 +181,14 @@ pub(crate) enum Intrinsic {
     /// `RegExp.prototype.exec`, which RegExpExec runs directly when a
     /// `RegExp`'s `exec` is still it.
     RegExpProtoExec,
+    /// `Promise` and `Promise.prototype` (ES2015 25.4).
+    Promise,
+    PromisePrototype,
 }
 
 impl Intrinsic {
     /// The last variant; the table has one entry per variant up to it.
-    const LAST: Intrinsic = Intrinsic::RegExpProtoExec;
+    const LAST: Intrinsic = Intrinsic::PromisePrototype;
     /// The number of intrinsics.
     const COUNT: usize = Intrinsic::LAST as usize + 1;
 

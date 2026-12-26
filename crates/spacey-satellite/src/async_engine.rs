@@ -158,6 +158,31 @@ impl AsyncEngine {
     /// drop(engine);
     /// ```
     pub fn new() -> Self {
+        Self::with_setup(|_| {})
+    }
+
+    /// Creates an engine as [`AsyncEngine::new`] does, running `setup` on
+    /// it on its thread first, to configure it (see
+    /// [`Engine::set_unhandled_rejection_errors`], say).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the operating system cannot start a thread.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::{AsyncEngine, Error};
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let engine = AsyncEngine::with_setup(|e| e.set_unhandled_rejection_errors(true));
+    /// assert_eq!(
+    ///     engine.eval("Promise.reject(3);").await,
+    ///     Err(Error::UnhandledRejection("3".to_owned()))
+    /// );
+    /// # });
+    /// ```
+    pub fn with_setup(setup: impl FnOnce(&mut Engine) + Send + 'static) -> Self {
         let (jobs, queue) = mpsc::channel::<Job>();
         let (handle_tx, handle_rx) = mpsc::channel();
         let closing = Arc::new(AtomicBool::new(false));
@@ -168,6 +193,7 @@ impl AsyncEngine {
             .name("spacey-engine".to_owned())
             .spawn(move || {
                 let mut engine = Engine::new();
+                setup(&mut engine);
                 let _ = handle_tx.send(engine.context().interrupt_handle());
 
                 for job in queue {
