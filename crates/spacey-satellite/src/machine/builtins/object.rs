@@ -263,6 +263,7 @@ pub(crate) fn class_of(o: Gc<Object>) -> &'static str {
         | ObjectKind::CollectionIterator(_)
         | ObjectKind::Promise(_)
         | ObjectKind::PromiseRecord(_)
+        | ObjectKind::ModuleRecord(_)
         | ObjectKind::ArrayBuffer(_)
         | ObjectKind::TypedArray(_)
         | ObjectKind::DataView(_) => "Object",
@@ -472,7 +473,9 @@ pub(crate) fn set_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> Js
     if !cx.prevent_extensions(o)? {
         return Err(type_error(cx, "Cannot prevent extensions of this object"));
     }
-    if is_proxy(o) {
+    // A module namespace too: its exports come from its hooks, and refuse
+    // to become read-only.
+    if is_proxy(o) || Context::is_module_namespace(o) {
         cx.root_scope(|cx| {
             cx.root(Value::object(o));
             let keys = cx.own_keys(o)?;
@@ -531,7 +534,7 @@ fn test_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> JsResult<Val
     if cx.is_extensible(o)? {
         return Ok(Value::FALSE);
     }
-    if is_proxy(o) {
+    if is_proxy(o) || Context::is_module_namespace(o) {
         return cx.root_scope(|cx| {
             cx.root(Value::object(o));
             let keys = cx.own_keys(o)?;

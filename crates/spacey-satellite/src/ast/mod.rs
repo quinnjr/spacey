@@ -11,6 +11,68 @@ pub struct Program {
     pub body: Vec<Statement>,
 }
 
+/// A module (ES2015 15.2): its statements, with each `export` taken off
+/// its declaration and each `import` removed, and the entries ParseModule
+/// (15.2.1.16.1) records.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Module {
+    /// The statements, in order. `export default` of an expression is a
+    /// `let` of the hidden name [`DEFAULT_BINDING`]; of an anonymous
+    /// function or class, a declaration of that name.
+    pub body: Vec<Statement>,
+    /// The module specifiers it requests, each once, in source order
+    /// (`[[RequestedModules]]`).
+    pub requests: Vec<String>,
+    /// `[[ImportEntries]]`.
+    pub imports: Vec<ImportEntry>,
+    /// `[[LocalExportEntries]]`: exports of the module's own bindings.
+    pub local_exports: Vec<ExportEntry>,
+    /// `[[IndirectExportEntries]]`: names exported from another module.
+    pub indirect_exports: Vec<ExportEntry>,
+    /// `[[StarExportEntries]]`: `export * from` requests.
+    pub star_exports: Vec<ExportEntry>,
+}
+
+/// The binding `export default` of an expression or an anonymous
+/// function or class declares (ES2015 15.2.3.5): no code can name it.
+pub const DEFAULT_BINDING: &str = "*default*";
+
+/// What an import binds (ES2015 Table 39 `[[ImportName]]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportName {
+    /// The export of this name.
+    Name(String),
+    /// The module's namespace object (`import * as ns`).
+    Namespace,
+}
+
+/// An ImportEntry Record (ES2015 Table 39).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportEntry {
+    /// The specifier of the module imported from.
+    pub module_request: String,
+    /// What is imported.
+    pub import_name: ImportName,
+    /// The local binding.
+    pub local_name: String,
+}
+
+/// An ExportEntry Record (ES2015 Table 41).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportEntry {
+    /// The name exported; `None` for `export *`.
+    pub export_name: Option<String>,
+    /// The module exported from; `None` for a local export.
+    pub module_request: Option<String>,
+    /// The name of the other module's export; `None` for a local export,
+    /// for `export *`, and for an indirect export of the other module's
+    /// namespace object (`export * as ns from`, or `import * as ns` then
+    /// `export { ns }`; ES2020's `all`).
+    pub import_name: Option<String>,
+    /// The local binding exported; `None` for an indirect export.
+    pub local_name: Option<String>,
+}
+
 /// An identifier.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Identifier {

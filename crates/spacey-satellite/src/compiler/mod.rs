@@ -15,4 +15,4 @@ pub use bytecode::{
     BindingFlags, Bytecode, Capture, Constant, EvalBinding, EvalScope, FunctionTemplate,
     GlobalDeclarations, Handler, Instruction, OpCode, Operand, TemplateKind, TemplateStrings,
 };
-pub use codegen::Compiler;
+pub use codegen::{CompiledModule, Compiler, ModuleBindingKind};

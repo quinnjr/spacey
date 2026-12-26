@@ -159,6 +159,8 @@ fn test_modes_follow_flags() {
     assert_eq!(modes(&meta("flags: [onlyStrict]")), [Mode::Strict]);
     assert_eq!(modes(&meta("flags: [noStrict]")), [Mode::Sloppy]);
     assert_eq!(modes(&meta("flags: [raw, noStrict]")), [Mode::Raw]);
+    assert_eq!(modes(&meta("flags: [module]")), [Mode::Module]);
+    assert_eq!(Mode::Module.to_string(), "module");
     assert_eq!(Mode::Sloppy.to_string(), "sloppy");
     assert_eq!(Mode::Strict.to_string(), "strict");
     assert_eq!(Mode::Raw.to_string(), "raw");
@@ -166,10 +168,7 @@ fn test_modes_follow_flags() {
 
 #[test]
 fn test_skip_reason_filters_unsupported_and_non_es5_tests() {
-    assert_eq!(
-        skip_reason(&meta("flags: [module]"), Subset::All),
-        Some(SkipReason::Module)
-    );
+    assert_eq!(skip_reason(&meta("flags: [module]"), Subset::All), None);
     assert_eq!(skip_reason(&meta("flags: [async]"), Subset::All), None);
     assert_eq!(
         skip_reason(&meta("flags: [CanBlockIsTrue]"), Subset::All),
@@ -186,7 +185,6 @@ fn test_skip_reason_filters_unsupported_and_non_es5_tests() {
     );
     assert_eq!(skip_reason(&meta("es5id: 1"), Subset::Es5), None);
     assert_eq!(SkipReason::NotEs5.to_string(), "not an ES5 test");
-    assert_eq!(SkipReason::Module.to_string(), "module");
     assert_eq!(SkipReason::CanBlock.to_string(), "needs blocking agents");
 }
 
@@ -208,7 +206,7 @@ fn test_skip_reason_es2015_accepts_only_es2015_features() {
         es2015("features: [tail-call-optimization]"),
         Some(SkipReason::NotEs2015)
     );
-    assert_eq!(es2015("flags: [module]"), Some(SkipReason::Module));
+    assert_eq!(es2015("flags: [module]"), None);
     assert_eq!(
         SkipReason::NotEs2015.to_string(),
         "needs a feature outside ES2015"
@@ -259,6 +257,19 @@ fn test_build_source_orders_harness_and_mode() {
     assert_eq!(
         build_source(&harness, &meta, "TEST", Mode::Raw).unwrap(),
         "TEST"
+    );
+    // A module test's script is the harness alone.
+    let module = build_source(&harness, &meta, "TEST", Mode::Module).unwrap();
+    assert!(module.contains("function double") && !module.contains("TEST"));
+    assert_eq!(
+        build_source(
+            &harness,
+            &self::meta("flags: [module, raw]"),
+            "TEST",
+            Mode::Module
+        )
+        .unwrap(),
+        ""
     );
 
     let missing = build_source(
@@ -393,7 +404,23 @@ fn test_run_tests_judges_each_mode() {
         "flags: [raw]",
         "if (typeof assert !== 'undefined') { throw 1; }",
     );
-    checkout.test("module.js", "flags: [module]", "");
+    // Module tests run after the harness, importing from their directory.
+    checkout.write("test/module_FIXTURE.js", "export var v = 1;\n");
+    checkout.test(
+        "module.js",
+        "flags: [module]",
+        "import { v } from './module_FIXTURE.js';\nassert.sameValue(v, 1);\nassert.sameValue(this, undefined);",
+    );
+    checkout.test(
+        "module-resolution.js",
+        "negative:\n  phase: resolution\n  type: SyntaxError\nflags: [module]",
+        "$DONOTEVALUATE();\nimport { nope } from './module_FIXTURE.js';",
+    );
+    checkout.test(
+        "module-parse.js",
+        "negative:\n  phase: parse\n  type: SyntaxError\nflags: [module]",
+        "$DONOTEVALUATE();\nvar await;",
+    );
     checkout.test("bad.js", "negative:\n  phase: early\n  type: E", "");
     checkout.test("missing-include.js", "includes: [nope.js]", "");
     checkout.test("loop.js", "flags: [noStrict]", "while (true) {}");
@@ -451,8 +478,14 @@ fn test_run_tests_judges_each_mode() {
         matches!(&outcomes["test/early-runtime.js (sloppy)"], Outcome::Fail(m)
         if m.starts_with("early error: "))
     );
-    assert_eq!(report.skipped[&SkipReason::Module], 1);
-    assert_eq!(report.passed(), 8);
+    assert_eq!(outcomes["test/module.js (module)"], Outcome::Pass);
+    assert_eq!(
+        outcomes["test/module-resolution.js (module)"],
+        Outcome::Pass
+    );
+    assert_eq!(outcomes["test/module-parse.js (module)"], Outcome::Pass);
+    assert!(report.skipped.is_empty());
+    assert_eq!(report.passed(), 11);
     assert_eq!(report.failures().len(), 9);
     let keys: Vec<_> = report.failures().iter().map(|f| f.key()).collect();
     let mut sorted = keys.clone();
@@ -464,7 +497,7 @@ fn test_run_tests_judges_each_mode() {
     let (es5_outcomes, es5_report) = run_all(&checkout, &es5);
     // bad.js fails on its frontmatter before it can be filtered.
     assert_eq!(es5_outcomes.len(), 7);
-    assert_eq!(es5_report.skipped[&SkipReason::NotEs5], 8);
+    assert_eq!(es5_report.skipped[&SkipReason::NotEs5], 11);
 }
 
 #[test]

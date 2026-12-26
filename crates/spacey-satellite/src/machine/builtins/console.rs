@@ -292,6 +292,9 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
     if seen.contains(&o) {
         return "[Circular]".to_owned();
     }
+    if Context::is_module_namespace(o) {
+        return display_namespace(cx, o, depth, seen);
+    }
     enum Shape {
         Array,
         Plain,
@@ -329,7 +332,8 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         | ObjectKind::WeakSet(_)
         | ObjectKind::CollectionIterator(_)
         | ObjectKind::Promise(_)
-        | ObjectKind::PromiseRecord(_) => Shape::Plain,
+        | ObjectKind::PromiseRecord(_)
+        | ObjectKind::ModuleRecord(_) => Shape::Plain,
         // Shown without running a trap.
         ObjectKind::Proxy(_) => Shape::Text("Proxy {}".to_owned()),
         ObjectKind::ArrayBuffer(data) => Shape::Text(format!(
@@ -440,6 +444,40 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
             }
         }
     }
+}
+
+/// A module namespace, shown from its bindings: its exports are not
+/// properties `display` could read.
+fn display_namespace(
+    cx: &mut Context,
+    ns: Gc<Object>,
+    depth: usize,
+    seen: &mut Vec<Gc<Object>>,
+) -> String {
+    if depth > MAX_DEPTH {
+        return "[Module]".to_owned();
+    }
+    seen.push(ns);
+    let mut items = Vec::new();
+    for (key, value) in crate::machine::module::namespace_entries(cx, ns) {
+        if items.len() == MAX_ENTRIES {
+            items.push("...".to_owned());
+            break;
+        }
+        let name = match key {
+            PropertyKey::String(s) => s.to_rust_string_lossy(),
+            PropertyKey::Index(i) => i.to_string(),
+            PropertyKey::Symbol(_) => continue,
+        };
+        let text = if value == Value::UNINITIALIZED {
+            "<uninitialized>".to_owned()
+        } else {
+            display(cx, value, depth + 1, seen)
+        };
+        items.push(format!("{name}: {text}"));
+    }
+    seen.pop();
+    format!("[Module] {{{}}}", items.join(", "))
 }
 
 #[cfg(test)]
@@ -610,6 +648,34 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "m\nInfo: m\nWarning: m\nm\nDebug: m\n"
+        );
+    }
+
+    #[test]
+    fn test_console_shows_module_namespaces() {
+        use crate::machine::{LoadedModule, ScriptOrigin};
+        let (mut cx, log) = context_with_sink();
+        let lib = "import * as self from 'lib'; console.log(self); export let a = 1; export let b;";
+        cx.set_module_loader(Box::new(move |_referrer, specifier| {
+            Ok(LoadedModule {
+                name: specifier.to_owned(),
+                source: lib.to_owned(),
+            })
+        }));
+        let origin = ScriptOrigin {
+            name: "main.js",
+            line: 1,
+        };
+        let main = "import * as ns from 'lib'; console.log(ns); console.log({ ns });";
+        cx.evaluate_module(main, &origin).unwrap();
+        let lines: Vec<String> = log.borrow().iter().map(|(_, text)| text.clone()).collect();
+        assert_eq!(
+            lines,
+            [
+                "[Module] {a: <uninitialized>, b: <uninitialized>}",
+                "[Module] {a: 1, b: undefined}",
+                "{ns: [Module] {a: 1, b: undefined}}",
+            ]
         );
     }
 }

@@ -400,7 +400,7 @@ pub(crate) enum Flow {
 }
 
 /// The message of a parse or compile error, without its kind prefix.
-fn compile_error_message(error: &Error) -> &str {
+pub(crate) fn compile_error_message(error: &Error) -> &str {
     match error {
         Error::SyntaxError(m)
         | Error::TypeError(m)
@@ -693,7 +693,7 @@ impl Context {
     /// Throws a `SyntaxError` with `message` for code compiled from
     /// `origin`. Parse errors carry no position: the error reports the
     /// code's start.
-    fn throw_syntax_error_at(&mut self, message: &str, origin: &ScriptOrigin) -> Thrown {
+    pub(crate) fn throw_syntax_error_at(&mut self, message: &str, origin: &ScriptOrigin) -> Thrown {
         let error = self.new_error(ErrorKind::Syntax, message);
         if let ObjectKind::Error(data) = &mut *error.kind_mut() {
             data.origin = origin.name.to_owned();

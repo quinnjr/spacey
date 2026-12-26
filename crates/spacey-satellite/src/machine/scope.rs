@@ -57,6 +57,7 @@ mod global;
 mod host_root;
 mod interface;
 mod jobs;
+mod module;
 mod object;
 mod view;
 

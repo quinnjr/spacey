@@ -104,9 +104,10 @@ pub use machine::{
     AccessorSpec, AnyValue, Args, Class, ConsoleLevel, ConsoleSink, ConstantSpec, ConstantValue,
     Context, DefineHook, Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, ErrorReport,
     ExtensibilityHook, GlobalHandle, HostFn, HostObject, InterruptHandle, InterruptHandler,
-    IntoKey, JsResult, Key, Kind, Local, MethodSpec, Obj, OwnPropertyHook, PinnedKey,
-    PromiseStatus, PrototypeHook, RealmHandle, RegistrySlot, Scope, ScriptLocation, ScriptOrigin,
-    SetPrototypeHook, Str, Sym, Thrown, Tracer, ValueType, WeakHandle, WellKnown,
+    IntoKey, JsResult, Key, Kind, LoadedModule, Local, MethodSpec, ModuleLoader, Obj,
+    OwnPropertyHook, PinnedKey, PromiseStatus, PrototypeHook, RealmHandle, RegistrySlot, Scope,
+    ScriptLocation, ScriptOrigin, SetPrototypeHook, Str, Sym, Thrown, Tracer, ValueType,
+    WeakHandle, WellKnown,
 };
 
 #[cfg(feature = "async")]
@@ -289,7 +290,7 @@ impl Engine {
     /// }
     /// ```
     pub fn eval(&mut self, source: &str) -> Result<OwnedValue, Error> {
-        self.run(source, EVAL_ORIGIN, false)
+        self.run(source, EVAL_ORIGIN, SourceMode::Script)
     }
 
     /// Parses and compiles `source` as a script without running it, so that
@@ -321,6 +322,34 @@ impl Engine {
         }
     }
 
+    /// [`Engine::check`] for module code (ES2015 15.2): parses and compiles
+    /// `source` as a module without loading or running anything.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SyntaxError`] for a module with an early error, and
+    /// [`Error::Terminated`] when the engine was interrupted.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::{Engine, Error};
+    ///
+    /// let mut engine = Engine::new();
+    /// assert!(engine.check_module("import { a } from './nowhere.js';").is_ok());
+    /// assert!(matches!(engine.check_module("export { a };"), Err(Error::SyntaxError(_))));
+    /// assert!(matches!(engine.check_module("var await;"), Err(Error::SyntaxError(_))));
+    /// // Scripts may use `await` as a name.
+    /// assert!(engine.check("var await;").is_ok());
+    /// ```
+    pub fn check_module(&mut self, source: &str) -> Result<(), Error> {
+        match self.context.check_module_syntax(source) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(Error::SyntaxError(message)),
+            Err(Thrown) => Err(self.take_error()),
+        }
+    }
+
     /// Evaluates the JavaScript file at `path`, named by its path in error
     /// reports. See [`Engine::eval`].
     ///
@@ -340,7 +369,7 @@ impl Engine {
     /// ```
     pub fn eval_file(&mut self, path: &Path) -> Result<OwnedValue, Error> {
         let source = read_source(path)?;
-        self.run(&source, &path.display().to_string(), false)
+        self.run(&source, &path.display().to_string(), SourceMode::Script)
     }
 
     /// Evaluates TypeScript source code: type annotations, interfaces, type
@@ -361,7 +390,7 @@ impl Engine {
     /// assert_eq!(v, OwnedValue::Number(4.0));
     /// ```
     pub fn eval_typescript(&mut self, source: &str) -> Result<OwnedValue, Error> {
-        self.run(source, EVAL_ORIGIN, true)
+        self.run(source, EVAL_ORIGIN, SourceMode::TypeScript)
     }
 
     /// Evaluates the file at `path` as TypeScript, whatever its extension.
@@ -383,7 +412,7 @@ impl Engine {
     /// ```
     pub fn eval_file_typescript(&mut self, path: &Path) -> Result<OwnedValue, Error> {
         let source = read_source(path)?;
-        self.run(&source, &path.display().to_string(), true)
+        self.run(&source, &path.display().to_string(), SourceMode::TypeScript)
     }
 
     /// Evaluates the file at `path` as TypeScript if its extension is `.ts`,
@@ -404,12 +433,89 @@ impl Engine {
     /// assert!(matches!(engine.eval_file_auto(missing), Err(Error::Io(_))));
     /// ```
     pub fn eval_file_auto(&mut self, path: &Path) -> Result<OwnedValue, Error> {
+        if path.extension().and_then(|e| e.to_str()) == Some("mjs") {
+            return self.eval_file_module(path);
+        }
         let source = read_source(path)?;
-        let typescript = matches!(
-            path.extension().and_then(|e| e.to_str()),
-            Some("ts" | "tsx" | "mts" | "cts")
-        );
-        self.run(&source, &path.display().to_string(), typescript)
+        let mode = match path.extension().and_then(|e| e.to_str()) {
+            Some("ts" | "tsx" | "mts" | "cts") => SourceMode::TypeScript,
+            _ => SourceMode::Script,
+        };
+        self.run(&source, &path.display().to_string(), mode)
+    }
+
+    /// Sets the hook that loads the modules a module imports (see
+    /// [`Scope::set_module_loader`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::{Engine, LoadedModule, OwnedValue};
+    ///
+    /// let mut engine = Engine::new();
+    /// engine.set_module_loader(Box::new(|_, specifier| {
+    ///     Ok(LoadedModule { name: specifier.into(), source: "export default 'loaded';".into() })
+    /// }));
+    /// engine.eval("var report = {};").unwrap();
+    /// engine.eval_module("import v from 'x'; report.v = v;", "main").unwrap();
+    /// assert_eq!(engine.eval("report.v;").unwrap(), OwnedValue::String("loaded".into()));
+    /// ```
+    pub fn set_module_loader(&mut self, loader: ModuleLoader) {
+        self.context.set_module_loader(loader);
+    }
+
+    /// Evaluates `source` as the module named `name` (see
+    /// [`Scope::evaluate_module`]), then runs a microtask checkpoint, and
+    /// returns its namespace object.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::eval`]: [`Error::SyntaxError`] for a parse or early
+    /// error or an import that resolves to nothing, [`Error::TypeError`]
+    /// from the loader.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::{Engine, Error};
+    ///
+    /// let mut engine = Engine::new();
+    /// assert!(engine.eval_module("export let x = 1;", "a.js").is_ok());
+    /// assert!(matches!(engine.eval_module("let x; let x;", "b.js"), Err(Error::SyntaxError(_))));
+    /// assert!(matches!(engine.eval_module("import 'c';", "c.js"), Err(Error::TypeError(_))));
+    /// ```
+    pub fn eval_module(&mut self, source: &str, name: &str) -> Result<OwnedValue, Error> {
+        self.run(source, name, SourceMode::Module)
+    }
+
+    /// Evaluates the file at `path` as a module, named by its canonical
+    /// path. Unless a loader was set, imports load files relative to the
+    /// importing file's directory (see [`file_module_loader`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] if the file cannot be read, otherwise as
+    /// [`Engine::eval_module`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::{Engine, Error};
+    ///
+    /// let mut engine = Engine::new();
+    /// let missing = std::path::Path::new("/no/such/file.mjs");
+    /// assert!(matches!(engine.eval_file_module(missing), Err(Error::Io(_))));
+    /// ```
+    pub fn eval_file_module(&mut self, path: &Path) -> Result<OwnedValue, Error> {
+        let source = read_source(path)?;
+        let name = std::fs::canonicalize(path)
+            .map_err(|e| Error::Io(e.to_string()))?
+            .display()
+            .to_string();
+        if self.context.module_loader.is_none() {
+            self.context.set_module_loader(file_module_loader());
+        }
+        self.run(&source, &name, SourceMode::Module)
     }
 
     /// Runs `f` with a new [`Scope`] of the engine's context; see
@@ -507,7 +613,7 @@ impl Engine {
         name: &str,
         f: impl for<'s> FnOnce(&mut Scope<'s>, Local<'s>) -> R,
     ) -> Result<R, Error> {
-        self.run_with(source, name, false, f)
+        self.run_with(source, name, SourceMode::Script, f)
     }
 
     /// Whether a script may declare again a name that an earlier script
@@ -565,8 +671,8 @@ impl Engine {
     }
 
     /// Runs `source` and copies its completion value out of the engine.
-    fn run(&mut self, source: &str, name: &str, typescript: bool) -> Result<OwnedValue, Error> {
-        self.run_with(source, name, typescript, |s, v| s.to_owned_value(v))
+    fn run(&mut self, source: &str, name: &str, mode: SourceMode) -> Result<OwnedValue, Error> {
+        self.run_with(source, name, mode, |s, v| s.to_owned_value(v))
     }
 
     /// Runs `source` and hands its completion value to `f`, or maps the
@@ -575,18 +681,20 @@ impl Engine {
         &mut self,
         source: &str,
         name: &str,
-        typescript: bool,
+        mode: SourceMode,
         f: impl for<'s> FnOnce(&mut Scope<'s>, Local<'s>) -> R,
     ) -> Result<R, Error> {
         let origin = ScriptOrigin { name, line: 1 };
         let rejection_errors = self.unhandled_rejection_errors;
         let result = self.context.scope(|s| {
-            let evaluated = if typescript {
-                let v = s.cx().evaluate_typescript(source, &origin);
-                let v = v.map(|v| s.root_local(v));
-                s.boundary_then(v)
-            } else {
-                s.evaluate(source, &origin)
+            let evaluated = match mode {
+                SourceMode::TypeScript => {
+                    let v = s.cx().evaluate_typescript(source, &origin);
+                    let v = v.map(|v| s.root_local(v));
+                    s.boundary_then(v)
+                }
+                SourceMode::Script => s.evaluate(source, &origin),
+                SourceMode::Module => s.evaluate_module(source, &origin).map(Local::value),
             };
             let v = match evaluated {
                 Ok(v) => v,
@@ -705,6 +813,47 @@ impl Default for Engine {
 /// Reads a script file, as an [`Error::Io`] on failure.
 fn read_source(path: &Path) -> Result<String, Error> {
     std::fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()))
+}
+
+/// How [`Engine`] runs source text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceMode {
+    /// A script.
+    Script,
+    /// A TypeScript script.
+    TypeScript,
+    /// A module, whose value is its namespace object.
+    Module,
+}
+
+/// A module loader that reads files: a specifier is a path relative to the
+/// directory of the importing module (whose name is its path), and a
+/// module's name is its canonical path, so each file is one module however
+/// it is reached.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_satellite::file_module_loader;
+///
+/// let mut load = file_module_loader();
+/// let error = load("/no/such/dir/main.mjs", "./dep.mjs").unwrap_err();
+/// assert!(error.starts_with("Cannot load module './dep.mjs'"), "{error}");
+/// ```
+pub fn file_module_loader() -> ModuleLoader {
+    Box::new(|referrer, specifier| {
+        let base = Path::new(referrer)
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let path = base.join(specifier);
+        let failed = |e: std::io::Error| format!("Cannot load module '{specifier}': {e}");
+        let canonical = std::fs::canonicalize(&path).map_err(failed)?;
+        let source = std::fs::read_to_string(&canonical).map_err(failed)?;
+        Ok(LoadedModule {
+            name: canonical.display().to_string(),
+            source,
+        })
+    })
 }
 
 /// Errors that can occur during JavaScript execution.
@@ -1113,6 +1262,51 @@ mod tests {
             .unwrap();
         assert_eq!(v, OwnedValue::Number(2.0));
         assert_eq!(engine.context().heap.collections() - before, js);
+    }
+
+    #[test]
+    fn test_module_files_load_relative_to_their_importer() {
+        let dir = std::env::temp_dir().join(format!("spacey-modules-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        let main = dir.join("main.mjs");
+        std::fs::write(
+            &main,
+            "import { twice } from './lib/twice.mjs'; import * as again from './lib/../lib/twice.mjs'; \
+             report.value = twice(21); report.same = again.twice === twice;",
+        )
+        .unwrap();
+        // `./helper.mjs` is relative to `lib/`, the importer's directory.
+        std::fs::write(
+            dir.join("lib/twice.mjs"),
+            "import { helper } from './helper.mjs'; export function twice(x) { return helper(x) * 2; }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("lib/helper.mjs"),
+            "export function helper(x) { return x; }",
+        )
+        .unwrap();
+        let mut engine = Engine::new();
+        engine.eval("var report = {};").unwrap();
+        assert!(engine.eval_file_auto(&main).is_ok());
+        assert_eq!(
+            engine.eval("report.value;").unwrap(),
+            OwnedValue::Number(42.0)
+        );
+        assert_eq!(
+            engine.eval("report.same;").unwrap(),
+            OwnedValue::Boolean(true)
+        );
+        // A missing import is the loader's TypeError, naming the specifier.
+        let broken = dir.join("broken.mjs");
+        std::fs::write(&broken, "import './gone.mjs';").unwrap();
+        match engine.eval_file_module(&broken) {
+            Err(Error::TypeError(message)) => {
+                assert!(message.contains("'./gone.mjs'"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

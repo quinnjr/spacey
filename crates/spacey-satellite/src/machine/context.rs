@@ -328,6 +328,13 @@ pub struct Context {
     pub(crate) out_of_memory_hook: Option<OutOfMemoryHook>,
     /// The job queue (ES2015 8.4) and the promise rejections it tracks.
     pub(crate) jobs: crate::machine::promise::JobQueue,
+    /// The host hook that loads the modules a module imports.
+    pub(crate) module_loader: Option<crate::machine::module::ModuleLoader>,
+    /// Whether a module graph is being loaded or linked: its records are
+    /// not ready to use, so no other load or link may start meanwhile.
+    pub(crate) linking_modules: bool,
+    /// Counts module evaluations, so each knows its own depth-first stack.
+    pub(crate) module_evaluations: u64,
 }
 
 /// The hook `Scope::report_exception` calls.
@@ -396,6 +403,9 @@ impl Context {
             uncaught_error_hook: None,
             out_of_memory_hook: None,
             jobs: Default::default(),
+            module_loader: None,
+            linking_modules: false,
+            module_evaluations: 0,
         };
         cx.define_global_values();
         crate::machine::builtins::install(&mut cx);
@@ -1762,6 +1772,10 @@ impl Context {
             // The hooks hold no GC values.
             uncaught_error_hook: _,
             out_of_memory_hook: _,
+            // The loader is a Rust closure without engine values.
+            module_loader: _,
+            linking_modules: _,
+            module_evaluations: _,
             jobs,
         } = self;
         let handles: &HandleTable = handles;

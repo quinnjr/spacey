@@ -5,7 +5,8 @@
 # it fixes, and no change may add one. Regenerate with --failures after a fix,
 # and remove lines the runner reports as NOW PASSING. The one exception is a
 # slice that makes the runner run tests it used to skip (slice 7 ran the
-# `async` tests): it adds those that fail for a later slice to fix.
+# `async` tests, slice 10 the `module` ones): it adds those that fail for a
+# later slice to fix.
 #
 
 test/annexB/built-ins/Date/prototype/getYear/B.2.4.js (sloppy)
@@ -1214,6 +1215,8 @@ test/language/literals/string/legacy-non-octal-escape-sequence-8-strict-explicit
 test/language/literals/string/legacy-non-octal-escape-sequence-8-strict.js (strict)
 test/language/literals/string/legacy-non-octal-escape-sequence-9-strict-explicit-pragma.js (sloppy)
 test/language/literals/string/legacy-non-octal-escape-sequence-9-strict.js (strict)
+test/language/module-code/export-default-asyncfunction-declaration-binding.js (module)
+test/language/module-code/export-default-asyncgenerator-declaration-binding.js (module)
 test/language/rest-parameters/expected-argument-count-binding-pattern-async-arrow-function.js (sloppy)
 test/language/rest-parameters/expected-argument-count-binding-pattern-async-arrow-function.js (strict)
 test/language/rest-parameters/expected-argument-count-binding-pattern-async-function.js (sloppy)

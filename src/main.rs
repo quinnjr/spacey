@@ -58,12 +58,19 @@ async fn main() -> ExitCode {
                     }
                 }
                 "--test262" => run_test262(args[2..].to_vec()).await,
+                "-m" | "--module" => match args.get(2) {
+                    Some(path) => run_file(path, true).await,
+                    None => {
+                        eprintln!("{}: {} requires a file", "Error".red().bold(), arg.cyan());
+                        ExitCode::FAILURE
+                    }
+                },
                 _ if arg.starts_with('-') => {
                     eprintln!("{}: unknown option '{}'", "Error".red().bold(), arg.cyan());
                     eprintln!("Use {} for usage information", "--help".cyan());
                     ExitCode::FAILURE
                 }
-                _ => run_file(arg).await,
+                _ => run_file(arg, false).await,
             }
         }
     }
@@ -90,8 +97,9 @@ fn run_repl() -> ExitCode {
     }
 }
 
-/// Execute a JavaScript file asynchronously.
-async fn run_file(path: &str) -> ExitCode {
+/// Execute a JavaScript file asynchronously: as a module when `module` is
+/// set or its name ends in `.mjs`, with imports loaded relative to it.
+async fn run_file(path: &str, module: bool) -> ExitCode {
     let path = Path::new(path);
 
     if !path.exists() {
@@ -106,7 +114,12 @@ async fn run_file(path: &str) -> ExitCode {
     // A rejection nobody handled fails the run, as an uncaught exception does.
     let engine = AsyncEngine::with_setup(|e| e.set_unhandled_rejection_errors(true));
 
-    match engine.eval_file(path).await {
+    let result = if module {
+        engine.eval_file_module(path).await
+    } else {
+        engine.eval_file(path).await
+    };
+    match result {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{}", e);
@@ -187,6 +200,10 @@ fn print_help() {
     println!(
         "    {:20} Evaluate JavaScript code",
         "-e, --eval <CODE>".cyan()
+    );
+    println!(
+        "    {:20} Run FILE as a module (also any .mjs file)",
+        "-m, --module <FILE>".cyan()
     );
     println!(
         "    {:20} Run Test262 tests (see below)",
