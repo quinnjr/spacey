@@ -1,6 +1,8 @@
-//! Code generation for generators (ES2015 14.4): `yield` and `yield*`. A
-//! generator's body starts with [`OpCode::GeneratorStart`], emitted after
-//! its prologue by `compile_function_body`.
+//! Code generation for generators (ES2015 14.4), `yield` and `yield*`, and
+//! for `await` in async functions (ES2017 14.6). A generator's body starts
+//! with [`OpCode::GeneratorStart`], emitted after its prologue by
+//! `compile_function_body`; an async function's code starts with
+//! [`OpCode::AsyncStart`].
 
 use super::*;
 
@@ -27,6 +29,18 @@ impl Compiler<'_> {
         } else {
             self.emit(Instruction::simple(OpCode::Yield));
         }
+        Ok(())
+    }
+
+    /// An AwaitExpression: `[] -> [received]`, `argument; Await`.
+    pub(super) fn compile_await(&mut self, argument: &Expression) -> Result<(), Error> {
+        if !self.state.is_async {
+            return Err(Error::InternalError(
+                "await outside an async function".into(),
+            ));
+        }
+        self.compile_expression(argument)?;
+        self.emit(Instruction::simple(OpCode::Await));
         Ok(())
     }
 }

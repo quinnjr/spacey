@@ -118,7 +118,7 @@ pub(crate) fn block_functions(body: &[Statement]) -> Vec<&FunctionDeclaration> {
 pub(crate) fn block_generator_named(body: &[&Statement], name: &str) -> bool {
     body.iter()
         .filter_map(|stmt| labelled_function(stmt))
-        .any(|f| f.is_generator && f.id.name == name)
+        .any(|f| (f.is_generator || f.is_async) && f.id.name == name)
 }
 
 /// The function declaration `stmt` is, through any labels.
@@ -199,6 +199,7 @@ impl<'a> AnnexB<'a, '_> {
             };
             let name = f.id.name.as_str();
             if !f.is_generator
+                && !f.is_async
                 && !(self.excluded)(name)
                 && !self.enclosing.iter().any(|names| names.contains(name))
             {
@@ -297,6 +298,7 @@ impl<'a> AnnexB<'a, '_> {
                 let direct = matches!(stmt, Statement::FunctionDeclaration(_));
                 if direct
                     && !f.is_generator
+                    && !f.is_async
                     && !(self.excluded)(name)
                     && !self.enclosing.iter().any(|n| n.contains(name))
                 {

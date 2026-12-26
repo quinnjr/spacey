@@ -138,6 +138,8 @@ struct FunctionState {
     length: u32,
     /// What kind of code this is.
     kind: TemplateKind,
+    /// Whether this is an async function's code (ES2017 14.6).
+    is_async: bool,
     /// Whether this is function code (as opposed to script code)
     is_function: bool,
     /// Whether this is an arrow function's code, whose `this` and
@@ -281,7 +283,8 @@ enum Substatement {
 #[inline(never)]
 fn substatement_function_error(strict: bool, generator: bool) -> Error {
     Error::SyntaxError(if generator {
-        "Generator declarations are not allowed in a single-statement context".into()
+        "Generator and async function declarations are not allowed in a single-statement context"
+            .into()
     } else if strict {
         "In strict mode code, functions can only be declared at top level or inside a block".into()
     } else {
@@ -290,13 +293,15 @@ fn substatement_function_error(strict: bool, generator: bool) -> Error {
 }
 
 /// Where a function literal is in the source, and whether it is a
-/// generator.
+/// generator or async.
 #[derive(Debug, Clone, Copy)]
 struct FunctionSource {
     /// Its source text, for `Function.prototype.toString`.
     span: Span,
     /// Whether it is a generator (ES2015 14.4).
     generator: bool,
+    /// Whether it is async (ES2017 14.6, 14.7).
+    is_async: bool,
 }
 
 /// How a function literal appears in the source.
@@ -828,6 +833,7 @@ impl<'i> Compiler<'i> {
             FunctionSource {
                 span: func_decl.span,
                 generator: func_decl.is_generator,
+                is_async: func_decl.is_async,
             },
         )
     }
@@ -1450,6 +1456,7 @@ impl<'i> Compiler<'i> {
             lines: state.lines,
             source,
             this_slot: state.this_slot,
+            is_async: state.is_async,
         }
     }
 
@@ -1474,7 +1481,11 @@ impl<'i> Compiler<'i> {
         kind: FunctionKind,
         source: FunctionSource,
     ) -> Result<Arc<FunctionTemplate>, Error> {
-        let FunctionSource { span, generator } = source;
+        let FunctionSource {
+            span,
+            generator,
+            is_async,
+        } = source;
         self.guard_stack()?;
         let strict = self.state.strict;
         self.enclosing.push(EnclosingFrame {
@@ -1487,9 +1498,14 @@ impl<'i> Compiler<'i> {
         self.set_super_flags(kind);
         self.state.kind = if generator {
             TemplateKind::Generator
+        } else if is_async && kind.template_kind() == TemplateKind::Normal {
+            // An async function is no constructor and has no `prototype`
+            // (ES2017 14.6.11), as a method.
+            TemplateKind::Method
         } else {
             kind.template_kind()
         };
+        self.state.is_async = is_async;
         self.state.strict = strict;
 
         let result = self.compile_function_body(name, params, body, kind);
@@ -1511,6 +1527,47 @@ impl<'i> Compiler<'i> {
     }
 
     fn compile_function_body(
+        &mut self,
+        name: Option<&str>,
+        params: &[Identifier],
+        body: FunctionBody<'_>,
+        kind: FunctionKind,
+    ) -> Result<(), Error> {
+        if self.state.is_async {
+            return self.compile_async_function_body(name, params, body, kind);
+        }
+        self.compile_function_body_inner(name, params, body, kind)
+    }
+
+    /// An async function's code (ES2017 14.6.11 EvaluateBody): its
+    /// promise is made first, and any exception the rest does not catch,
+    /// in the parameters' initialization too, rejects it.
+    #[inline(never)]
+    fn compile_async_function_body(
+        &mut self,
+        name: Option<&str>,
+        params: &[Identifier],
+        body: FunctionBody<'_>,
+        kind: FunctionKind,
+    ) -> Result<(), Error> {
+        self.emit(Instruction::simple(OpCode::AsyncStart));
+        let start = self.bytecode.instructions.len();
+        self.compile_function_body_inner(name, params, body, kind)?;
+        let end = self.bytecode.instructions.len();
+        self.emit(Instruction::simple(OpCode::LoadException));
+        self.emit(Instruction::simple(OpCode::AsyncReject));
+        self.bytecode.handlers.push(Handler {
+            start: start as u32,
+            end: end as u32,
+            catch_target: Some(end as u32),
+            finally_target: None,
+            stack_depth: 0,
+            depth_local: None,
+        });
+        Ok(())
+    }
+
+    fn compile_function_body_inner(
         &mut self,
         name: Option<&str>,
         params: &[Identifier],
@@ -2773,9 +2830,13 @@ impl<'i> Compiler<'i> {
                     "Lexical declaration cannot appear in a single-statement context".into(),
                 ))
             }
-            // Annex B.3.2 and B.3.4 cover plain functions, not generators.
+            // Annex B.3.2 and B.3.4 cover plain functions, not generators
+            // or async functions.
             Statement::FunctionDeclaration(f)
-                if !self.state.strict && kind != Substatement::Loop && !f.is_generator =>
+                if !self.state.strict
+                    && kind != Substatement::Loop
+                    && !f.is_generator
+                    && !f.is_async =>
             {
                 match kind {
                     Substatement::IfBranch => self.compile_block(std::slice::from_ref(stmt)),
@@ -2784,7 +2845,7 @@ impl<'i> Compiler<'i> {
             }
             Statement::FunctionDeclaration(f) => Err(substatement_function_error(
                 self.state.strict,
-                f.is_generator,
+                f.is_generator || f.is_async,
             )),
             Statement::Labeled(_)
                 if kind != Substatement::Label
@@ -3386,7 +3447,8 @@ impl<'i> Compiler<'i> {
             }
             Expression::Spread(_)
             | Expression::DestructuringAssignment(_)
-            | Expression::Yield(_) => self.compile_pattern_expression(expr),
+            | Expression::Yield(_)
+            | Expression::Await(_) => self.compile_pattern_expression(expr),
         }
     }
 
@@ -3446,11 +3508,36 @@ impl<'i> Compiler<'i> {
                     }
                 }
             }
-            _ => {
-                return Err(Error::SyntaxError("Invalid assignment target".into()));
-            }
+            target => return self.compile_call_target(target, "Invalid assignment target"),
         }
 
+        Ok(())
+    }
+
+    /// An assignment to `target`, which is no reference, `[] -> [value]`:
+    /// in non-strict code a call, which throws a `ReferenceError` once it
+    /// has been called (Annex B, Runtime Errors for Function Call
+    /// Assignment Targets, ES2025); otherwise the SyntaxError `message`.
+    #[inline(never)]
+    fn compile_call_target(&mut self, target: &Expression, message: &str) -> Result<(), Error> {
+        self.compile_call_assignment(target, message)?;
+        // Never reached: the value the assignment leaves.
+        self.emit(Instruction::simple(OpCode::LoadUndefined));
+        Ok(())
+    }
+
+    /// The call and throw of [`Compiler::compile_call_target`], `[] -> []`.
+    pub(super) fn compile_call_assignment(
+        &mut self,
+        target: &Expression,
+        message: &str,
+    ) -> Result<(), Error> {
+        if self.state.strict || !matches!(target, Expression::Call(_)) {
+            return Err(Error::SyntaxError(message.into()));
+        }
+        self.compile_expression(target)?;
+        self.emit(Instruction::simple(OpCode::Pop));
+        self.emit(Instruction::simple(OpCode::ThrowCallAssign));
         Ok(())
     }
 
@@ -3517,13 +3604,12 @@ impl<'i> Compiler<'i> {
                     }
                 }
             }
-            _ => {
-                return Err(Error::SyntaxError(match modify {
-                    Modify::Compound(..) => "Invalid assignment target".into(),
-                    Modify::Prefix(_) | Modify::Postfix(_) => {
-                        "Invalid update expression argument".into()
-                    }
-                }));
+            target => {
+                let message = match modify {
+                    Modify::Compound(..) => "Invalid assignment target",
+                    Modify::Prefix(_) | Modify::Postfix(_) => "Invalid update expression argument",
+                };
+                return self.compile_call_target(target, message);
             }
         }
         if let Modify::Postfix(_) = modify {
@@ -4211,6 +4297,7 @@ impl<'i> Compiler<'i> {
             FunctionSource {
                 span: func.span,
                 generator: func.is_generator,
+                is_async: func.is_async,
             },
         )?;
         self.emit_closure(template);
@@ -4236,6 +4323,7 @@ impl<'i> Compiler<'i> {
             FunctionSource {
                 span: arrow.span,
                 generator: false,
+                is_async: arrow.is_async,
             },
         )?;
         self.emit_closure(template);

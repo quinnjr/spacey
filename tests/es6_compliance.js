@@ -911,6 +911,99 @@ line2`, "line1\nline2", "templates may span lines");
 })();
 
 // =============================================================================
+// Section 11: Async functions (ES2017 14.6, 14.7, 25.5), with the trailing
+// commas of ES2017 14.1 and 12.3
+// =============================================================================
+
+(function () {
+    var order = [];
+    async function f(x) { order.push("body"); var y = await x; order.push("resumed"); return y * 2; }
+    var p = f(21);
+    order.push("returned");
+    assert(p instanceof Promise, "an async function returns a promise");
+    assertEqual(order.join(), "body,returned", "the body runs until its first await");
+    assertEqual(Object.getPrototypeOf(f)[Symbol.toStringTag], "AsyncFunction", "%AsyncFunctionPrototype%");
+    assertEqual(f.hasOwnProperty("prototype"), false, "async functions have no prototype");
+    assertThrows(TypeError, function () { new f(); }, "async functions are no constructors");
+    var AsyncFunction = Object.getPrototypeOf(f).constructor;
+    assertEqual(AsyncFunction.name, "AsyncFunction", "%AsyncFunction% is reachable");
+    assert(Object.getPrototypeOf(AsyncFunction) === Function, "%AsyncFunction% inherits from Function");
+
+    var async = function (x) { return "called " + x; };
+    assertEqual(async(1), "called 1", "async stays a name");
+    var o = { async: 2, async m() { return this; } };
+    assertEqual(o.async, 2, "async stays a property name");
+    assertSyntaxError("async function g() { var await; }", "await is no name in an async function");
+    assertSyntaxError("async function g(a = await 1) {}", "no await in an async function's parameters");
+    assertSyntaxError("async (await) => 1", "await is no async arrow parameter");
+    assertSyntaxError("if (1) async function g() {}", "no async function declaration as a statement");
+    assertSyntaxError("class C { async constructor() {} }", "a class constructor is not async");
+    assertSyntaxError("(a, b,)", "a trailing comma needs arrow parameters");
+    assertEqual((function (a, b,) { return a + b; })(1, 2,), 3, "trailing commas in parameters and arguments");
+    assertEqual(((a, b,) => a * b)(3, 4), 12, "trailing commas in arrow parameters");
+    assertEqual(globalThis, this, "globalThis");
+
+    class C {
+        static async s() { return await "static"; }
+        async m() { return super.toString === Object.prototype.toString; }
+    }
+    asyncTests.push(
+        p.then(function (v) {
+            assertEqual(v, 42, "the return value fulfills the promise");
+            assertEqual(order.join(), "body,returned,resumed", "await resumes in a later job");
+        }),
+        (async function () {
+            try {
+                await Promise.reject(new Error("no"));
+            } catch (e) {
+                return "caught " + e.message;
+            }
+        })().then(function (v) {
+            assertEqual(v, "caught no", "a rejection throws at the await");
+        }),
+        (async function () { throw new TypeError("out"); })().catch(function (e) {
+            assert(e instanceof TypeError, "a throw rejects the promise");
+        }),
+        (async function (a = missing) {})().catch(function (e) {
+            assert(e instanceof ReferenceError, "an error in the parameters rejects the promise");
+        }),
+        (async (a, b = 2) => (await a) + b)(1).then(function (v) {
+            assertEqual(v, 3, "async arrow functions");
+        }),
+        o.m().then(function (v) {
+            assert(v === o, "async methods");
+        }),
+        C.s().then(function (v) {
+            assertEqual(v, "static", "static async class methods");
+        }),
+        new C().m().then(function (v) {
+            assert(v, "super in async class methods");
+        }),
+        (async function () {
+            var steps = [];
+            for (var i = 0; i < 3; i++) {
+                try {
+                    steps.push(await i);
+                } finally {
+                    steps.push("f");
+                }
+            }
+            return steps.join();
+        })().then(function (v) {
+            assertEqual(v, "0,f,1,f,2,f", "await in loops and finally blocks");
+        }),
+        (async function () {
+            return await { then: function (resolve) { resolve("thenable"); } };
+        })().then(function (v) {
+            assertEqual(v, "thenable", "await follows thenables");
+        }),
+        AsyncFunction("a", "return await a;")(7).then(function (v) {
+            assertEqual(v, 7, "AsyncFunction makes async functions");
+        })
+    );
+})();
+
+// =============================================================================
 // Final Summary
 // =============================================================================
 function summarize() {

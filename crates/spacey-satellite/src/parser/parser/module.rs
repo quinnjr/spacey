@@ -298,6 +298,13 @@ impl Parser<'_> {
                 }
                 module.body.push(statement);
             }
+            TokenKind::Identifier(_) if self.at_async_function() => {
+                let statement = self.parse_async_function_declaration()?;
+                if let Statement::FunctionDeclaration(f) = &statement {
+                    add_local_export(module, &f.id.name, &f.id.name);
+                }
+                module.body.push(statement);
+            }
             TokenKind::Class => {
                 let statement = self.parse_statement()?;
                 if let Some(name) = declared_class_name(&statement) {
@@ -339,39 +346,61 @@ impl Parser<'_> {
         Ok(specifiers)
     }
 
+    /// `export default function ...`, or with `is_async` `export default
+    /// async function ...` (ES2017 15.2.3), at the `function` or `async`.
+    /// An anonymous one binds `*default*`.
+    fn parse_export_default_function(
+        &mut self,
+        module: &mut Module,
+        is_async: bool,
+    ) -> Result<(), Error> {
+        let start = self.current.span.start;
+        let anonymous = {
+            let mut ahead = self.scanner.clone();
+            let mut next = ahead.next_token().kind;
+            if is_async {
+                next = ahead.next_token().kind;
+            }
+            if next == TokenKind::Star {
+                next = ahead.next_token().kind;
+            }
+            next == TokenKind::LeftParen
+        };
+        if !anonymous {
+            let statement = self.parse_statement()?;
+            if let Statement::FunctionDeclaration(f) = &statement {
+                add_local_export(module, "default", &f.id.name);
+            }
+            module.body.push(statement);
+            return Ok(());
+        }
+        if is_async {
+            self.advance(); // `async`
+            self.reject_async_generator()?;
+        }
+        self.advance(); // `function`
+        let generator = self.eat_star();
+        let id = Identifier {
+            name: DEFAULT_BINDING.to_owned(),
+        };
+        self.async_next = is_async;
+        let mut statement = self.in_function(generator, |this| {
+            this.parse_function_declaration_rest(start, id, generator)
+        })?;
+        if let Statement::FunctionDeclaration(f) = &mut statement {
+            f.is_async = is_async;
+        }
+        module.body.push(statement);
+        add_local_export(module, "default", DEFAULT_BINDING);
+        Ok(())
+    }
+
     /// `export default ...` (ES2015 15.2.3), after `default`.
     fn parse_export_default(&mut self, module: &mut Module) -> Result<(), Error> {
         match self.current.kind {
-            TokenKind::Function => {
-                let start = self.current.span.start;
-                let anonymous = {
-                    let mut ahead = self.scanner.clone();
-                    let next = ahead.next_token().kind;
-                    let next = if next == TokenKind::Star {
-                        ahead.next_token().kind
-                    } else {
-                        next
-                    };
-                    next == TokenKind::LeftParen
-                };
-                if !anonymous {
-                    let statement = self.parse_statement()?;
-                    if let Statement::FunctionDeclaration(f) = &statement {
-                        add_local_export(module, "default", &f.id.name);
-                    }
-                    module.body.push(statement);
-                    return Ok(());
-                }
-                self.advance(); // `function`
-                let generator = self.eat_star();
-                let id = Identifier {
-                    name: DEFAULT_BINDING.to_owned(),
-                };
-                let statement = self.in_function(generator, |this| {
-                    this.parse_function_declaration_rest(start, id, generator)
-                })?;
-                module.body.push(statement);
-                add_local_export(module, "default", DEFAULT_BINDING);
+            TokenKind::Function => self.parse_export_default_function(module, false)?,
+            TokenKind::Identifier(_) if self.at_async_function() => {
+                self.parse_export_default_function(module, true)?;
             }
             TokenKind::Class => {
                 let class = self.with_in_allowed(true, |this| this.parse_class(false))?;

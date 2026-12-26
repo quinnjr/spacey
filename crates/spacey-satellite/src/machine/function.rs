@@ -547,6 +547,14 @@ impl Context {
             template.name.as_deref().unwrap_or(""),
             template.length,
         );
+        if template.is_async {
+            // ES2017 14.6.11-14.7: an %AsyncFunction% function, not a
+            // constructor, with no `prototype`.
+            function.set_prototype(Some(
+                self.realm.intrinsic(Intrinsic::AsyncFunctionPrototype),
+            ));
+            return function;
+        }
         if template.kind == TemplateKind::Generator {
             // ES2015 14.4.13: a %Generator% function, not a constructor,
             // whose `prototype` inherits from %GeneratorPrototype% and has

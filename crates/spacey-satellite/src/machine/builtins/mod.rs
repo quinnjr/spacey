@@ -70,6 +70,7 @@ pub(crate) fn install(cx: &mut Context) {
     symbol::install(cx);
     iterator::install(cx);
     generator::install(cx);
+    generator::install_async(cx);
     collection::install(cx);
     promise::install(cx);
     proxy::install(cx);

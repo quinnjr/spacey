@@ -1103,7 +1103,7 @@ fn test_for_of_declaration_rules() {
         "for (var v = 1 of a) {}",
         "for (let a, b of c) {}",
         "for (let [a] = 1 of c) {}",
-        "for (f() of a) {}",
+        "'use strict'; for (f() of a) {}",
         "for ((a, b) of c) {}",
     ] {
         assert!(compile_source(src).is_err(), "{src}");
@@ -1111,6 +1111,8 @@ fn test_for_of_declaration_rules() {
     for src in [
         "for (let [a, b] of c) {}",
         "for (const {a} of c) {}",
+        // Annex B: a ReferenceError once the call is made.
+        "for (f() of a) {}",
         "for ([a, b] of c) {}",
         "for ({a: o.b} of c) {}",
         "for (o[k] of c) {}",
@@ -1759,6 +1761,74 @@ fn test_computed_keys_name_their_functions_at_run_time() {
     assert!(ops.contains(&OpCode::ToPropertyKey));
     assert!(!opcodes(&compile_ok("var k; ({ [k]: 1 });")).contains(&OpCode::SetFunctionName));
     assert!(opcodes(&compile_ok("({ __proto__: null });")).contains(&OpCode::SetPrototypeLiteral));
+}
+
+#[test]
+fn test_async_functions_reject_what_their_code_does_not_catch() {
+    let bytecode = compile_ok("async function f(a = 1) { try { await a; } catch (e) {} }");
+    let template = &templates(&bytecode)[0];
+    assert!(template.is_async);
+    assert_eq!(template.kind, TemplateKind::Method);
+    let ops = opcodes(&template.code);
+    assert_eq!(ops[0], OpCode::AsyncStart);
+    assert_eq!(
+        &ops[ops.len() - 2..],
+        &[OpCode::LoadException, OpCode::AsyncReject]
+    );
+    assert!(ops.contains(&OpCode::Await));
+    // The handler around the whole code is the last, after the `try`'s.
+    let handlers = &template.code.handlers;
+    let outer = handlers.last().expect("a handler");
+    assert_eq!(outer.start, 1);
+    assert_eq!(outer.catch_target, Some((ops.len() - 2) as u32));
+    assert_eq!(handlers.len(), 2);
+    let arrow = compile_ok("var f = async () => 1;");
+    let arrow = &templates(&arrow)[0];
+    assert!(arrow.is_async);
+    assert_eq!(arrow.kind, TemplateKind::Arrow);
+    // Plain functions have none of it.
+    let plain = compile_ok("function f() { var await = 1; return await; }");
+    let plain = &templates(&plain)[0];
+    assert!(!plain.is_async);
+    assert!(!opcodes(&plain.code).contains(&OpCode::AsyncStart));
+}
+
+#[test]
+fn test_async_function_declarations_are_no_substatements() {
+    for src in [
+        "if (1) async function f() {}",
+        "while (0) async function f() {}",
+        "l: async function f() {}",
+        "{ async function f() {} async function f() {} }",
+        "{ function f() {} async function f() {} }",
+    ] {
+        assert!(compile_source(src).is_err(), "{src}");
+    }
+    // Not hoisted out of blocks as plain functions are (Annex B.3.3).
+    assert!(compile_source("{ async function f() {} } f;").is_ok());
+}
+
+#[test]
+fn test_call_assignment_targets_throw_after_the_call() {
+    for src in [
+        "f() = 1;",
+        "f() += 1;",
+        "f()++;",
+        "--f();",
+        "for (f() in o) {}",
+    ] {
+        let ops = opcodes(&compile_ok(src));
+        let throw = ops
+            .iter()
+            .position(|op| *op == OpCode::ThrowCallAssign)
+            .expect("the throw");
+        assert_eq!(ops[throw - 1], OpCode::Pop, "{src}");
+        assert!(
+            compile_source(&format!("'use strict'; {src}")).is_err(),
+            "{src}"
+        );
+    }
+    assert!(compile_source("[f()] = [1];").is_err());
 }
 
 #[test]

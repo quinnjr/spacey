@@ -12,7 +12,9 @@
 use crate::machine::builtins::define_method;
 use crate::machine::convert::{digits_to_f64, is_str_whitespace};
 use crate::machine::realm::Intrinsic;
-use crate::machine::{CallArgs, Context, ErrorKind, JsResult, JsString, NativeFn, Value};
+use crate::machine::{
+    CallArgs, Context, ErrorKind, JsResult, JsString, NativeFn, PropertyDescriptor, Value,
+};
 
 /// `uriReserved` (ES5 15.1.3).
 const URI_RESERVED: &str = ";/?:@&=+$,";
@@ -40,6 +42,13 @@ pub(crate) fn install(cx: &mut Context) {
             cx.realm.set_intrinsic(Intrinsic::Eval, function);
         }
     }
+    // `globalThis` (ES2020 18.1.1), which Test262 uses untagged.
+    let key = cx.key("globalThis");
+    let defined = global.define_own_property(
+        key,
+        PropertyDescriptor::data(Value::object(global), true, false, true),
+    );
+    debug_assert!(defined, "a fresh global object accepts new properties");
 }
 
 /// The origin to give code compiled at runtime (by `eval` or `Function`):

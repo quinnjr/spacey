@@ -429,6 +429,10 @@ pub struct FunctionTemplate {
     /// For a derived constructor, the local that holds its `this`, which a
     /// return of `undefined` gives (ES2015 9.2.2 step 15).
     pub this_slot: Option<u16>,
+    /// Whether it is an async function, arrow or method (ES2017 14.6,
+    /// 14.7): a call returns a promise, which the body settles, and its
+    /// code starts with [`OpCode::AsyncStart`].
+    pub is_async: bool,
 }
 
 impl FunctionTemplate {
@@ -868,6 +872,10 @@ pub enum OpCode {
     /// Throw a `TypeError` for an assignment to the constant `name`:
     /// `Property(name)`. Emitted in place of the store.
     ThrowConstAssign,
+    /// Throw a `ReferenceError` for an assignment to a call, `f() = v`, in
+    /// non-strict code, after the call (Annex B, Runtime Errors for
+    /// Function Call Assignment Targets, ES2025).
+    ThrowCallAssign,
     /// Instantiate the global declarations of script or eval code:
     /// `Constant(i)` naming a [`Constant::GlobalDeclarations`], `[] -> []`.
     /// Before anything is declared, throws
@@ -1175,6 +1183,19 @@ pub enum OpCode {
     /// and runs again when resumed, the resumption's kind recorded in the
     /// frame (ES2015 14.4.14).
     YieldDelegate,
+
+    // Async functions (ES2017 14.6, 25.5)
+    /// The first instruction of an async function: makes the promise its
+    /// call returns. Every exception its code does not catch rejects the
+    /// promise instead, through a handler around the whole code.
+    AsyncStart,
+    /// `await`: `[value] -> suspended`, and `[received]` once the promise
+    /// for the value fulfills with it; a rejection throws its reason here
+    /// instead (ES2017 6.2.3.1 Await, with ES2019's PromiseResolve).
+    Await,
+    /// `[error] -> returns`: rejects the async function's promise with the
+    /// error its code did not catch, and returns the promise.
+    AsyncReject,
 
     // Classes (ES2015 14.5, 12.3.5)
     /// Define a class without `extends`: `[F] -> [F, proto]`. `F` is the

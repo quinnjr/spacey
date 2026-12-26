@@ -12,6 +12,7 @@
 
 use crate::machine::builtins::{define_constructor, define_method, define_species, type_error};
 use crate::machine::context::is_constructor;
+use crate::machine::generator::{async_function, awaiting};
 use crate::machine::promise::{
     Capability, Job, PromiseRecord, PromiseState, Reaction, ReactionKind,
 };
@@ -108,7 +109,7 @@ fn with_record<R>(v: Value, f: impl FnOnce(&mut PromiseRecord) -> R) -> R {
 }
 
 /// A fresh pending promise with %PromisePrototype%.
-fn new_promise(cx: &mut Context) -> Gc<Object> {
+pub(crate) fn new_promise(cx: &mut Context) -> Gc<Object> {
     let proto = cx.realm.intrinsic(Intrinsic::PromisePrototype);
     cx.heap.alloc(Object::new(
         Some(proto),
@@ -176,7 +177,12 @@ fn settle(cx: &mut Context, promise: Gc<Object>, state: PromiseState) {
 fn enqueue_reaction(cx: &mut Context, reaction: Reaction, argument: Value) {
     let realm = match reaction.handler.as_object() {
         Some(f) if cx.is_callable(reaction.handler) => cx.realm_of(f),
-        _ => cx.realm,
+        // A suspended async function's: its own realm runs it.
+        Some(g) => match async_function(g) {
+            Some(f) => cx.realm_of(f),
+            None => cx.realm,
+        },
+        None => cx.realm,
     };
     cx.jobs.enqueue(realm, Job::Reaction { reaction, argument });
 }
@@ -254,6 +260,39 @@ pub(crate) fn perform_promise_then(
         kind: ReactionKind::Reject,
         handler: handler(on_rejected),
     };
+    add_reactions(cx, promise, fulfill, reject);
+    capability.promise
+}
+
+/// PerformPromiseThen(promise, onFulfilled, onRejected) of Await (ES2017
+/// 6.2.3.1 step 10, with ES2019's undefined resultCapability), whose
+/// handlers resume the async function's frame suspended in `generator`.
+/// The handlers are built-in closures no script sees, so the generator
+/// object stands for both, and [`run_job`] resumes it.
+pub(crate) fn perform_await(cx: &mut Context, promise: Gc<Object>, generator: Gc<Object>) {
+    let capability = Capability {
+        promise: Value::UNDEFINED,
+        resolve: Value::UNDEFINED,
+        reject: Value::UNDEFINED,
+    };
+    let handler = Value::object(generator);
+    let fulfill = Reaction {
+        capability,
+        kind: ReactionKind::Fulfill,
+        handler,
+    };
+    let reject = Reaction {
+        capability,
+        kind: ReactionKind::Reject,
+        handler,
+    };
+    add_reactions(cx, promise, fulfill, reject);
+}
+
+/// The rest of PerformPromiseThen (ES2015 25.4.5.3.1 steps 7-9): adds the
+/// reactions to `promise`, or queues the one for its state if it is
+/// settled, and marks it handled.
+fn add_reactions(cx: &mut Context, promise: Gc<Object>, fulfill: Reaction, reject: Reaction) {
     let (queue, track) = {
         let mut k = promise.kind_mut();
         let ObjectKind::Promise(data) = &mut *k else {
@@ -282,7 +321,6 @@ pub(crate) fn perform_promise_then(
     if let Some((reaction, argument)) = queue {
         enqueue_reaction(cx, reaction, argument);
     }
-    capability.promise
 }
 
 /// PromiseResolve-like steps of `Promise.resolve` (ES2015 25.4.4.5) for
@@ -312,6 +350,9 @@ pub(crate) fn promise_resolve_with(cx: &mut Context, c: Value, x: Value) -> JsRe
 pub(crate) fn run_job(cx: &mut Context, job: Job) -> JsResult<()> {
     match job {
         Job::Reaction { reaction, argument } => {
+            if let Some(generator) = awaiting(reaction.handler) {
+                return cx.async_resume(generator, reaction.kind, argument);
+            }
             let result = if reaction.handler.is_undefined() {
                 match reaction.kind {
                     ReactionKind::Fulfill => Ok(argument),
@@ -415,15 +456,27 @@ fn resolve_function(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         return Ok(Value::UNDEFINED);
     }
     let promise = promise.as_object().expect("slot 0 is the promise");
-    let resolution = args.get(0);
+    resolve_promise(cx, promise, args.get(0))?;
+    Ok(Value::UNDEFINED)
+}
+
+/// The steps of a promise resolve function (ES2015 25.4.1.3.2 steps 6-13)
+/// that resolve `promise`, not yet resolved, with `resolution`, which the
+/// caller roots: reading `resolution.then` may run script, whose error
+/// rejects the promise. Only a termination comes out.
+pub(crate) fn resolve_promise(
+    cx: &mut Context,
+    promise: Gc<Object>,
+    resolution: Value,
+) -> JsResult<()> {
     if resolution.as_object() == Some(promise) {
         let error = type_error_value(cx, "Chaining cycle detected for promise");
         reject_promise(cx, promise, error);
-        return Ok(Value::UNDEFINED);
+        return Ok(());
     }
     let Some(thenable) = resolution.as_object() else {
         fulfill_promise(cx, promise, resolution);
-        return Ok(Value::UNDEFINED);
+        return Ok(());
     };
     let key = cx.key("then");
     let got = cx.get(thenable, key);
@@ -431,12 +484,12 @@ fn resolve_function(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         Ok(then) => then,
         Err(error) => {
             reject_promise(cx, promise, error);
-            return Ok(Value::UNDEFINED);
+            return Ok(());
         }
     };
     let Some(then_fn) = then.as_object().filter(|_| cx.is_callable(then)) else {
         fulfill_promise(cx, promise, resolution);
-        return Ok(Value::UNDEFINED);
+        return Ok(());
     };
     let realm = cx.realm_of(then_fn);
     cx.jobs.enqueue(
@@ -447,7 +500,7 @@ fn resolve_function(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             then,
         },
     );
-    Ok(Value::UNDEFINED)
+    Ok(())
 }
 
 /// A promise reject function (ES2015 25.4.1.3.1).

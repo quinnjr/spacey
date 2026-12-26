@@ -981,6 +981,9 @@ impl Context {
             }
             Ok(Flow::Return) => {
                 let mut value = self.pop();
+                if self.current_frame().template.is_async {
+                    return self.return_async(entry, value, template, pc);
+                }
                 if self.current_frame().generator.is_some() {
                     // A generator's return is its last result (ES2015
                     // 25.3.3.1 step 10), made in its realm, before its
@@ -1031,6 +1034,22 @@ impl Context {
             }
         }
         None
+    }
+
+    /// The return of an async function's frame with `value`, which resolves
+    /// its promise (see [`Context::async_return`]), out of line.
+    #[inline(never)]
+    fn return_async(
+        &mut self,
+        entry: usize,
+        value: Value,
+        template: &mut Arc<FunctionTemplate>,
+        pc: &mut usize,
+    ) -> Option<JsResult<Value>> {
+        match self.async_return(value) {
+            Ok(promise) => self.return_to_caller(entry, promise, template, pc),
+            Err(thrown) => self.continue_slow(entry, Err(thrown), template, pc),
+        }
     }
 
     /// The return of a derived constructor's frame with `value` (see
@@ -1639,6 +1658,9 @@ impl Context {
             OpCode::GeneratorStart => return self.op_generator_start(),
             OpCode::Yield => return Ok(self.op_yield()),
             OpCode::YieldDelegate => return self.op_yield_delegate(template),
+            OpCode::AsyncStart => self.op_async_start(),
+            OpCode::Await => return self.op_await(),
+            OpCode::AsyncReject => return Ok(self.op_async_reject()),
             OpCode::CreateClass
             | OpCode::CreateDerivedClass
             | OpCode::SetHomeObject
@@ -1785,6 +1807,9 @@ impl Context {
             OpCode::CheckInit => {
                 let name = property_name(template, instruction);
                 self.initialized(self.peek(0), name)?;
+            }
+            OpCode::ThrowCallAssign => {
+                return Err(self.throw_error(ErrorKind::Reference, "Invalid assignment target"));
             }
             OpCode::ThrowConstAssign => {
                 let name = property_name(template, instruction);

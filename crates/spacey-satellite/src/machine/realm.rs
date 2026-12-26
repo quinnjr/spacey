@@ -222,12 +222,17 @@ pub(crate) enum Intrinsic {
     /// `Float64Array` and its prototype (ES2015 22.2.4, 22.2.6).
     Float64Array,
     Float64ArrayPrototype,
+    /// %AsyncFunction% (ES2017 25.5.1), the constructor.
+    AsyncFunction,
+    /// %AsyncFunctionPrototype% (ES2017 25.5.3): the prototype of every
+    /// async function.
+    AsyncFunctionPrototype,
 }
 
 /// Each built-in constructor and the intrinsic its instances' prototype
 /// defaults to (the `intrinsicDefaultProto` of ES2015 9.1.13), for
 /// GetPrototypeFromConstructor.
-const DEFAULT_PROTOTYPES: [(Intrinsic, Intrinsic); 32] = [
+const DEFAULT_PROTOTYPES: [(Intrinsic, Intrinsic); 33] = [
     (Intrinsic::Object, Intrinsic::ObjectPrototype),
     (Intrinsic::Function, Intrinsic::FunctionPrototype),
     (Intrinsic::Error, Intrinsic::ErrorPrototype),
@@ -269,11 +274,12 @@ const DEFAULT_PROTOTYPES: [(Intrinsic, Intrinsic); 32] = [
     (Intrinsic::Uint32Array, Intrinsic::Uint32ArrayPrototype),
     (Intrinsic::Float32Array, Intrinsic::Float32ArrayPrototype),
     (Intrinsic::Float64Array, Intrinsic::Float64ArrayPrototype),
+    (Intrinsic::AsyncFunction, Intrinsic::AsyncFunctionPrototype),
 ];
 
 impl Intrinsic {
     /// The last variant; the table has one entry per variant up to it.
-    const LAST: Intrinsic = Intrinsic::Float64ArrayPrototype;
+    const LAST: Intrinsic = Intrinsic::AsyncFunctionPrototype;
     /// The number of intrinsics.
     const COUNT: usize = Intrinsic::LAST as usize + 1;
 

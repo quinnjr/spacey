@@ -581,6 +581,7 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
                 Some(argument) => self.expression(argument),
                 None => Ok(()),
             },
+            Expression::Await(argument) => self.expression(argument),
         }
     }
 

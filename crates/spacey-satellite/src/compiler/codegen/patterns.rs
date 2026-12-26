@@ -429,6 +429,7 @@ impl Compiler<'_> {
                 self.compile_destructuring_assignment(assignment)
             }
             Expression::Yield(y) => self.compile_yield(y),
+            Expression::Await(argument) => self.compile_await(argument),
             _ => Err(Error::SyntaxError("Unexpected token '...'".into())),
         }
     }
@@ -494,9 +495,7 @@ impl Compiler<'_> {
                     PatternMode::Assign,
                 )
             }
-            ForInLeft::Expression(_) => Err(Error::SyntaxError(
-                "Invalid left-hand side in for-in or for-of".into(),
-            )),
+            ForInLeft::Expression(target) => self.compile_for_call_target(target),
         }
     }
 
@@ -686,6 +685,17 @@ impl Compiler<'_> {
                 self.emit(Instruction::simple(OpCode::AppendElement));
             }
         }
+        Ok(())
+    }
+
+    /// The `for`-`in`/`of` target `target`, which is no reference, `[value]
+    /// -> []`: a call in non-strict code (see
+    /// [`Compiler::compile_call_target`]), the value staying under it.
+    #[inline(never)]
+    fn compile_for_call_target(&mut self, target: &Expression) -> Result<(), Error> {
+        self.compile_call_assignment(target, "Invalid left-hand side in for-in or for-of")?;
+        // Never reached: the store takes the value.
+        self.emit(Instruction::simple(OpCode::Pop));
         Ok(())
     }
 }

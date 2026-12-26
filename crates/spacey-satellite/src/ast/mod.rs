@@ -674,6 +674,9 @@ pub enum Expression {
     /// `yield`, `yield value` or `yield* iterable` in a generator (ES2015
     /// 14.4)
     Yield(Box<YieldExpression>),
+    /// `await value` in an async function (ES2017 14.6 AwaitExpression):
+    /// the value the awaited promise fulfills with.
+    Await(Box<Expression>),
     /// A class expression (ES2015 14.5)
     Class(Box<Class>),
     /// `super`, only as the object of a member expression: `super.x` or
