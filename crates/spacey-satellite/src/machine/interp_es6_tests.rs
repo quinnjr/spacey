@@ -1720,6 +1720,9 @@ fn test_weak_map_entries_are_ephemerons() {
 fn test_map_forgets_dropped_iterators() {
     use crate::machine::ObjectKind;
     let mut cx = Context::new();
+    // Under zeal the setup's own collections would forget the dropped
+    // iterators before the first count.
+    cx.set_gc_zeal(0);
     eval_in(
         &mut cx,
         "var m = new Map([[1, 1]]); var kept = m.keys(); \

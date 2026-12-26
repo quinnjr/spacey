@@ -236,7 +236,10 @@ jobs:
   miri:
     name: Miri (${{ matrix.group.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Each test builds whole contexts, which every new built-in makes
+    # slower under Miri; the ES2015 standard library took the heap group
+    # past an hour.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -245,7 +248,9 @@ jobs:
         # selects only scope.rs's own tests.
         group:
           - name: heap
-            filters: machine::heap machine::roots machine::string machine::host
+            filters: machine::heap machine::roots machine::string
+          - name: host
+            filters: machine::host
           - name: scope
             filters: machine::scope::tests
           - name: object
