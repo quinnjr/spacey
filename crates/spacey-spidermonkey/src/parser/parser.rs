@@ -808,10 +808,8 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LeftParen)?;
 
         // Parse init - could be var declaration, expression, or empty
-        let init;
-
-        if self.check(&TokenKind::Semicolon) {
-            init = None;
+        let init = if self.check(&TokenKind::Semicolon) {
+            None
         } else if matches!(
             self.current.kind,
             TokenKind::Var | TokenKind::Let | TokenKind::Const
@@ -840,7 +838,7 @@ impl<'a> Parser<'a> {
                     is_await: false,
                 }));
             }
-            init = Some(ForInit::Declaration(Box::new(decl)));
+            Some(ForInit::Declaration(Box::new(decl)))
         } else {
             let expr = self.parse_expression()?;
             // Check if this is a for-in or for-of
@@ -866,8 +864,8 @@ impl<'a> Parser<'a> {
                     is_await: false,
                 }));
             }
-            init = Some(ForInit::Expression(expr));
-        }
+            Some(ForInit::Expression(expr))
+        };
 
         self.expect(&TokenKind::Semicolon)?;
 
