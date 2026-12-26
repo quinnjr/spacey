@@ -372,6 +372,17 @@ mod eval_tests {
     }
 
     #[test]
+    fn test_namespace_catch_pattern_defaults_see_the_pattern() {
+        assert_eq!(
+            number(
+                "namespace N { export var a = 1; export var r = 0; \
+                 try { throw { a: 2 }; } catch ({ a, b = a }) { r = b; } } N.r;"
+            ),
+            2.0
+        );
+    }
+
+    #[test]
     fn test_namespace_exported_function_is_callable() {
         assert_eq!(
             number("namespace N { export function f() { return 2; } } N.f();"),
@@ -1435,7 +1446,21 @@ mod eval_tests {
             ),
             5.0
         );
-        assert!(eval_ts("function g({ a }) { return a; }").is_err());
+        // With a body, too, now that patterns are read (ES2015 slice 3).
+        assert_eq!(
+            number(
+                "function g({ a }: { a: number }, [b]: number[] = [2], ...[c]: number[]) \
+                 { return a + b + c; } \
+                 g({ a: 1 }, undefined, 4);"
+            ),
+            7.0
+        );
+        assert_eq!(
+            number(
+                "let f = ({ a }: { a: number }, [b]: number[]): number => a + b; f({ a: 1 }, [2]);"
+            ),
+            3.0
+        );
     }
 
     #[test]

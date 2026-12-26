@@ -157,15 +157,22 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
     }
 
     fn function(&mut self, params: &[Identifier], body: &mut [Statement]) -> Result<(), Error> {
-        let scope: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+        let mut scope: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+        for statement in body.iter() {
+            if let Statement::ParameterPattern(p) = statement {
+                scope.extend(p.pattern.bound_names().into_iter().map(|n| n.name.clone()));
+            }
+        }
         // Its directive makes its default values strict code too.
         let outer_strict = self.strict;
         self.strict |= has_use_strict(body);
         let result = self.scoped(scope, |this| {
             // The default values do not see the body's declarations.
             for statement in body.iter_mut() {
-                if let Statement::ParameterDefault(default) = statement {
-                    this.expression(&mut default.value)?;
+                match statement {
+                    Statement::ParameterDefault(default) => this.expression(&mut default.value)?,
+                    Statement::ParameterPattern(p) => this.pattern(&mut p.pattern)?,
+                    _ => {}
                 }
             }
             let mut scope = HashSet::new();
@@ -304,15 +311,24 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
             },
             Statement::Throw(statement) => self.expression(&mut statement.argument),
             // Visited before the body (see `function`).
-            Statement::ParameterDefault(_) | Statement::ParameterRest(_) => Ok(()),
+            Statement::ParameterDefault(_)
+            | Statement::ParameterRest(_)
+            | Statement::ParameterPattern(_) => Ok(()),
             Statement::Try(statement) => {
                 self.block(&mut statement.block.body)?;
                 if let Some(handler) = &mut statement.handler {
                     let mut scope = HashSet::new();
                     if let Some(param) = &handler.param {
-                        scope.insert(param.name.clone());
+                        scope.extend(param.bound_names().into_iter().map(|n| n.name.clone()));
                     }
-                    self.scoped(scope, |this| this.block(&mut handler.body.body))?;
+                    // The pattern's defaults and keys see its own names,
+                    // as a function's parameters do.
+                    self.scoped(scope, |this| {
+                        if let Some(param) = &mut handler.param {
+                            this.pattern(param)?;
+                        }
+                        this.block(&mut handler.body.body)
+                    })?;
                 }
                 if let Some(finalizer) = &mut statement.finalizer {
                     self.block(&mut finalizer.body)?;
@@ -359,6 +375,7 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
             match left {
                 ForInLeft::Declaration(declaration) => this.declaration(declaration)?,
                 ForInLeft::Expression(expression) => this.expression(expression)?,
+                ForInLeft::Pattern(pattern) => this.pattern_of(pattern, false)?,
             }
             this.expression(right)?;
             this.statement(body)
@@ -367,11 +384,62 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
 
     fn declaration(&mut self, declaration: &mut VariableDeclaration) -> Result<(), Error> {
         for declarator in &mut declaration.declarations {
+            self.pattern(&mut declarator.id)?;
             if let Some(init) = &mut declarator.init {
                 self.expression(init)?;
             }
         }
         Ok(())
+    }
+
+    /// Qualifies the expressions of a destructuring binding pattern: its
+    /// computed keys and default values, but not the names it declares.
+    fn pattern(&mut self, pattern: &mut Pattern) -> Result<(), Error> {
+        self.pattern_of(pattern, true)
+    }
+
+    /// Qualifies the expressions of a destructuring pattern; a name an
+    /// assignment pattern (not `binding`) assigns to is qualified like any
+    /// other reference.
+    fn pattern_of(&mut self, pattern: &mut Pattern, binding: bool) -> Result<(), Error> {
+        self.guard_stack()?;
+        match pattern {
+            Pattern::Identifier(_) if binding => Ok(()),
+            Pattern::Identifier(id) => {
+                let mut reference = Expression::Identifier(id.clone());
+                self.expression(&mut reference)?;
+                match reference {
+                    Expression::Identifier(renamed) => *id = renamed,
+                    other => *pattern = Pattern::Expression(Box::new(other)),
+                }
+                Ok(())
+            }
+            Pattern::Expression(expression) => self.expression(expression),
+            Pattern::Object(object) => {
+                for property in &mut object.properties {
+                    if let PropertyKey::Computed(key) = &mut property.key {
+                        self.expression(key)?;
+                    }
+                    self.pattern_of(&mut property.value.target, binding)?;
+                    if let Some(default) = &mut property.value.default {
+                        self.expression(default)?;
+                    }
+                }
+                Ok(())
+            }
+            Pattern::Array(array) => {
+                for element in array.elements.iter_mut().flatten() {
+                    self.pattern_of(&mut element.target, binding)?;
+                    if let Some(default) = &mut element.default {
+                        self.expression(default)?;
+                    }
+                }
+                if let Some(rest) = &mut array.rest {
+                    self.pattern_of(rest, binding)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Qualifies an expression. The left-leaning chains the parser builds
@@ -475,6 +543,11 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
                 self.expression(&mut tagged.tag)?;
                 self.expressions(&mut tagged.quasi.expressions)
             }
+            Expression::Spread(argument) => self.expression(argument),
+            Expression::DestructuringAssignment(assignment) => {
+                self.pattern_of(&mut assignment.pattern, false)?;
+                self.expression(&mut assignment.value)
+            }
         }
     }
 
@@ -488,7 +561,13 @@ impl<'a, 'i> ExportQualifier<'a, 'i> {
 
 /// Adds the names a declaration declares to `names`.
 fn declared_names(declaration: &VariableDeclaration, names: &mut HashSet<String>) {
-    names.extend(declaration.declarations.iter().map(|d| d.id.name.clone()));
+    names.extend(
+        declaration
+            .declarations
+            .iter()
+            .flat_map(|d| d.id.bound_names())
+            .map(|n| n.name.clone()),
+    );
 }
 
 /// Adds the names declared in the scope of the function body `body`,

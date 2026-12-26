@@ -160,15 +160,19 @@ pub enum WellKnown {
     HasInstance,
     /// `Symbol.toPrimitive`, read by ToPrimitive.
     ToPrimitive,
+    /// `Symbol.unscopables`, the names a `with` statement's object does not
+    /// bind (ES2015 8.1.1.2.1).
+    Unscopables,
 }
 
 impl WellKnown {
     /// Every well-known symbol, in index order.
-    pub(crate) const ALL: [WellKnown; 4] = [
+    pub(crate) const ALL: [WellKnown; 5] = [
         WellKnown::Iterator,
         WellKnown::ToStringTag,
         WellKnown::HasInstance,
         WellKnown::ToPrimitive,
+        WellKnown::Unscopables,
     ];
     /// The number of well-known symbols.
     pub(crate) const COUNT: usize = WellKnown::ALL.len();
@@ -180,6 +184,7 @@ impl WellKnown {
             WellKnown::ToStringTag => "toStringTag",
             WellKnown::HasInstance => "hasInstance",
             WellKnown::ToPrimitive => "toPrimitive",
+            WellKnown::Unscopables => "unscopables",
         }
     }
 

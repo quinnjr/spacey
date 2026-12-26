@@ -558,6 +558,10 @@ pub struct Handler {
     /// entered; the stack is truncated to it before control reaches
     /// `catch_target` or `finally_target`.
     pub stack_depth: u16,
+    /// For a region inside an expression, whose height the compiler does
+    /// not know: the local in which `SaveDepth` stored the height as the
+    /// region was entered, used instead of `stack_depth`.
+    pub depth_local: Option<u16>,
 }
 
 /// A single bytecode instruction.
@@ -1066,6 +1070,60 @@ pub enum OpCode {
     ForInNext,
     /// Finish for-in iteration: `[s1, s2] -> []`.
     ForInDone,
+
+    // Iteration (ES2015 7.4)
+    /// GetIterator: `[v] -> [iterator, next]`, `next` read once. A
+    /// `TypeError` if `v` is not iterable.
+    GetIterator,
+    /// Next value of a `for`-`of` loop: `Jump(t)`. `[it, next] -> [it,
+    /// next, value]`, or jump to `t` with `[it, next]` left when the
+    /// iterator is done.
+    IteratorNext,
+    /// Next value of an array pattern: `ArgCount(k)`, the iterator record
+    /// lying under the top `k` slots. Pushes the value, or `undefined` once
+    /// the iterator is done; when it is done, or its `next` throws, the
+    /// record's `next` slot is marked done.
+    IteratorValue,
+    /// The rest of an array pattern: `ArgCount(k)` as for `IteratorValue`.
+    /// Pushes a new array of the values left, marking the record done.
+    IteratorRest,
+    /// IteratorClose with a normal completion: `[it, next] -> []`, nothing
+    /// if the record is marked done.
+    IteratorClose,
+    /// The cleanup of a region holding an iterator: `[it, next, tag,
+    /// payload] -> [tag, payload]`, closing the iterator (unless it is
+    /// marked done) with the completion record as IteratorClose's
+    /// completion (ES2015 7.4.6).
+    IteratorCloseCompletion,
+    /// Stores the operand-stack height (from the frame's base) in a local:
+    /// `Local(slot)`, the depth of a [`Handler`] whose `depth_local` names
+    /// it.
+    SaveDepth,
+    /// Copies a slot under the top: `ArgCount(n)`, `[v, ...n slots] ->
+    /// [v, ...n slots, v]`.
+    Pick,
+    /// RequireObjectCoercible: `[v] -> [v]`, a `TypeError` for `undefined`
+    /// and `null`.
+    RequireObjectCoercible,
+    /// Appends a value to an array being built: `[array, v] -> [array]`.
+    AppendElement,
+    /// Appends a hole: `[array] -> [array]`, the length one more.
+    AppendHole,
+    /// Appends every value of an iterable (a spread element): `[array,
+    /// iterable] -> [array]`.
+    AppendSpread,
+    /// `Call` with the arguments in an array: `[callee, args] -> [result]`.
+    CallSpread,
+    /// `CallMethod` with the arguments in an array: `[callee, this, args]
+    /// -> [result]`.
+    CallMethodSpread,
+    /// `New` with the arguments in an array: `[callee, args] -> [object]`.
+    NewSpread,
+    /// `CallEval` with the arguments in an array: `Eval { argc: 0, scope }`,
+    /// `[callee, args] -> [result]`.
+    CallEvalSpread,
+    /// `CallMethodEval` with the arguments in an array.
+    CallMethodEvalSpread,
 
     // Logical short-circuit
     /// Logical AND (short-circuit)

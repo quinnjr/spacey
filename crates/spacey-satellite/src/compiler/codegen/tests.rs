@@ -1048,7 +1048,8 @@ fn test_for_in_member_target_stores_property() {
         .iter()
         .position(|op| *op == OpCode::SetProperty)
         .unwrap();
-    assert_eq!(&ops[set - 2..set], &[OpCode::LoadGlobal, OpCode::Swap]);
+    // The reference first, then the value picked up from under it.
+    assert_eq!(&ops[set - 2..set], &[OpCode::LoadGlobal, OpCode::Pick]);
     assert_eq!(ops[set + 1], OpCode::Pop);
 
     let computed = compile_program(vec![for_in(target(MemberProperty::Expression(Box::new(
@@ -1070,14 +1071,109 @@ fn test_for_in_let_declares_local() {
 }
 
 #[test]
-fn test_for_of_is_a_syntax_error_until_implemented() {
-    // It used to be compiled as for-in, silently iterating keys.
-    for src in ["for (var v of a) { break; }", "for (x of [5, 6]) {}"] {
+fn test_for_of_closes_on_break_but_not_on_continue() {
+    let ops = opcodes(&compile_ok(
+        "for (var v of a) { if (v) { continue; } break; }",
+    ));
+    assert_eq!(
+        ops.iter().filter(|op| **op == OpCode::GetIterator).count(),
+        1
+    );
+    // One close for `break` and one on an abrupt completion; `continue`
+    // stays in the loop.
+    assert_eq!(
+        ops.iter()
+            .filter(|op| **op == OpCode::IteratorClose)
+            .count(),
+        1
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| **op == OpCode::IteratorCloseCompletion)
+            .count(),
+        1
+    );
+    let script = compile_ok("for (x of [5, 6]) {}");
+    assert!(!script.handlers.is_empty());
+}
+
+#[test]
+fn test_for_of_declaration_rules() {
+    for src in [
+        "for (var v = 1 of a) {}",
+        "for (let a, b of c) {}",
+        "for (let [a] = 1 of c) {}",
+        "for (f() of a) {}",
+        "for ((a, b) of c) {}",
+    ] {
+        assert!(compile_source(src).is_err(), "{src}");
+    }
+    for src in [
+        "for (let [a, b] of c) {}",
+        "for (const {a} of c) {}",
+        "for ([a, b] of c) {}",
+        "for ({a: o.b} of c) {}",
+        "for (o[k] of c) {}",
+    ] {
+        assert!(compile_source(src).is_ok(), "{src}");
+    }
+}
+
+#[test]
+fn test_object_literal_early_errors_outside_patterns() {
+    for (src, message) in [
+        ("({a = 1});", "Invalid shorthand property initializer"),
+        ("f({a: {b = 1}});", "Invalid shorthand property initializer"),
+        (
+            "({__proto__: 1, __proto__: 2});",
+            "Duplicate __proto__ fields are not allowed in object literals",
+        ),
+        (
+            "({__proto__: 1, '__proto__': 2});",
+            "Duplicate __proto__ fields are not allowed in object literals",
+        ),
+    ] {
         let err = compile_source(src).unwrap_err();
         assert!(
-            matches!(&err, Error::SyntaxError(m) if m == "for-of is not supported"),
+            matches!(&err, Error::SyntaxError(m) if m == message),
             "{src}: {err:?}"
         );
+    }
+    for src in [
+        "({a = 1} = {});",
+        "({a: {b = 1}} = {});",
+        "({__proto__: a, __proto__: b} = {});",
+        "[{a = 1}] = [{}];",
+        "for ({a = 1} of []) {}",
+        "(({a = 1}) => a);",
+    ] {
+        assert!(compile_source(src).is_ok(), "{src}");
+    }
+}
+
+#[test]
+fn test_destructuring_declarations_bind_every_name() {
+    let f = only_template(&compile_ok(
+        "function f() { let [a, {b, c: [d]}, ...e] = x; }",
+    ));
+    // a, b, d and e, and the hidden handler depth slots of the outer
+    // array pattern and of the nested one.
+    assert_eq!(f.local_count, 6);
+}
+
+#[test]
+fn test_spread_call_uses_the_spread_opcodes() {
+    let ops = opcodes(&compile_ok(
+        "f(...a); o.m(1, ...b); new C(...c); [...d, 1];",
+    ));
+    for opcode in [
+        OpCode::CallSpread,
+        OpCode::CallMethodSpread,
+        OpCode::NewSpread,
+        OpCode::AppendSpread,
+        OpCode::AppendElement,
+    ] {
+        assert!(ops.contains(&opcode), "{opcode:?}");
     }
 }
 
@@ -1105,6 +1201,7 @@ fn test_handler_and_template_derives() {
         catch_target: None,
         finally_target: Some(1),
         stack_depth: 0,
+        depth_local: None,
     };
     let copy = h;
     assert_eq!(h, copy);

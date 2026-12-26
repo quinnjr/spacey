@@ -136,11 +136,25 @@ pub(crate) enum Intrinsic {
     /// The global `eval` function: calling it by the name `eval` is a
     /// direct eval (ES5 15.1.2.1.1).
     Eval,
+    /// %IteratorPrototype% (ES2015 25.1.2).
+    IteratorPrototype,
+    /// %ArrayIteratorPrototype% (ES2015 22.1.5.2).
+    ArrayIteratorPrototype,
+    /// %ArrayIteratorPrototype%.next, which iteration steps directly when
+    /// an array iterator's `next` is still it.
+    ArrayIteratorNext,
+    /// %StringIteratorPrototype% (ES2015 21.1.5.2).
+    StringIteratorPrototype,
+    /// %StringIteratorPrototype%.next.
+    StringIteratorNext,
+    /// %ArrayProto_values%, `Array.prototype.values`, also the
+    /// `@@iterator` of arguments objects (ES2015 9.4.4.6).
+    ArrayProtoValues,
 }
 
 impl Intrinsic {
     /// The last variant; the table has one entry per variant up to it.
-    const LAST: Intrinsic = Intrinsic::Eval;
+    const LAST: Intrinsic = Intrinsic::ArrayProtoValues;
     /// The number of intrinsics.
     const COUNT: usize = Intrinsic::LAST as usize + 1;
 

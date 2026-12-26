@@ -70,7 +70,10 @@ pub(crate) fn install(cx: &mut Context) {
 /// `Object` until its task gives it a kind of its own.
 pub(crate) fn class_of(o: Gc<Object>) -> &'static str {
     match &*o.kind() {
-        ObjectKind::Ordinary | ObjectKind::Global(_) => "Object",
+        ObjectKind::Ordinary
+        | ObjectKind::Global(_)
+        | ObjectKind::ArrayIterator(_)
+        | ObjectKind::StringIterator(_) => "Object",
         ObjectKind::Host(data) => data.class().name,
         ObjectKind::Array => "Array",
         ObjectKind::Function(_) => "Function",

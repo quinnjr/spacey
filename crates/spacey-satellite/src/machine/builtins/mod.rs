@@ -37,6 +37,7 @@ pub(crate) mod date;
 pub(crate) mod error;
 pub(crate) mod function;
 pub(crate) mod global;
+pub(crate) mod iterator;
 pub(crate) mod json;
 pub(crate) mod math;
 pub(crate) mod number;
@@ -59,6 +60,7 @@ pub(crate) fn install(cx: &mut Context) {
     boolean::install(cx);
     number::install(cx);
     symbol::install(cx);
+    iterator::install(cx);
     math::install(cx);
     json::install(cx);
     date::install(cx);

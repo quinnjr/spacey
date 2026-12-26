@@ -1158,6 +1158,7 @@ impl Context {
             // ES5 10.6 step 14.
             self.define_poisoned(arguments, ["callee", "caller"], false);
         }
+        crate::machine::builtins::iterator::define_arguments_iterator(self, arguments);
         arguments
     }
 
