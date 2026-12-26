@@ -43,6 +43,7 @@ use crate::machine::proxy::is_proxy;
 use crate::machine::realm::Intrinsic;
 #[cfg(doc)]
 use crate::machine::string::MAX_STRING_LENGTH;
+use crate::machine::typed_array::is_typed_array;
 use crate::machine::{
     CallArgs, Context, Gc, JsResult, JsString, NativeFn, Object, PropertyDescriptor, PropertyKey,
     Value,
@@ -251,6 +252,7 @@ fn has_hooked_host(o: Gc<Object>) -> bool {
     let mut cursor = Some(o);
     while let Some(obj) = cursor {
         if is_proxy(obj)
+            || is_typed_array(obj)
             || host_class_of(obj).is_some_and(|c| {
                 c.get.is_some()
                     || c.has.is_some()
@@ -520,7 +522,7 @@ fn to_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 
 /// Builds the string of `len` elements of `o` joined by `separator`, each
 /// element (present and not `undefined` or `null`) rendered by `render`.
-fn join_with(
+pub(crate) fn join_with(
     cx: &mut Context,
     o: Gc<Object>,
     len: u64,
@@ -580,6 +582,17 @@ fn join(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 /// `Array.prototype.toLocaleString()` (ES5 15.4.4.3): each element's own
 /// `toLocaleString`, joined by `,`.
 fn to_locale_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    cx.root_scope(|cx| {
+        let o = this_object(cx, args)?;
+        let len = length_of(cx, o)?;
+        locale_join(cx, o, len)
+    })
+}
+
+/// The `len` elements of `o`, each rendered by its own `toLocaleString`
+/// and joined by `,` (the loop of `Array.prototype.toLocaleString`, which
+/// `%TypedArray%.prototype.toLocaleString` shares).
+pub(crate) fn locale_join(cx: &mut Context, o: Gc<Object>, len: u64) -> JsResult<Value> {
     fn render(cx: &mut Context, element: Value) -> JsResult<Gc<JsString>> {
         let element = Value::object(cx.to_object(element)?);
         cx.root_scope(|cx| {
@@ -593,11 +606,7 @@ fn to_locale_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             cx.to_string(r)
         })
     }
-    cx.root_scope(|cx| {
-        let o = this_object(cx, args)?;
-        let len = length_of(cx, o)?;
-        join_with(cx, o, len, &[u16::from(b',')], render)
-    })
+    join_with(cx, o, len, &[u16::from(b',')], render)
 }
 
 // ---------------------------------------------------------------------------
@@ -785,7 +794,7 @@ fn splice(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
 /// Sorts `values` stably, `greater(a, b)` telling whether `a` must come
 /// after `b`. A bottom-up merge sort: it makes O(n log n) comparisons
 /// whatever they answer, and stops at the first error.
-fn merge_sort(
+pub(crate) fn merge_sort(
     cx: &mut Context,
     values: &mut Vec<Value>,
     greater: &mut dyn FnMut(&mut Context, Value, Value) -> JsResult<bool>,

@@ -191,7 +191,7 @@ pub struct Descriptor<'s> {
 
 impl<'s> Scope<'s> {
     /// The object behind an object local.
-    fn object(&self, obj: Local<'_, Obj>) -> crate::machine::Gc<Object> {
+    pub(super) fn object(&self, obj: Local<'_, Obj>) -> crate::machine::Gc<Object> {
         self.raw(obj)
             .as_object()
             .expect("an object local holds an object")

@@ -18,6 +18,7 @@ use crate::machine::builtins::{
 };
 use crate::machine::proxy::is_proxy;
 use crate::machine::realm::Intrinsic;
+use crate::machine::typed_array::typed_array_of;
 use crate::machine::{
     CallArgs, Context, Gc, JsResult, NativeFn, Object, ObjectKind, PropertyDescriptor, PropertyKey,
     Value, WellKnown,
@@ -261,7 +262,10 @@ pub(crate) fn class_of(o: Gc<Object>) -> &'static str {
         | ObjectKind::WeakSet(_)
         | ObjectKind::CollectionIterator(_)
         | ObjectKind::Promise(_)
-        | ObjectKind::PromiseRecord(_) => "Object",
+        | ObjectKind::PromiseRecord(_)
+        | ObjectKind::ArrayBuffer(_)
+        | ObjectKind::TypedArray(_)
+        | ObjectKind::DataView(_) => "Object",
         // ES2015 19.1.3.6: a proxy's builtinTag is `Array` (see
         // `object_to_string`), `Function` or `Object`.
         ObjectKind::Proxy(data) if data.callable => "Function",
@@ -496,6 +500,14 @@ pub(crate) fn set_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> Js
         })?;
         return Ok(Value::object(o));
     }
+    // A typed array's elements stay configurable and writable (ES2021
+    // 10.4.5.3), so the first one fails to be redefined.
+    if typed_array_of(o).is_some_and(|data| data.live_length() > 0) {
+        return Err(type_error(
+            cx,
+            "Cannot freeze or seal the elements of a typed array",
+        ));
+    }
     for key in cx.ordinary_own_keys(o) {
         let Some(current) = cx.ordinary_own_property(o, key) else {
             continue;
@@ -535,6 +547,10 @@ fn test_integrity(cx: &mut Context, o: Gc<Object>, frozen: bool) -> JsResult<Val
             }
             Ok(Value::TRUE)
         });
+    }
+    // A typed array's elements are configurable.
+    if typed_array_of(o).is_some_and(|data| data.live_length() > 0) {
+        return Ok(Value::FALSE);
     }
     for key in cx.ordinary_own_keys(o) {
         let Some(desc) = cx.ordinary_own_property(o, key) else {

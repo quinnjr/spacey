@@ -332,6 +332,28 @@ fn display(cx: &mut Context, v: Value, depth: usize, seen: &mut Vec<Gc<Object>>)
         | ObjectKind::PromiseRecord(_) => Shape::Plain,
         // Shown without running a trap.
         ObjectKind::Proxy(_) => Shape::Text("Proxy {}".to_owned()),
+        ObjectKind::ArrayBuffer(data) => Shape::Text(format!(
+            "ArrayBuffer {{ byteLength: {} }}",
+            data.heap_size()
+        )),
+        ObjectKind::DataView(data) => {
+            Shape::Text(format!("DataView {{ byteLength: {} }}", data.byte_length))
+        }
+        ObjectKind::TypedArray(data) => {
+            let data = **data;
+            let len = data.live_length();
+            let mut items: Vec<String> = (0..len.min(MAX_ENTRIES))
+                .map(|i| show_number(data.get(i).as_number().unwrap_or(f64::NAN)))
+                .collect();
+            if len > MAX_ENTRIES {
+                items.push(format!("... {} more items", len - MAX_ENTRIES));
+            }
+            Shape::Text(format!(
+                "{}({len}) [{}]",
+                data.element.name(),
+                items.join(", ")
+            ))
+        }
     };
     match shape {
         Shape::Text(text) if !text.is_empty() => text,
@@ -510,6 +532,10 @@ mod tests {
             logged("console.log(new Number(1), new String(\"s\"), new Boolean(false));"),
             ["[Number: 1] [String: \"s\"] [Boolean: false]"]
         );
+        // A long typed array shows its first elements.
+        let long = logged("console.log(new Uint8Array(1000));");
+        assert!(long[0].starts_with("Uint8Array(1000) [0, 0, "), "{long:?}");
+        assert!(long[0].ends_with(", 0, ... 900 more items]"), "{long:?}");
         assert_eq!(
             logged("console.log(new Date(0), new Date(NaN), /a\\/b/gi);"),
             ["1970-01-01T00:00:00.000Z Invalid Date /a\\/b/gi"]

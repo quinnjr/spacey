@@ -32,6 +32,7 @@ use crate::machine::{
 
 pub(crate) mod array;
 pub(crate) mod array_es2015;
+pub(crate) mod binary;
 pub(crate) mod boolean;
 pub(crate) mod collection;
 pub(crate) mod console;
@@ -73,6 +74,7 @@ pub(crate) fn install(cx: &mut Context) {
     promise::install(cx);
     proxy::install(cx);
     reflect::install(cx);
+    binary::install(cx);
     math::install(cx);
     json::install(cx);
     date::install(cx);
@@ -83,7 +85,12 @@ pub(crate) fn install(cx: &mut Context) {
 
 /// Defines `value` under `name` on a built-in object with `attributes`;
 /// built-in objects accept all of their properties.
-fn define(cx: &mut Context, object: Gc<Object>, name: &str, attributes: PropertyDescriptor) {
+pub(crate) fn define(
+    cx: &mut Context,
+    object: Gc<Object>,
+    name: &str,
+    attributes: PropertyDescriptor,
+) {
     let key = cx.key(name);
     let defined = object.define_own_property(key, attributes);
     debug_assert!(defined, "a built-in object accepts its properties");

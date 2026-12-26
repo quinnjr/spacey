@@ -120,6 +120,12 @@ pub(crate) enum ObjectKind {
     PromiseRecord(Box<PromiseRecord>),
     /// A proxy exotic object (ES2015 9.5).
     Proxy(Box<crate::machine::proxy::ProxyData>),
+    /// An `ArrayBuffer` (ES2015 24.1).
+    ArrayBuffer(Box<crate::machine::typed_array::ArrayBufferData>),
+    /// A typed array, an integer-indexed exotic object (ES2015 9.4.5).
+    TypedArray(Box<crate::machine::typed_array::TypedArrayData>),
+    /// A `DataView` (ES2015 24.2).
+    DataView(Box<crate::machine::typed_array::DataViewData>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -904,6 +910,7 @@ impl Trace for Object {
             Ok(ObjectKind::PromiseRecord(r)) => r.heap_size(),
             Ok(ObjectKind::Error(e)) => e.origin.capacity() + e.stack.capacity(),
             Ok(ObjectKind::Host(h)) => h.heap_size(),
+            Ok(ObjectKind::ArrayBuffer(b)) => b.heap_size(),
             Ok(ObjectKind::RegExp(r)) => r.regex.heap_size() / std::rc::Rc::strong_count(&r.regex),
             _ => 0,
         };
@@ -943,7 +950,10 @@ impl Trace for Object {
             ObjectKind::Promise(data) => data.trace(tracer),
             ObjectKind::PromiseRecord(data) => data.trace(tracer),
             ObjectKind::Proxy(data) => data.trace(tracer),
-            ObjectKind::Ordinary
+            ObjectKind::TypedArray(data) => data.trace(tracer),
+            ObjectKind::DataView(data) => data.trace(tracer),
+            ObjectKind::ArrayBuffer(_)
+            | ObjectKind::Ordinary
             | ObjectKind::Array
             | ObjectKind::Error(_)
             | ObjectKind::Boolean(_)

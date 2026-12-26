@@ -49,6 +49,7 @@ use crate::machine::{
     Context, ErrorKind, Handle, JsResult, JsString, ScriptOrigin, Value, WellKnown, same_value,
 };
 
+mod buffer;
 mod class;
 mod embedder;
 mod function;

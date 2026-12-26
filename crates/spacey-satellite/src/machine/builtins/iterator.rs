@@ -227,7 +227,18 @@ fn array_iterator_step(cx: &mut Context, iterator: Gc<Object>) -> JsResult<Optio
     let Some(object) = object else {
         return Ok(None);
     };
-    let length = length_of(cx, object)?;
+    // A typed array's length is its own (ES2015 22.1.5.2.1 step 8),
+    // and a detached buffer stops the iteration (ES2024 23.1.5.1).
+    let length = match crate::machine::typed_array::typed_array_of(object) {
+        Some(data) if crate::machine::typed_array::is_detached(data.buffer) => {
+            return Err(type_error(
+                cx,
+                "Cannot perform %ArrayIteratorPrototype%.next on a detached ArrayBuffer",
+            ));
+        }
+        Some(data) => data.length as u64,
+        None => length_of(cx, object)?,
+    };
     let set_state = |object: Option<Gc<Object>>, next_index: u64| {
         if let ObjectKind::ArrayIterator(data) = &mut *iterator.kind_mut() {
             data.object = object;

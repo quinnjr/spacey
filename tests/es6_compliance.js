@@ -851,6 +851,66 @@ line2`, "line1\nline2", "templates may span lines");
 })();
 
 // =============================================================================
+// Section 9: Binary data (ES2015 22.2, 24.1, 24.2)
+// =============================================================================
+(function () {
+    var buffer = new ArrayBuffer(8);
+    assertEqual(buffer.byteLength, 8, "ArrayBuffer byteLength");
+    assert(ArrayBuffer.isView(new DataView(buffer)), "ArrayBuffer.isView(DataView)");
+    assert(!ArrayBuffer.isView(buffer), "a buffer is not a view");
+    assertEqual(buffer.slice(2, -2).byteLength, 4, "ArrayBuffer.prototype.slice");
+    assertThrows(TypeError, function () { ArrayBuffer(1); }, "ArrayBuffer needs new");
+    assertThrows(RangeError, function () { new ArrayBuffer(-1); }, "ArrayBuffer length is an index");
+
+    var bytes = new Uint8Array(buffer);
+    var words = new Uint16Array(buffer, 2, 2);
+    words[0] = 0x0102;
+    assertEqual(bytes[2], 2, "views share a buffer (little-endian)");
+    assertEqual(words.byteOffset, 2, "byteOffset");
+    assertEqual(words.byteLength, 4, "byteLength");
+    assertThrows(RangeError, function () { new Uint16Array(buffer, 1); }, "offset must be aligned");
+    assertEqual(Uint16Array.BYTES_PER_ELEMENT, 2, "BYTES_PER_ELEMENT");
+    assert(Object.getPrototypeOf(Int8Array) === Object.getPrototypeOf(Float64Array), "%TypedArray% is shared");
+    assertThrows(TypeError, function () { new (Object.getPrototypeOf(Int8Array))(); }, "%TypedArray% is abstract");
+
+    assertEqual(new Uint8ClampedArray([300, -1, 1.5])[0], 255, "Uint8ClampedArray clamps");
+    assertEqual(new Int8Array([255])[0], -1, "Int8Array wraps");
+    assertEqual(new Float32Array([0.1])[0], Math.fround(0.1), "Float32Array rounds");
+    var ints = new Int32Array([5, 1, 4]);
+    assertEqual(ints[3], undefined, "out-of-range element is undefined");
+    ints[3] = 9;
+    assertEqual(ints.length, 3, "elements cannot be added");
+    assertEqual(Object.keys(ints).join(), "0,1,2", "own keys are the indices");
+
+    assertEqual(Array.prototype.join.call(ints.sort()), "1,4,5", "sort is numeric");
+    assertEqual(Array.prototype.join.call(new Float64Array([NaN, -0, 0, -1]).sort()), "-1,0,0,NaN", "sort puts NaN last");
+    assertEqual(Int8Array.from([1, 2], function (x) { return x * 2; }).join(), "2,4", "from with map");
+    assertEqual(Int8Array.of(7, 8).join(), "7,8", "of");
+    assertEqual(new Int8Array([1, 2, 3, 4]).subarray(1, 3).join(), "2,3", "subarray");
+    assertEqual(new Int8Array([1, 2, 3]).map(function (x) { return x * x; }).join(), "1,4,9", "map");
+    assertEqual(new Int8Array([1, 2, 3, 4, 5]).copyWithin(0, 3).join(), "4,5,3,4,5", "copyWithin");
+    assertEqual(new Int8Array(3).fill(7, 1).join(), "0,7,7", "fill");
+    var target = new Int16Array(4);
+    target.set([1, 2], 2);
+    assertEqual(target.join(), "0,0,1,2", "set from an array");
+    assertThrows(RangeError, function () { target.set([1, 2, 3], 2); }, "set past the end");
+    var spread = [];
+    for (var v of new Uint8Array([4, 5])) { spread.push(v); }
+    assertEqual(spread.join(), "4,5", "typed arrays are iterable");
+    assertEqual(Object.prototype.toString.call(new Float64Array(1)), "[object Float64Array]", "toStringTag");
+    assertEqual(new Uint8Array([1, 2]).toString(), "1,2", "toString is Array.prototype.toString");
+
+    var view = new DataView(new ArrayBuffer(8), 0);
+    view.setInt16(0, -2);
+    assertEqual(view.getInt16(0), -2, "DataView big-endian by default");
+    assertEqual(view.getUint8(0), 0xff, "DataView byte order");
+    view.setFloat64(0, Math.PI, true);
+    assertEqual(view.getFloat64(0, true), Math.PI, "DataView little-endian");
+    assertThrows(RangeError, function () { view.getInt32(6); }, "DataView access past the end");
+    assertThrows(TypeError, function () { DataView.prototype.getInt8.call({}, 0); }, "DataView methods check this");
+})();
+
+// =============================================================================
 // Final Summary
 // =============================================================================
 function summarize() {
