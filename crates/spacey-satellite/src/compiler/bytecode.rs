@@ -273,6 +273,8 @@ pub struct BindingFlags {
 ///     strict: false,
 ///     lexical_this: false,
 ///     new_target: false,
+///     super_property: false,
+///     super_call: false,
 /// };
 /// assert_eq!(scope.binding("x").map(|b| b.capture.index), Some(0));
 /// assert!(scope.binding("y").is_none());
