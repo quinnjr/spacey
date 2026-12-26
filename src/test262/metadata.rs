@@ -95,7 +95,8 @@ pub fn parse(source: &str) -> Result<Metadata, MetadataError> {
     let mut negative_type = None;
     let mut saw_negative = false;
 
-    let lines: Vec<&str> = block.lines().collect();
+    // Some tests end their lines with a lone CR, which `lines` keeps.
+    let lines: Vec<&str> = block.split(['\n', '\r']).collect();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];

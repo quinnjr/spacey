@@ -88,6 +88,77 @@ pub enum Constant {
     /// The declarations a script makes in the global environment (the
     /// operand of [`OpCode::DeclareGlobals`]).
     GlobalDeclarations(Arc<GlobalDeclarations>),
+    /// The strings of a tagged template's site (the operand of
+    /// [`OpCode::GetTemplateObject`]).
+    Template(Arc<TemplateStrings>),
+}
+
+/// The strings of a tagged template (ES2015 12.2.9.3, GetTemplateObject),
+/// from which its template object is made.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_satellite::compiler::TemplateStrings;
+///
+/// // tag`a${x}\u{110000}`
+/// let strings = TemplateStrings {
+///     cooked: vec![Some(vec![0x61]), None],
+///     raw: vec![vec![0x61], r"\u{110000}".encode_utf16().collect()],
+/// };
+/// assert_eq!(strings.cooked.len(), strings.raw.len());
+/// ```
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TemplateStrings {
+    /// The cooked strings as UTF-16 code units, `None` for one with an
+    /// invalid escape (`undefined` in the template object).
+    pub cooked: Vec<Option<Vec<u16>>>,
+    /// The raw strings as UTF-16 code units.
+    pub raw: Vec<Vec<u16>>,
+}
+
+/// What kind of code a [`FunctionTemplate`] holds, which decides whether
+/// its functions are constructors and where their `this` and `new.target`
+/// come from.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_satellite::compiler::TemplateKind;
+///
+/// assert!(TemplateKind::Normal.is_constructor());
+/// assert!(!TemplateKind::Arrow.is_constructor());
+/// assert!(TemplateKind::Arrow.has_lexical_new_target());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TemplateKind {
+    /// Script or eval code.
+    #[default]
+    Script,
+    /// A function declaration or expression, or a `Function` constructor's
+    /// function: a constructor, with a `prototype` property.
+    Normal,
+    /// An arrow function: no constructor, and its `this` and `new.target`
+    /// are those of the code around it (ES2015 14.2.16).
+    Arrow,
+    /// A method, getter or setter of an object literal (ES2015 14.3): no
+    /// constructor, and no `prototype` property.
+    Method,
+}
+
+impl TemplateKind {
+    /// Whether its functions are constructors (ES2015 9.2.8
+    /// MakeConstructor): only those of [`TemplateKind::Normal`] code.
+    pub fn is_constructor(self) -> bool {
+        self == TemplateKind::Normal
+    }
+
+    /// Whether its code takes `new.target` from the code that made the
+    /// function: an arrow function's, or direct eval code's, which runs as a
+    /// closure of its caller.
+    pub fn has_lexical_new_target(self) -> bool {
+        matches!(self, TemplateKind::Arrow | TemplateKind::Script)
+    }
 }
 
 /// The names script or eval code declares in the global environment, checked
@@ -178,6 +249,7 @@ pub struct BindingFlags {
 ///     var_object: None,
 ///     strict: false,
 ///     lexical_this: false,
+///     new_target: false,
 /// };
 /// assert_eq!(scope.binding("x").map(|b| b.capture.index), Some(0));
 /// assert!(scope.binding("y").is_none());
@@ -204,6 +276,9 @@ pub struct EvalScope {
     /// code takes from the code around it, as the arrow does: through the
     /// binding `#this` among [`EvalScope::bindings`].
     pub lexical_this: bool,
+    /// Whether the eval code may use `new.target`: the call site is inside
+    /// a function that is not an arrow (ES2015 18.2.1.1 step 7).
+    pub new_target: bool,
 }
 
 impl EvalScope {
@@ -273,11 +348,19 @@ pub struct Capture {
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionTemplate {
-    /// The declared name; `None` for anonymous functions, arrows and the
-    /// script.
+    /// The function's name: its own, or the one its place in the source
+    /// gives it (ES2015 9.2.11 SetFunctionName); `None` for a function given
+    /// none, which [`OpCode::SetFunctionName`] may name at run time, and for
+    /// the script.
     pub name: Option<String>,
-    /// Parameter names; parameter `i` lives in local slot `i`.
+    /// Parameter names; parameter `i` lives in local slot `i`. A rest
+    /// parameter is the last.
     pub params: Vec<String>,
+    /// What kind of code this is.
+    pub kind: TemplateKind,
+    /// The function's `length` (ES2015 9.2.4, ExpectedArgumentCount): the
+    /// parameters before the first with a default value or the rest one.
+    pub length: u32,
     /// The function body.
     pub code: Bytecode,
     /// Number of local slots the frame needs (at least `params.len()`).
@@ -297,8 +380,8 @@ pub struct FunctionTemplate {
     /// the module documentation).
     pub uses_arguments: bool,
     /// Whether the arguments object of non-strict code aliases the
-    /// parameters: not when a parameter has a default value (ES2015 9.2.12
-    /// step 22).
+    /// parameters: not when a parameter has a default value or is a rest
+    /// parameter (ES2015 9.2.12 step 22).
     pub simple_parameters: bool,
     /// The line table: `(first instruction, line)` pairs, ascending by
     /// instruction. Instruction `pc` belongs to the line of the last pair
@@ -994,6 +1077,32 @@ pub enum OpCode {
     /// Push the `this` value of the running frame: `[] -> [this]`; the global
     /// object in script code.
     LoadThis,
+    /// Push `new.target` (ES2015 12.3.8): `[] -> [value]`, the constructor
+    /// `new` was applied to, or `undefined` in a call. An arrow function and
+    /// direct eval code have the value of the code that made them.
+    LoadNewTarget,
+    /// Gather a rest parameter (ES2015 9.2.12 via 14.1.18):
+    /// `ArgCount(n)`, `[] -> [array]`, a new array of the running
+    /// function's arguments from index `n` on.
+    RestArguments,
+    /// Convert to a string (ES2015 7.1.12 ToString): `[v] -> [string]`; a
+    /// symbol throws a `TypeError`, an object is converted with hint
+    /// string. Template literals convert each substitution with it.
+    ToString,
+    /// Push the template object of a tagged template's site (ES2015
+    /// 12.2.9.3): `Constant(i)` of a [`Constant::Template`], `[] -> [array]`.
+    /// Made once per site and realm: a frozen array of the cooked strings
+    /// with a frozen array of the raw ones as its `raw` property.
+    GetTemplateObject,
+    /// Name a function after a computed property key (ES2015 9.2.11
+    /// SetFunctionName): `[key, f] -> [key, f]`. `f`'s `name` becomes the
+    /// key, `[description]` for a symbol, with the prefix of the optional
+    /// `Property(prefix)` operand (`get` or `set`) and a space before it.
+    SetFunctionName,
+    /// The `__proto__: value` property of an object literal (ES2015
+    /// B.3.1): `[obj, value] -> [obj]`; `value` becomes `obj`'s prototype
+    /// when it is an object or `null`, and is ignored otherwise.
+    SetPrototypeLiteral,
     /// Push the arguments object of the running function: `[] -> [object]`.
     /// Emitted only in function code; its presence sets
     /// [`FunctionTemplate::uses_arguments`].

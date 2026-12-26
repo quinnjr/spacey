@@ -511,8 +511,8 @@ mod tests {
                  console.log(o, a);"
             ),
             [
-                "{toString: [Function (anonymous)], self: [Circular], g: [Getter/Setter]} \
-              [{toString: [Function (anonymous)], self: [Circular], g: [Getter/Setter]}, [Circular]]"
+                "{toString: [Function: toString], self: [Circular], g: [Getter/Setter]} \
+              [{toString: [Function: toString], self: [Circular], g: [Getter/Setter]}, [Circular]]"
             ]
         );
         let mut cx = Context::new();

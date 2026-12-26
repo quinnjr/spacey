@@ -74,10 +74,11 @@
 //! `hello ${name}`   -> With interpolation
 //! ```
 //!
-//! Templates produce:
-//! - `TemplateHead` for first part
-//! - `TemplateMiddle` for middle parts
-//! - `TemplateTail` for last part
+//! Each part of a template is a `TokenKind::Template` holding a
+//! `TemplatePart`: its cooked and raw values and whether it is the tail.
+//! A backtick starts a whole template or its head; the parser asks for
+//! each middle and the tail with `Scanner::rescan_template_continuation`
+//! at the `}` that ends a substitution.
 //!
 //! ## Identifiers and Keywords
 //!
@@ -203,7 +204,9 @@ mod tests {
     // Template literal tests
     #[test]
     fn test_simple_template() {
-        assert!(matches!(scan_single("`hello`"), TokenKind::Template(s) if s == "hello"));
+        assert!(
+            matches!(scan_single("`hello`"), TokenKind::Template(part) if part.raw == "hello".encode_utf16().collect::<Vec<_>>())
+        );
     }
 
     // Identifier and keyword tests

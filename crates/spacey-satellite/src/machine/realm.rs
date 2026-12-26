@@ -16,9 +16,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use rustc_hash::FxHashMap;
 
+use crate::compiler::FunctionTemplate;
 #[cfg(doc)]
 use crate::machine::Context;
 use crate::machine::function::{FunctionImpl, NativeCode, NativeFn};
@@ -212,7 +214,22 @@ pub(crate) struct Realm {
     /// the top-level `let` and `const` bindings of every script run in the
     /// realm, which are not properties of the global object.
     lexicals: RefCell<FxHashMap<PropertyKey, GlobalLexical>>,
+    /// The template objects of tagged templates (ES2015 12.2.9.3
+    /// GetTemplateObject), one per site: keyed by the address of the
+    /// template holding the site's strings and their constant index. The
+    /// entry holds the template weakly: its allocation, and so the address,
+    /// is not reused while the entry lives, and an entry whose code is gone
+    /// (eval or `Function` code that ran) is dropped by the collection after
+    /// the one that swept the code's last function object.
+    template_objects: RefCell<FxHashMap<TemplateSite, TemplateEntry>>,
 }
+
+/// A tagged template site: the address of the template that holds its
+/// strings, and their constant index there.
+type TemplateSite = (usize, u32);
+
+/// The template a site's key points at, weakly, and the site's object.
+type TemplateEntry = (Weak<FunctionTemplate>, Gc<Object>);
 
 /// A `let` or `const` of a realm's global lexical environment.
 #[derive(Clone, Copy)]
@@ -265,6 +282,37 @@ impl Realm {
         self.registry.borrow_mut().insert((class, slot), obj);
     }
 
+    /// The template object made for the tagged template site whose strings
+    /// are constant `index` of `template`, if one was made in this realm.
+    pub(crate) fn template_object(
+        &self,
+        template: &Arc<FunctionTemplate>,
+        index: u32,
+    ) -> Option<Gc<Object>> {
+        let key = (Arc::as_ptr(template) as usize, index);
+        self.template_objects.borrow().get(&key).map(|&(_, o)| o)
+    }
+
+    /// How many tagged template sites have objects cached in this realm.
+    #[cfg(test)]
+    pub(crate) fn template_object_count(&self) -> usize {
+        self.template_objects.borrow().len()
+    }
+
+    /// Records `object` as the template object of the site at constant
+    /// `index` of `template`.
+    pub(crate) fn set_template_object(
+        &self,
+        template: &Arc<FunctionTemplate>,
+        index: u32,
+        object: Gc<Object>,
+    ) {
+        let key = (Arc::as_ptr(template) as usize, index);
+        self.template_objects
+            .borrow_mut()
+            .insert(key, (Arc::downgrade(template), object));
+    }
+
     /// Stores `data` in the embedder data slot `slot` and returns what it
     /// held, for the caller to drop.
     ///
@@ -314,6 +362,7 @@ impl Realm {
             registry: RefCell::new(HashMap::new()),
             embedder_data: RefCell::new(Default::default()),
             lexicals: RefCell::new(FxHashMap::default()),
+            template_objects: RefCell::new(FxHashMap::default()),
         });
         *global.kind_mut() = ObjectKind::Global(realm);
         let call: NativeFn = function_prototype_call;
@@ -419,6 +468,14 @@ impl Trace for Realm {
             }
         }
         for &o in self.registry.borrow().values() {
+            tracer.mark(o);
+        }
+        // A site whose code is gone can never be evaluated again. Marking
+        // runs before the sweep, so code that only dead function objects
+        // still hold goes at the next collection.
+        let mut sites = self.template_objects.borrow_mut();
+        sites.retain(|_, (template, _)| template.strong_count() > 0);
+        for &(_, o) in sites.values() {
             tracer.mark(o);
         }
         for (&key, binding) in self.lexicals.borrow().iter() {

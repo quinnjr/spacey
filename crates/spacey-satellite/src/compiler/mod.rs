@@ -13,6 +13,6 @@ pub mod codegen;
 
 pub use bytecode::{
     BindingFlags, Bytecode, Capture, Constant, EvalBinding, EvalScope, FunctionTemplate,
-    GlobalDeclarations, Handler, Instruction, OpCode, Operand,
+    GlobalDeclarations, Handler, Instruction, OpCode, Operand, TemplateKind, TemplateStrings,
 };
 pub use codegen::Compiler;

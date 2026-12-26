@@ -255,6 +255,92 @@ assertThrows(SyntaxError, function () { (0, eval)("var lexGlobal;"); }, "a globa
 })();
 
 // =============================================================================
+// Section 2: Syntax (11.8.4, 11.8.6, 12.2.6, 12.2.9, 12.3.7, 12.3.8, 14.1, 14.2,
+// 14.3, B.3.1)
+// =============================================================================
+
+(function () {
+    // Object literals.
+    var a = 1;
+    var o = { a, m() { return this.a + 1; }, ["k" + 2]: 3, get g() { return 4; } };
+    assertEqual(o.a, 1, "shorthand properties take the variable's value");
+    assertEqual(o.m(), 2, "methods are callable with the object as this");
+    assertEqual(o.k2, 3, "computed keys are evaluated");
+    assertEqual(o.g, 4, "getters still work");
+    assert(!o.m.hasOwnProperty("prototype"), "methods have no prototype");
+    assertThrows(TypeError, function () { new o.m(); }, "methods are not constructors");
+    var proto = { inherited: true };
+    assert(({ __proto__: proto }).inherited, "__proto__ sets the literal's prototype");
+    assert(({ ["__proto__"]: proto }).inherited === undefined, "a computed __proto__ is an own property");
+    assertSyntaxError("({ __proto__: 1, __proto__: 2 })", "duplicate __proto__ is an error");
+    assertSyntaxError("({ a = 1 })", "a shorthand initializer outside a pattern is an error");
+    assertSyntaxError("({ set s(...v) {} })", "a setter takes no rest parameter");
+    assertEqual(eval("'use strict'; ({ a: 1, a: 2 }).a"), 2, "duplicate keys are allowed in strict code");
+
+    // Template literals.
+    var x = 2;
+    assertEqual(`a${x}b${x + 1}c`, "a2b3c", "substitutions are converted and joined");
+    assertEqual(`line1
+line2`, "line1\nline2", "templates may span lines");
+    assertEqual(`\u{41}\x42`, "AB", "escapes are cooked");
+    assertThrows(TypeError, function () { return `${Symbol()}`; }, "a symbol substitution throws");
+    assertSyntaxError("`\\01`", "an untagged template rejects octal escapes");
+
+    // Tagged templates.
+    function tag(strings) { return strings; }
+    var site = function () { return tag`a${1}\n`; };
+    var t = site();
+    assertEqual(t.raw[1], "\\n", "raw strings keep their escapes");
+    assertEqual(t[1], "\n", "cooked strings are cooked");
+    assert(site() === t, "a site gives the same template object each time");
+    assert(Object.isFrozen(t) && Object.isFrozen(t.raw), "template objects are frozen");
+    assertEqual(tag`\unicode`[0], undefined, "a bad escape in a tagged template cooks to undefined");
+    var m = { f: function (s, v) { return this === m && v === 5; } };
+    assert(m.f`x${5}`, "a member tag is called with its object as this");
+
+    // Rest parameters.
+    function rest(first, ...others) { return others; }
+    assertEqual(rest(1, 2, 3).join(), "2,3", "rest gathers the remaining arguments");
+    assert(Array.isArray(rest()), "rest is an array even when empty");
+    assertEqual(rest.length, 1, "rest does not count toward length");
+    assertEqual(((...r) => r.length)(1, 2), 2, "arrows take rest parameters");
+    assertSyntaxError("function f(...a, b) {}", "rest must be last");
+    assertSyntaxError("function f(...a) { 'use strict'; }", "use strict is not allowed with rest");
+
+    // new.target.
+    function C() { return new.target; }
+    assertEqual(new C(), C, "new.target is the constructor under new");
+    assertEqual(C(), undefined, "new.target is undefined in a call");
+    function D() { return (() => new.target)(); }
+    assertEqual(new D(), D, "arrows see the enclosing new.target");
+    assertThrows(SyntaxError, function () { (0, eval)("new.target"); },
+        "new.target outside a function is an error");
+
+    // Functions.
+    assertThrows(TypeError, function () { new (() => 1)(); }, "arrows are not constructors");
+    assert(!(() => 1).hasOwnProperty("prototype"), "arrows have no prototype");
+    assertEqual((function (a, b = 1, c) {}).length, 1, "length stops at the first default");
+    assert(Object.getOwnPropertyDescriptor(function () {}, "length").configurable,
+        "length is configurable");
+    var named = function () {};
+    let arrow = () => 1;
+    assertEqual(named.name, "named", "anonymous functions take the variable's name");
+    assertEqual(arrow.name, "arrow", "arrows take the variable's name");
+    assertEqual(Object.getOwnPropertyDescriptor({ get p() { return 1; } }, "p").get.name, "get p",
+        "getters are named get and the key");
+    var s = Symbol("sym");
+    assertEqual(({ [s]() {} })[s].name, "[sym]", "symbol keys name methods in brackets");
+    function target() {}
+    assertEqual(target.bind().name, "bound target", "bound functions are named bound and the target");
+    assertThrows(TypeError, function () { "use strict"; return (function () {}).caller; },
+        "caller is the restricted accessor of Function.prototype");
+
+    // Literals.
+    assertEqual("\u{1F600}".length, 2, "code point escapes give surrogate pairs");
+    assertSyntaxError("3in []", "an identifier may not follow a number directly");
+})();
+
+// =============================================================================
 // Final Summary
 // =============================================================================
 console.log("\n============================================================");

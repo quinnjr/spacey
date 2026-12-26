@@ -64,6 +64,10 @@ pub enum Statement {
     /// A parameter's default value: among a function body's statements,
     /// but evaluated before the body, in the parameters' scope
     ParameterDefault(ParameterDefault),
+    /// The rest parameter (ES2015 14.1): among a function body's
+    /// statements, after the defaults, binding the last parameter to an
+    /// array of the arguments from its position on
+    ParameterRest(Identifier),
     /// Debugger statement
     Debugger,
     /// Empty statement (;)
@@ -107,6 +111,7 @@ impl Statement {
             | Statement::Try(_)
             | Statement::Labeled(_)
             | Statement::ParameterDefault(_)
+            | Statement::ParameterRest(_)
             | Statement::Debugger
             | Statement::Empty => 0,
         }
@@ -432,6 +437,12 @@ pub enum Expression {
     Update(UpdateExpression),
     /// Sequence expression (comma operator)
     Sequence(SequenceExpression),
+    /// Template literal, `` `a${b}c` ``
+    TemplateLiteral(TemplateLiteral),
+    /// Tagged template, `` tag`a${b}c` ``
+    TaggedTemplate(TaggedTemplateExpression),
+    /// `new.target`
+    NewTarget,
 }
 
 /// A literal value.
@@ -480,6 +491,9 @@ pub struct Property {
     pub value: Expression,
     /// Whether this is shorthand syntax
     pub shorthand: bool,
+    /// Whether this is a method definition, `m() {}`, whose function is
+    /// not a constructor
+    pub method: bool,
     /// Whether the property is a data property or an accessor
     pub kind: PropertyKind,
 }
@@ -590,6 +604,11 @@ pub struct AssignmentExpression {
     pub left: Box<Expression>,
     /// The right-hand side
     pub right: Box<Expression>,
+    /// Whether the left-hand side is a parenthesized name, as in
+    /// `(f) = function () {}`, whose anonymous function takes no name
+    /// (ES2015 12.14.4 step 1.e: IsIdentifierRef of a parenthesized
+    /// expression is false).
+    pub parenthesized: bool,
 }
 
 /// Assignment operators.
@@ -729,4 +748,34 @@ pub enum UpdateOperator {
 pub struct SequenceExpression {
     /// The expressions
     pub expressions: Vec<Expression>,
+}
+
+/// A template literal (ES2015 12.2.9).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateLiteral {
+    /// The strings, one more than the substitutions.
+    pub quasis: Vec<TemplateElement>,
+    /// The substitutions, each between two strings.
+    pub expressions: Vec<Expression>,
+}
+
+/// A string of a template literal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateElement {
+    /// The value its characters and escapes stand for, as UTF-16 code
+    /// units; `None` for an invalid escape, which only a tagged template
+    /// may hold.
+    pub cooked: Option<Vec<u16>>,
+    /// Its source text, as UTF-16 code units, line terminators read as LF.
+    pub raw: Vec<u16>,
+}
+
+/// A tagged template (ES2015 12.3.7): a call of `tag` with the template
+/// object and the substitutions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaggedTemplateExpression {
+    /// The function called.
+    pub tag: Box<Expression>,
+    /// The template.
+    pub quasi: TemplateLiteral,
 }

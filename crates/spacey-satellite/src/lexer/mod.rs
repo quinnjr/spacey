@@ -38,4 +38,4 @@ pub mod literals;
 pub mod operators;
 
 pub use scanner::Scanner;
-pub use token::{Span, Token, TokenKind};
+pub use token::{Span, TemplatePart, Token, TokenKind};

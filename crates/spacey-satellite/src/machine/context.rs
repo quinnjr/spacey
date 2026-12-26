@@ -99,7 +99,8 @@ pub(crate) fn is_constructor(v: Value) -> bool {
             ObjectKind::Function(data) => match &data.imp {
                 FunctionImpl::Native { constructor, .. } => return *constructor,
                 FunctionImpl::Bound { target, .. } => *target,
-                FunctionImpl::Script { .. } => return true,
+                // Arrows and methods are not (ES2015 9.2.3 FunctionAllocate).
+                FunctionImpl::Script { template, .. } => return template.kind.is_constructor(),
             },
             ObjectKind::Host(data) => return data.class().construct.is_some(),
             _ => return false,
@@ -2163,13 +2164,27 @@ mod tests {
     fn test_is_constructor_walks_long_bound_chains_without_recursing() {
         let mut ctx = Context::new();
         let origin = crate::machine::ScriptOrigin { name: "t", line: 1 };
+        // Under zeal each bind collects a heap that grows with the chain,
+        // so a long chain takes hours in a debug build; a short one still
+        // checks what bind roots.
+        let length = if cfg!(spacey_gc_zeal) { 2_000 } else { 200_000 };
         let build = |base: &str| {
-            format!("var f = {base}; for (var i = 0; i < 200000; i++) {{ f = f.bind(null); }} f")
+            // Each bound function is named after its target (ES2015
+            // 19.2.3.2), so a chain of n would hold names of n²/2 code units
+            // in all: deleting each name keeps them "bound ".
+            format!(
+                "var f = {base}; for (var i = 0; i < {length}; i++) \
+                 {{ f = f.bind(null); delete f.name; }} f"
+            )
         };
         let chain = ctx.evaluate(&build("function () {}"), &origin).unwrap();
         assert!(is_constructor(chain));
         let chain = ctx.evaluate(&build("Math.max"), &origin).unwrap();
         assert!(!is_constructor(chain));
+        let chain = ctx.evaluate(&build("() => 1"), &origin).unwrap();
+        assert!(!is_constructor(chain));
+        let method = ctx.evaluate("({m() {}}).m", &origin).unwrap();
+        assert!(!is_constructor(method));
         assert!(!is_constructor(num(1.0)));
     }
 }

@@ -269,6 +269,10 @@ pub(crate) struct Frame {
     /// The block functions of a script or eval frame that `DeclareGlobals`
     /// could give no global `var` (Annex B.3.3.2), which are few.
     pub(crate) refused_annex_b: Option<Box<[String]>>,
+    /// `new.target` (ES2015 12.3.8): the constructor `new` was applied to,
+    /// that of the code that made an arrow function or direct eval code,
+    /// or `undefined`.
+    pub(crate) new_target: Value,
 }
 
 impl Frame {
@@ -325,6 +329,7 @@ impl VmState {
             tracer.mark(frame.caller_realm);
             tracer.mark_value(frame.this);
             tracer.mark_value(frame.exception);
+            tracer.mark_value(frame.new_target);
             if let Some(callee) = frame.callee {
                 tracer.mark(callee);
             }
@@ -806,6 +811,7 @@ impl Context {
             with_base: self.vm.with_stack.len(),
             caller_realm: self.realm,
             refused_annex_b: None,
+            new_target: Value::UNDEFINED,
         });
     }
 
@@ -1389,6 +1395,36 @@ impl Context {
                 self.push(Value::object(callee));
             }
             OpCode::LoadThis => self.push(self.current_frame().this),
+            OpCode::LoadNewTarget => self.push(self.current_frame().new_target),
+            OpCode::RestArguments => {
+                let frame = self.current_frame();
+                let first = frame.call_base + 2 + count_operand(instruction);
+                let rest = self.vm.stack[first.min(frame.stack_base)..frame.stack_base].to_vec();
+                // Allocation never collects: the arguments stay rooted.
+                let array = self.new_array(&rest);
+                self.push(Value::object(array));
+            }
+            OpCode::ToString => {
+                let s = self.to_string(self.peek(0))?;
+                self.set_peek(0, Value::string(s));
+            }
+            OpCode::GetTemplateObject => {
+                let index = index_operand(instruction);
+                let object = self.template_object(template, index)?;
+                self.push(Value::object(object));
+            }
+            OpCode::SetFunctionName => self.op_set_function_name(template, instruction)?,
+            OpCode::SetPrototypeLiteral => {
+                let proto = self.pop();
+                let object = self
+                    .peek(0)
+                    .as_object()
+                    .expect("SetPrototypeLiteral applies to the object literal being built");
+                if proto.is_null() || proto.is_object() {
+                    let set = object.set_prototype(proto.as_object());
+                    debug_assert!(set, "a fresh object takes any prototype");
+                }
+            }
             OpCode::LoadArguments => {
                 let arguments = self
                     .current_frame()
@@ -1553,7 +1589,104 @@ impl Context {
                 "InternalError",
                 "LoadConst of global declarations; only DeclareGlobals reads them",
             )),
+            Constant::Template(_) => Err(self.throw_named_error(
+                "InternalError",
+                "LoadConst of template strings; only GetTemplateObject reads them",
+            )),
         }
+    }
+
+    /// The template object of the tagged template site whose strings are
+    /// constant `index` of `template` (ES2015 12.2.9.3 GetTemplateObject):
+    /// made the first time the site is evaluated in this realm, the same
+    /// object each time after.
+    fn template_object(
+        &mut self,
+        template: &Arc<FunctionTemplate>,
+        index: usize,
+    ) -> JsResult<Gc<Object>> {
+        let index32 = u32::try_from(index).expect("constant indices fit u32");
+        if let Some(object) = self.realm.template_object(template, index32) {
+            return Ok(object);
+        }
+        let Constant::Template(strings) = &template.code.constants[index] else {
+            panic!("GetTemplateObject names template strings");
+        };
+        let strings = Arc::clone(strings);
+        self.root_scope(|cx| {
+            let cooked: Vec<Value> = strings
+                .cooked
+                .iter()
+                .map(|units| match units {
+                    Some(units) => Value::string(cx.intern_units(units)),
+                    None => Value::UNDEFINED,
+                })
+                .collect();
+            for &v in &cooked {
+                cx.root(v);
+            }
+            let raw: Vec<Value> = strings
+                .raw
+                .iter()
+                .map(|units| Value::string(cx.intern_units(units)))
+                .collect();
+            for &v in &raw {
+                cx.root(v);
+            }
+            let raw_array = cx.new_array(&raw);
+            cx.root(Value::object(raw_array));
+            crate::machine::builtins::object::set_integrity(cx, raw_array, true)?;
+            let object = cx.new_array(&cooked);
+            cx.root(Value::object(object));
+            let key = cx.key("raw");
+            let defined = object.define_own_property(
+                key,
+                PropertyDescriptor::data(Value::object(raw_array), false, false, false),
+            );
+            debug_assert!(defined, "a fresh array accepts `raw`");
+            crate::machine::builtins::object::set_integrity(cx, object, true)?;
+            cx.realm.set_template_object(template, index32, object);
+            Ok(object)
+        })
+    }
+
+    /// `SetFunctionName` (ES2015 9.2.11): `[key, f] -> [key, f]`, names `f`
+    /// after the property key `key`, with the prefix of the operand, if
+    /// any.
+    fn op_set_function_name(
+        &mut self,
+        template: &FunctionTemplate,
+        instruction: &Instruction,
+    ) -> JsResult<()> {
+        let key = self.peek(1);
+        let function = self
+            .peek(0)
+            .as_object()
+            .expect("SetFunctionName applies to a function just made");
+        let mut name: Vec<u16> = match key.as_symbol() {
+            Some(symbol) => match symbol.description {
+                Some(description) => {
+                    let mut units = vec![u16::from(b'[')];
+                    units.extend_from_slice(description.code_units());
+                    units.push(u16::from(b']'));
+                    units
+                }
+                None => Vec::new(),
+            },
+            None => self.to_string(key)?.code_units().to_vec(),
+        };
+        if instruction.operand.is_some() {
+            let prefix = property_name(template, instruction);
+            let mut prefixed: Vec<u16> = format!("{prefix} ").encode_utf16().collect();
+            prefixed.append(&mut name);
+            name = prefixed;
+        }
+        let name = Value::string(self.intern_units(&name));
+        let key = self.key("name");
+        let defined =
+            function.define_own_property(key, PropertyDescriptor::data(name, false, false, true));
+        debug_assert!(defined, "a function's `name` is configurable");
+        Ok(())
     }
 
     /// The value of local `slot` of the running frame.

@@ -42,6 +42,39 @@ impl Token {
     }
 }
 
+/// A part of a template literal (ES2015 11.8.6): a whole template
+/// (`` `a` ``), or a head (`` `a${ ``), middle (`}b${`) or tail (`` }c` ``)
+/// around its substitutions. The scanner reads a head or a whole template
+/// at a backtick; the parser has it read each middle and the tail from the
+/// `}` that ends a substitution (see
+/// [`Scanner::rescan_template_continuation`](super::Scanner::rescan_template_continuation)).
+///
+/// # Examples
+///
+/// ```
+/// use spacey_satellite::lexer::{Scanner, TokenKind};
+///
+/// let TokenKind::Template(part) = Scanner::new(r"`a\n${").next_token().kind else {
+///     panic!("a template");
+/// };
+/// assert_eq!(part.cooked.as_deref(), Some(&[0x61, 0x0A][..]));
+/// assert_eq!(String::from_utf16_lossy(&part.raw), r"a\n");
+/// assert!(!part.tail);
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplatePart {
+    /// The UTF-16 code units the part's characters and escapes stand for
+    /// (its TV), or `None` when it holds an escape that is not valid in a
+    /// template (`\1`, `\x1`, `\u{110000}`), which only a tagged template
+    /// may (ES2018 11.8.6).
+    pub cooked: Option<Vec<u16>>,
+    /// The part's source text (its TRV), with each line terminator
+    /// sequence (`\r\n` and `\r` included) read as `\n`.
+    pub raw: Vec<u16>,
+    /// Whether the part ends the template (with a backtick, not `${`).
+    pub tail: bool,
+}
+
 /// The different kinds of tokens in JavaScript.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(missing_docs)]
@@ -56,8 +89,8 @@ pub enum TokenKind {
     /// String literal holding a lone surrogate, as UTF-16 code units; a
     /// well-formed string literal is a [`TokenKind::String`]
     StringUnits(Vec<u16>),
-    /// Template literal part
-    Template(String),
+    /// A part of a template literal (see [`TemplatePart`])
+    Template(Box<TemplatePart>),
     /// A reserved word spelled with a Unicode escape (`\u0069f`): a property
     /// name (an IdentifierName, ES5 7.6), but neither the keyword nor an
     /// identifier
@@ -653,7 +686,12 @@ mod tests {
         assert!(TokenKind::Number(42.0).is_literal());
         assert!(TokenKind::BigInt("123".to_string()).is_literal());
         assert!(TokenKind::String("hello".to_string()).is_literal());
-        assert!(TokenKind::Template("template".to_string()).is_literal());
+        let part = TemplatePart {
+            cooked: Some(Vec::new()),
+            raw: Vec::new(),
+            tail: true,
+        };
+        assert!(TokenKind::Template(Box::new(part)).is_literal());
         assert!(
             TokenKind::RegExp {
                 pattern: ".*".to_string(),

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::Error;
 use crate::ast::*;
-use crate::lexer::{Scanner, Token, TokenKind};
+use crate::lexer::{Scanner, TemplatePart, Token, TokenKind};
 
 use super::namespace::ExportQualifier;
 use crate::stack_budget::{self, DEFAULT_STACK_BUDGET, InterruptPoll, StackScope};
@@ -134,9 +134,6 @@ fn next_token(scanner: &mut Scanner<'_>) -> Token {
     token
 }
 
-/// The message of the error for a rest parameter.
-const REST_PARAMETERS_UNSUPPORTED: &str = "Rest parameters are not supported";
-
 /// The most brackets that may nest in a declaration that is skipped (see
 /// [`Parser::skip_declaration_tokens`]).
 const MAX_SKIPPED_NESTING: usize = 1024;
@@ -154,14 +151,9 @@ pub(super) const NESTING_TOO_DEEP: &str = "nesting too deep";
 
 /// Whether an error met while trying one reading of ambiguous TypeScript
 /// syntax ends the parse, rather than calling for another reading: an
-/// interrupt, or a rest parameter (which only a parameter list can have).
-/// Running out of stack is not: another reading may need less.
+/// interrupt. Running out of stack is not: another reading may need less.
 fn is_decisive(error: &Error) -> bool {
-    match error {
-        Error::Terminated => true,
-        Error::SyntaxError(message) => message == REST_PARAMETERS_UNSUPPORTED,
-        _ => false,
-    }
+    matches!(error, Error::Terminated)
 }
 
 /// The error for an octal escape in strict code.
@@ -182,15 +174,15 @@ struct ParserSnapshot<'a> {
 }
 
 /// A function's parameter names, and the statements that apply their
-/// default values (see [`Parameters`]).
+/// default values and bind the rest parameter (see [`Parameters`]).
 type FunctionParts = (Vec<Identifier>, Vec<Statement>);
 
 /// What starts with `(` (see [`Parser::parse_parenthesized_or_arrow`]).
 enum Parenthesized {
     /// A parenthesised expression.
     Expression(Expression),
-    /// The parameter names and defaults of an arrow function, whose `=>`
-    /// is next.
+    /// The parameter names, defaults and rest parameter of an arrow
+    /// function, whose `=>` is next.
     ArrowParameters(Vec<Identifier>, Vec<Statement>),
 }
 
@@ -217,31 +209,33 @@ struct Parameters {
     /// A [`Statement::ParameterDefault`] for each parameter with a default
     /// value, for the start of the body (see [`with_parameter_defaults`]).
     defaults: Vec<Statement>,
-    /// Whether the last parameter is a rest parameter.
+    /// Whether the last parameter is a rest parameter, `...name`.
     rest: bool,
     /// Whether a parameter is a destructuring pattern.
     pattern: bool,
 }
 
 impl Parameters {
-    /// The names and defaults of the parameters of a function with a body.
-    /// Rest parameters would need the engine to gather the remaining
-    /// arguments, so they are refused rather than bound to one; only a
-    /// signature without a body, which is erased, may have one.
+    /// The names of the parameters of a function with a body, and the
+    /// statements for the start of its body: a [`Statement::ParameterDefault`]
+    /// for each default value, then a [`Statement::ParameterRest`] for the
+    /// rest parameter.
     fn into_parts(self) -> Result<FunctionParts, Error> {
-        if self.rest {
-            return Err(Error::SyntaxError(REST_PARAMETERS_UNSUPPORTED.into()));
-        }
         if self.pattern {
             return Err(Error::SyntaxError(
                 "Destructuring parameters are not supported".into(),
             ));
         }
-        // A list with defaults may not repeat a name (ES2015 14.1.2).
-        if !self.defaults.is_empty() {
+        let mut statements = self.defaults;
+        if self.rest {
+            let rest = self.names.last().expect("a rest parameter has a name");
+            statements.push(Statement::ParameterRest(rest.clone()));
+        }
+        // A list that is not simple may not repeat a name (ES2015 14.1.2).
+        if !statements.is_empty() {
             reject_duplicate_parameters(&self.names)?;
         }
-        Ok((self.names, self.defaults))
+        Ok((self.names, statements))
     }
 }
 
@@ -1110,6 +1104,10 @@ impl<'a> Parser<'a> {
 
         if !self.check(&TokenKind::RightParen) {
             loop {
+                if rest {
+                    // A destructuring rest parameter, which is refused.
+                    break;
+                }
                 // TypeScript: a `this: Type` parameter only types `this`.
                 if self.is_typescript_mode() && self.check(&TokenKind::This) {
                     self.advance();
@@ -1124,8 +1122,7 @@ impl<'a> Parser<'a> {
                 // TypeScript: skip access modifiers in constructor params
                 self.skip_access_modifiers()?;
 
-                // A rest parameter: refused when the function has a body
-                // (see `Parameters::into_parts`).
+                // A rest parameter, which must come last.
                 if self.check(&TokenKind::Ellipsis) {
                     self.advance();
                     rest = true;
@@ -1156,6 +1153,21 @@ impl<'a> Parser<'a> {
 
                 // TypeScript: skip optional marker and type annotation
                 self.skip_optional_type_annotation()?;
+
+                if rest {
+                    if self.check(&TokenKind::Equal) {
+                        return Err(Error::SyntaxError(
+                            "Rest parameter may not have a default initializer".into(),
+                        ));
+                    }
+                    params.push(name);
+                    if self.check(&TokenKind::Comma) {
+                        return Err(Error::SyntaxError(
+                            "Rest parameter must be last formal parameter".into(),
+                        ));
+                    }
+                    break;
+                }
 
                 if self.check(&TokenKind::Equal) {
                     self.advance();
@@ -2017,6 +2029,8 @@ impl<'a> Parser<'a> {
 
     fn parse_assignment(&mut self) -> Result<Expression, Error> {
         self.guard_stack()?;
+        // A name that starts with `(` is in parentheses.
+        let opens_paren = self.check(&TokenKind::LeftParen);
         let expr = self.parse_conditional()?;
 
         if let Some(operator) = assignment_operator(&self.current.kind) {
@@ -2024,6 +2038,7 @@ impl<'a> Parser<'a> {
             let value = self.parse_assignment()?;
             return Ok(Expression::Assignment(AssignmentExpression {
                 operator,
+                parenthesized: opens_paren && matches!(expr, Expression::Identifier(_)),
                 left: Box::new(expr),
                 right: Box::new(value),
             }));
@@ -2176,6 +2191,10 @@ impl<'a> Parser<'a> {
                     property: MemberProperty::Expression(Box::new(property)),
                     computed: true,
                 });
+            } else if matches!(self.current.kind, TokenKind::Template(_)) {
+                // A tagged template, also after a line break.
+                self.parse_tagged_template(&mut expr)?;
+                self.chain_link()?;
             } else if self.check(&TokenKind::PlusPlus) && !self.newline_before() {
                 // Postfix increment: x++ (not across a line terminator)
                 self.advance();
@@ -2185,6 +2204,9 @@ impl<'a> Parser<'a> {
                     argument: Box::new(expr),
                     prefix: false,
                 });
+                // An UpdateExpression ends the chain: nothing, not even a
+                // template, continues it.
+                break;
             } else if self.check(&TokenKind::MinusMinus) && !self.newline_before() {
                 // Postfix decrement: x-- (not across a line terminator)
                 self.advance();
@@ -2194,6 +2216,7 @@ impl<'a> Parser<'a> {
                     argument: Box::new(expr),
                     prefix: false,
                 });
+                break;
             } else {
                 break;
             }
@@ -2349,6 +2372,7 @@ impl<'a> Parser<'a> {
             TokenKind::LeftBracket => self.with_in_allowed(true, Self::parse_array_literal),
             TokenKind::LeftBrace => self.with_in_allowed(true, Self::parse_object_literal),
             TokenKind::New => self.parse_new_expression(),
+            TokenKind::Template(_) => self.parse_untagged_template(),
             TokenKind::RegExp { pattern, flags } => {
                 let p = pattern.clone();
                 let f = flags.clone();
@@ -2438,18 +2462,76 @@ impl<'a> Parser<'a> {
     fn parse_parenthesized_or_arrow_parameters(&mut self) -> Result<Parenthesized, Error> {
         self.advance(); // consume '('
 
-        // Empty parentheses - must be arrow function
-        let (params, defaults) = if self.check(&TokenKind::RightParen) {
-            self.parse_empty_arrow_parameters()?
-        } else {
-            let (expr, parenthesized) = self.parse_parenthesized_elements()?;
-            self.expect(&TokenKind::RightParen)?;
-            if !self.check(&TokenKind::Arrow) {
-                return Ok(Parenthesized::Expression(expr));
-            }
-            parenthesized_arrow_parameters(expr, parenthesized)?
-        };
+        // Empty parentheses, or only a rest parameter: an arrow function.
+        // Rest parameters are read out of line, keeping this frame, which
+        // every level of nesting repeats, as small as it was.
+        let (params, defaults) =
+            if self.check(&TokenKind::RightParen) || self.check(&TokenKind::Ellipsis) {
+                self.parse_empty_arrow_parameters()?
+            } else {
+                let (mut expr, parenthesized) = self.parse_parenthesized_elements()?;
+                if !self.check(&TokenKind::Ellipsis) {
+                    self.expect(&TokenKind::RightParen)?;
+                    if !self.check(&TokenKind::Arrow) {
+                        return Ok(Parenthesized::Expression(expr));
+                    }
+                }
+                self.parse_arrow_parameters_from(&mut expr, parenthesized)?
+            };
         Ok(Parenthesized::ArrowParameters(params, defaults))
+    }
+
+    /// The parameters of an arrow function whose parentheses held `expr`,
+    /// and then either `)` (already read) or a rest parameter, `...name)`
+    /// (ES2015 14.2.9). `expr` is taken.
+    #[inline(never)]
+    fn parse_arrow_parameters_from(
+        &mut self,
+        expr: &mut Expression,
+        parenthesized: bool,
+    ) -> Result<FunctionParts, Error> {
+        // The elements stop at `, ...`; a `...` right after one, as in
+        // `(a ...r)`, lacks its comma.
+        if self.check(&TokenKind::Ellipsis) && !matches!(self.previous.kind, TokenKind::Comma) {
+            return Err(Error::SyntaxError("Expected ',' before '...'".into()));
+        }
+        let expr = std::mem::replace(expr, Expression::This);
+        let (params, defaults) = parenthesized_arrow_parameters(expr, parenthesized)?;
+        if self.check(&TokenKind::Ellipsis) {
+            // `(a, ...rest) =>`
+            return self.parse_arrow_rest(params, defaults);
+        }
+        Ok((params, defaults))
+    }
+
+    /// Reads `...name)` ending an arrow function's parameter list, after
+    /// the parameters `params` with the default values `defaults`; `=>`
+    /// must follow.
+    #[inline(never)]
+    fn parse_arrow_rest(
+        &mut self,
+        mut params: Vec<Identifier>,
+        mut defaults: Vec<Statement>,
+    ) -> Result<FunctionParts, Error> {
+        self.advance(); // `...`
+        let rest = self.expect_identifier()?;
+        if self.check(&TokenKind::Equal) {
+            return Err(Error::SyntaxError(
+                "Rest parameter may not have a default initializer".into(),
+            ));
+        }
+        if !self.check(&TokenKind::RightParen) {
+            return Err(Error::SyntaxError(
+                "Rest parameter must be last formal parameter".into(),
+            ));
+        }
+        self.advance();
+        if !self.check(&TokenKind::Arrow) {
+            return Err(Error::SyntaxError("Expected '=>'".into()));
+        }
+        params.push(rest.clone());
+        defaults.push(Statement::ParameterRest(rest));
+        Ok((params, defaults))
     }
 
     /// TypeScript: the expression body of an arrow function, in a scope of
@@ -2464,9 +2546,13 @@ impl<'a> Parser<'a> {
         body
     }
 
-    /// Reads the `)` of `() => body`, which must be followed by `=>`.
+    /// Reads the `)` of `() => body`, or the `...name)` of `(...name) =>
+    /// body`; `=>` must follow.
     #[inline(never)]
     fn parse_empty_arrow_parameters(&mut self) -> Result<FunctionParts, Error> {
+        if self.check(&TokenKind::Ellipsis) {
+            return self.parse_arrow_rest(Vec::new(), Vec::new());
+        }
         self.advance();
         if !self.check(&TokenKind::Arrow) {
             return Err(Error::SyntaxError("Expected '=>'".into()));
@@ -2512,13 +2598,19 @@ impl<'a> Parser<'a> {
         let mut expressions = vec![first];
         while self.check(&TokenKind::Comma) {
             self.advance();
+            // `(a, ...rest)`: the caller reads the rest parameter.
+            if self.check(&TokenKind::Ellipsis) {
+                break;
+            }
             parenthesized |= self.check(&TokenKind::LeftParen);
             expressions.push(self.parse_assignment()?);
         }
-        Ok((
-            Expression::Sequence(SequenceExpression { expressions }),
-            parenthesized,
-        ))
+        let expr = if expressions.len() == 1 {
+            expressions.pop().expect("one expression")
+        } else {
+            Expression::Sequence(SequenceExpression { expressions })
+        };
+        Ok((expr, parenthesized))
     }
 
     /// TypeScript: [`Parser::parse_parenthesized_or_arrow`], after trying
@@ -2750,6 +2842,12 @@ impl<'a> Parser<'a> {
         // TypeScript: skip return type annotation before '=>'
         self.skip_return_type()?;
         reject_duplicate_parameters(&params)?;
+        // ArrowParameters [no LineTerminator here] => (ES2015 14.2).
+        if self.newline_before() {
+            return Err(Error::SyntaxError(
+                "Line terminator not permitted before arrow".into(),
+            ));
+        }
 
         self.advance(); // consume '=>'
         self.note_parameters(&params);
@@ -2789,6 +2887,17 @@ impl<'a> Parser<'a> {
         self.guard_stack()?;
         self.advance(); // consume 'new'
 
+        // `new.target` (ES2015 12.3.8), with `target` unescaped.
+        if self.check(&TokenKind::Dot) {
+            self.advance();
+            let span = self.current.span;
+            if self.source.get(span.start..span.end) != Some("target") {
+                return Err(Error::SyntaxError("Expected 'target' after 'new.'".into()));
+            }
+            self.advance();
+            return Ok(Expression::NewTarget);
+        }
+
         // Parse the callee - this should be a member expression without call
         // e.g., "new Foo()", "new a.b.c()", "new Foo.Bar()"
         let callee = Box::new(self.parse_new_callee()?);
@@ -2808,13 +2917,24 @@ impl<'a> Parser<'a> {
 
     /// Parse the callee of a new expression (member expression without call parsing)
     fn parse_new_callee(&mut self) -> Result<Expression, Error> {
-        // Check for nested 'new' (e.g., new new Foo())
-        if self.check(&TokenKind::New) {
-            return self.parse_new_expression();
-        }
+        // A nested `new`, as in `new new Foo()`, is the callee. `new.target`
+        // is a primary that members may follow: `new new.target.G()`
+        // constructs `new.target.G`.
+        let new_target = if self.check(&TokenKind::New) {
+            let inner = self.parse_new_expression()?;
+            if !matches!(inner, Expression::NewTarget) {
+                return Ok(inner);
+            }
+            Some(inner)
+        } else {
+            None
+        };
 
         let saved = self.chain_start();
-        let mut expr = self.parse_primary()?;
+        let mut expr = match new_target {
+            Some(new_target) => new_target,
+            None => self.parse_primary()?,
+        };
 
         // Allow member access but not function calls
         loop {
@@ -2841,6 +2961,10 @@ impl<'a> Parser<'a> {
                     property: MemberProperty::Expression(Box::new(property)),
                     computed: true,
                 });
+            } else if matches!(self.current.kind, TokenKind::Template(_)) {
+                // `new tag`x`()` constructs what the tagged template returns.
+                self.parse_tagged_template(&mut expr)?;
+                self.chain_link()?;
             } else {
                 break;
             }
@@ -2848,6 +2972,84 @@ impl<'a> Parser<'a> {
 
         self.chain_end(saved);
         Ok(expr)
+    }
+
+    /// A template literal, at its first part.
+    #[inline(never)]
+    fn parse_untagged_template(&mut self) -> Result<Expression, Error> {
+        Ok(Expression::TemplateLiteral(
+            self.parse_template_literal(false)?,
+        ))
+    }
+
+    /// Replaces `expr` with the template it tags, at the template's first
+    /// part. In place, so that the caller's frame holds no expression
+    /// temporaries for it.
+    #[inline(never)]
+    fn parse_tagged_template(&mut self, expr: &mut Expression) -> Result<(), Error> {
+        let quasi = self.parse_template_literal(true)?;
+        let tag = std::mem::replace(expr, Expression::This);
+        *expr = Expression::TaggedTemplate(TaggedTemplateExpression {
+            tag: Box::new(tag),
+            quasi,
+        });
+        Ok(())
+    }
+
+    /// A template literal from its first part, the current token, to its
+    /// tail (ES2015 12.2.9). An escape that is not valid in a template is a
+    /// `SyntaxError` unless the template is `tagged` (ES2018 12.2.9.1).
+    ///
+    /// Out of line, as are its two callers below: their temporaries would
+    /// otherwise enlarge the frames of `parse_call` and `parse_primary`,
+    /// which every level of nesting repeats.
+    #[inline(never)]
+    fn parse_template_literal(&mut self, tagged: bool) -> Result<TemplateLiteral, Error> {
+        let mut quasis = Vec::new();
+        let mut expressions = Vec::new();
+        loop {
+            let TokenKind::Template(part) = &mut self.current.kind else {
+                return Err(Error::SyntaxError("Unterminated template literal".into()));
+            };
+            let part = std::mem::replace(
+                part,
+                Box::new(TemplatePart {
+                    cooked: None,
+                    raw: Vec::new(),
+                    tail: true,
+                }),
+            );
+            if !tagged && part.cooked.is_none() {
+                return Err(Error::SyntaxError(
+                    "Invalid escape sequence in template".into(),
+                ));
+            }
+            quasis.push(TemplateElement {
+                cooked: part.cooked,
+                raw: part.raw,
+            });
+            self.advance();
+            if part.tail {
+                break;
+            }
+            self.interrupt.poll()?;
+            let expression = self.with_in_allowed(true, Self::parse_expression)?;
+            expressions.push(expression);
+            if !self.check(&TokenKind::RightBrace) {
+                return Err(Error::SyntaxError(format!(
+                    "Expected '}}' after a template substitution, found {:?}",
+                    self.current.kind
+                )));
+            }
+            // The `}` ends the substitution: what follows is the next part.
+            self.current = self
+                .scanner
+                .rescan_template_continuation(self.current.span.start);
+        }
+        Ok(TemplateLiteral {
+            quasis,
+            expressions,
+        })
     }
 
     fn parse_array_literal(&mut self) -> Result<Expression, Error> {
@@ -2874,43 +3076,23 @@ impl<'a> Parser<'a> {
     fn parse_object_literal(&mut self) -> Result<Expression, Error> {
         self.advance(); // consume '{'
         let mut properties = Vec::new();
+        let mut has_proto = false;
 
         while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
-            let start = self.current.span.start;
-            let key = self.parse_property_name()?;
-
-            // `get` or `set` followed by a property name, rather than by
-            // `:`, starts an accessor (ES5 11.1.5).
-            let accessor = match &key {
-                PropertyKey::Identifier(id) if !self.check(&TokenKind::Colon) => {
-                    match id.name.as_str() {
-                        "get" => Some(PropertyKind::Get),
-                        "set" => Some(PropertyKind::Set),
-                        _ => None,
-                    }
+            let property = self.parse_property_definition()?;
+            // `__proto__: v` sets the prototype, once (ES2015 B.3.1).
+            if property.kind == PropertyKind::Init
+                && !property.shorthand
+                && !property.method
+                && is_proto_key(&property.key)
+            {
+                if has_proto {
+                    return Err(Error::SyntaxError(
+                        "Duplicate __proto__ fields are not allowed in object literals".into(),
+                    ));
                 }
-                _ => None,
-            };
-
-            let property = if let Some(kind) = accessor {
-                let key = self.parse_property_name()?;
-                let value = self.parse_accessor_function(kind, start)?;
-                Property {
-                    key,
-                    value,
-                    shorthand: false,
-                    kind,
-                }
-            } else {
-                self.expect(&TokenKind::Colon)?;
-                let value = self.parse_assignment()?;
-                Property {
-                    key,
-                    value,
-                    shorthand: false,
-                    kind: PropertyKind::Init,
-                }
-            };
+                has_proto = true;
+            }
             properties.push(property);
 
             if !self.check(&TokenKind::RightBrace) {
@@ -2923,8 +3105,98 @@ impl<'a> Parser<'a> {
         Ok(Expression::Object(ObjectExpression { properties }))
     }
 
-    /// A PropertyName (ES5 11.1.5): an IdentifierName (reserved words
-    /// included), a string literal or a numeric literal.
+    /// A PropertyDefinition of an object literal (ES2015 12.2.6): `name:
+    /// value`, a shorthand name, a method, or a getter or setter.
+    fn parse_property_definition(&mut self) -> Result<Property, Error> {
+        let start = self.current.span.start;
+        if self.is_typescript_mode() {
+            self.ts_keyword_as_identifier();
+        }
+        // Only an identifier may stand for itself, and only the unescaped
+        // words `get` and `set` start accessors.
+        let identifier = matches!(self.current.kind, TokenKind::Identifier(_));
+        let span = self.current.span;
+        let accessor = match self.source.get(span.start..span.end).unwrap_or("") {
+            "get" => Some(PropertyKind::Get),
+            "set" => Some(PropertyKind::Set),
+            _ => None,
+        };
+        let key = self.parse_property_name()?;
+
+        let ends_name = matches!(
+            self.current.kind,
+            TokenKind::Colon
+                | TokenKind::LeftParen
+                | TokenKind::Comma
+                | TokenKind::RightBrace
+                | TokenKind::Equal
+        ) || (self.is_typescript_mode() && self.check(&TokenKind::LessThan));
+        if let Some(kind) = accessor
+            && !ends_name
+        {
+            let key = self.parse_property_name()?;
+            let value = self.parse_accessor_function(kind, start)?;
+            return Ok(Property {
+                key,
+                value,
+                shorthand: false,
+                method: false,
+                kind,
+            });
+        }
+
+        if self.check(&TokenKind::LeftParen)
+            || (self.is_typescript_mode() && self.check(&TokenKind::LessThan))
+        {
+            let value = self.parse_method_function(start)?;
+            return Ok(Property {
+                key,
+                value,
+                shorthand: false,
+                method: true,
+                kind: PropertyKind::Init,
+            });
+        }
+
+        if self.check(&TokenKind::Colon) {
+            self.advance();
+            let value = self.parse_assignment()?;
+            return Ok(Property {
+                key,
+                value,
+                shorthand: false,
+                method: false,
+                kind: PropertyKind::Init,
+            });
+        }
+
+        match key {
+            PropertyKey::Identifier(id) if identifier => {
+                if self.check(&TokenKind::Equal) {
+                    // CoverInitializedName: only a destructuring pattern
+                    // may have one.
+                    return Err(Error::SyntaxError(
+                        "Invalid shorthand property initializer".into(),
+                    ));
+                }
+                Ok(Property {
+                    key: PropertyKey::Identifier(id.clone()),
+                    value: Expression::Identifier(id),
+                    shorthand: true,
+                    method: false,
+                    kind: PropertyKind::Init,
+                })
+            }
+            _ => Err(Error::SyntaxError(format!(
+                "Expected Colon, found {:?}",
+                self.current.kind
+            ))),
+        }
+    }
+
+    /// A PropertyName (ES2015 12.2.6): an IdentifierName (reserved words
+    /// included), a string literal, a numeric literal or a computed name
+    /// `[expression]`.
     fn parse_property_name(&mut self) -> Result<PropertyKey, Error> {
         Ok(match &self.current.kind {
             TokenKind::String(s) => {
@@ -2942,36 +3214,39 @@ impl<'a> Parser<'a> {
                 self.advance_number()?;
                 key
             }
+            TokenKind::LeftBracket => {
+                self.advance();
+                let key = self.with_in_allowed(true, Self::parse_assignment)?;
+                self.expect(&TokenKind::RightBracket)?;
+                PropertyKey::Computed(Box::new(key))
+            }
             _ => PropertyKey::Identifier(self.expect_identifier_name()?),
         })
     }
 
-    /// The parameters and body of an object literal getter or setter, after
-    /// its name: a getter takes no parameter and a setter exactly one
-    /// (ES5 11.1.5). `start` is the offset of the `get` or `set`.
+    /// The parameters and body of a method, `name(params) { body }`, after
+    /// its name; `start` is the offset of the name. Its parameters are
+    /// UniqueFormalParameters (ES2015 14.3.1): no name twice, even in
+    /// sloppy code.
     #[inline(never)]
-    fn parse_accessor_function(
-        &mut self,
-        kind: PropertyKind,
-        start: usize,
-    ) -> Result<Expression, Error> {
+    fn parse_method_function(&mut self, start: usize) -> Result<Expression, Error> {
+        // TypeScript: skip type parameters
+        self.skip_type_parameters()?;
         self.expect(&TokenKind::LeftParen)?;
         let (params, defaults) = self.parse_parameters()?.into_parts()?;
         self.expect(&TokenKind::RightParen)?;
-        match (kind, params.len()) {
-            (PropertyKind::Get, 0) | (PropertyKind::Set, 1) => {}
-            (PropertyKind::Get, _) => {
-                return Err(Error::SyntaxError(
-                    "Getter must not have any formal parameters".into(),
-                ));
-            }
-            _ => {
-                return Err(Error::SyntaxError(
-                    "Setter must have exactly one formal parameter".into(),
-                ));
-            }
-        }
+        reject_duplicate_parameters(&params)?;
+        self.parse_method_body(params, defaults, start)
+    }
 
+    /// The body of a method, getter or setter whose parameters have been
+    /// read, as a function expression whose source starts at `start`.
+    fn parse_method_body(
+        &mut self,
+        params: Vec<Identifier>,
+        defaults: Vec<Statement>,
+        start: usize,
+    ) -> Result<Expression, Error> {
         // TypeScript: skip return type annotation
         self.skip_return_type()?;
 
@@ -2992,6 +3267,37 @@ impl<'a> Parser<'a> {
             is_generator: false,
             span: self.span_from(start),
         }))
+    }
+
+    /// The parameters and body of an object literal getter or setter, after
+    /// its name: a getter takes no parameter and a setter exactly one, not
+    /// a rest parameter (ES2015 14.3). `start` is the offset of the `get`
+    /// or `set`.
+    #[inline(never)]
+    fn parse_accessor_function(
+        &mut self,
+        kind: PropertyKind,
+        start: usize,
+    ) -> Result<Expression, Error> {
+        self.expect(&TokenKind::LeftParen)?;
+        let parameters = self.parse_parameters()?;
+        let rest = parameters.rest;
+        let (params, defaults) = parameters.into_parts()?;
+        self.expect(&TokenKind::RightParen)?;
+        match (kind, params.len(), rest) {
+            (PropertyKind::Get, 0, _) | (PropertyKind::Set, 1, false) => {}
+            (PropertyKind::Get, _, _) => {
+                return Err(Error::SyntaxError(
+                    "Getter must not have any formal parameters".into(),
+                ));
+            }
+            _ => {
+                return Err(Error::SyntaxError(
+                    "Setter must have exactly one formal parameter".into(),
+                ));
+            }
+        }
+        self.parse_method_body(params, defaults, start)
     }
 
     // Helper methods
@@ -5962,6 +6268,16 @@ fn parenthesized_arrow_parameters(
     arrow_parameters(expr)
 }
 
+/// Whether an object literal property named `key` is `__proto__` for
+/// B.3.1: an identifier or string literal key, not a computed one.
+fn is_proto_key(key: &PropertyKey) -> bool {
+    match key {
+        PropertyKey::Identifier(id) => id.name == "__proto__",
+        PropertyKey::Literal(Literal::String(s)) => s == "__proto__",
+        _ => false,
+    }
+}
+
 /// Arrow functions, and functions with parameter defaults, may not repeat
 /// a parameter name, even outside strict code (ES2015 14.1.2, 14.2.1).
 #[inline(never)]
@@ -6083,6 +6399,7 @@ fn arrow_parameters(expr: Expression) -> Result<(Vec<Identifier>, Vec<Statement>
                 operator: AssignmentOperator::Assign,
                 left,
                 right,
+                ..
             }) if matches!(*left, Expression::Identifier(_)) => {
                 let Expression::Identifier(id) = *left else {
                     unreachable!("matched as an identifier");
@@ -6103,10 +6420,11 @@ fn arrow_parameters(expr: Expression) -> Result<(Vec<Identifier>, Vec<Statement>
     Ok((params, defaults))
 }
 
-/// `body` with the statements that apply parameter defaults (see
-/// [`ParameterDefault`]) put after its directive prologue. A function
-/// with default values may not have a Use Strict Directive (ES2016
-/// 14.1.2), as its parameters would be read before it applied.
+/// `body` with the statements that apply parameter defaults and bind the
+/// rest parameter (see [`ParameterDefault`]) put after its directive
+/// prologue. A function with default values or a rest parameter may not
+/// have a Use Strict Directive (ES2016 14.1.2), as its parameters would be
+/// read before it applied.
 ///
 /// TypeScript allows the directive (`strict_allowed`): `tsc` lowers the
 /// defaults into the body, after it.
@@ -6133,7 +6451,7 @@ fn with_parameter_defaults(
         .any(|directive| directive == "use strict");
     if use_strict {
         return Err(Error::SyntaxError(
-            "\"use strict\" not allowed in function with default parameter values".into(),
+            "\"use strict\" not allowed in function with non-simple parameters".into(),
         ));
     }
     Ok(insert_after_directives(body, defaults))
@@ -6247,6 +6565,7 @@ fn assign(left: Expression, right: Expression) -> Expression {
         operator: AssignmentOperator::Assign,
         left: Box::new(left),
         right: Box::new(right),
+        parenthesized: false,
     })
 }
 
@@ -7020,14 +7339,160 @@ mod tests {
     }
 
     #[test]
-    fn test_rest_parameter_is_rejected() {
-        let error = eval("function f(...r) { return r; }").unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Rest parameters are not supported"),
-            "{error}"
+    fn test_rest_parameters_parse_in_every_function_form() {
+        for (src, params) in [
+            ("function f(...r) {}", vec!["r"]),
+            ("(function (a, ...r) {});", vec!["a", "r"]),
+            ("(...r) => r;", vec!["r"]),
+            ("(a, b = 1, ...r) => r;", vec!["a", "b", "r"]),
+        ] {
+            let program = Parser::new(src).parse_program().unwrap();
+            let (names, body) = match &program.body[0] {
+                Statement::FunctionDeclaration(f) => (&f.params, f.body.clone()),
+                Statement::Expression(e) => match &e.expression {
+                    Expression::Function(f) => (&f.params, f.body.clone()),
+                    Expression::Arrow(a) => match &a.body {
+                        ArrowBody::Block(body) => (&a.params, body.clone()),
+                        ArrowBody::Expression(_) => panic!("{src}: a rest parameter needs a block"),
+                    },
+                    other => panic!("{src}: {other:?}"),
+                },
+                other => panic!("{src}: {other:?}"),
+            };
+            let names: Vec<&str> = names.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, params, "{src}");
+            assert!(
+                body.iter()
+                    .any(|s| matches!(s, Statement::ParameterRest(id) if id.name == *params.last().unwrap())),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rest_parameter_early_errors() {
+        for src in [
+            "function f(...r, a) {}",
+            "function f(...r,) {}",
+            "function f(...r = []) {}",
+            "function f(a, ...a) {}",
+            "function f(...r) { 'use strict'; }",
+            "(...r, a) => 1;",
+            "(a, ...r = 1) => 1;",
+            "(...r);",
+            "(a, ...r);",
+            "(...r) \n => 1;",
+            "({ set s(...v) {} });",
+            "(a ...r) => r;",
+            "(a = 1 ...r) => r;",
+        ] {
+            assert!(Parser::new(src).parse_program().is_err(), "{src}");
+        }
+    }
+
+    fn first_expression(src: &str) -> Expression {
+        let program = Parser::new(src).parse_program().expect(src);
+        match program.body.into_iter().next() {
+            Some(Statement::Expression(stmt)) => stmt.expression,
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_object_literal_property_forms() {
+        let Expression::Object(obj) = first_expression(
+            "({a, b: 1, m() {}, get g() {}, set s(v) {}, [k]: 2, get: 3, set() {}});",
+        ) else {
+            panic!("not an object literal");
+        };
+        let shapes: Vec<(PropertyKind, bool, bool, bool)> = obj
+            .properties
+            .iter()
+            .map(|p| {
+                (
+                    p.kind,
+                    p.shorthand,
+                    p.method,
+                    matches!(p.key, PropertyKey::Computed(_)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                (PropertyKind::Init, true, false, false),
+                (PropertyKind::Init, false, false, false),
+                (PropertyKind::Init, false, true, false),
+                (PropertyKind::Get, false, false, false),
+                (PropertyKind::Set, false, false, false),
+                (PropertyKind::Init, false, false, true),
+                (PropertyKind::Init, false, false, false),
+                (PropertyKind::Init, false, true, false),
+            ]
         );
+    }
+
+    #[test]
+    fn test_object_literal_early_errors() {
+        for src in [
+            "({a = 1});",
+            "({__proto__: 1, __proto__: 2});",
+            "({__proto__: 1, '__proto__': 2});",
+            "({m(a, a) {}});",
+            "({get g(a) {}});",
+            "({set s() {}});",
+            "({set s(a, b) {}});",
+            "({if});",
+            "({m() { 'use strict'; }, n(a = 1) { 'use strict'; }});",
+        ] {
+            assert!(Parser::new(src).parse_program().is_err(), "{src}");
+        }
+        for src in [
+            "({__proto__: 1, __proto__() {}});",
+            "({__proto__: 1, ['__proto__']: 2});",
+            "({__proto__, __proto__: 1});",
+            "'use strict'; ({a: 1, a: 2});",
+            "({g\\u0065t: 1});",
+        ] {
+            assert!(Parser::new(src).parse_program().is_ok(), "{src}");
+        }
+    }
+
+    #[test]
+    fn test_template_literal_parts() {
+        let Expression::TemplateLiteral(t) = first_expression("`a${1}b${`c${2}`}`;") else {
+            panic!("not a template");
+        };
+        assert_eq!(t.quasis.len(), 3);
+        assert_eq!(t.expressions.len(), 2);
+        assert!(matches!(t.expressions[1], Expression::TemplateLiteral(_)));
+        let Expression::TaggedTemplate(tagged) = first_expression("f.g`\\x`;") else {
+            panic!("not a tagged template");
+        };
+        assert!(matches!(*tagged.tag, Expression::Member(_)));
+        assert_eq!(tagged.quasi.quasis[0].cooked, None);
+        assert!(Parser::new("`\\x`;").parse_program().is_err());
+        assert!(Parser::new("`${1`;").parse_program().is_err());
+        assert!(Parser::new("`a").parse_program().is_err());
+        assert!(matches!(first_expression("new f`a`;"), Expression::New(_)));
+    }
+
+    #[test]
+    fn test_new_target_parsing() {
+        let Expression::New(outer) = first_expression("new new.target.G();") else {
+            panic!("not a new expression");
+        };
+        assert!(matches!(*outer.callee, Expression::Member(_)));
+        assert!(matches!(
+            first_expression("new.target;"),
+            Expression::NewTarget
+        ));
+        assert!(Parser::new("new.t\\u0061rget;").parse_program().is_err());
+        assert!(Parser::new("new.other;").parse_program().is_err());
+        assert!(matches!(
+            first_expression("new.target.x;"),
+            Expression::Member(_)
+        ));
     }
 
     #[test]
