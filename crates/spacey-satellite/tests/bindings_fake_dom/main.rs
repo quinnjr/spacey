@@ -470,6 +470,49 @@ fn test_window_exposes_globals() {
 }
 
 #[test]
+fn test_global_members_are_on_the_window() {
+    assert_script(
+        "window.hasOwnProperty('alert') && window.hasOwnProperty('name') \
+         && !('alert' in Window.prototype) && !('name' in Window.prototype) \
+         && alert('hi') === 'hi' && window.alert('yo') === 'yo' \
+         && Object.getOwnPropertyDescriptor(window, 'alert').enumerable \
+         && Object.getOwnPropertyDescriptor(window, 'name').configurable;",
+    );
+    assert_script("name = 'top'; window.name === 'top' && name === 'top';");
+}
+
+#[test]
+fn test_undefined_this_means_the_window() {
+    assert_script(
+        "var seen = 0; var add = addEventListener; \
+         add('ping', function () { seen++; }); \
+         window.dispatchEvent(new Event('ping')); \
+         var get = Object.getOwnPropertyDescriptor(window, 'name').get; \
+         name = 'n'; seen === 1 && get() === 'n' && get.call(null) === 'n' \
+         && EventTarget.prototype.dispatchEvent.call(undefined, new Event('ping')) \
+         && seen === 2;",
+    );
+    // A window does not implement Node, so it is still the wrong `this`.
+    assert_eq!(
+        run_fresh("var e = document.createElement('i'); Node.prototype.appendChild.call(null, e);"),
+        "throws TypeError: 'appendChild' called on an object that does not implement \
+         interface Node."
+    );
+}
+
+#[test]
+fn test_window_prototype_is_immutable() {
+    assert_script(
+        "var proto = Object.getPrototypeOf(window); \
+         var threw = false; \
+         try { Object.setPrototypeOf(window, {}); } catch (e) { threw = e instanceof TypeError; } \
+         threw && Reflect.setPrototypeOf(window, null) === false \
+         && Reflect.setPrototypeOf(window, proto) === true \
+         && Object.getPrototypeOf(window) === proto && proto === Window.prototype;",
+    );
+}
+
+#[test]
 fn test_unreachable_node_is_freed() {
     let (mut cx, realm) = new_window();
     let before = element::drops();

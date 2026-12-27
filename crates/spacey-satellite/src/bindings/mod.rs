@@ -34,6 +34,8 @@
 //! - **Iterables, maplike and setlike** ([`Iterable`], [`Maplike`],
 //!   [`Setlike`] and their method tables): `keys`, `values`, `entries`,
 //!   `forEach` and iterator objects.
+//! - **Promises** ([`promise_from_exception`]): the rejected promise a
+//!   promise-returning operation gives instead of throwing.
 //!
 //! # Examples
 //!
@@ -57,6 +59,7 @@ mod exotic;
 mod inheritance;
 mod interface;
 mod iterable;
+mod promise;
 mod realm;
 mod reflector;
 
@@ -67,7 +70,7 @@ pub use callback::{
 pub use conversions::{
     ByteString, ConversionBehavior, ConversionResult, Finite, FromJsVal, Record,
     StringificationBehavior, ToJsVal, UsvString, convert, dictionary_object, find_enum_value,
-    get_dictionary_member,
+    get_dictionary_member, iterator_method, sequence_from_iterable,
 };
 pub use dom_exception::DOM_EXCEPTION;
 pub use error::{
@@ -80,8 +83,8 @@ pub use exotic::{
 };
 pub use inheritance::{Castable, DerivedFrom, HasParent};
 pub use interface::{
-    ConstructorSpec, INTERFACE_REALM_DATA_SLOT, InterfaceRoot, InterfaceSpec, LegacyFactorySpec,
-    PrototypeParentHook, check_arguments, interface_object, interface_prototype,
+    ConstructorSpec, INTERFACE_REALM_DATA_SLOT, InterfaceKind, InterfaceRoot, InterfaceSpec,
+    LegacyFactorySpec, PrototypeParentHook, check_arguments, interface_object, interface_prototype,
     prototype_from_new_target, resolve_all_global_interfaces, resolve_global_interface,
     this_object, unwrap_interface,
 };
@@ -90,6 +93,7 @@ pub use iterable::{
     define_setlike_iterator_symbol, iterable_methods, maplike_attributes, maplike_methods,
     setlike_attributes, setlike_methods,
 };
+pub use promise::promise_from_exception;
 pub use realm::{
     Completion, RealmId, ScriptError, ScriptErrorKind, discard_realm, evaluate_in_realm,
     evaluate_typescript_in_realm, realm_count,

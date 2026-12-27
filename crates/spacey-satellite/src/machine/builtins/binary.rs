@@ -476,8 +476,9 @@ fn from_typed_array(
 }
 
 /// InitializeTypedArrayFromArrayBuffer (ES2024 23.2.5.1.3, without
-/// resizable buffers): a view of `buffer`.
-fn from_buffer(
+/// resizable buffers): a view of `buffer`, which must be an
+/// `ArrayBuffer`.
+pub(crate) fn from_buffer(
     cx: &mut Context,
     element: ElementType,
     proto: Gc<Object>,
@@ -1402,6 +1403,52 @@ fn data_view_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         })),
     ));
     Ok(Value::object(view))
+}
+
+/// A `DataView` of the current realm over `byte_length` bytes of `buffer`
+/// (all the rest when `None`) from `byte_offset`: the checks of the
+/// constructor (ES2024 25.3.2.1) for an embedder, whose numbers need no
+/// conversion and whose prototype is the realm's own, so no script runs.
+pub(crate) fn new_data_view(
+    cx: &mut Context,
+    buffer: Gc<Object>,
+    byte_offset: usize,
+    byte_length: Option<usize>,
+) -> JsResult<Gc<Object>> {
+    if !is_array_buffer(buffer) {
+        return Err(type_error(
+            cx,
+            "First argument to DataView constructor must be an ArrayBuffer",
+        ));
+    }
+    if is_detached(buffer) {
+        return Err(type_error(
+            cx,
+            "Cannot construct a DataView on a detached ArrayBuffer",
+        ));
+    }
+    let buffer_len = buffer_len(buffer).unwrap_or(0);
+    if byte_offset > buffer_len {
+        return Err(range_error(
+            cx,
+            "Start offset is outside the bounds of the buffer",
+        ));
+    }
+    let view_len = match byte_length {
+        None => buffer_len - byte_offset,
+        Some(n) if byte_offset.saturating_add(n) <= buffer_len => n,
+        Some(_) => return Err(range_error(cx, "Invalid DataView length")),
+    };
+    let proto = cx.realm.intrinsic(Intrinsic::DataViewPrototype);
+    let view = cx.heap.alloc(Object::new(
+        Some(proto),
+        ObjectKind::DataView(Box::new(DataViewData {
+            buffer,
+            byte_offset,
+            byte_length: view_len,
+        })),
+    ));
+    Ok(view)
 }
 
 /// `this` as a `DataView`, or a `TypeError` naming `method`.

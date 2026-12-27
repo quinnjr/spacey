@@ -61,6 +61,7 @@ mod module;
 mod object;
 mod view;
 
+pub use buffer::TypedArrayKind;
 pub(crate) use class::TypedHost;
 pub use class::{
     Class, DefineHook, ExtensibilityHook, HostObject, OwnPropertyHook, PrototypeHook,
@@ -72,7 +73,7 @@ pub use function::{Args, HostFn};
 pub use global::{GlobalHandle, PinnedKey, WeakHandle};
 pub use host_root::{AnyHostRef, COLLECTED, HostRef, HostRoot};
 pub use interface::{AccessorSpec, ConstantSpec, ConstantValue, MethodSpec, RegistrySlot};
-pub use jobs::PromiseStatus;
+pub use jobs::{PromiseResolvers, PromiseStatus};
 pub use object::{Descriptor, IntoKey, Key};
 pub use view::{HostView, ViewFn, exact_view};
 

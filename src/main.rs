@@ -17,6 +17,12 @@
 mod repl;
 mod test262;
 
+// `cargo-husky` installs the git hooks from its build script and nothing
+// calls it, so it is named here, or cargo's `unused_dependencies` lint
+// flags it in every test build.
+#[cfg(test)]
+use cargo_husky as _;
+
 use owo_colors::OwoColorize;
 use spacey_satellite::AsyncEngine;
 use std::env;

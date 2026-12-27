@@ -34,11 +34,13 @@
 
 use std::borrow::Cow;
 
-use crate::machine::{ErrorKind, JsResult, Local, Obj, Scope, ValueType};
+use crate::machine::{ErrorKind, GlobalHandle, JsResult, Local, Obj, Scope, ValueType};
 
 mod compound;
 
-pub use compound::{Record, dictionary_object, get_dictionary_member};
+pub use compound::{
+    Record, dictionary_object, get_dictionary_member, iterator_method, sequence_from_iterable,
+};
 
 /// The outcome of a conversion that did not throw: the value, or the
 /// message of the `TypeError` the caller should raise.
@@ -543,6 +545,91 @@ impl<'s> FromJsVal<'s> for Local<'s, Obj> {
     }
 }
 
+/// An owned `any`: a dictionary or union member, or a value a DOM object
+/// keeps, rooted until the handle is dropped (Satellite's rooted `any`).
+/// A strong root keeps everything it reaches alive, so a value stored in a
+/// DOM object's field that can lead back to the object leaks the cycle;
+/// such fields hold a weak, traced handle instead.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_satellite::bindings::{ConversionResult, FromJsVal, ToJsVal};
+/// use spacey_satellite::machine::{Context, GlobalHandle};
+///
+/// let mut cx = Context::new();
+/// let kept: GlobalHandle = cx.scope(|s| {
+///     let v = s.string("kept");
+///     match <GlobalHandle>::from_js(s, v.value(), ()).unwrap() {
+///         ConversionResult::Success(g) => g,
+///         ConversionResult::Failure(m) => panic!("{m}"),
+///     }
+/// });
+/// cx.scope(|s| s.collect_garbage());
+/// cx.scope(|s| {
+///     let v = kept.to_js(s);
+///     assert_eq!(s.to_rust_string(v).unwrap(), "kept");
+/// });
+/// ```
+impl<'s> FromJsVal<'s> for GlobalHandle {
+    type Config = ();
+
+    fn from_js(s: &mut Scope<'s>, v: Local<'s>, (): ()) -> JsResult<ConversionResult<Self>> {
+        Ok(ConversionResult::Success(s.global(v)))
+    }
+}
+
+impl ToJsVal for GlobalHandle {
+    /// The value, as a local of `s`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `s` belongs to a context other than the one that made
+    /// the handle.
+    fn to_js<'s>(&self, s: &mut Scope<'s>) -> Local<'s> {
+        s.local(self)
+    }
+}
+
+/// An owned `object`, as the owned `any` ([`GlobalHandle`]) but failing to
+/// convert anything that is not an object.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_satellite::bindings::{ConversionResult, FromJsVal};
+/// use spacey_satellite::machine::{Context, GlobalHandle, Obj};
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let n = s.number(1.0);
+///     let r = GlobalHandle::<Obj>::from_js(s, n, ()).unwrap();
+///     assert!(matches!(r, ConversionResult::Failure(_)));
+/// });
+/// ```
+impl<'s> FromJsVal<'s> for GlobalHandle<Obj> {
+    type Config = ();
+
+    fn from_js(s: &mut Scope<'s>, v: Local<'s>, (): ()) -> JsResult<ConversionResult<Self>> {
+        Ok(match s.to_object_local(v) {
+            Some(o) => ConversionResult::Success(s.global(o)),
+            None => ConversionResult::Failure("Value is not an object.".into()),
+        })
+    }
+}
+
+impl ToJsVal for GlobalHandle<Obj> {
+    /// The object, as a local of `s`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `s` belongs to a context other than the one that made
+    /// the handle.
+    fn to_js<'s>(&self, s: &mut Scope<'s>) -> Local<'s> {
+        s.local(self).value()
+    }
+}
+
 /// Matches `v`, stringified, against an enumeration's `values`, giving the
 /// index of the match.
 ///
@@ -913,5 +1000,55 @@ mod tests {
             StringificationBehavior::default(),
             StringificationBehavior::Default
         );
+    }
+
+    #[test]
+    fn test_global_handle_any_survives_collection_in_a_dictionary_like_holder() {
+        let mut cx = Context::new();
+        let held: Vec<GlobalHandle> = cx.scope(|s| {
+            let origin = ScriptOrigin {
+                name: "t.js",
+                line: 1,
+            };
+            let v = s.evaluate("[{ tag: 'a' }, 2, null];", &origin).unwrap();
+            convert(s, v, (), CX).unwrap()
+        });
+        cx.scope(|s| s.collect_garbage());
+        cx.scope(|s| {
+            let first = held[0].to_js(s);
+            let first = s.to_object_local(first).unwrap();
+            let tag = s.get(first, "tag").unwrap();
+            assert_eq!(s.to_rust_string(tag).unwrap(), "a");
+            let second = held[1].to_js(s);
+            assert_eq!(s.as_number(second), Some(2.0));
+            let third = held[2].to_js(s);
+            assert_eq!(s.type_of(third), ValueType::Null);
+        });
+    }
+
+    #[test]
+    fn test_global_handle_object_converts_only_objects() {
+        with_js("({ x: 1 })", |s, v| {
+            let g: GlobalHandle<Obj> = convert(s, v, (), CX).unwrap();
+            let back = g.to_js(s);
+            assert!(s.strict_equals(back, v));
+        });
+        with_js("'text'", |s, v| {
+            assert!(convert::<GlobalHandle<Obj>>(s, v, (), CX).is_err());
+            assert_pending_type_error(s);
+        });
+        with_js("null", |s, v| {
+            let g: Option<GlobalHandle<Obj>> = convert(s, v, (), CX).unwrap();
+            assert!(g.is_none());
+        });
+    }
+
+    #[test]
+    fn test_global_handle_any_keeps_undefined() {
+        with_js("undefined", |s, v| {
+            let g: GlobalHandle = convert(s, v, (), CX).unwrap();
+            let back = g.to_js(s);
+            assert_eq!(s.type_of(back), ValueType::Undefined);
+        });
     }
 }

@@ -735,6 +735,33 @@ impl<'s> Scope<'s> {
         self.boundary_then(set)
     }
 
+    /// Makes `obj` an immutable prototype exotic object (ES2016 9.4.7),
+    /// as `Object.prototype` is and WebIDL makes a `[Global]` object:
+    /// from now on its `[[SetPrototypeOf]]` refuses any prototype but the
+    /// current one. It cannot be undone. A proxy, and a host object whose
+    /// class's `set_prototype_of` hook answers, keep deciding for
+    /// themselves.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     let o = s.new_object();
+    ///     s.make_prototype_immutable(o);
+    ///     let other = s.new_object();
+    ///     assert!(!s.set_prototype_of(o, Some(other)).unwrap());
+    ///     let same = s.prototype_of(o).unwrap();
+    ///     assert!(s.set_prototype_of(o, same).unwrap());
+    /// });
+    /// ```
+    pub fn make_prototype_immutable(&mut self, obj: Local<'_, Obj>) {
+        self.object(obj).make_prototype_immutable();
+    }
+
     /// Whether `v` can be called.
     ///
     /// # Examples

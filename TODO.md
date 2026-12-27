@@ -521,11 +521,32 @@ Deferred to stage D (the Satellite port), done in stage D part 1:
 - [x] `DomRoot` as a strong stack root that derefs to `&T`, versus the
   current `with_dom` pattern
 - [x] `[LegacyUnforgeable]` and `[LegacyFactoryFunction]` setup
-- [ ] `[Global]` setup: done only in part. `create_global` links the
-  reflector, sets the interface prototype chain and defines the
-  unforgeables; the rest is listed in the known gaps below
+- [x] `[Global]` setup: `create_global` links the reflector, sets the
+  interface prototype chain, defines the unforgeables and, for an
+  `InterfaceSpec::global` interface, the regular members on the global,
+  and makes its prototype immutable; `this_object` takes `undefined` or
+  `null` as the realm's global
 - [x] Constructors ignore `new.target`, so interfaces cannot be subclassed
   yet
+
+Stage D part 2a (Spacey side of `docs/specs/2026-12-27-stage-d-part2-plan.md`):
+
+- [x] Promises from Rust: `Scope::new_promise` with `PromiseResolvers`
+  (a `GlobalHandle` pair, settles once, a no-op after the context is
+  dropped), `Scope::promise_resolve`, and
+  `bindings::promise_from_exception`
+- [x] Typed arrays from Rust: `TypedArrayKind`, `Scope::new_typed_array`,
+  `new_typed_array_from_bytes`, `new_data_view` and `typed_array_kind`
+- [x] Namespaces and legacy callback interface objects
+  (`InterfaceKind::Namespace` and `InterfaceKind::CallbackInterface`)
+- [x] Owned `any`/`object` values (`GlobalHandle` conversions), and the
+  WebIDL sequence algorithm (`iterator_method` reads `@@iterator` once,
+  `sequence_from_iterable` uses it) for overload resolution
+- [x] `[LegacyOverrideBuiltIns]`
+  (`LegacyPlatformObject::LEGACY_OVERRIDE_BUILT_INS`), with unforgeable
+  names kept out of the named setter
+- [x] `[Global]` interfaces (`InterfaceSpec::global`): see the stage D
+  part 1 item above
 
 Stage D part 2 (Satellite side of `docs/specs/2026-12-03-stage-d-crow-bindings-design.md`):
 
@@ -553,20 +574,21 @@ Stage D part 2 (Satellite side of `docs/specs/2026-12-03-stage-d-crow-bindings-d
   `quota` and `requested` attributes; `DomError::QuotaExceeded` throws a
   plain `DOMException` with code 22 for now
 
+Stage F (stubbed in Satellite by stage D part 2, Task 20; each throws
+`NotSupportedError` until done):
+
+- [ ] The structured clone engine (`structuredClone`, `postMessage`,
+  `history.pushState` serialization)
+- [ ] A WindowProxy whose target can be swapped on navigation
+- [ ] Cross-origin `Window` and `Location` objects (needs the swappable
+  WindowProxy)
+- [ ] Incumbent settings object tracking in the engine (Satellite's
+  `settings_stack` keeps its own stack until then)
+- [ ] The debugger operations of the `Debugger*.webidl` interfaces
+
 Later:
 
 - [ ] Known gaps of the stage D part 1 items above:
-  - `[Global]`: the regular operations and attributes of a `[Global]`
-    interface are not defined on the global instance itself (they stay on
-    the interface prototype, so `window.hasOwnProperty('alert')` is
-    `false`); `InterfaceSpec` has no `[Global]` flag for it
-  - Operations, getters and setters do not take the realm's global as
-    `this` when called with `undefined` or `null` (`this_object` throws),
-    so an unqualified `addEventListener(...)` in a window throws where
-    WebIDL makes it act on `window`
-  - `[Global]`: the global's prototype is not immutable, so
-    `Object.setPrototypeOf(window, {})` succeeds where its
-    `[[SetPrototypeOf]]` must throw a `TypeError`
   - `maplike_set` and `setlike_add` (`bindings/iterable.rs`) store a `-0`
     key as `-0` instead of normalizing it to `+0` as `Map.prototype.set`
     and `Set.prototype.add` do

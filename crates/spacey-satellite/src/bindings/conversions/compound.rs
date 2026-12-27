@@ -8,10 +8,14 @@
 //!
 //! `Vec<T>` is a `sequence<T>`, [`Record`] is a `record<DOMString, V>`, and
 //! [`dictionary_object`] with [`get_dictionary_member`] are the pieces a
-//! generated dictionary conversion is made of. Unions need no helper: the
-//! generator emits the per-member checks itself.
+//! generated dictionary conversion is made of. Unions and overloads are
+//! emitted by the generator member by member; where one includes a
+//! sequence it reads `@@iterator` once with [`iterator_method`] and
+//! converts with [`sequence_from_iterable`].
 
-use crate::machine::{Descriptor, JsResult, Key, Local, Obj, Scope, ValueType, WellKnown};
+use crate::machine::{
+    Descriptor, ErrorKind, JsResult, Key, Local, Obj, Scope, ValueType, WellKnown,
+};
 
 use super::{ConversionResult, FromJsVal, ToJsVal};
 
@@ -52,10 +56,88 @@ where
     }
 }
 
-/// A `sequence<T>`: anything iterable, or (without an `@@iterator`) an
-/// array (by its internal class, so a script cannot fake one). An element
-/// that fails to convert fails the sequence; the iterator is not closed
-/// afterwards.
+/// The `@@iterator` method of `obj` (GetMethod, ES2015 7.3.9): `None`
+/// when it is `undefined` or `null`. WebIDL's overload resolution and
+/// union conversion call it once to decide whether a value is a sequence,
+/// then pass the method to [`sequence_from_iterable`], so the property is
+/// not read twice.
+///
+/// # Errors
+///
+/// The exception of a getter; a `TypeError` when the method is neither
+/// callable nor `undefined` or `null`.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_satellite::bindings::iterator_method;
+/// use spacey_satellite::machine::{Context, ScriptOrigin};
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// cx.scope(|s| {
+///     let array = s.evaluate("[1, 2];", &origin).unwrap();
+///     let array = s.to_object_local(array).unwrap();
+///     assert!(iterator_method(s, array).unwrap().is_some());
+///     let plain = s.new_object();
+///     assert!(iterator_method(s, plain).unwrap().is_none());
+/// });
+/// ```
+pub fn iterator_method<'s>(s: &mut Scope<'s>, obj: Local<'s, Obj>) -> JsResult<Option<Local<'s>>> {
+    let key = s.well_known(WellKnown::Iterator);
+    let method = s.get(obj, key)?;
+    if matches!(s.type_of(method), ValueType::Undefined | ValueType::Null) {
+        return Ok(None);
+    }
+    if !s.is_callable(method) {
+        return Err(s.throw_error(ErrorKind::Type, "@@iterator is not callable."));
+    }
+    Ok(Some(method))
+}
+
+/// Creates a `sequence<T>` from the iterable `obj` and its `@@iterator`
+/// `method` (WebIDL "create a sequence from an iterable"), converting
+/// each element with `config`. An element that fails to convert fails the
+/// sequence; the iterator is not closed afterwards.
+///
+/// # Errors
+///
+/// An exception the iterator or an element's conversion throws.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_satellite::bindings::{
+///     ConversionBehavior, ConversionResult, iterator_method, sequence_from_iterable,
+/// };
+/// use spacey_satellite::machine::{Context, ScriptOrigin};
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// cx.scope(|s| {
+///     let set = s.evaluate("new Set([3, 4]);", &origin).unwrap();
+///     let set = s.to_object_local(set).unwrap();
+///     let method = iterator_method(s, set).unwrap().expect("a Set is iterable");
+///     let r = sequence_from_iterable::<i32>(s, set, method, ConversionBehavior::Default);
+///     assert_eq!(r.unwrap(), ConversionResult::Success(vec![3, 4]));
+/// });
+/// ```
+pub fn sequence_from_iterable<'s, T: FromJsVal<'s>>(
+    s: &mut Scope<'s>,
+    obj: Local<'s, Obj>,
+    method: Local<'s>,
+    config: T::Config,
+) -> JsResult<ConversionResult<Vec<T>>>
+where
+    T::Config: Clone,
+{
+    let iterator = s.call(method, obj, &[])?;
+    collect_iterator(s, iterator, &config)
+}
+
+/// A `sequence<T>`: an object with an `@@iterator` method, converted by
+/// iterating it (WebIDL 3.2.18). Anything else fails to convert, arrays
+/// included once script deletes `Array.prototype[@@iterator]`.
 ///
 /// # Examples
 ///
@@ -85,26 +167,10 @@ where
         let Some(obj) = s.to_object_local(v) else {
             return not_iterable();
         };
-        let key = s.well_known(WellKnown::Iterator);
-        let method = s.get(obj, key)?;
-        if s.is_callable(method) {
-            let iterator = s.call(method, obj, &[])?;
-            return collect_iterator(s, iterator, &config);
+        match iterator_method(s, obj)? {
+            Some(method) => sequence_from_iterable(s, obj, method, config),
+            None => not_iterable(),
         }
-        if !s.is_array(obj) {
-            return not_iterable();
-        }
-        let length = s.get(obj, "length")?;
-        let length = s.to_number(length)? as u32;
-        let mut out = Vec::new();
-        for i in 0..length {
-            let element = s.get(obj, i)?;
-            match T::from_js(s, element, config.clone())? {
-                ConversionResult::Success(t) => out.push(t),
-                ConversionResult::Failure(m) => return Ok(ConversionResult::Failure(m)),
-            }
-        }
-        Ok(ConversionResult::Success(out))
     }
 }
 
@@ -320,13 +386,56 @@ mod tests {
         assert_eq!(ints("undefined"), not_iterable());
         assert_eq!(ints("({length: 1, 0: 1})"), not_iterable());
         assert_eq!(
-            ints("var o = {}; o[Symbol.iterator] = 3; o"),
+            ints("var o = {}; o[Symbol.iterator] = null; o"),
             not_iterable()
         );
         assert_eq!(
             ints("var o = {}; o[Symbol.iterator] = function () { return 1; }; o"),
             not_iterable()
         );
+    }
+
+    #[test]
+    fn test_sequence_non_callable_iterator_throws_type_error() {
+        with_js("var o = {}; o[Symbol.iterator] = 3; o", |s, v| {
+            assert!(Vec::<i32>::from_js(s, v, ConversionBehavior::Default).is_err());
+            let e = s.take_exception().expect("a TypeError is pending");
+            let e = s.to_object_local(e).unwrap();
+            let name = s.get(e, "name").unwrap();
+            assert_eq!(s.to_rust_string(name).unwrap(), "TypeError");
+        });
+        let getter = "var o = {}; Object.defineProperty(o, Symbol.iterator, \
+                      { get: function () { throw 'g'; } }); o";
+        with_js(getter, |s, v| {
+            assert!(Vec::<i32>::from_js(s, v, ConversionBehavior::Default).is_err());
+            let e = s.take_exception().unwrap();
+            assert_eq!(s.to_rust_string(e).unwrap(), "g");
+        });
+    }
+
+    #[test]
+    fn test_sequence_needs_array_iterator() {
+        let src = "delete Array.prototype[Symbol.iterator]; [1, 2]";
+        assert_eq!(ints(src), not_iterable());
+    }
+
+    #[test]
+    fn test_iterator_method_is_read_once() {
+        let src = "var reads = 0; var o = {}; \
+                   Object.defineProperty(o, Symbol.iterator, { get: function () { reads++; \
+                   return function () { return [5][Symbol.iterator](); }; } }); o";
+        with_js(src, |s, v| {
+            let obj = s.to_object_local(v).unwrap();
+            let method = iterator_method(s, obj).unwrap().unwrap();
+            let r = sequence_from_iterable::<i32>(s, obj, method, ConversionBehavior::Default);
+            assert_eq!(r.unwrap(), ConversionResult::Success(vec![5]));
+            let origin = ScriptOrigin {
+                name: "t.js",
+                line: 1,
+            };
+            let reads = s.evaluate("reads;", &origin).unwrap();
+            assert_eq!(s.as_number(reads), Some(1.0));
+        });
     }
 
     #[test]
