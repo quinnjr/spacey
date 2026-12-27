@@ -112,8 +112,9 @@ pub use scope::{
     AccessorSpec, AnyHostRef, AnyValue, Args, COLLECTED, Class, ConstantSpec, ConstantValue,
     DefineHook, Descriptor, EMBEDDER_DATA_SLOTS, ExtensibilityHook, GlobalHandle, HostFn,
     HostObject, HostRef, HostRoot, HostView, IntoKey, Key, Kind, Local, MethodSpec, Obj,
-    OwnPropertyHook, PinnedKey, PromiseStatus, PrototypeHook, RealmHandle, RegistrySlot, Scope,
-    ScriptLocation, SetPrototypeHook, Str, Sym, ValueType, ViewFn, WeakHandle, exact_view,
+    OwnPropertyHook, PinnedKey, PromiseResolvers, PromiseStatus, PrototypeHook, RealmHandle,
+    RegistrySlot, Scope, ScriptLocation, SetPrototypeHook, Str, Sym, TypedArrayKind, ValueType,
+    ViewFn, WeakHandle, exact_view,
 };
 pub(crate) use string::Interner;
 pub(crate) use string::{JsString, Symbol};

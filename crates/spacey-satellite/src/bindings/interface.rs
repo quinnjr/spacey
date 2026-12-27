@@ -46,7 +46,7 @@ use std::collections::HashSet;
 use crate::machine::{
     AccessorSpec, Args, Class, ConstantSpec, Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, HostFn,
     HostObject, IntoKey, JsResult, Key, Local, MethodSpec, Obj, RealmHandle, RegistrySlot, Scope,
-    Thrown, WellKnown,
+    Thrown, ValueType, WellKnown,
 };
 
 use crate::bindings::conversions::{ConversionResult, FromJsVal};
@@ -105,7 +105,40 @@ pub struct ConstructorSpec {
 /// ```
 pub type PrototypeParentHook = for<'s> fn(&mut Scope<'s>) -> Local<'s, Obj>;
 
-/// A WebIDL interface. Make each spec a `static`: specs are told apart by
+/// Which WebIDL definition an [`InterfaceSpec`] describes.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_satellite::bindings::{InterfaceKind, InterfaceSpec};
+/// use spacey_satellite::machine::Class;
+///
+/// static CLASS: Class = Class::new("Thing");
+/// static THING: InterfaceSpec = InterfaceSpec::new("Thing", &CLASS);
+///
+/// assert_eq!(THING.kind, InterfaceKind::Interface);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InterfaceKind {
+    /// A (non-callback) interface: an interface object, which is a
+    /// constructor, and an interface prototype object.
+    #[default]
+    Interface,
+    /// A callback interface with constants, such as `NodeFilter`: its
+    /// legacy callback interface object, a function that throws a
+    /// `TypeError` when called, carrying the constants. It has no
+    /// prototype object; only `name` and `constants` may be set.
+    CallbackInterface,
+    /// A namespace, such as `CSS`: an ordinary object holding the
+    /// namespace's operations (`methods`), attributes (`attributes`) and
+    /// constants, whose class string is the name. It has no prototype
+    /// object; only `name`, `methods`, `attributes` and `constants` may be
+    /// set.
+    Namespace,
+}
+
+/// A WebIDL interface, callback interface or namespace (see
+/// [`InterfaceKind`]). Make each spec a `static`: specs are told apart by
 /// address.
 ///
 /// # Examples
@@ -127,6 +160,8 @@ pub struct InterfaceSpec {
     /// The interface name: the global property, the interface object's
     /// `name` and the prototype's `@@toStringTag`.
     pub name: &'static str,
+    /// What the spec describes; [`InterfaceKind::Interface`] unless set.
+    pub kind: InterfaceKind,
     /// The class of the instances; also the realm registry key.
     pub class: &'static Class,
     /// The inherited interface.
@@ -159,6 +194,12 @@ pub struct InterfaceSpec {
     /// `[LegacyFactoryFunction]` constructors, exposed on the global next to
     /// the interface object.
     pub legacy_factory_functions: &'static [LegacyFactorySpec],
+    /// Whether the interface is `[Global]` (as `Window` is): its regular
+    /// operations and attributes are then defined on the global object
+    /// itself, by [`create_global`](crate::bindings::create_global), and
+    /// not on the interface prototype object; and the global's prototype
+    /// is immutable. Its instances are made only by `create_global`.
+    pub global: bool,
 }
 
 /// A `[LegacyFactoryFunction]`: a named constructor such as `Image`, whose
@@ -206,6 +247,7 @@ impl InterfaceSpec {
     pub const fn new(name: &'static str, class: &'static Class) -> Self {
         InterfaceSpec {
             name,
+            kind: InterfaceKind::Interface,
             class,
             parent: None,
             methods: &[],
@@ -218,6 +260,7 @@ impl InterfaceSpec {
             unforgeable_methods: &[],
             unforgeable_attributes: &[],
             legacy_factory_functions: &[],
+            global: false,
         }
     }
 }
@@ -245,6 +288,11 @@ struct Exposed(RefCell<HashSet<usize>>);
 ///
 /// Propagates an exception thrown while installing the members.
 ///
+/// # Panics
+///
+/// Panics if `spec` is a callback interface or a namespace, which have
+/// no prototype object.
+///
 /// # Examples
 ///
 /// ```
@@ -269,11 +317,17 @@ pub fn interface_prototype<'s>(
 }
 
 /// The interface object of `spec` in the current realm, created (with its
-/// parents' objects) on first use.
+/// parents' objects) on first use: for a callback interface its legacy
+/// callback interface object, for a namespace its namespace object.
 ///
 /// # Errors
 ///
 /// Propagates an exception thrown while installing the members.
+///
+/// # Panics
+///
+/// Panics if `spec` is a callback interface or a namespace that sets a
+/// member its kind cannot have (see [`InterfaceKind`]).
 ///
 /// # Examples
 ///
@@ -305,10 +359,20 @@ fn registered<'s>(
     spec: &'static InterfaceSpec,
     slot: RegistrySlot,
 ) -> JsResult<Local<'s, Obj>> {
+    assert!(
+        spec.kind == InterfaceKind::Interface || slot == RegistrySlot::Constructor,
+        "{} is a {:?}, which has no prototype object",
+        spec.name,
+        spec.kind
+    );
     if let Some(obj) = s.registry_get(spec.class, slot) {
         return Ok(obj);
     }
-    s.nested(|n| create_interface(n, spec))?;
+    s.nested(|n| match spec.kind {
+        InterfaceKind::Interface => create_interface(n, spec),
+        InterfaceKind::CallbackInterface => create_callback_interface_object(n, spec),
+        InterfaceKind::Namespace => create_namespace_object(n, spec),
+    })?;
     Ok(s.registry_get(spec.class, slot)
         .expect("the interface was just registered"))
 }
@@ -352,8 +416,11 @@ fn create_interface(s: &mut Scope<'_>, spec: &'static InterfaceSpec) -> JsResult
     s.define_accessors(object, spec.static_attributes)?;
     s.define_constants(object, spec.constants)?;
 
-    s.define_methods(proto, spec.methods)?;
-    s.define_accessors(proto, spec.attributes)?;
+    // A `[Global]` interface's own members are on the global itself.
+    if !spec.global {
+        s.define_methods(proto, spec.methods)?;
+        s.define_accessors(proto, spec.attributes)?;
+    }
     s.define_constants(proto, spec.constants)?;
     let desc = Descriptor {
         value: Some(object.value()),
@@ -374,6 +441,72 @@ fn create_interface(s: &mut Scope<'_>, spec: &'static InterfaceSpec) -> JsResult
     define_or_throw(s, spec, proto, tag, "@@toStringTag", desc)?;
 
     s.registry_set(spec.class, RegistrySlot::Prototype, proto);
+    s.registry_set(spec.class, RegistrySlot::Constructor, object);
+    Ok(())
+}
+
+/// Panics unless `spec`, a callback interface or a namespace, leaves
+/// every member its kind cannot have empty.
+fn assert_members_allowed(spec: &'static InterfaceSpec) {
+    let namespace = spec.kind == InterfaceKind::Namespace;
+    let allowed = spec.parent.is_none()
+        && spec.constructor.is_none()
+        && spec.prototype_parent.is_none()
+        && spec.static_methods.is_empty()
+        && spec.static_attributes.is_empty()
+        && spec.unforgeable_methods.is_empty()
+        && spec.unforgeable_attributes.is_empty()
+        && spec.legacy_factory_functions.is_empty()
+        && !spec.global
+        && (namespace || (spec.methods.is_empty() && spec.attributes.is_empty()));
+    assert!(
+        allowed,
+        "{} is a {:?} and sets a member its kind cannot have",
+        spec.name, spec.kind
+    );
+}
+
+/// Creates and registers the legacy callback interface object of the
+/// callback interface `spec` (WebIDL 3.7.8): a function named for the
+/// interface, of length 0, that throws a `TypeError` when called or
+/// constructed, with the interface's constants and no `prototype`.
+fn create_callback_interface_object(
+    s: &mut Scope<'_>,
+    spec: &'static InterfaceSpec,
+) -> JsResult<()> {
+    assert_members_allowed(spec);
+    let object = s.new_function(spec.name, 0, call_callback_interface_object, &[]);
+    s.define_constants(object, spec.constants)?;
+    s.registry_set(spec.class, RegistrySlot::Constructor, object);
+    Ok(())
+}
+
+/// `[[Call]]` and `[[Construct]]` of every legacy callback interface
+/// object.
+fn call_callback_interface_object<'s>(s: &mut Scope<'s>, _args: &Args<'s>) -> JsResult<Local<'s>> {
+    Err(s.throw_error(ErrorKind::Type, "Illegal constructor"))
+}
+
+/// Creates and registers the namespace object of the namespace `spec`
+/// (WebIDL 3.13): an ordinary object of the realm with the namespace's
+/// operations, attributes and constants, and its name as
+/// `@@toStringTag`.
+fn create_namespace_object(s: &mut Scope<'_>, spec: &'static InterfaceSpec) -> JsResult<()> {
+    assert_members_allowed(spec);
+    // An ordinary object inherits the realm's `Object.prototype`.
+    let object = s.new_object();
+    s.define_methods(object, spec.methods)?;
+    s.define_accessors(object, spec.attributes)?;
+    s.define_constants(object, spec.constants)?;
+    let tag = s.well_known(WellKnown::ToStringTag);
+    let desc = Descriptor {
+        value: Some(s.string(spec.name).value()),
+        writable: Some(false),
+        enumerable: Some(false),
+        configurable: Some(true),
+        ..Descriptor::default()
+    };
+    define_or_throw(s, spec, object, tag, "@@toStringTag", desc)?;
     s.registry_set(spec.class, RegistrySlot::Constructor, object);
     Ok(())
 }
@@ -751,7 +884,10 @@ fn set_exposed(s: &mut Scope<'_>, realm: &RealmHandle, target: Exposable, expose
 }
 
 /// `args.this()` as an object implementing `spec`: a host object of
-/// `spec.class` or of a class descending from it.
+/// `spec.class` or of a class descending from it. A `this` of `undefined`
+/// or `null` stands for the global object of the current realm, the
+/// realm of the running operation or accessor, as WebIDL has it; so an
+/// unqualified `addEventListener(...)` in a window acts on the window.
 ///
 /// # Errors
 ///
@@ -791,7 +927,13 @@ pub fn this_object<'s>(
     spec: &'static InterfaceSpec,
     member: &str,
 ) -> JsResult<Local<'s, Obj>> {
-    if let Some(obj) = s.to_object_local(args.this())
+    let this = args.this();
+    let this = if matches!(s.type_of(this), ValueType::Undefined | ValueType::Null) {
+        s.global_object().value()
+    } else {
+        this
+    };
+    if let Some(obj) = s.to_object_local(this)
         && s.is_instance(obj, spec.class)
     {
         return Ok(obj);
@@ -1525,6 +1667,195 @@ mod tests {
                 ),
                 "true"
             );
+        });
+    }
+
+    static NODE_FILTER_CLASS: Class = Class::new("NodeFilter");
+    static NODE_FILTER_CONSTANTS: [ConstantSpec; 2] = [
+        ConstantSpec {
+            name: "FILTER_ACCEPT",
+            value: ConstantValue::Number(1.0),
+        },
+        ConstantSpec {
+            name: "SHOW_ELEMENT",
+            value: ConstantValue::Number(1.0),
+        },
+    ];
+    static NODE_FILTER: InterfaceSpec = InterfaceSpec {
+        kind: InterfaceKind::CallbackInterface,
+        constants: &NODE_FILTER_CONSTANTS,
+        ..InterfaceSpec::new("NodeFilter", &NODE_FILTER_CLASS)
+    };
+
+    fn escape<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+        let text = s.to_rust_string(args.get(0))?;
+        Ok(s.string(&format!("\\{text}")).value())
+    }
+
+    fn version<'s>(s: &mut Scope<'s>, _args: &Args<'s>) -> JsResult<Local<'s>> {
+        Ok(s.number(3.0))
+    }
+
+    static CSS_CLASS: Class = Class::new("CSS");
+    static CSS_METHODS: [MethodSpec; 1] = [MethodSpec {
+        name: "escape",
+        arity: 1,
+        call: escape,
+        enumerable: true,
+    }];
+    static CSS_ATTRIBUTES: [AccessorSpec; 1] = [AccessorSpec {
+        name: "version",
+        get: Some(version),
+        set: None,
+        enumerable: true,
+    }];
+    static CSS_CONSTANTS: [ConstantSpec; 1] = [ConstantSpec {
+        name: "LEVEL",
+        value: ConstantValue::Number(4.0),
+    }];
+    static CSS: InterfaceSpec = InterfaceSpec {
+        kind: InterfaceKind::Namespace,
+        methods: &CSS_METHODS,
+        attributes: &CSS_ATTRIBUTES,
+        constants: &CSS_CONSTANTS,
+        ..InterfaceSpec::new("CSS", &CSS_CLASS)
+    };
+
+    /// Exposes `specs` on the current global and runs `src`.
+    fn eval_exposed(s: &mut Scope<'_>, specs: &[&'static InterfaceSpec], src: &str) -> String {
+        let global = s.global_object();
+        resolve_all_global_interfaces(s, global, specs).unwrap();
+        eval(s, src)
+    }
+
+    #[test]
+    fn test_callback_interface_object_is_a_throwing_function_with_constants() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let src = "typeof NodeFilter === 'function' && NodeFilter.name === 'NodeFilter' \
+                       && NodeFilter.length === 0 && NodeFilter.SHOW_ELEMENT === 1 \
+                       && NodeFilter.FILTER_ACCEPT === 1 \
+                       && !NodeFilter.hasOwnProperty('prototype') \
+                       && Object.getPrototypeOf(NodeFilter) === Function.prototype \
+                       && !Object.getOwnPropertyDescriptor(this, 'NodeFilter').enumerable;";
+            assert_eq!(eval_exposed(s, &[&NODE_FILTER], src), "true");
+            let src = "var r = []; \
+                       try { NodeFilter(); } catch (e) { r.push(e instanceof TypeError); } \
+                       try { new NodeFilter(); } catch (e) { r.push(e instanceof TypeError); } \
+                       r.join();";
+            assert_eq!(eval(s, src), "true,true");
+        });
+    }
+
+    #[test]
+    fn test_callback_interface_constants_are_read_only() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let src = "var d = Object.getOwnPropertyDescriptor(NodeFilter, 'SHOW_ELEMENT'); \
+                       !d.writable && d.enumerable && !d.configurable;";
+            assert_eq!(eval_exposed(s, &[&NODE_FILTER], src), "true");
+        });
+    }
+
+    #[test]
+    fn test_namespace_object_holds_its_members() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let src = "typeof CSS === 'object' \
+                       && Object.getPrototypeOf(CSS) === Object.prototype \
+                       && CSS.escape('a') === '\\\\a' && CSS.version === 3 && CSS.LEVEL === 4 \
+                       && Object.prototype.toString.call(CSS) === '[object CSS]' \
+                       && Object.getOwnPropertyDescriptor(CSS, 'escape').enumerable \
+                       && !Object.getOwnPropertyDescriptor(this, 'CSS').enumerable \
+                       && !CSS.hasOwnProperty('prototype');";
+            assert_eq!(eval_exposed(s, &[&CSS], src), "true");
+            let src = "var r = []; try { new CSS(); } catch (e) { r.push(e instanceof TypeError); } \
+                       try { CSS(); } catch (e) { r.push(e instanceof TypeError); } r.join();";
+            assert_eq!(eval(s, src), "true,true");
+        });
+    }
+
+    #[test]
+    fn test_namespace_and_callback_objects_are_made_once_per_realm() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            for spec in [&CSS, &NODE_FILTER] {
+                let a = interface_object(s, spec).unwrap();
+                let b = interface_object(s, spec).unwrap();
+                assert!(s.strict_equals(a.value(), b.value()));
+                let other = s.create_realm();
+                let kept = s.enter_realm(&other, |n| {
+                    let c = interface_object(n, spec).unwrap();
+                    n.global(c)
+                });
+                let c = s.local(&kept);
+                assert!(!s.strict_equals(a.value(), c.value()));
+            }
+        });
+    }
+
+    #[test]
+    fn test_namespace_resolves_on_demand_by_name() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let global = s.global_object();
+            let name = Key::Str(s.string("CSS"));
+            assert!(resolve_global_interface(s, global, name, &[&BASE, &CSS]).unwrap());
+            assert_eq!(eval(s, "CSS.LEVEL;"), "4");
+            let name = Key::Str(s.string("NodeFilter"));
+            assert!(resolve_global_interface(s, global, name, &[&NODE_FILTER]).unwrap());
+            assert_eq!(eval(s, "NodeFilter.SHOW_ELEMENT;"), "1");
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "CSS is a Namespace, which has no prototype object")]
+    fn test_interface_prototype_of_a_namespace_panics() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let _ = interface_prototype(s, &CSS);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "NodeFilter is a CallbackInterface, which has no prototype object")]
+    fn test_interface_prototype_of_a_callback_interface_panics() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let _ = interface_prototype(s, &NODE_FILTER);
+        });
+    }
+
+    static BAD_NAMESPACE_CLASS: Class = Class::new("BadNamespace");
+    static BAD_NAMESPACE: InterfaceSpec = InterfaceSpec {
+        kind: InterfaceKind::Namespace,
+        static_methods: &CSS_METHODS,
+        ..InterfaceSpec::new("BadNamespace", &BAD_NAMESPACE_CLASS)
+    };
+    static BAD_CALLBACK_CLASS: Class = Class::new("BadCallback");
+    static BAD_CALLBACK: InterfaceSpec = InterfaceSpec {
+        kind: InterfaceKind::CallbackInterface,
+        methods: &CSS_METHODS,
+        ..InterfaceSpec::new("BadCallback", &BAD_CALLBACK_CLASS)
+    };
+
+    #[test]
+    #[should_panic(expected = "BadNamespace is a Namespace and sets a member its kind cannot have")]
+    fn test_namespace_with_static_members_panics() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let _ = interface_object(s, &BAD_NAMESPACE);
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "BadCallback is a CallbackInterface and sets a member its kind cannot have"
+    )]
+    fn test_callback_interface_with_methods_panics() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let _ = interface_object(s, &BAD_CALLBACK);
         });
     }
 }

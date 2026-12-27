@@ -23,10 +23,12 @@
 //! };
 //! ```
 //!
-//! The hooks implement the interfaces without `[LegacyOverrideBuiltIns]`:
-//! a supported index is always an own property, while a supported name
-//! is one only when it is *visible*, that is when neither an ordinary own
-//! property nor anything on the prototype chain has that name.
+//! A supported index is always an own property, while a supported name
+//! is one only when it is *visible* (WebIDL's named property visibility
+//! algorithm): when no ordinary own property has that name and, unless
+//! the interface is `[LegacyOverrideBuiltIns]`
+//! ([`LegacyPlatformObject::LEGACY_OVERRIDE_BUILT_INS`]), nothing on the
+//! prototype chain has it either.
 //!
 //! [`Class`]: crate::machine::Class
 //!
@@ -36,6 +38,7 @@
 
 use crate::machine::{Descriptor, JsResult, Key, Local, Obj, Scope};
 
+use crate::bindings::interface::InterfaceSpec;
 use crate::bindings::reflector::DomObject;
 
 /// A DOM type whose reflector has indexed or named properties.
@@ -181,6 +184,41 @@ pub trait LegacyPlatformObject: DomObject {
     /// assert!(!<Quiet as LegacyPlatformObject>::HAS_NAMED_SETTER);
     /// ```
     const LEGACY_UNENUMERABLE_NAMED_PROPERTIES: bool = false;
+    /// Whether the interface is `[LegacyOverrideBuiltIns]` (as
+    /// `DOMStringMap` and `HTMLFormElement` are): a supported name is then
+    /// visible even when the prototype chain has a property of that name,
+    /// so `form.submit` is the form control named `submit`, not the method.
+    /// An own property still hides it, and defining a property under a
+    /// supported name goes to the named setter even when an own property
+    /// of that name exists, unless it is a `[LegacyUnforgeable]` member.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use spacey_satellite::bindings::LegacyPlatformObject;
+    /// # use spacey_satellite::machine::{JsResult, Local, Obj, Scope};
+    /// # struct StringMap;
+    /// # impl spacey_satellite::machine::HostObject for StringMap {
+    /// #     const CLASS: &'static spacey_satellite::machine::Class = &spacey_satellite::machine::Class::new("StringMap");
+    /// # }
+    /// # impl spacey_satellite::bindings::DomObject for StringMap {
+    /// #     const INTERFACE: &'static spacey_satellite::bindings::InterfaceSpec = &spacey_satellite::bindings::InterfaceSpec::new("StringMap", &spacey_satellite::machine::Class::new("StringMap"));
+    /// #     fn reflector(&self) -> &spacey_satellite::bindings::Reflector { unimplemented!() }
+    /// # }
+    /// # impl spacey_satellite::machine::HostView for StringMap {
+    /// #     fn view_of(c: std::any::TypeId) -> Option<spacey_satellite::machine::ViewFn<Self>> {
+    /// #         spacey_satellite::machine::exact_view::<Self>(c)
+    /// #     }
+    /// # }
+    /// impl LegacyPlatformObject for StringMap {
+    ///     const HAS_INDEXED_GETTER: bool = false;
+    ///     const HAS_NAMED_SETTER: bool = true;
+    ///     const LEGACY_OVERRIDE_BUILT_INS: bool = true;
+    ///     fn length(_: &mut Scope<'_>, _: Local<'_, Obj>) -> JsResult<u32> { Ok(0) }
+    /// }
+    /// assert!(StringMap::LEGACY_OVERRIDE_BUILT_INS);
+    /// ```
+    const LEGACY_OVERRIDE_BUILT_INS: bool = false;
 
     /// The indexed getter at a supported `index` (below
     /// [`LegacyPlatformObject::length`]); `None` reads as `undefined`.
@@ -314,10 +352,18 @@ fn index_value<'s, T: LegacyPlatformObject>(
 }
 
 /// Whether nothing hides a named property `name` of `holder`: no ordinary
-/// own property and nothing on the prototype chain has that name.
-fn is_unshadowed(s: &mut Scope<'_>, holder: Local<'_, Obj>, name: &str) -> JsResult<bool> {
+/// own property has that name, nor, unless `T` is
+/// `[LegacyOverrideBuiltIns]`, anything on the prototype chain.
+fn is_unshadowed<T: LegacyPlatformObject>(
+    s: &mut Scope<'_>,
+    holder: Local<'_, Obj>,
+    name: &str,
+) -> JsResult<bool> {
     if s.get_ordinary_own_descriptor(holder, name).is_some() {
         return Ok(false);
+    }
+    if T::LEGACY_OVERRIDE_BUILT_INS {
+        return Ok(true);
     }
     match s.prototype_of(holder)? {
         Some(proto) => Ok(!s.has(proto, name)?),
@@ -332,10 +378,25 @@ fn visible_named_value<'s, T: LegacyPlatformObject>(
     holder: Local<'s, Obj>,
     name: &str,
 ) -> JsResult<Option<Local<'s>>> {
-    if !is_unshadowed(s, holder, name)? {
+    if !is_unshadowed::<T>(s, holder, name)? {
         return Ok(None);
     }
     T::named_get(s, holder, name)
+}
+
+/// Whether `name` is a `[LegacyUnforgeable]` member of `spec` or of an
+/// interface it inherits from: an own property of every instance.
+fn is_unforgeable_name(spec: &'static InterfaceSpec, name: &str) -> bool {
+    let mut next = Some(spec);
+    while let Some(spec) = next {
+        if spec.unforgeable_methods.iter().any(|m| m.name == name)
+            || spec.unforgeable_attributes.iter().any(|a| a.name == name)
+        {
+            return true;
+        }
+        next = spec.parent;
+    }
+    false
 }
 
 /// An own data property holding `value`, configurable, and enumerable as
@@ -813,7 +874,7 @@ pub fn legacy_own_keys<'s, T: LegacyPlatformObject>(
         if T::HAS_INDEXED_GETTER && matches!(key, Key::Index(_)) {
             continue;
         }
-        if is_unshadowed(s, holder, &name)? {
+        if is_unshadowed::<T>(s, holder, &name)? {
             keys.push(key);
         }
     }
@@ -915,10 +976,11 @@ pub fn legacy_get_own<'s, T: LegacyPlatformObject>(
 
 /// The `define` hook: `[[DefineOwnProperty]]` (WebIDL §3.9.3). An index
 /// takes a data descriptor through the indexed setter and is rejected
-/// otherwise. A name with no ordinary own property goes to the named
-/// setter, which also takes only a data descriptor; without a named setter
-/// a supported name is rejected. Anything else is defined as an ordinary
-/// own property.
+/// otherwise. A name with no ordinary own property (with any, for a
+/// `[LegacyOverrideBuiltIns]` interface) goes to the named setter, which
+/// also takes only a data descriptor; without a named setter a supported
+/// name is rejected. A `[LegacyUnforgeable]` member's name, and anything
+/// else, is defined as an ordinary own property.
 ///
 /// # Errors
 ///
@@ -1009,8 +1071,12 @@ pub fn legacy_define<'s, T: LegacyPlatformObject>(
             }
         }
         Target::Name(name) => {
-            if s.get_ordinary_own_descriptor(holder, name.as_str())
-                .is_some()
+            // An unforgeable member is an ordinary property, and so is
+            // any own property unless the interface overrides built-ins.
+            if is_unforgeable_name(T::INTERFACE, &name)
+                || (!T::LEGACY_OVERRIDE_BUILT_INS
+                    && s.get_ordinary_own_descriptor(holder, name.as_str())
+                        .is_some())
             {
                 return Ok(None);
             }
@@ -1248,12 +1314,68 @@ mod tests {
     static NAMES: InterfaceSpec = InterfaceSpec::new("Names", &NAMES_CLASS);
     backed_type!(Names, NAMES_CLASS, NAMES);
 
-    /// The position of `name` among the pairs of the `Names` `this` owns.
-    fn pair_index(s: &Scope<'_>, this: Local<'_, Obj>, name: &str) -> Option<usize> {
+    /// The position of `name` among the `name=value` pairs of the `T`
+    /// `this` owns.
+    fn pair_index<T: Backed>(s: &Scope<'_>, this: Local<'_, Obj>, name: &str) -> Option<usize> {
         let prefix = format!("{name}=");
-        items_of::<Names>(s, this)
+        items_of::<T>(s, this)
             .iter()
             .position(|i| i.starts_with(&prefix))
+    }
+
+    /// The named getter of a `T` holding `name=value` pairs.
+    fn pair_get<'s, T: Backed>(
+        s: &mut Scope<'s>,
+        this: Local<'s, Obj>,
+        name: &str,
+    ) -> JsResult<Option<Local<'s>>> {
+        let Some(at) = pair_index::<T>(s, this, name) else {
+            return Ok(None);
+        };
+        let pair = items_of::<T>(s, this).swap_remove(at);
+        Ok(Some(s.string(&pair[name.len() + 1..]).value()))
+    }
+
+    /// The named setter of a `T` holding `name=value` pairs.
+    fn pair_set<'s, T: Backed>(
+        s: &mut Scope<'s>,
+        this: Local<'s, Obj>,
+        name: &str,
+        v: Local<'s>,
+    ) -> Option<JsResult<()>> {
+        let v = match s.to_rust_string(v) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let at = pair_index::<T>(s, this, name);
+        let pair = format!("{name}={v}");
+        with_dom::<T, _>(s, this, |n| {
+            let mut items = n.items().borrow_mut();
+            match at {
+                Some(at) => items[at] = pair,
+                None => items.push(pair),
+            }
+        });
+        Some(Ok(()))
+    }
+
+    /// The named deleter of a `T` holding `name=value` pairs.
+    fn pair_delete<T: Backed>(
+        s: &mut Scope<'_>,
+        this: Local<'_, Obj>,
+        name: &str,
+    ) -> Option<JsResult<bool>> {
+        let at = pair_index::<T>(s, this, name)?;
+        with_dom::<T, _>(s, this, |n| n.items().borrow_mut().remove(at));
+        Some(Ok(true))
+    }
+
+    /// The supported names of a `T` holding `name=value` pairs.
+    fn pair_names<T: Backed>(s: &Scope<'_>, this: Local<'_, Obj>) -> Vec<String> {
+        items_of::<T>(s, this)
+            .iter()
+            .map(|i| i.split('=').next().unwrap_or_default().to_string())
+            .collect()
     }
 
     impl LegacyPlatformObject for Names {
@@ -1265,11 +1387,7 @@ mod tests {
             this: Local<'s, Obj>,
             name: &str,
         ) -> JsResult<Option<Local<'s>>> {
-            let Some(at) = pair_index(s, this, name) else {
-                return Ok(None);
-            };
-            let pair = items_of::<Names>(s, this).swap_remove(at);
-            Ok(Some(s.string(&pair[name.len() + 1..]).value()))
+            pair_get::<Names>(s, this, name)
         }
         fn named_set<'s>(
             s: &mut Scope<'s>,
@@ -1277,39 +1395,124 @@ mod tests {
             name: &str,
             v: Local<'s>,
         ) -> Option<JsResult<()>> {
-            let v = match s.to_rust_string(v) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let at = pair_index(s, this, name);
-            let pair = format!("{name}={v}");
-            with_dom::<Names, _>(s, this, |n| {
-                let mut items = n.items.borrow_mut();
-                match at {
-                    Some(at) => items[at] = pair,
-                    None => items.push(pair),
-                }
-            });
-            Some(Ok(()))
+            pair_set::<Names>(s, this, name, v)
         }
         fn named_delete<'s>(
             s: &mut Scope<'s>,
             this: Local<'s, Obj>,
             name: &str,
         ) -> Option<JsResult<bool>> {
-            let at = pair_index(s, this, name)?;
-            with_dom::<Names, _>(s, this, |n| n.items.borrow_mut().remove(at));
-            Some(Ok(true))
+            pair_delete::<Names>(s, this, name)
         }
         fn supported_names(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<Vec<String>> {
-            let items = items_of::<Names>(s, this);
-            Ok(items
-                .iter()
-                .map(|i| i.split('=').next().unwrap_or_default().to_string())
-                .collect())
+            Ok(pair_names::<Names>(s, this))
         }
         fn length(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
             Ok(items_of::<Names>(s, this).len() as u32)
+        }
+    }
+
+    // `Override`: `Names` as `[LegacyOverrideBuiltIns]` (like
+    // `DOMStringMap`), with a method `item` and a `[LegacyUnforgeable]`
+    // attribute `secret`.
+
+    fn override_item<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+        this_object(s, args, &OVERRIDE, "item")?;
+        Ok(s.string("method").value())
+    }
+
+    fn override_secret<'s>(s: &mut Scope<'s>, args: &Args<'s>) -> JsResult<Local<'s>> {
+        this_object(s, args, &OVERRIDE, "secret")?;
+        Ok(s.string("hidden").value())
+    }
+
+    static OVERRIDE_CLASS: Class = legacy_class!(Override, "Override");
+    static OVERRIDE_METHODS: [MethodSpec; 1] = [MethodSpec {
+        name: "item",
+        arity: 1,
+        call: override_item,
+        enumerable: true,
+    }];
+    static OVERRIDE_UNFORGEABLE: [AccessorSpec; 1] = [AccessorSpec {
+        name: "secret",
+        get: Some(override_secret),
+        set: None,
+        enumerable: true,
+    }];
+    static OVERRIDE: InterfaceSpec = InterfaceSpec {
+        methods: &OVERRIDE_METHODS,
+        unforgeable_attributes: &OVERRIDE_UNFORGEABLE,
+        ..InterfaceSpec::new("Override", &OVERRIDE_CLASS)
+    };
+    backed_type!(Override, OVERRIDE_CLASS, OVERRIDE);
+
+    impl LegacyPlatformObject for Override {
+        const HAS_INDEXED_GETTER: bool = false;
+        const HAS_NAMED_SETTER: bool = true;
+        const LEGACY_OVERRIDE_BUILT_INS: bool = true;
+
+        fn named_get<'s>(
+            s: &mut Scope<'s>,
+            this: Local<'s, Obj>,
+            name: &str,
+        ) -> JsResult<Option<Local<'s>>> {
+            pair_get::<Override>(s, this, name)
+        }
+        fn named_set<'s>(
+            s: &mut Scope<'s>,
+            this: Local<'s, Obj>,
+            name: &str,
+            v: Local<'s>,
+        ) -> Option<JsResult<()>> {
+            pair_set::<Override>(s, this, name, v)
+        }
+        fn named_delete<'s>(
+            s: &mut Scope<'s>,
+            this: Local<'s, Obj>,
+            name: &str,
+        ) -> Option<JsResult<bool>> {
+            pair_delete::<Override>(s, this, name)
+        }
+        fn supported_names(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<Vec<String>> {
+            Ok(pair_names::<Override>(s, this))
+        }
+        fn length(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
+            Ok(items_of::<Override>(s, this).len() as u32)
+        }
+    }
+
+    // `OverList`: `List` as `[LegacyOverrideBuiltIns]` with no named
+    // setter (like `HTMLFormElement`).
+
+    static OVER_LIST_CLASS: Class = legacy_class!(OverList, "OverList");
+    static OVER_LIST: InterfaceSpec = InterfaceSpec {
+        methods: &LIST_METHODS,
+        ..InterfaceSpec::new("OverList", &OVER_LIST_CLASS)
+    };
+    backed_type!(OverList, OVER_LIST_CLASS, OVER_LIST);
+
+    impl LegacyPlatformObject for OverList {
+        const LEGACY_OVERRIDE_BUILT_INS: bool = true;
+
+        fn indexed_get<'s>(
+            s: &mut Scope<'s>,
+            this: Local<'s, Obj>,
+            index: u32,
+        ) -> JsResult<Option<Local<'s>>> {
+            Ok(item_at::<OverList>(s, this, index))
+        }
+        fn named_get<'s>(
+            s: &mut Scope<'s>,
+            this: Local<'s, Obj>,
+            name: &str,
+        ) -> JsResult<Option<Local<'s>>> {
+            Ok(named_item::<OverList>(s, this, name))
+        }
+        fn supported_names(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<Vec<String>> {
+            Ok(items_of::<OverList>(s, this))
+        }
+        fn length(s: &mut Scope<'_>, this: Local<'_, Obj>) -> JsResult<u32> {
+            Ok(items_of::<OverList>(s, this).len() as u32)
         }
     }
 
@@ -1618,6 +1821,79 @@ mod tests {
                 d.hasOwnProperty('0') && d[0] === 'x'";
             assert_eq!(eval(s, src), "true");
             assert_eq!(items_of::<SetList>(s, sl), ["a", "b"]);
+        });
+    }
+
+    #[test]
+    fn test_override_built_ins_names_win_over_the_prototype() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            bind::<Override>(s, "o", &["item=1", "toString=2", "plain=3"]);
+            bind::<Names>(s, "n", &["toString=2"]);
+            let src = "o.item === '1' && o.toString === '2' && o.plain === '3' \
+                && 'item' in o && Object.getOwnPropertyDescriptor(o, 'item').value === '1' \
+                && typeof n.toString === 'function' \
+                && Object.getOwnPropertyDescriptor(n, 'toString') === undefined";
+            assert_eq!(eval(s, src), "true");
+            let src = "Object.getOwnPropertyNames(o).sort().join()";
+            assert_eq!(eval(s, src), "item,plain,secret,toString");
+        });
+    }
+
+    #[test]
+    fn test_override_built_ins_own_properties_still_hide_names() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let o = bind::<Override>(s, "o", &["secret=3"]);
+            // The unforgeable `secret` is an own property of the instance.
+            let src = "o.secret === 'hidden' \
+                && Object.getOwnPropertyDescriptor(o, 'secret').get !== undefined \
+                && Object.getOwnPropertyNames(o).join() === 'secret'";
+            assert_eq!(eval(s, src), "true");
+            // Defining over it is an ordinary definition of a
+            // non-configurable property, so it fails.
+            let src = "try { Object.defineProperty(o, 'secret', { value: 'x' }); 'no'; } \
+                       catch (e) { e.name; }";
+            assert_eq!(eval(s, src), "TypeError");
+            assert_eq!(items_of::<Override>(s, o), ["secret=3"]);
+        });
+    }
+
+    #[test]
+    fn test_override_built_ins_define_goes_to_the_named_setter() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let o = bind::<Override>(s, "o", &["item=1"]);
+            let src = "Object.defineProperty(o, 'item', { value: '9' }); \
+                Object.defineProperty(o, 'fresh', { value: '5' }); \
+                o.item === '9' && o.fresh === '5' \
+                && Object.getOwnPropertyDescriptor(o, 'fresh').writable";
+            assert_eq!(eval(s, src), "true");
+            assert_eq!(items_of::<Override>(s, o), ["item=9", "fresh=5"]);
+            let src = "try { Object.defineProperty(o, 'g', { get: function () {} }); 'no'; } \
+                       catch (e) { e.name; }";
+            assert_eq!(eval(s, src), "TypeError", "an accessor is refused");
+            let src = "delete o.item && o.item() === 'method'";
+            assert_eq!(eval(s, src), "true");
+        });
+    }
+
+    #[test]
+    fn test_override_built_ins_without_named_setter() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            bind::<OverList>(s, "f", &["item", "b"]);
+            let src = "f.item === 'item' && f[0] === 'item' && f.b === 'b' \
+                && Object.getOwnPropertyNames(f).join() === '0,1,item,b'";
+            assert_eq!(eval(s, src), "true");
+            let src = "try { Object.defineProperty(f, 'b', { value: 1 }); 'no'; } \
+                       catch (e) { e.name; }";
+            assert_eq!(eval(s, src), "TypeError");
+            let src = "f.z = 1; f.z === 1 && f.hasOwnProperty('z')";
+            assert_eq!(eval(s, src), "true");
+            let src = "delete f.b === false && f.b === 'b' && (function () { 'use strict'; \
+                       try { delete f.b; return false; } catch (e) { return e.name; } })()";
+            assert_eq!(eval(s, src), "TypeError");
         });
     }
 }

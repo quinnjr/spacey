@@ -428,6 +428,11 @@ pub fn reflect_dom_object_with_proto<T: DomObject>(
         ptr::eq(T::CLASS, T::INTERFACE.class),
         "a DomObject's class must be its interface's class"
     );
+    assert!(
+        !T::INTERFACE.global,
+        "{} is a [Global] interface: make its object with create_global",
+        T::INTERFACE.name
+    );
     let obj = s.new_host_object(Some(proto), object);
     let root = link_reflector::<T>(s, obj);
     define_unforgeables(s, obj, T::INTERFACE)?;
@@ -456,7 +461,10 @@ fn link_reflector<T: DomObject>(s: &mut Scope<'_>, obj: Local<'_, Obj>) -> DomRo
 /// reflector is set, the global's prototype becomes the interface
 /// prototype of `T::INTERFACE` in the new realm (so the interface chain is
 /// visible to script), and the interface's `[LegacyUnforgeable]` members
-/// are defined on it. Returns the realm and a root of the global.
+/// are defined on it. For a `[Global]` interface
+/// ([`InterfaceSpec::global`]) its regular operations and attributes are
+/// defined on the global too, and the global's prototype becomes
+/// immutable. Returns the realm and a root of the global.
 ///
 /// # Errors
 ///
@@ -521,10 +529,19 @@ pub fn create_global<T: DomObject>(
     let global = s.realm_global(&realm);
     let root = link_reflector::<T>(s, global);
     s.enter_realm(&realm, |n| {
-        let proto = interface_prototype(n, T::INTERFACE)?;
+        let spec = T::INTERFACE;
+        let proto = interface_prototype(n, spec)?;
         let changed = n.set_prototype_of(global, Some(proto))?;
         debug_assert!(changed, "a new global's prototype can be set");
-        define_unforgeables(n, global, T::INTERFACE)
+        if spec.global {
+            n.define_methods(global, spec.methods)?;
+            n.define_accessors(global, spec.attributes)?;
+        }
+        define_unforgeables(n, global, spec)?;
+        if spec.global {
+            n.make_prototype_immutable(global);
+        }
+        Ok(())
     })?;
     Ok((realm, root))
 }
@@ -1801,23 +1818,29 @@ mod tests {
         }
     }
 
+    // The mismatch is a debug assertion, so its fixture is debug-only.
+    #[cfg(debug_assertions)]
     static MISMATCHED_CLASS: Class = Class::new("Mismatched");
 
     /// A DOM object whose class is not its interface's class.
+    #[cfg(debug_assertions)]
     struct Mismatched {
         reflector: Reflector,
     }
 
+    #[cfg(debug_assertions)]
     impl HostObject for Mismatched {
         const CLASS: &'static Class = &MISMATCHED_CLASS;
     }
 
+    #[cfg(debug_assertions)]
     impl HostView for Mismatched {
         fn view_of(concrete: TypeId) -> Option<ViewFn<Mismatched>> {
             exact_view::<Mismatched>(concrete)
         }
     }
 
+    #[cfg(debug_assertions)]
     impl DomObject for Mismatched {
         const INTERFACE: &'static InterfaceSpec = &THING;
 
@@ -2382,8 +2405,8 @@ mod global_tests {
     use std::any::TypeId;
 
     use crate::machine::{
-        AccessorSpec, Args, Class, Context, HostObject, HostView, JsResult, Key, Local, MethodSpec,
-        Obj, Scope, ScriptOrigin, ViewFn, exact_view,
+        AccessorSpec, Args, Class, ConstantSpec, ConstantValue, Context, HostObject, HostView,
+        JsResult, Key, Local, MethodSpec, Obj, Scope, ScriptOrigin, ViewFn, exact_view,
     };
 
     use super::*;
@@ -2685,6 +2708,110 @@ mod global_tests {
             assert!(s.strict_equals(proto.value(), actual.value()));
             assert!(s.has_own(obj, "tag").unwrap());
             assert!(s.has_own(obj, "kind").unwrap());
+        });
+    }
+
+    #[test]
+    fn test_plain_global_keeps_members_on_prototype_and_mutable_proto() {
+        assert_script(
+            "Object.setPrototypeOf(this, Object.prototype) === this \
+             && Object.getPrototypeOf(this) === Object.prototype;",
+        );
+    }
+
+    // `Shelf`: a `[Global]` interface with a regular method, attribute and
+    // constant, and an unforgeable attribute.
+
+    static SHELF_CLASS: Class = Class::new("Shelf");
+    static SHELF_CONSTANTS: [ConstantSpec; 1] = [ConstantSpec {
+        name: "LEVEL",
+        value: ConstantValue::Number(3.0),
+    }];
+    static SHELF: InterfaceSpec = InterfaceSpec {
+        methods: &PING,
+        attributes: &KIND,
+        constants: &SHELF_CONSTANTS,
+        unforgeable_attributes: &TAG,
+        global: true,
+        ..InterfaceSpec::new("Shelf", &SHELF_CLASS)
+    };
+
+    struct Shelf {
+        reflector: Reflector,
+    }
+    impl HostObject for Shelf {
+        const CLASS: &'static Class = &SHELF_CLASS;
+    }
+    impl HostView for Shelf {
+        fn view_of(concrete: TypeId) -> Option<ViewFn<Shelf>> {
+            exact_view::<Shelf>(concrete)
+        }
+    }
+    impl DomObject for Shelf {
+        const INTERFACE: &'static InterfaceSpec = &SHELF;
+        fn reflector(&self) -> &Reflector {
+            &self.reflector
+        }
+    }
+
+    fn new_shelf() -> Box<Shelf> {
+        Box::new(Shelf {
+            reflector: Reflector::new(),
+        })
+    }
+
+    #[test]
+    fn test_global_interface_members_are_on_the_global() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let (realm, _shelf) = create_global(s, new_shelf()).unwrap();
+            s.enter_realm(&realm, |n| {
+                let global = n.global_object();
+                assert!(n.has_own(global, "ping").unwrap());
+                assert!(n.has_own(global, "kind").unwrap());
+                assert!(n.has_own(global, "tag").unwrap());
+                let proto = interface_prototype(n, &SHELF).unwrap();
+                assert!(!n.has_own(proto, "ping").unwrap());
+                assert!(!n.has_own(proto, "kind").unwrap());
+                // Constants stay on the interface prototype object.
+                assert!(n.has_own(proto, "LEVEL").unwrap());
+                let src = "ping() === 7 && kind === 7 && this.LEVEL === 3 \
+                    && Object.getOwnPropertyDescriptor(this, 'kind').configurable \
+                    && !Object.getOwnPropertyDescriptor(this, 'tag').configurable;";
+                let got = n.evaluate(src, &ORIGIN).unwrap();
+                assert_eq!(n.to_rust_string(got).unwrap(), "true");
+            });
+        });
+    }
+
+    #[test]
+    fn test_global_interface_prototype_is_immutable() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let (realm, _shelf) = create_global(s, new_shelf()).unwrap();
+            let global = s.realm_global(&realm);
+            let other = s.new_object();
+            assert!(!s.set_prototype_of(global, Some(other)).unwrap());
+            assert!(!s.set_prototype_of(global, None).unwrap());
+            let same = s.prototype_of(global).unwrap();
+            assert!(s.set_prototype_of(global, same).unwrap());
+            // Still extensible: only the prototype is fixed.
+            let got = s
+                .enter_realm(&realm, |n| {
+                    let v = n.evaluate("Object.isExtensible(this);", &ORIGIN).unwrap();
+                    n.to_rust_string(v)
+                })
+                .unwrap();
+            assert_eq!(got, "true");
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "Shelf is a [Global] interface: make its object with create_global")]
+    fn test_reflect_dom_object_refuses_global_interface() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let _ = reflect_dom_object(s, new_shelf());
         });
     }
 }

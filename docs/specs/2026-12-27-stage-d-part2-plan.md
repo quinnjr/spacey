@@ -24,11 +24,11 @@ Mapping of generator output to `spacey_satellite::bindings` (missing items are t
 
 | Kind | Spacey target | Missing |
 |---|---|---|
-| attributes, operations, constants, statics | `InterfaceSpec`, `machine::{AccessorSpec, MethodSpec, ConstantSpec}`, `this_object`, `check_arguments`, `convert`, `ToJsVal` | sequence test for overloads (Task 4) |
+| attributes, operations, constants, statics | `InterfaceSpec`, `machine::{AccessorSpec, MethodSpec, ConstantSpec}`, `this_object`, `check_arguments`, `convert`, `ToJsVal` | `@@iterator` lookup for overloads (Task 4) |
 | constructors, `[LegacyFactoryFunction]`, unforgeables | `ConstructorSpec`, `prototype_from_new_target`, `LegacyFactorySpec`, `InterfaceSpec.unforgeable_*` | — |
-| enums, dictionaries, unions | `find_enum_value`, `FromJsVal`/`ToJsVal`, `get_dictionary_member`, `dictionary_object`, `InterfaceRoot` | owned traced `any`/`object` member (Task 4) |
+| enums, dictionaries, unions | `find_enum_value`, `FromJsVal`/`ToJsVal`, `get_dictionary_member`, `dictionary_object`, `InterfaceRoot` | owned `any`/`object` member (Task 4) |
 | callback functions / interfaces | `CallbackFunction`, `CallbackInterface`, `Rooted*`, `ExceptionHandling` | interface object for a callback interface with constants, `NodeFilter` (Task 3) |
-| namespaces | — | `NamespaceSpec` (Task 3) |
+| namespaces | — | `InterfaceKind::Namespace` (Task 3) |
 | legacy platform objects | `LegacyPlatformObject`, `legacy_*` | `[LegacyOverrideBuiltIns]` (Task 5) |
 | iterable, maplike, setlike | `Iterable`, `Maplike`, `Setlike`, `*_methods`, `define_*_iterator_symbol` | — |
 | `[Global]` | `create_global`, `resolve_global_interface` | members on the instance, `this` defaulting to the global, immutable prototype (Task 6) |
@@ -61,7 +61,7 @@ Hand-written runtime verdicts (46 modules, about 790 `unsafe`): **delete** `fina
 ## Review Focus
 
 1. Generated host functions never hold a `&T` from a `DomRoot` across a call that can drop the root; the borrow checker should prove it, but check `unsafe`-free generated code by building with `#![forbid(unsafe_code)]`.
-2. A promise settled from Rust after its realm is discarded must not panic (Task 1).
+2. A promise settled from Rust after its context is dropped must not panic; settling it from another live context panics like any handle (Task 1).
 3. Overload resolution distinguishes a sequence from a dictionary exactly as WebIDL's overload algorithm does (Task 4, Task 14).
 4. `Trusted<T>` stays `Send` and its table roots the object until the last `Trusted` drops, on the owning thread (Task 11).
 5. The `HostView::view_of` table the generator emits agrees with `this_object`'s class check (Task 13, test required by `TODO.md`).
@@ -72,44 +72,44 @@ Hand-written runtime verdicts (46 modules, about 790 `unsafe`): **delete** `fina
 
 ### Task 1: Promises from Rust
 
-**Files:** `crates/spacey-satellite/src/machine/scope/jobs.rs`, `machine/promise.rs`, `bindings/mod.rs`, new `bindings/promise.rs`
+**Files:** `crates/spacey-satellite/src/machine/scope/jobs.rs`, `machine/scope/global.rs`, `machine/scope.rs`, `machine/mod.rs`, `bindings/mod.rs`, new `bindings/promise.rs`
 
-- Produces: `Scope::new_promise(&mut self) -> (Local<'s, Obj>, PromiseResolvers)`; `PromiseResolvers` is a scope-free pair of `GlobalHandle`s with `resolve(&self, s, value)` and `reject(&self, s, reason)`, each a no-op after the first settle and after the context or realm is gone. `Scope::promise_resolve(value) -> JsResult<Local<Obj>>` (the `PromiseResolve` abstract operation). In `bindings`: `promise_from_exception(s) -> Local<Obj>` (takes the pending exception and returns a rejected promise; Satellite's `exception_to_promise`).
-- [ ] Tests first: resolve then `await` in script sees the value; reject reaches a `.catch`; second settle ignored; settling after `discard_realm` is a no-op; resolving with a thenable adopts it (job runs on the queue).
-- [ ] Implement over the existing promise machinery (`CreateResolvingFunctions`).
-- [ ] `cargo nextest run -p spacey-satellite` (debug, release, `SPACEY_GC_ZEAL=1`) on spark1; commit `feat(promise): settle promises from rust`.
+- Produces: `Scope::new_promise(&mut self) -> (Local<'s, Obj>, PromiseResolvers)`, a pending promise of the current realm. `PromiseResolvers` (`Clone`, not `Send`) holds the promise's two resolving functions as `GlobalHandle`s, so it roots the promise; `resolve(&self, s, value)` and `reject(&self, s, reason)` call them, so the first settle wins, a thenable is followed from a job, and resolving with the promise itself rejects it with `TypeError`. Both return `JsResult<()>` (only a termination fails) and do nothing once the context that made them is gone. `Scope::promise_resolve(value) -> JsResult<Local<'s, Obj>>` (`Promise.resolve` with the current realm's `Promise`). In `bindings`: `promise_from_exception(s) -> Option<Local<'s, Obj>>` takes the pending exception and gives a rejected promise, `None` when nothing catchable is pending (Satellite's `exception_to_promise`).
+- [x] Tests first: resolve reaches `then`; reject reaches `catch`; second settle ignored, also through a clone; thenable followed; a throwing `then` getter rejects; self-resolution `TypeError`; resolvers survive collection and keep the promise alive; settling after the context is dropped is a no-op; another live context panics; unhandled rejection tracked; the promise belongs to the entered realm; `promise_resolve` wraps values, keeps own-realm promises, wraps subclasses and other realms' promises, throws a `constructor` getter's error; `promise_from_exception` with a `DOMException`, a thrown primitive, nothing pending and a termination.
+- [x] Implement over the existing promise machinery (`new_promise`, `create_resolving_functions`, `promise_resolve_with`).
+- [x] `cargo nextest run -p spacey-satellite` (debug, release, `SPACEY_GC_ZEAL=1`) on spark1; commit `feat(promise): settle promises from rust`.
 
 ### Task 2: Typed arrays and views from Rust
 
 **Files:** `machine/scope/buffer.rs`, `machine/typed_array.rs`
 
 - Produces: `pub enum TypedArrayKind { Int8, Uint8, Uint8Clamped, Int16, Uint16, Int32, Uint32, Float32, Float64 }`; `Scope::new_typed_array(kind, buffer: Local<Obj>, byte_offset, length) -> JsResult<Local<Obj>>` (throws `RangeError` like the constructor); `Scope::new_typed_array_from_bytes(kind, Vec<u8>)`; `Scope::new_data_view(buffer, byte_offset, byte_length)`; `Scope::typed_array_kind(obj) -> Option<TypedArrayKind>`.
-- [ ] Tests first, including misaligned offset and out-of-range length throwing `RangeError`, and the result's prototype being the current realm's `%TypedArray%` subclass.
-- [ ] Implement; run as Task 1; commit `feat(builtins): make typed arrays from rust`.
+- [x] Tests first, including misaligned offset and out-of-range length throwing `RangeError`, and the result's prototype being the current realm's `%TypedArray%` subclass.
+- [x] Implement; run as Task 1; commit `feat(builtins): make typed arrays from rust`.
 
 ### Task 3: Namespaces and callback interface objects
 
-**Files:** `bindings/interface.rs`, new `bindings/namespace.rs`
+**Files:** `bindings/interface.rs`, `bindings/mod.rs`
 
-- Produces: `pub struct NamespaceSpec { name, methods: &'static [MethodSpec], attributes: &'static [AccessorSpec], constants: &'static [ConstantSpec], exposed: ... }` resolved lazily on the global like an interface (`resolve_global_interface` learns it), its object a plain object whose `@@toStringTag` is the name. `InterfaceSpec` with `callback_interface: true` gives an interface object with constants and no prototype and no constructor (`NodeFilter.SHOW_ELEMENT`).
-- [ ] Tests first in the fake DOM: a `CSS`-like namespace with one method and one constant; `NodeFilter.SHOW_ELEMENT === 1`; `typeof NodeFilter === 'function'` and calling or constructing it throws `TypeError` (WebIDL's legacy callback interface object); it has no `prototype` property.
-- [ ] Implement; commit `feat(bindings): add namespaces and callback interface objects`.
+- Produces: `pub enum InterfaceKind { Interface, CallbackInterface, Namespace }` and `InterfaceSpec.kind` (default `Interface`), so namespaces and callback interfaces go through the same per-realm registry, `interface_object` and global resolution as interfaces. A namespace's object is an ordinary object (prototype `Object.prototype`) with `methods`, `attributes` and `constants` and its name as `@@toStringTag`. A callback interface's object is WebIDL's legacy callback interface object: a function of length 0 that throws `TypeError` when called or constructed, with the constants and no `prototype`. `interface_prototype` of either kind panics, as does a spec of either kind that sets a member its kind cannot have.
+- [x] Tests: `NodeFilter` (type, name, length, constants and their attributes, no `prototype`, call and `new` throw); a `CSS` namespace (members, prototype, class string, enumerable operations, not constructible); one object per realm; on-demand resolution by name; the panics.
+- [x] Implement; commit `feat(bindings): add namespaces and callback objects`.
 
 ### Task 4: Conversion gaps
 
-**Files:** `bindings/conversions.rs`, `bindings/conversions/compound.rs`
+**Files:** `bindings/conversions.rs`, `bindings/conversions/compound.rs`, `bindings/mod.rs`
 
-- Produces: `pub struct TracedValue(GlobalHandle)` (an owned, strong `any` usable as a dictionary or union member; `Clone`; `get(s) -> Local`), and `TracedObject` for `object`; `FromJsVal`/`ToJsVal` for both. `pub fn is_sequence_like(s, v) -> JsResult<bool>` (is an object and `@@iterator` is not `undefined`), the overload test for sequence arguments.
-- [ ] Tests first: a dictionary member of type `any` survives a collection; an iterable non-array object passes `is_sequence_like`, a plain object does not.
-- [ ] Implement; commit `feat(bindings): add traced values and sequence test`.
+- Produces: `FromJsVal`/`ToJsVal` for `GlobalHandle` (an owned, strongly rooted `any` for dictionary and union members) and `GlobalHandle<Obj>` (an owned `object`); no new handle type is needed. `iterator_method(s, obj) -> JsResult<Option<Local>>` (GetMethod of `@@iterator`: `None` for `undefined`/`null`, `TypeError` when not callable) and `sequence_from_iterable::<T>(s, obj, method, config)`, so overload resolution and union conversion read `@@iterator` once, as WebIDL requires. `Vec<T>` (`sequence<T>`) is built from the two and loses its pre-ES2015 fallback that accepted an array with no `@@iterator`.
+- [x] Tests: an `any` held across a collection; `object` rejects primitives and takes `null` through `Option`; a non-callable or throwing `@@iterator` throws; an array without `Array.prototype[@@iterator]` is not a sequence; `@@iterator` is read once.
+- [x] Implement; commit `feat(bindings): add owned values and iterator lookup`.
 
 ### Task 5: `[LegacyOverrideBuiltIns]`
 
 **Files:** `bindings/exotic.rs`
 
-- Produces: `LegacyPlatformObject::LEGACY_OVERRIDE_BUILT_INS: bool` (default `false`); when set, named properties shadow prototype members in `legacy_get`/`legacy_has`/`legacy_get_own` per WebIDL's named property visibility algorithm.
-- [ ] Tests first in the fake DOM's collection: a named item called `item` shadows `item()` only with the flag.
-- [ ] Implement; commit `feat(bindings): support legacy override built-ins`.
+- Produces: `LegacyPlatformObject::LEGACY_OVERRIDE_BUILT_INS: bool` (default `false`). When set, WebIDL's named property visibility algorithm stops at the object's own properties, so a supported name shadows prototype members in `legacy_get`, `legacy_has`, `legacy_get_own`, `legacy_own_keys` and `legacy_delete`; and `legacy_define` sends a string key to the named setter even when an own property of that name exists, unless it is a `[LegacyUnforgeable]` member of the interface or its ancestors (WebIDL 3.9.3 step 2).
+- [x] Tests: names win over prototype members only with the flag; an own (unforgeable) property still hides a name, and defining over it stays ordinary; `defineProperty` reaches the named setter and refuses accessors; without a named setter a supported name cannot be defined or deleted.
+- [x] Implement; commit `feat(bindings): support legacy override built-ins`.
 
 ### Task 6: `[Global]` gaps
 
@@ -117,11 +117,12 @@ Hand-written runtime verdicts (46 modules, about 790 `unsafe`): **delete** `fina
 
 Closes three items of `TODO.md`'s "Known gaps of the stage D part 1 items" (Window needs them).
 - Produces: `InterfaceSpec.global: bool`; for a global interface, regular operations and attributes are defined on the instance (`window.hasOwnProperty('alert')`); operations, getters and setters called with `undefined` or `null` `this` act on the realm's global; the global's `[[SetPrototypeOf]]` is immutable (`Object.setPrototypeOf(window, {})` throws `TypeError`, setting the same prototype succeeds).
-- [ ] Tests first in the fake DOM's window; then implement; tick the three items in `TODO.md`; commit `feat(bindings): finish global interface setup`.
+- [x] Tests first in the fake DOM's window; then implement; tick the three items in `TODO.md`; commit `feat(bindings): finish global interface setup`.
 
 ### Task 7: Merge Part 2a
 
-- [ ] Update `TODO.md`: add the Part 2a items as done, and the stage F items from Task 20 (structured clone engine, swappable WindowProxy target, cross-origin objects, incumbent tracking).
+- [x] Update `TODO.md`: add the Part 2a items as done, and the stage F items from Task 20 (structured clone engine, swappable WindowProxy target, cross-origin objects, incumbent tracking).
+- [ ] Tasks 1–6 land as one commit, `feat(bindings): add stage D part 2a apis`: the PR is squash-merged, and the pre-commit hook checks the working tree, so per-task commits would go unchecked.
 - [ ] Full suite on spark1 including the pre-push hook; ask the user before pushing; PR to `develop`, squash-merged.
 
 ---

@@ -189,6 +189,12 @@ impl<K: Kind> GlobalHandle<K> {
     pub(super) fn context(&self) -> ContextId {
         self.slot.context
     }
+
+    /// Whether the handle's context is gone, which leaves the handle
+    /// inert: it roots nothing and no context can use it.
+    pub(super) fn is_inert(&self) -> bool {
+        self.slot.table().is_none()
+    }
 }
 
 impl<K: Kind> fmt::Debug for GlobalHandle<K> {

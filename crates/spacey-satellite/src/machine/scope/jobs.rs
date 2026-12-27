@@ -29,11 +29,14 @@
 //! });
 //! ```
 
-use super::{Local, Obj, Scope};
+use super::{GlobalHandle, Local, Obj, Scope};
 use crate::machine::JsResult;
-use crate::machine::builtins::promise::as_promise;
+use crate::machine::builtins::promise::{
+    as_promise, create_resolving_functions, new_promise, promise_resolve_with,
+};
 use crate::machine::builtins::type_error;
 use crate::machine::promise::{Job, PromiseState};
+use crate::machine::realm::Intrinsic;
 use crate::machine::{ObjectKind, Value};
 
 /// The state of a promise, as [`Scope::promise_state`] reports it.
@@ -47,7 +50,231 @@ pub enum PromiseStatus<'s> {
     Rejected(Local<'s>),
 }
 
+/// The pair of functions that settle a promise made by
+/// [`Scope::new_promise`] (ES2015 25.4.1.3 CreateResolvingFunctions),
+/// held without a scope so that Rust can settle the promise later, from
+/// a task or a callback.
+///
+/// The two share one "already resolved" flag: the first of
+/// [`PromiseResolvers::resolve`] and [`PromiseResolvers::reject`] to be
+/// called settles the promise (or locks it in to a thenable), and every
+/// later call, through this value or a clone, does nothing. They root
+/// the promise until they are dropped.
+///
+/// Once the context that made them is gone they are inert: settling
+/// does nothing and dropping them is a no-op. Using them with another
+/// context that is alive panics, as every handle does.
+///
+/// # Examples
+///
+/// ```
+/// use spacey_satellite::machine::{Context, ScriptOrigin};
+///
+/// let mut cx = Context::new();
+/// let origin = ScriptOrigin { name: "a.js", line: 1 };
+/// let resolvers = cx.scope(|s| {
+///     let (promise, resolvers) = s.new_promise();
+///     let global = s.global_object();
+///     s.set(global, "p", promise).unwrap();
+///     s.evaluate("var seen; p.then(v => seen = v);", &origin).unwrap();
+///     resolvers
+/// });
+/// cx.scope(|s| {
+///     let v = s.number(42.0);
+///     resolvers.resolve(s, v).unwrap();
+///     s.run_jobs().unwrap();
+///     let seen = s.evaluate("seen;", &origin).unwrap();
+///     assert_eq!(s.as_number(seen), Some(42.0));
+/// });
+/// ```
+///
+/// `PromiseResolvers` stays on its context's thread:
+///
+/// ```compile_fail
+/// use spacey_satellite::machine::PromiseResolvers;
+///
+/// fn assert_send<T: Send>() {}
+/// assert_send::<PromiseResolvers>();
+/// ```
+#[derive(Debug)]
+pub struct PromiseResolvers {
+    resolve: GlobalHandle<Obj>,
+    reject: GlobalHandle<Obj>,
+}
+
+impl Clone for PromiseResolvers {
+    /// Another pair of handles to the same two functions: settling
+    /// through either settles the same promise, once.
+    fn clone(&self) -> Self {
+        PromiseResolvers {
+            resolve: self.resolve.duplicate(),
+            reject: self.reject.duplicate(),
+        }
+    }
+}
+
+impl PromiseResolvers {
+    /// Resolves the promise with `value`, as calling its resolve function
+    /// from script does: a non-thenable fulfills it; a thenable's `then`
+    /// is read now (a getter runs; its error rejects the promise) and
+    /// called from a job, so the promise follows the thenable; the
+    /// promise itself rejects it with a `TypeError`. Does nothing if the
+    /// promise was already resolved or rejected, or the context is gone.
+    ///
+    /// # Errors
+    ///
+    /// Only a termination: an exception while reading `then` rejects the
+    /// promise instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `s` belongs to a context other than the one that made
+    /// the promise, while that one is alive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::machine::{Context, PromiseStatus};
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let (promise, resolvers) = s.new_promise();
+    ///     let one = s.number(1.0);
+    ///     resolvers.resolve(s, one).unwrap();
+    ///     let two = s.number(2.0);
+    ///     resolvers.resolve(s, two).unwrap(); // already resolved: ignored
+    ///     assert!(matches!(s.promise_state(promise),
+    ///         Some(PromiseStatus::Fulfilled(v)) if s.as_number(v) == Some(1.0)));
+    /// });
+    /// ```
+    pub fn resolve(&self, s: &mut Scope<'_>, value: Local<'_>) -> JsResult<()> {
+        settle_through(&self.resolve, s, value)
+    }
+
+    /// Rejects the promise with `reason`, as calling its reject function
+    /// from script does; with rejection tracking on (see
+    /// [`Scope::set_rejection_tracking`]) a promise with no handler is
+    /// reported as unhandled. Does nothing if the promise was already
+    /// resolved or rejected, or the context is gone.
+    ///
+    /// # Errors
+    ///
+    /// Only a termination.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `s` belongs to a context other than the one that made
+    /// the promise, while that one is alive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::machine::{Context, PromiseStatus};
+    ///
+    /// let mut cx = Context::new();
+    /// cx.scope(|s| {
+    ///     let (promise, resolvers) = s.new_promise();
+    ///     let reason = s.string("no");
+    ///     resolvers.reject(s, reason.value()).unwrap();
+    ///     let Some(PromiseStatus::Rejected(r)) = s.promise_state(promise) else {
+    ///         panic!("a rejected promise");
+    ///     };
+    ///     assert_eq!(s.to_rust_string(r).unwrap(), "no");
+    /// });
+    /// ```
+    pub fn reject(&self, s: &mut Scope<'_>, reason: Local<'_>) -> JsResult<()> {
+        settle_through(&self.reject, s, reason)
+    }
+}
+
+/// Calls the resolving function `f` with `value`, unless its context is
+/// gone.
+fn settle_through(f: &GlobalHandle<Obj>, s: &mut Scope<'_>, value: Local<'_>) -> JsResult<()> {
+    if f.is_inert() {
+        return Ok(());
+    }
+    let f = s.local(f);
+    let this = s.undefined();
+    s.call(f, this, &[value]).map(|_| ())
+}
+
 impl<'s> Scope<'s> {
+    /// A new pending promise of the current realm (`new Promise(...)`
+    /// with the realm's own `Promise`), and the functions that settle it.
+    /// Nothing runs: no script can see the promise until it is handed
+    /// out.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::machine::{Context, PromiseStatus, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     let (promise, resolvers) = s.new_promise();
+    ///     assert!(matches!(s.promise_state(promise), Some(PromiseStatus::Pending)));
+    ///     let global = s.global_object();
+    ///     s.set(global, "p", promise).unwrap();
+    ///     let is_promise = s.evaluate("p instanceof Promise;", &origin).unwrap();
+    ///     assert_eq!(s.as_boolean(is_promise), Some(true));
+    ///     let reason = s.number(0.0);
+    ///     resolvers.reject(s, reason).unwrap();
+    /// });
+    /// ```
+    pub fn new_promise(&mut self) -> (Local<'s, Obj>, PromiseResolvers) {
+        let cx = self.cx();
+        let promise = new_promise(cx);
+        let (resolve, reject) = create_resolving_functions(cx, promise);
+        // Allocation never collects: the three are rooted before anything
+        // else can run.
+        let promise = self.root_local(Value::object(promise));
+        let resolve = self.root_local::<Obj>(Value::object(resolve));
+        let reject = self.root_local::<Obj>(Value::object(reject));
+        let resolvers = PromiseResolvers {
+            resolve: self.global(resolve),
+            reject: self.global(reject),
+        };
+        (promise, resolvers)
+    }
+
+    /// `value` as a promise of the current realm (ES2015 25.4.4.5
+    /// `Promise.resolve` with the realm's `Promise`): `value` itself when
+    /// it is a promise whose `constructor` is that `Promise`, else a new
+    /// promise resolved with it, following it when it is a thenable.
+    ///
+    /// # Errors
+    ///
+    /// The exception (pending) of reading `value.constructor` when
+    /// `value` is a promise; an exception from reading a thenable's `then`
+    /// rejects the new promise instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::machine::{Context, PromiseStatus, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     let seven = s.number(7.0);
+    ///     let p = s.promise_resolve(seven).unwrap();
+    ///     assert!(matches!(s.promise_state(p),
+    ///         Some(PromiseStatus::Fulfilled(v)) if s.as_number(v) == Some(7.0)));
+    ///     // A promise of this realm is returned as it is.
+    ///     let again = s.promise_resolve(p.value()).unwrap();
+    ///     assert!(s.strict_equals(again.value(), p.value()));
+    /// });
+    /// ```
+    pub fn promise_resolve(&mut self, value: Local<'_>) -> JsResult<Local<'s, Obj>> {
+        let x = self.raw(value);
+        let cx = self.cx();
+        let c = Value::object(cx.realm.intrinsic(Intrinsic::Promise));
+        let r = promise_resolve_with(cx, c, x);
+        let r = r.map(|p| self.root_local(p));
+        self.boundary_then(r)
+    }
+
     /// Runs the queued jobs until the queue is empty, including the jobs
     /// they queue, each in the realm it was queued for (ES2015 8.6
     /// RunJobs). Called while script or a host function is running, or
@@ -311,5 +538,349 @@ impl<'s> Scope<'s> {
             Some(Ok(v)) => PromiseStatus::Fulfilled(self.root_local(v)),
             Some(Err(v)) => PromiseStatus::Rejected(self.root_local(v)),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::machine::{Context, Local, Obj, PromiseStatus, Scope, ScriptOrigin};
+
+    const ORIGIN: ScriptOrigin<'static> = ScriptOrigin {
+        name: "jobs.js",
+        line: 1,
+    };
+
+    /// The number a promise was fulfilled with, or `None`.
+    fn fulfilled_number(s: &mut Scope<'_>, p: Local<'_, Obj>) -> Option<f64> {
+        match s.promise_state(p) {
+            Some(PromiseStatus::Fulfilled(v)) => s.as_number(v),
+            _ => None,
+        }
+    }
+
+    /// The string a promise was rejected with, or `None`.
+    fn rejected_string(s: &mut Scope<'_>, p: Local<'_, Obj>) -> Option<String> {
+        match s.promise_state(p) {
+            Some(PromiseStatus::Rejected(v)) => s.to_rust_string(v).ok(),
+            _ => None,
+        }
+    }
+
+    /// Evaluates `src` and gives its result as a Rust string.
+    fn eval_string(s: &mut Scope<'_>, src: &str) -> String {
+        let v = s.evaluate(src, &ORIGIN).unwrap();
+        s.to_rust_string(v).unwrap()
+    }
+
+    #[test]
+    fn test_new_promise_resolve_runs_then_handlers() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let (promise, resolvers) = s.new_promise();
+            let global = s.global_object();
+            s.set(global, "p", promise).unwrap();
+            s.evaluate("var log = []; p.then(v => log.push('then ' + v));", &ORIGIN)
+                .unwrap();
+            let v = s.string("a");
+            resolvers.resolve(s, v.value()).unwrap();
+            assert_eq!(
+                eval_string(s, "log.join();"),
+                "",
+                "reactions wait for a job"
+            );
+            s.run_jobs().unwrap();
+            assert_eq!(eval_string(s, "log.join();"), "then a");
+        });
+    }
+
+    #[test]
+    fn test_new_promise_reject_reaches_catch() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let (promise, resolvers) = s.new_promise();
+            let global = s.global_object();
+            s.set(global, "p", promise).unwrap();
+            s.evaluate("var seen; p.catch(e => seen = e.message);", &ORIGIN)
+                .unwrap();
+            let error = s.evaluate("new RangeError('bad');", &ORIGIN).unwrap();
+            resolvers.reject(s, error).unwrap();
+            s.run_jobs().unwrap();
+            assert_eq!(eval_string(s, "seen;"), "bad");
+        });
+    }
+
+    #[test]
+    fn test_new_promise_settles_once() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let (promise, resolvers) = s.new_promise();
+            let one = s.number(1.0);
+            resolvers.resolve(s, one).unwrap();
+            let reason = s.string("late");
+            resolvers.reject(s, reason.value()).unwrap();
+            let two = s.number(2.0);
+            resolvers.resolve(s, two).unwrap();
+            assert_eq!(fulfilled_number(s, promise), Some(1.0));
+
+            let (promise, resolvers) = s.new_promise();
+            let reason = s.string("first");
+            resolvers.reject(s, reason.value()).unwrap();
+            let one = s.number(1.0);
+            resolvers.resolve(s, one).unwrap();
+            assert_eq!(rejected_string(s, promise).as_deref(), Some("first"));
+        });
+    }
+
+    #[test]
+    fn test_new_promise_clone_shares_the_resolved_flag() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let (promise, resolvers) = s.new_promise();
+            let copy = resolvers.clone();
+            drop(resolvers);
+            s.collect_garbage();
+            let one = s.number(1.0);
+            copy.resolve(s, one).unwrap();
+            let reason = s.number(2.0);
+            copy.reject(s, reason).unwrap();
+            assert_eq!(fulfilled_number(s, promise), Some(1.0));
+        });
+    }
+
+    #[test]
+    fn test_new_promise_resolve_with_thenable_follows_it() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let (promise, resolvers) = s.new_promise();
+            let thenable = s
+                .evaluate("({ then(resolve) { resolve(5); } });", &ORIGIN)
+                .unwrap();
+            resolvers.resolve(s, thenable).unwrap();
+            assert!(
+                matches!(s.promise_state(promise), Some(PromiseStatus::Pending)),
+                "the thenable's then runs from a job"
+            );
+            s.run_jobs().unwrap();
+            assert_eq!(fulfilled_number(s, promise), Some(5.0));
+        });
+    }
+
+    #[test]
+    fn test_new_promise_resolve_with_throwing_then_getter_rejects() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let (promise, resolvers) = s.new_promise();
+            let thenable = s
+                .evaluate("({ get then() { throw 'getter'; } });", &ORIGIN)
+                .unwrap();
+            resolvers.resolve(s, thenable).unwrap();
+            assert!(!s.has_pending_exception());
+            assert_eq!(rejected_string(s, promise).as_deref(), Some("getter"));
+        });
+    }
+
+    #[test]
+    fn test_new_promise_resolve_with_itself_rejects_with_type_error() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let (promise, resolvers) = s.new_promise();
+            resolvers.resolve(s, promise.value()).unwrap();
+            let Some(PromiseStatus::Rejected(reason)) = s.promise_state(promise) else {
+                panic!("a promise resolved with itself is rejected");
+            };
+            let global = s.global_object();
+            s.set(global, "reason", reason).unwrap();
+            assert_eq!(
+                eval_string(s, "String(reason instanceof TypeError);"),
+                "true"
+            );
+        });
+    }
+
+    #[test]
+    fn test_new_promise_resolvers_survive_collection_across_scopes() {
+        let mut cx = Context::new();
+        let (resolvers, kept) = cx.scope(|s| {
+            let (promise, resolvers) = s.new_promise();
+            (resolvers, s.global(promise))
+        });
+        cx.scope(|s| s.collect_garbage());
+        cx.scope(|s| {
+            let v = s.number(3.0);
+            resolvers.resolve(s, v).unwrap();
+        });
+        cx.scope(|s| s.collect_garbage());
+        cx.scope(|s| {
+            let promise = s.local(&kept);
+            assert_eq!(fulfilled_number(s, promise), Some(3.0));
+        });
+    }
+
+    #[test]
+    fn test_new_promise_resolvers_keep_the_promise_alive() {
+        let mut cx = Context::new();
+        let (resolvers, weak) = cx.scope(|s| {
+            let (promise, resolvers) = s.new_promise();
+            (resolvers, s.weak(promise))
+        });
+        cx.scope(|s| s.collect_garbage());
+        assert!(
+            !weak.is_cleared(),
+            "the resolving functions root the promise"
+        );
+        drop(resolvers);
+        cx.scope(|s| s.collect_garbage());
+        assert!(weak.is_cleared());
+    }
+
+    #[test]
+    fn test_new_promise_settling_after_context_drop_is_a_no_op() {
+        let resolvers = {
+            let mut first = Context::new();
+            first.scope(|s| s.new_promise().1)
+        };
+        let mut second = Context::new();
+        second.scope(|s| {
+            let v = s.number(1.0);
+            resolvers.resolve(s, v).unwrap();
+            resolvers.reject(s, v).unwrap();
+            assert!(!s.has_pending_exception());
+        });
+        let copy = resolvers.clone();
+        drop(resolvers);
+        drop(copy);
+    }
+
+    #[test]
+    #[should_panic(expected = "used with a different context")]
+    fn test_new_promise_settling_from_another_live_context_panics() {
+        let mut first = Context::new();
+        let resolvers = first.scope(|s| s.new_promise().1);
+        let mut second = Context::new();
+        second.scope(|s| {
+            let v = s.number(1.0);
+            let _ = resolvers.resolve(s, v);
+        });
+    }
+
+    #[test]
+    fn test_new_promise_reject_is_tracked_when_unhandled() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            s.set_rejection_tracking(true);
+            let (promise, resolvers) = s.new_promise();
+            let reason = s.number(1.0);
+            resolvers.reject(s, reason).unwrap();
+            let unhandled = s.take_unhandled_rejections();
+            assert_eq!(unhandled.len(), 1);
+            assert!(s.strict_equals(unhandled[0].value(), promise.value()));
+        });
+    }
+
+    #[test]
+    fn test_new_promise_belongs_to_the_current_realm() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let other = s.create_realm();
+            let (promise, resolvers) = s.enter_realm(&other, |n| {
+                let (promise, resolvers) = n.new_promise();
+                let global = n.global_object();
+                n.set(global, "p", promise).unwrap();
+                let v = n.evaluate("p instanceof Promise;", &ORIGIN).unwrap();
+                assert_eq!(n.as_boolean(v), Some(true));
+                (n.global(promise), resolvers)
+            });
+            let promise = s.local(&promise);
+            let global = s.global_object();
+            s.set(global, "p", promise).unwrap();
+            assert_eq!(eval_string(s, "String(p instanceof Promise);"), "false");
+            let v = s.number(1.0);
+            resolvers.resolve(s, v).unwrap();
+            assert_eq!(fulfilled_number(s, promise), Some(1.0));
+        });
+    }
+
+    #[test]
+    fn test_promise_resolve_wraps_values_and_keeps_promises() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let n = s.number(2.0);
+            let p = s.promise_resolve(n).unwrap();
+            assert_eq!(fulfilled_number(s, p), Some(2.0));
+
+            let own = s.evaluate("Promise.resolve(1);", &ORIGIN).unwrap();
+            let same = s.promise_resolve(own).unwrap();
+            assert!(s.strict_equals(same.value(), own));
+
+            let sub = s
+                .evaluate(
+                    "class Sub extends Promise {} var sub = Sub.resolve(4); sub;",
+                    &ORIGIN,
+                )
+                .unwrap();
+            let wrapped = s.promise_resolve(sub).unwrap();
+            assert!(
+                !s.strict_equals(wrapped.value(), sub),
+                "a subclass is wrapped"
+            );
+            let global = s.global_object();
+            s.set(global, "w", wrapped).unwrap();
+            assert_eq!(
+                eval_string(s, "String(Object.getPrototypeOf(w) === Promise.prototype);"),
+                "true"
+            );
+            s.run_jobs().unwrap();
+            assert_eq!(fulfilled_number(s, wrapped), Some(4.0));
+        });
+    }
+
+    #[test]
+    fn test_promise_resolve_with_thenable_follows_it() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let thenable = s
+                .evaluate("({ then(_, reject) { reject('no'); } });", &ORIGIN)
+                .unwrap();
+            let p = s.promise_resolve(thenable).unwrap();
+            s.run_jobs().unwrap();
+            assert_eq!(rejected_string(s, p).as_deref(), Some("no"));
+        });
+    }
+
+    #[test]
+    fn test_promise_resolve_constructor_getter_error_is_thrown() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let p = s
+                .evaluate(
+                    "var p = Promise.resolve(1); \
+                     Object.defineProperty(p, 'constructor', { get() { throw 'ctor'; } }); p;",
+                    &ORIGIN,
+                )
+                .unwrap();
+            assert!(s.promise_resolve(p).is_err());
+            let e = s.take_exception().expect("the getter's error is pending");
+            assert_eq!(s.to_rust_string(e).unwrap(), "ctor");
+        });
+    }
+
+    #[test]
+    fn test_promise_resolve_uses_the_current_realm() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let foreign = s.evaluate("Promise.resolve(1);", &ORIGIN).unwrap();
+            let other = s.create_realm();
+            let wrapped = s.enter_realm(&other, |n| {
+                let p = n.promise_resolve(foreign).unwrap();
+                assert!(
+                    !n.strict_equals(p.value(), foreign),
+                    "another realm's promise is wrapped"
+                );
+                n.global(p)
+            });
+            let wrapped = s.local(&wrapped);
+            s.run_jobs().unwrap();
+            assert_eq!(fulfilled_number(s, wrapped), Some(1.0));
+        });
     }
 }
