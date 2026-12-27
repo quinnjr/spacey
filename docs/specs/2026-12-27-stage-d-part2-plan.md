@@ -135,8 +135,8 @@ A move only: no behavior change, the whole of Satellite still builds.
 
 **Files:** create `src/script_bindings/Cargo.toml` (package `satellite-script-bindings`, lib `script_bindings`); move the generic half of `build.rs` codegen there; root `Cargo.toml` (workspace member, `[workspace.dependencies]`); `src/servo/Cargo.toml`, `src/servo/lib.rs` (drop the `#[path]` module, depend on the crate, `pub use script_bindings`).
 
-- [ ] List the 25 `crate::` references out of `script_bindings` (`malloc_size_of`, `base`, `url`, `constellation_traits`, `config`, `webxr_api`, `dom`). For each, move the item into the new crate if only it uses it, or extract the smallest crate both sides need. The generator's concrete output (`crate::dom::...`, `ConcreteBindings`) stays generated in `satellite`.
-- [ ] `scripts/check.sh` and `scripts/test-unit.sh` pass; commit `refactor(bindings)!: split script_bindings into its own crate`.
+- [x] List the 25 `crate::` references out of `script_bindings` (`malloc_size_of`, `base`, `url`, `constellation_traits`, `config`, `webxr_api`, `dom`). For each, move the item into the new crate if only it uses it, or extract the smallest crate both sides need. The generator's concrete output (`crate::dom::...`, `ConcreteBindings`) stays generated in `satellite`.
+- [x] `scripts/check.sh` and `scripts/test-unit.sh` pass; commit `refactor(bindings)!: split script_bindings into its own crate`.
 
 ### Task 9: Bump Spacey and set up the vocabulary seam
 
