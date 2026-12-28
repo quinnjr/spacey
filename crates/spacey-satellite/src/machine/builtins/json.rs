@@ -507,6 +507,9 @@ pub(crate) fn stringify_value(
     replacer: Value,
     space: Value,
 ) -> JsResult<Value> {
+    // A Rust caller has no interpreter entry around it: open the stack
+    // scope here so `check_depth` measures the recursion below.
+    let _stack = stack_budget::StackScope::enter();
     cx.root_scope(|cx| {
         let mut s = Serializer {
             replacer: Value::UNDEFINED,

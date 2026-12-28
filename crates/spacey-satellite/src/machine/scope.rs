@@ -978,8 +978,10 @@ impl<'s> Scope<'s> {
     ///
     /// # Errors
     ///
-    /// Propagates an exception thrown by a `toJSON` method or a getter, and
-    /// throws a `TypeError` for a cyclic structure.
+    /// Propagates an exception thrown by a `toJSON` method or a getter.
+    /// Throws a `TypeError` for a cyclic structure or a BigInt, and a
+    /// `RangeError` for nesting deeper than the stack budget or text longer
+    /// than the longest string.
     ///
     /// # Examples
     ///
@@ -1563,6 +1565,28 @@ mod tests {
             assert!(s.json_stringify(throws).is_err());
             let e = s.take_exception().unwrap();
             assert_eq!(s.error_report(e).message, "no");
+        });
+    }
+
+    #[test]
+    fn test_json_stringify_throws_on_deep_nesting_and_bigint() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let deep = s
+                .evaluate(
+                    "var o = []; for (var i = 0; i < 1e6; i++) { o = [o]; } o",
+                    &ORIGIN,
+                )
+                .unwrap();
+            assert!(s.json_stringify(deep).is_err());
+            let e = s.take_exception().unwrap();
+            assert_eq!(s.error_report(e).name, "RangeError");
+            // Script cannot make a BigInt yet.
+            let raw = s.cx.new_bigint_for_test(1);
+            let big: Local<'_> = s.root_local(raw);
+            assert!(s.json_stringify(big).is_err());
+            let e = s.take_exception().unwrap();
+            assert_eq!(s.error_report(e).name, "TypeError");
         });
     }
 }
