@@ -1013,6 +1013,31 @@ impl Object {
         report_external_growth(props.heap_size() - before);
     }
 
+    /// The dense element `i` of an array.
+    #[inline]
+    pub(crate) fn element(&self, i: u32) -> Option<Value> {
+        if !self.is_array() {
+            return None;
+        }
+        self.props.borrow().elements.get(i as usize).copied()
+    }
+
+    /// Replaces the dense element `i` of an array, which is writable as all
+    /// of them are; false if there is none.
+    #[inline]
+    pub(crate) fn set_element(&self, i: u32, value: Value) -> bool {
+        if !self.is_array() {
+            return false;
+        }
+        match self.props.borrow_mut().elements.get_mut(i as usize) {
+            Some(element) => {
+                *element = value;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// An array's `length`; `None` for other objects.
     #[inline]
     pub(crate) fn array_length(&self) -> Option<Value> {

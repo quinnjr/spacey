@@ -75,7 +75,7 @@ use crate::Error;
 use crate::compiler::{
     Compiler, Constant, EvalScope, FunctionTemplate, Handler, Instruction, OpCode, Operand,
 };
-use crate::machine::code::{Code, Op};
+use crate::machine::code::{Code, Fused, NO_SITE, Op, number_operation};
 use crate::machine::collection_deferred;
 use crate::machine::context::{WellKnown, is_length_key};
 use crate::machine::convert::{f64_to_int32, f64_to_uint32, number_to_string};
@@ -911,6 +911,9 @@ impl Context {
             let locals = self.current_frame().locals_base;
             loop {
                 let op = *ops.get(pc).expect("code ends with Halt or Return");
+                if op.fused != Fused::None && self.step_fused(op, &current, locals, &mut pc) {
+                    continue;
+                }
                 if self.step_fast(op, &current, locals, &mut pc) {
                     continue;
                 }
@@ -921,6 +924,28 @@ impl Context {
                     OpCode::Jump | OpCode::JumpIfFalse | OpCode::JumpIfTrue => {
                         // `step_fast` left the jump: it goes backward.
                         Ok(Flow::Jump(op.index()))
+                    }
+                    OpCode::Return if current.returns_plainly => {
+                        let value = self.pop();
+                        let value = self.leave_frame(value);
+                        if self.vm.frames.len() == entry {
+                            return Ok(value);
+                        }
+                        self.push(value);
+                        let caller = self.current_frame();
+                        code = caller.code;
+                        pc = caller.pc + 1;
+                        break;
+                    }
+                    OpCode::Call | OpCode::CallMethod if self.is_quiet() => {
+                        let callee = self.vm.stack.len() - op.index() - 1;
+                        let method = op.code == OpCode::CallMethod;
+                        if let Some(callee) = self.enter_plain_call(callee, method) {
+                            code = callee;
+                            pc = 0;
+                            break;
+                        }
+                        self.step(&current, &current.code.instructions[pc])
                     }
                     _ => self.step(&current, &current.code.instructions[pc]),
                 };
@@ -976,9 +1001,13 @@ impl Context {
                 (a, b)
             }};
         }
+        /// The operator applied to two numbers.
         macro_rules! binary {
-            ($result:expr) => {{
-                let result = $result;
+            () => {{
+                let (a, b) = numbers!();
+                let Some(result) = number_operation(op.code, a, b) else {
+                    return false;
+                };
                 self.vm.stack.pop();
                 self.set_peek(0, result);
             }};
@@ -1010,55 +1039,26 @@ impl Context {
                 self.pop();
             }
             OpCode::Dup => self.push(self.peek(0)),
-            OpCode::Add => {
-                let (a, b) = numbers!();
-                binary!(Value::number(a + b));
-            }
-            OpCode::Sub => {
-                let (a, b) = numbers!();
-                binary!(Value::number(a - b));
-            }
-            OpCode::Mul => {
-                let (a, b) = numbers!();
-                binary!(Value::number(a * b));
-            }
-            OpCode::Div => {
-                let (a, b) = numbers!();
-                binary!(Value::number(a / b));
-            }
-            OpCode::Lt => {
-                let (a, b) = numbers!();
-                binary!(Value::boolean(a < b));
-            }
-            OpCode::Le => {
-                let (a, b) = numbers!();
-                binary!(Value::boolean(a <= b));
-            }
-            OpCode::Gt => {
-                let (a, b) = numbers!();
-                binary!(Value::boolean(a > b));
-            }
-            OpCode::Ge => {
-                let (a, b) = numbers!();
-                binary!(Value::boolean(a >= b));
-            }
-            OpCode::BitAnd => {
-                let (a, b) = numbers!();
-                binary!(Value::number(f64::from(f64_to_int32(a) & f64_to_int32(b))));
-            }
-            OpCode::BitOr => {
-                let (a, b) = numbers!();
-                binary!(Value::number(f64::from(f64_to_int32(a) | f64_to_int32(b))));
-            }
+            OpCode::Add => binary!(),
+            OpCode::Sub => binary!(),
+            OpCode::Mul => binary!(),
+            OpCode::Div => binary!(),
+            OpCode::Lt => binary!(),
+            OpCode::Le => binary!(),
+            OpCode::Gt => binary!(),
+            OpCode::Ge => binary!(),
+            OpCode::BitAnd => binary!(),
+            OpCode::BitOr => binary!(),
             OpCode::StrictEq | OpCode::StrictNe => {
                 let (a, b) = (self.peek(1), self.peek(0));
                 let equal = self.strict_equals(a, b);
-                binary!(Value::boolean(equal == (op.code == OpCode::StrictEq)));
+                self.vm.stack.pop();
+                self.set_peek(0, Value::boolean(equal == (op.code == OpCode::StrictEq)));
             }
             // An operand already converted.
             OpCode::ToNumber if self.peek(0).is_number() => {}
             OpCode::Jump => {
-                if op.index() <= *pc {
+                if op.index() <= *pc && !self.is_quiet() {
                     return false;
                 }
                 *pc = op.index();
@@ -1068,12 +1068,33 @@ impl Context {
                 let v = self.pop();
                 let truth = v.as_boolean().unwrap_or_else(|| self.to_boolean(v));
                 if truth == (op.code == OpCode::JumpIfTrue) {
-                    if op.index() <= *pc {
+                    if op.index() <= *pc && !self.is_quiet() {
                         return false;
                     }
                     *pc = op.index();
                     return true;
                 }
+            }
+            OpCode::GetProperty if op.site == NO_SITE => {
+                let (Some(o), Some(i)) = (self.peek(1).as_object(), self.peek(0).as_index()) else {
+                    return false;
+                };
+                let Some(v) = o.element(i) else {
+                    return false;
+                };
+                self.vm.stack.pop();
+                self.set_peek(0, v);
+            }
+            OpCode::SetProperty if op.site == NO_SITE => {
+                let (Some(o), Some(i)) = (self.peek(2).as_object(), self.peek(0).as_index()) else {
+                    return false;
+                };
+                let v = self.peek(1);
+                if !o.set_element(i, v) {
+                    return false;
+                }
+                self.pop_n(2);
+                self.set_peek(0, v);
             }
             OpCode::GetProperty => {
                 let Some(o) = self.peek(0).as_object() else {
@@ -1131,6 +1152,141 @@ impl Context {
         }
         *pc += 1;
         true
+    }
+
+    /// Runs the sequence of instructions that starts with `op`, at `pc` of
+    /// `code`, if its operands need no conversion, and moves `pc` past it.
+    /// Returns whether it did; otherwise nothing has changed. As with
+    /// [`Context::step_fast`], nothing here can throw, call or collect.
+    #[inline(always)]
+    fn step_fused(&mut self, op: Op, code: &Code, locals: usize, pc: &mut usize) -> bool {
+        let ops = code.ops();
+        let local = |cx: &Context, op: Op| match cx.vm.locals[locals + op.index()] {
+            LocalSlot::Value(v) => v,
+            LocalSlot::Cell(cell) => cell.get(),
+        };
+        /// Two operands, if both are numbers: the first a local.
+        macro_rules! numbers {
+            ($second:expr) => {{
+                let (Some(a), Some(b)) = (local(self, op).as_number(), $second.as_number()) else {
+                    return false;
+                };
+                (a, b)
+            }};
+        }
+        /// The constant `op` loads, if it was loaded before.
+        macro_rules! constant {
+            ($op:expr) => {
+                match code.value(self, $op.index()) {
+                    Some(v) => v,
+                    None => return false,
+                }
+            };
+        }
+        match op.fused {
+            Fused::None => return false,
+            Fused::StepLocal => {
+                let LocalSlot::Value(v) = self.vm.locals[locals + op.index()] else {
+                    return false;
+                };
+                let step = constant!(ops[*pc + 3]);
+                let (Some(v), Some(step)) = (v.as_number(), step.as_number()) else {
+                    return false;
+                };
+                let next = if ops[*pc + 4].code == OpCode::Add {
+                    v + step
+                } else {
+                    v - step
+                };
+                self.vm.locals[locals + op.index()] = LocalSlot::Value(Value::number(next));
+                *pc += 9;
+            }
+            Fused::CompareLocals | Fused::CompareConst => {
+                let second = ops[*pc + 1];
+                let (a, b) = if op.fused == Fused::CompareLocals {
+                    numbers!(local(self, second))
+                } else {
+                    numbers!(constant!(second))
+                };
+                let holds = match ops[*pc + 2].code {
+                    OpCode::Lt => a < b,
+                    OpCode::Le => a <= b,
+                    OpCode::Gt => a > b,
+                    _ => a >= b,
+                };
+                *pc = if holds { *pc + 4 } else { ops[*pc + 3].index() };
+            }
+            Fused::BinaryLocals | Fused::BinaryConst => {
+                let second = ops[*pc + 1];
+                let (a, b) = if op.fused == Fused::BinaryLocals {
+                    numbers!(local(self, second))
+                } else {
+                    numbers!(constant!(second))
+                };
+                let Some(result) = number_operation(ops[*pc + 2].code, a, b) else {
+                    return false;
+                };
+                self.push(result);
+                *pc += 3;
+            }
+            Fused::StorePop => {
+                let v = self.pop();
+                match &mut self.vm.locals[locals + ops[*pc + 1].index()] {
+                    LocalSlot::Value(slot) => *slot = v,
+                    LocalSlot::Cell(cell) => cell.set(v),
+                }
+                *pc += 3;
+            }
+            Fused::LocalProperty | Fused::LocalMethod => {
+                let base = local(self, op);
+                let method = op.fused == Fused::LocalMethod;
+                let get = ops[*pc + 1 + usize::from(method)];
+                let Some(o) = base.as_object() else {
+                    return false;
+                };
+                let Some(v) = code.site(get).and_then(|site| site.get(o)) else {
+                    return false;
+                };
+                #[cfg(debug_assertions)]
+                self.check_cached(code, get, o, v);
+                if method {
+                    self.push(base);
+                }
+                self.push(v);
+                *pc += 2 + usize::from(method);
+            }
+        }
+        true
+    }
+
+    /// Whether a safepoint would do nothing: no collection, interrupt or
+    /// termination is due.
+    #[inline(always)]
+    fn is_quiet(&self) -> bool {
+        self.vm.gc_zeal == 0
+            && self.heap.total_bytes() < self.vm.gc_threshold
+            && !self.heap.over_limit()
+            && !self.is_interrupted()
+    }
+
+    /// Pops the top frame, whose code returns plainly, and returns what its
+    /// call gives for the returned `value`.
+    #[inline]
+    fn leave_frame(&mut self, value: Value) -> Value {
+        let frame = self.vm.frames.last().expect("a frame to leave");
+        debug_assert!(frame.generator.is_none(), "a generator does more");
+        let value = if frame.construct && !value.is_object() {
+            frame.this
+        } else {
+            value
+        };
+        self.realm = frame.caller_realm;
+        self.vm.stack.truncate(frame.call_base);
+        self.vm.locals.truncate(frame.locals_base);
+        self.vm.with_stack.truncate(frame.with_base);
+        let below = self.vm.frames.len() - 1;
+        self.vm.frames.truncate(below);
+        value
     }
 
     /// Checks that the property `op` names of `o` is `v`, as its inline cache
@@ -3165,6 +3321,83 @@ pub(crate) mod tests {
         let global = cx.global();
         crate::machine::builtins::define_method(&mut cx, global, "gc", 0, force_gc);
         eval_in(&mut cx, src).unwrap_or_else(|e| panic!("{src:?} threw {e}"))
+    }
+
+    #[test]
+    fn test_plain_calls_bind_what_general_ones_do() {
+        // Each form of callee, called twice as a function and as a method.
+        let forms = "function (a, b) { return [this === g ? 'g' : typeof this, a, b].join(); }, \
+             function (a, ...rest) { return [a, rest.length, rest].join(); }, \
+             function (a, b = a + 1) { return [a, b].join(); }, \
+             function (a) { 'use strict'; return [this === undefined, typeof this, a].join(); }, \
+             function (a) { var f = () => [this === g, a, new.target].join(); a++; return f(); }, \
+             function (a) { return [arguments.length, arguments[1], a].join(); }, \
+             (a, b, c) => [a, b, c].join(), \
+             function* (a) { yield a; }, async function (a) { return a; }, \
+             function (a) { try { return a; } finally { a = 9; } }, \
+             function (a) { function h() { return a++; } h(); return a; }";
+        let source = format!(
+            "var g = this, out = []; [{forms}].forEach(function (f) {{ \
+             for (var i = 0; i < 2; i++) {{ var o = {{ m: f }}; \
+             out.push([f(1, 2), f(), o.m(1, 2, 3), f.call(7, 1, 2)].map(function (r) {{ \
+             return r && r.next ? r.next().value : r && r.then ? 'promise' : r; }}).join('|')); }} \
+             }}); out.join(' ');"
+        );
+        let expected = [
+            "g,1,2|g,,|object,1,2|object,1,2",
+            "1,1,2|,0,|1,2,2,3|1,1,2",
+            "1,2|,NaN|1,2|1,2",
+            "true,undefined,1|true,undefined,|false,object,1|false,number,1",
+            "true,2,|true,NaN,|false,2,|false,2,",
+            "2,2,1|0,,|3,2,1|2,2,1",
+            "1,2,|,,|1,2,3|1,2,",
+            "1||1|1",
+            "promise|promise|promise|promise",
+            "1||1|1",
+            "2|NaN|2|2",
+        ];
+        let twice: Vec<&str> = expected.iter().flat_map(|e| [*e, *e]).collect();
+        assert_eq!(ok(&source), twice.join(" "));
+    }
+
+    #[test]
+    fn test_elements_read_and_written_by_index() {
+        assert_eq!(
+            ok(
+                "var a = [1, 2, 3], holes = [, 5], s = 'xyz', args = (function () { \
+                return arguments; })(7, 8), t = new Uint8Array([4, 300]), out = []; \
+                function get(o, i) { return o[i]; } function set(o, i, v) { return o[i] = v; } \
+                for (var n = 0; n < 2; n++) { out.push(get(a, 1), get(a, 3), get(a, -1), \
+                get(a, 0.5), get(a, -0), get(a, '2'), get(holes, 0), get(s, 1), get(args, 1), \
+                get(t, 1)); } \
+                out.push(set(a, 0, 'p'), set(a, 3, 'q'), set(a, 5, 'r'), a.length, a.join('')); \
+                set(t, 0, 257); set(s, 0, 'no'); set(args, 0, 9); out.push(t[0], s, args[0]); \
+                Object.freeze(a); set(a, 0, 'no'); out.push(a[0]); \
+                Object.defineProperty(holes, 1, { get: function () { return 'got'; } }); \
+                out.push(get(holes, 1)); out.join();"
+            ),
+            "2,,,,1,3,,y,8,44,2,,,,1,3,,y,8,44,p,q,r,6,p23qr,1,xyz,9,p,got"
+        );
+    }
+
+    #[test]
+    fn test_fused_sequences_on_operands_of_every_kind() {
+        assert_eq!(
+            ok(
+                "var out = []; function f(a, b) { var r = [a + b, a - b, a < b, a >= b, a & b, a + 1]; \
+                var x = a; x++; r.push(x); x = b; x--; r.push(x); if (a < b) { r.push('lt'); } \
+                if (a > 1) { r.push('gt1'); } return r.join(); } \
+                var o = { valueOf: function () { out.push('v'); return 3; } }; \
+                out.push(f(1, 2), f('1', 2), f(o, 1), f(NaN, 1), f(undefined, null)); \
+                function g(a) { var h = function () { return a; }; a++; a = a + 1; \
+                return h() + a; } out.push(g(1), g('1')); \
+                function k() { var s = 0; for (var i = 3; i >= 0; i--) { s += i; } return s + i; } \
+                out.push(k()); out.join(' ');"
+            ),
+            "v v v v v v v v v 3,-1,true,false,0,2,2,1,lt 12,-1,true,false,0,11,2,1,lt \
+             4,2,false,true,1,4,4,0,gt1 NaN,NaN,false,false,0,NaN,NaN,0 \
+             NaN,NaN,false,false,0,NaN,NaN,-1 6 6 5"
+        );
     }
 
     /// Runs `src` in a fresh context and returns its result, the heap's

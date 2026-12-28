@@ -271,6 +271,12 @@ impl Context {
         self.interrupt.requested.store(false, Ordering::Relaxed);
     }
 
+    /// Whether [`Context::poll_interrupt`] has something to do.
+    #[inline(always)]
+    pub(crate) fn is_interrupted(&self) -> bool {
+        self.interrupt.terminating || self.interrupt.requested.load(Ordering::Relaxed)
+    }
+
     /// Services a pending interrupt at a safepoint where every live value
     /// is rooted, so the handler may collect. `Err(Thrown)` when the script
     /// is (or already was) being terminated.

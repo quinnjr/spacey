@@ -1318,6 +1318,81 @@ impl Context {
         }
     }
 
+    /// Starts the call of the function in stack slot `slot`, with the
+    /// arguments above it and, for a `method`, `this` below it, if it is a
+    /// script function whose call needs nothing but a frame; returns its code.
+    /// Otherwise nothing has changed, and [`Context::begin_call`] does it.
+    #[inline]
+    pub(crate) fn enter_plain_call(&mut self, slot: usize, method: bool) -> Option<Gc<Code>> {
+        let callee = self.vm.stack[slot].as_object()?;
+        let (code, realm, new_target) = match &*callee.kind() {
+            ObjectKind::Function(FunctionData {
+                imp:
+                    FunctionImpl::Script {
+                        code, new_target, ..
+                    },
+                realm,
+            }) if code.called_plainly => (*code, *realm, *new_target),
+            _ => return None,
+        };
+        if self.vm.frames.len() >= self.vm.max_frames {
+            return None;
+        }
+        let (call_base, mut this) = if method {
+            (slot - 1, self.vm.stack[slot - 1])
+        } else {
+            (slot, Value::UNDEFINED)
+        };
+        if !code.strict && !this.is_object() {
+            if !this.is_nullish() {
+                return None;
+            }
+            this = Value::object(realm.global());
+        }
+        let stack_base = self.vm.stack.len();
+        let locals_base = self.vm.locals.len();
+        let count = usize::from(code.local_count);
+        let bound = (stack_base - slot - 1).min(code.params.len()).min(count);
+        let arguments = &self.vm.stack[slot + 1..slot + 1 + bound];
+        self.vm
+            .locals
+            .extend(arguments.iter().map(|&v| LocalSlot::Value(v)));
+        let unset = LocalSlot::Value(Value::UNDEFINED);
+        self.vm.locals.resize(locals_base + count, unset);
+        for &captured in &code.captured_locals {
+            let slot = locals_base + usize::from(captured);
+            if let LocalSlot::Value(v) = self.vm.locals[slot] {
+                // Allocation never collects.
+                self.vm.locals[slot] = LocalSlot::Cell(self.heap.alloc(VarCell::new(v)));
+            }
+        }
+        self.vm.frames.push(Frame {
+            code,
+            pc: 0,
+            stack_base,
+            locals_base,
+            call_base,
+            this,
+            callee: Some(callee),
+            arguments: None,
+            construct: false,
+            exception: Value::UNDEFINED,
+            with_base: self.vm.with_stack.len(),
+            caller_realm: self.realm,
+            refused_annex_b: None,
+            new_target: if code.kind.has_lexical_new_target() {
+                new_target
+            } else {
+                Value::UNDEFINED
+            },
+            generator: None,
+            resume: crate::machine::generator::ResumeMode::Next,
+            delegating: None,
+        });
+        self.realm = realm;
+        Some(code)
+    }
+
     /// Pushes the frame of a script function called with the slots at
     /// `base`: parameters from the arguments, cells for captured and mapped
     /// parameters, and the arguments object if the template uses it.
