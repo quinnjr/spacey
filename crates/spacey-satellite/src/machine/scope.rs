@@ -1574,7 +1574,10 @@ mod tests {
         cx.scope(|s| {
             let deep = s
                 .evaluate(
-                    "var o = []; for (var i = 0; i < 1e6; i++) { o = [o]; } o",
+                    // Deep enough to pass the depth limit; deeper only
+                    // slows the build under GC zeal, where every
+                    // allocation collects the whole chain.
+                    "var o = []; for (var i = 0; i < 1e5; i++) { o = [o]; } o",
                     &ORIGIN,
                 )
                 .unwrap();
