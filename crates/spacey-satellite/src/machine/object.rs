@@ -431,6 +431,12 @@ impl PropertyMap {
     }
 }
 
+/// What [`Object::plain_get`] finds on one object.
+enum Found {
+    Data(Value),
+    Absent,
+}
+
 #[derive(Default)]
 struct Props {
     /// Array elements `0..elements.len()`; no map key is below `elements.len()`.
@@ -679,6 +685,52 @@ impl Object {
         match self.lookup(key)?.slot {
             Slot::Data { value, .. } => Some(value),
             Slot::Accessor { .. } => None,
+        }
+    }
+
+    /// `[[Get]]` of `key` where nothing but the ordinary algorithm and data
+    /// properties are involved: the value, or `undefined` if the chain ends
+    /// without the property. `None` if a getter, a proxy, a host object or
+    /// any other kind with lookups of its own is met first, for the general
+    /// path to handle from the start; nothing has run by then.
+    pub(crate) fn plain_get(&self, key: PropertyKey) -> Option<Value> {
+        let mut found = self.plain_own(key)?;
+        let mut next = self.proto.get();
+        while let Found::Absent = found {
+            let Some(o) = next else {
+                return Some(Value::UNDEFINED);
+            };
+            found = o.plain_own(key)?;
+            next = o.proto.get();
+        }
+        match found {
+            Found::Data(v) => Some(v),
+            Found::Absent => unreachable!("the loop ends with a property"),
+        }
+    }
+
+    /// One step of [`Object::plain_get`].
+    fn plain_own(&self, key: PropertyKey) -> Option<Found> {
+        match &*self.kind.borrow() {
+            ObjectKind::Ordinary
+            | ObjectKind::Array
+            | ObjectKind::Function(_)
+            | ObjectKind::Error(_)
+            | ObjectKind::Promise(_)
+            | ObjectKind::Generator(_)
+            | ObjectKind::Map(_)
+            | ObjectKind::Set(_)
+            | ObjectKind::Math
+            | ObjectKind::Json => {}
+            _ => return None,
+        }
+        match self.lookup(key) {
+            None => Some(Found::Absent),
+            Some(Property {
+                slot: Slot::Data { value, .. },
+                ..
+            }) => Some(Found::Data(value)),
+            Some(_) => None,
         }
     }
 
@@ -1281,6 +1333,29 @@ mod tests {
         assert_eq!(second.own_keys(), [x, y]);
         assert!(third.own_keys().is_empty());
         assert!(first.has_own(x) && !first.has_own(y));
+    }
+
+    #[test]
+    fn test_plain_get_leaves_other_lookups_to_the_general_path() {
+        let mut env = Env::new();
+        let (x, y, z) = (env.key("x"), env.key("y"), env.key("z"));
+        let proto = env.obj(ObjectKind::Ordinary);
+        let o = env.obj(ObjectKind::Ordinary);
+        assert!(o.set_prototype(Some(proto)));
+        assert!(o.define_own_property(x, data(1.0, false, false, false)));
+        assert!(proto.define_own_property(y, data(2.0, true, true, true)));
+        assert_eq!(o.plain_get(x), Some(num(1.0)));
+        assert_eq!(o.plain_get(y), Some(num(2.0)));
+        assert_eq!(o.plain_get(z), Some(Value::UNDEFINED));
+        let getter = PropertyDescriptor::accessor(Value::UNDEFINED, Value::UNDEFINED, true, true);
+        assert!(proto.define_own_property(z, getter));
+        assert_eq!(o.plain_get(z), None);
+        // An own property hides what is further up.
+        let date = env.obj(ObjectKind::Date(0.0));
+        assert!(proto.set_prototype(Some(date)));
+        assert_eq!(o.plain_get(y), Some(num(2.0)));
+        let missing = env.key("missing");
+        assert_eq!(o.plain_get(missing), None);
     }
 
     #[test]

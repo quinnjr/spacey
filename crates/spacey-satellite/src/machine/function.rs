@@ -66,12 +66,11 @@
 
 use std::fmt;
 use std::panic::AssertUnwindSafe;
-use std::rc::Rc;
-use std::sync::Arc;
 
 use crate::compiler::{FunctionTemplate, TemplateKind};
+use crate::machine::code::Code;
 use crate::machine::context::CommonKey;
-use crate::machine::interp::{Frame, LocalSlot, ScriptSource, VarCell};
+use crate::machine::interp::{Frame, LocalSlot, VarCell};
 use crate::machine::realm::Intrinsic;
 use crate::machine::scope::{HostFn, call_host};
 use crate::machine::{
@@ -223,13 +222,11 @@ pub(crate) enum NativeCode {
 pub(crate) enum FunctionImpl {
     /// A compiled function and the cells its captures resolved to.
     Script {
-        template: Arc<FunctionTemplate>,
+        code: Gc<Code>,
         captures: Box<[Gc<VarCell>]>,
         /// The `with` objects active where the function was created,
         /// innermost first (see `OpCode::WithBase`).
         withs: Box<[Gc<Object>]>,
-        /// The script the function was defined in, for error locations.
-        script: Rc<ScriptSource>,
         /// For an arrow function or direct eval code (see
         /// [`TemplateKind::has_lexical_new_target`]), the `new.target` of
         /// the frame that made it; `undefined` otherwise.
@@ -288,12 +285,13 @@ impl FunctionData {
         tracer.mark(self.realm);
         match &self.imp {
             FunctionImpl::Script {
+                code,
                 captures,
                 withs,
                 new_target,
                 home,
-                ..
             } => {
+                tracer.mark(*code);
                 for &cell in captures.iter() {
                     tracer.mark(cell);
                 }
@@ -390,7 +388,7 @@ pub(crate) enum Called {
 enum Target {
     /// A script function: its code, script and realm, and the `new.target`
     /// it recorded (see `FunctionImpl::Script`).
-    Script(Arc<FunctionTemplate>, Rc<ScriptSource>, Gc<Realm>, Value),
+    Script(Gc<Code>, Gc<Realm>, Value),
     Native(NativeCode, Gc<Realm>),
     Bound(Gc<Object>, Value, Box<[Value]>),
     /// A host object's `call` or `construct` hook, the class name and the
@@ -503,19 +501,12 @@ impl Context {
         })
     }
 
-    /// Instantiates `template` as a closure of the running frame (the
-    /// `Closure` instruction), with a fresh `prototype` object.
-    pub(crate) fn new_script_function(&mut self, template: &Arc<FunctionTemplate>) -> Gc<Object> {
-        self.new_closure(template, None)
-    }
-
     /// A closure of a module's `template` (see `machine::module`), whose
     /// captures are the module's binding `cells`.
     pub(crate) fn new_module_closure(
         &mut self,
-        template: &Arc<FunctionTemplate>,
+        template: Gc<Code>,
         cells: &[Gc<VarCell>],
-        script: Rc<ScriptSource>,
     ) -> Gc<Object> {
         let captures: Box<[Gc<VarCell>]> = template
             .captures
@@ -526,10 +517,9 @@ impl Context {
             })
             .collect();
         let imp = FunctionImpl::Script {
-            template: Arc::clone(template),
+            code: template,
             captures,
             withs: Box::new([]),
-            script,
             new_target: Value::UNDEFINED,
             home: None,
         };
@@ -540,13 +530,9 @@ impl Context {
         function
     }
 
-    /// [`Context::new_script_function`] for code from `script`, or from the
-    /// running frame's script when `None`.
-    pub(crate) fn new_closure(
-        &mut self,
-        template: &Arc<FunctionTemplate>,
-        script: Option<Rc<ScriptSource>>,
-    ) -> Gc<Object> {
+    /// Instantiates `template` as a closure of the running frame (the
+    /// `Closure` instruction), with a fresh `prototype` object.
+    pub(crate) fn new_closure(&mut self, template: Gc<Code>) -> Gc<Object> {
         let frame = self.vm.frames.last().expect("a running frame");
         let captures: Box<[Gc<VarCell>]> = template
             .captures
@@ -579,10 +565,9 @@ impl Context {
             Value::UNDEFINED
         };
         let imp = FunctionImpl::Script {
-            template: Arc::clone(template),
+            code: template,
             captures,
             withs: withs.into(),
-            script: script.unwrap_or_else(|| Rc::clone(&frame.script)),
             new_target,
             home: None,
         };
@@ -591,7 +576,7 @@ impl Context {
         let function = self.new_function_object(imp);
         let name = template.name.as_deref().unwrap_or("");
         if template.kind.is_constructor() && !template.kind.is_class_constructor() {
-            self.define_constructor_properties(function, name, template);
+            self.define_constructor_properties(function, name, &template);
             return function;
         }
         self.define_function_properties(function, name, template.length);
@@ -977,29 +962,23 @@ impl Context {
                 Some(callee) => match &*callee.kind() {
                     ObjectKind::Function(data) => match &data.imp {
                         // Only ordinary functions are constructors.
-                        FunctionImpl::Script { template, .. }
+                        FunctionImpl::Script { code: template, .. }
                             if construct && !template.kind.is_constructor() =>
                         {
                             None
                         }
                         // A class constructor needs `new` (ES2015 9.2.1
                         // step 2).
-                        FunctionImpl::Script { template, .. }
+                        FunctionImpl::Script { code: template, .. }
                             if !construct && template.kind.is_class_constructor() =>
                         {
                             return Err(self.throw_class_call(template.name.as_deref()));
                         }
                         FunctionImpl::Script {
-                            template,
-                            script,
+                            code,
                             new_target: lexical,
                             ..
-                        } => Some(Target::Script(
-                            Arc::clone(template),
-                            Rc::clone(script),
-                            data.realm,
-                            *lexical,
-                        )),
+                        } => Some(Target::Script(*code, data.realm, *lexical)),
                         FunctionImpl::Native {
                             constructor: false, ..
                         } if construct => None,
@@ -1140,7 +1119,7 @@ impl Context {
                     self.vm.stack.truncate(base);
                     return Ok(Called::Returned(result));
                 }
-                Target::Script(template, script, realm, lexical) => {
+                Target::Script(template, realm, lexical) => {
                     let frame_new_target = if construct {
                         let target = new_target.unwrap_or(callee);
                         // A derived constructor's `this` waits for `super()`.
@@ -1154,7 +1133,7 @@ impl Context {
                     } else {
                         Value::UNDEFINED
                     };
-                    self.enter_function(base, callee, template, script, construct, realm)?;
+                    self.enter_function(base, callee, template, construct, realm)?;
                     self.vm
                         .frames
                         .last_mut()
@@ -1303,8 +1282,7 @@ impl Context {
         &mut self,
         base: usize,
         callee: Gc<Object>,
-        template: Arc<FunctionTemplate>,
-        script: Rc<ScriptSource>,
+        template: Gc<Code>,
         construct: bool,
         realm: Gc<Realm>,
     ) -> JsResult<()> {
@@ -1343,8 +1321,7 @@ impl Context {
         }
         let uses_arguments = template.uses_arguments;
         self.vm.frames.push(Frame {
-            template,
-            script,
+            code: template,
             pc: 0,
             stack_base,
             locals_base,
@@ -1383,7 +1360,7 @@ impl Context {
         // An unmapped arguments object (ES2015 9.4.4.6), of strict code or
         // of a function whose parameters are not simple, has a poisoned
         // `callee` and `caller` (steps 7-8).
-        let strict = frame.template.strict || !frame.template.simple_parameters;
+        let strict = frame.code.strict || !frame.code.simple_parameters;
         let callee = frame.callee.expect("a function frame");
         let cells = (0..mapped)
             .map(|i| match self.vm.locals[locals_base + i] {
@@ -2027,7 +2004,7 @@ mod tests {
     fn native_caller_pc(cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
         // The calling frame's pc is the call instruction while it waits.
         let frame = cx.vm.frames.last().expect("a calling frame");
-        let op = frame.template.code.instructions[frame.pc].opcode;
+        let op = frame.code.code.instructions[frame.pc].opcode;
         Ok(Value::boolean(matches!(
             op,
             crate::compiler::OpCode::Call | crate::compiler::OpCode::CallMethod

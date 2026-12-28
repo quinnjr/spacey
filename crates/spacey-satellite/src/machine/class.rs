@@ -1,10 +1,10 @@
 //! The instructions of classes (ES2015 14.5) and `super` (12.3.5). See
 //! `docs/specs/2026-12-24-es2015-slice5-classes.md`.
 
-use crate::compiler::bytecode::{FunctionTemplate, Instruction, OpCode};
+use crate::compiler::bytecode::{Instruction, OpCode};
 use crate::machine::context::is_constructor;
 use crate::machine::function::{Called, FunctionImpl};
-use crate::machine::interp::{Flow, count_operand as count, describe_key_value, property_name};
+use crate::machine::interp::{Flow, count_operand as count, describe_key_value};
 use crate::machine::property::PropertyDescriptor;
 use crate::machine::realm::Intrinsic;
 use crate::machine::{Context, ErrorKind, Gc, JsResult, Object, ObjectKind, Value};
@@ -20,7 +20,7 @@ impl Context {
     #[inline(never)]
     pub(crate) fn step_class(
         &mut self,
-        template: &FunctionTemplate,
+        template: &crate::machine::code::Code,
         instruction: &Instruction,
     ) -> JsResult<Flow> {
         match instruction.opcode {
@@ -204,14 +204,14 @@ impl Context {
     /// as a static `prototype`, which is a `TypeError`.
     fn define_method(
         &mut self,
-        template: &FunctionTemplate,
+        template: &crate::machine::code::Code,
         instruction: &Instruction,
         descriptor: impl FnOnce(Value) -> PropertyDescriptor,
     ) -> JsResult<()> {
         let named = instruction.operand.is_some();
         let (object_depth, value_depth) = if named { (1, 0) } else { (2, 1) };
         let key = if named {
-            self.key(property_name(template, instruction))
+            template.key(self, crate::machine::interp::index_operand(instruction))
         } else {
             self.key_operand(0)?
         };
@@ -273,7 +273,7 @@ impl Context {
     pub(crate) fn pop_derived_frame(&mut self, value: Value) -> JsResult<Value> {
         let slot = self
             .current_frame()
-            .template
+            .code
             .this_slot
             .expect("a derived constructor");
         let this = self.load_local(slot);

@@ -105,7 +105,7 @@ pub(crate) fn is_constructor(v: Value) -> bool {
                 FunctionImpl::Native { constructor, .. } => return *constructor,
                 FunctionImpl::Bound { target, .. } => *target,
                 // Arrows and methods are not (ES2015 9.2.3 FunctionAllocate).
-                FunctionImpl::Script { template, .. } => return template.kind.is_constructor(),
+                FunctionImpl::Script { code, .. } => return code.kind.is_constructor(),
             },
             ObjectKind::Host(data) => return data.class().construct.is_some(),
             ObjectKind::Proxy(data) => return data.constructor,
@@ -936,6 +936,9 @@ impl Context {
         key: PropertyKey,
         receiver: Value,
     ) -> JsResult<Value> {
+        if let Some(v) = start.plain_get(key) {
+            return Ok(v);
+        }
         let mut cursor = Some(start);
         while let Some(o) = cursor {
             if let Some(parts) = proxy_parts(o) {

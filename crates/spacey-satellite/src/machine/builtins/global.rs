@@ -57,7 +57,7 @@ pub(crate) fn install(cx: &mut Context) {
 pub(crate) fn caller_origin(cx: &Context) -> (String, u32) {
     cx.vm.frames.last().map_or_else(
         || ("eval".to_owned(), 1),
-        |f| (f.script.name.clone(), f.line()),
+        |f| (f.code.script.name.clone(), f.line()),
     )
 }
 

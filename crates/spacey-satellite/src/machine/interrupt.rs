@@ -912,7 +912,8 @@ mod tests {
             assert_eq!(cx.interrupt.gc_deferred, 1);
             let before = cx.heap_live_count();
             cx.evaluate("gc();", &ORIGIN).unwrap();
-            assert_eq!(cx.heap_live_count(), before, "collection is deferred");
+            // Only the evaluated script's own code is new.
+            assert_eq!(cx.heap_live_count(), before + 1, "collection is deferred");
             true
         })));
         // As a built-in's loop asks.

@@ -75,6 +75,7 @@ use crate::Error;
 use crate::compiler::{
     Compiler, Constant, EvalScope, FunctionTemplate, Handler, Instruction, OpCode, Operand,
 };
+use crate::machine::code::{Code, Op};
 use crate::machine::collection_deferred;
 use crate::machine::context::{WellKnown, is_length_key};
 use crate::machine::convert::{f64_to_int32, f64_to_uint32, number_to_string};
@@ -237,9 +238,7 @@ pub(crate) enum LocalSlot {
 /// An activation of a function template (or of a script).
 pub(crate) struct Frame {
     /// The code being run.
-    pub(crate) template: Arc<FunctionTemplate>,
-    /// The script the code came from.
-    pub(crate) script: Rc<ScriptSource>,
+    pub(crate) code: Gc<Code>,
     /// The instruction being executed: for the top frame, the current one;
     /// for a frame below it, the call it waits on (it resumes at `pc + 1`).
     pub(crate) pc: usize,
@@ -290,6 +289,7 @@ pub(crate) struct Frame {
 impl Frame {
     /// Marks the values the frame holds outside the stack and locals.
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
+        tracer.mark(self.code);
         tracer.mark(self.caller_realm);
         tracer.mark_value(self.this);
         tracer.mark_value(self.exception);
@@ -307,7 +307,7 @@ impl Frame {
 
     /// The absolute source line of the instruction at `pc`.
     pub(crate) fn line(&self) -> u32 {
-        self.script.absolute_line(self.template.line_at(self.pc))
+        self.code.script.absolute_line(self.code.line_at(self.pc))
     }
 }
 
@@ -423,7 +423,7 @@ fn operand(instruction: &Instruction) -> &Operand {
 }
 
 /// The index operand of a `Constant`, `Local` or `Property` instruction.
-fn index_operand(instruction: &Instruction) -> usize {
+pub(crate) fn index_operand(instruction: &Instruction) -> usize {
     match *operand(instruction) {
         Operand::Local(i) => usize::from(i),
         Operand::Constant(i) | Operand::Property(i) => {
@@ -635,7 +635,8 @@ impl Context {
             text: source.into(),
         });
         let entry = self.vm.frames.len();
-        self.push_frame(template, script);
+        let code = self.heap.alloc(Code::new(template, script));
+        self.push_frame(code);
         let result = self.run(entry);
         self.leave_rust_call();
         result
@@ -719,7 +720,10 @@ impl Context {
             line,
             text: source.into(),
         });
-        let closure = self.new_closure(&template, Some(script));
+        let closure = {
+            let code = self.heap.alloc(Code::new(template, script));
+            self.new_closure(code)
+        };
         let this = self.current_frame().this;
         self.call(Value::object(closure), this, &[])
     }
@@ -728,7 +732,7 @@ impl Context {
     /// callee is the realm's `eval`, otherwise `Call` or `CallMethod`.
     fn op_call_eval(
         &mut self,
-        template: &FunctionTemplate,
+        template: &Code,
         instruction: &Instruction,
         method: bool,
     ) -> JsResult<Flow> {
@@ -787,7 +791,7 @@ impl Context {
     /// `StoreEvalVar` (`op`).
     fn eval_var_object(
         &mut self,
-        template: &FunctionTemplate,
+        template: &Code,
         instruction: &Instruction,
         op: &str,
     ) -> (Gc<Object>, PropertyKey) {
@@ -810,11 +814,7 @@ impl Context {
         (object, key)
     }
 
-    fn op_declare_eval_var(
-        &mut self,
-        template: &FunctionTemplate,
-        instruction: &Instruction,
-    ) -> JsResult<()> {
+    fn op_declare_eval_var(&mut self, template: &Code, instruction: &Instruction) -> JsResult<()> {
         let (object, key) = self.eval_var_object(template, instruction, "DeclareEvalVar");
         if !self.has_own_property(object, key)? {
             let desc = PropertyDescriptor::data(Value::UNDEFINED, true, true, true);
@@ -826,11 +826,11 @@ impl Context {
     /// Pushes a script frame for `template` from `script`, running in the
     /// current realm with its global object as `this` and every local
     /// `undefined`; captured locals get fresh cells.
-    pub(crate) fn push_frame(&mut self, template: Arc<FunctionTemplate>, script: Rc<ScriptSource>) {
+    pub(crate) fn push_frame(&mut self, code: Gc<Code>) {
         let stack_base = self.vm.stack.len();
         let locals_base = self.vm.locals.len();
-        for slot in 0..template.local_count {
-            let local = if template.captured_locals.binary_search(&slot).is_ok() {
+        for slot in 0..code.local_count {
+            let local = if code.captured_locals.binary_search(&slot).is_ok() {
                 // Allocation never collects, and the cell is rooted at once.
                 LocalSlot::Cell(self.heap.alloc(VarCell::new(Value::UNDEFINED)))
             } else {
@@ -839,8 +839,7 @@ impl Context {
             self.vm.locals.push(local);
         }
         self.vm.frames.push(Frame {
-            template,
-            script,
+            code,
             pc: 0,
             stack_base,
             locals_base,
@@ -885,9 +884,7 @@ impl Context {
     /// caller pushed the frame to run.
     pub(crate) fn run(&mut self, entry: usize) -> JsResult<Value> {
         let frame = self.current_frame();
-        let template = Arc::clone(&frame.template);
-        let pc = frame.pc;
-        self.run_loop(entry, template, pc)
+        self.run_loop(entry, frame.code, frame.pc)
     }
 
     /// [`Context::run`] for a generator frame just resumed on top, taking
@@ -897,72 +894,204 @@ impl Context {
     #[inline(never)]
     pub(crate) fn run_resumed(&mut self, entry: usize, start: JsResult<Flow>) -> JsResult<Value> {
         let frame = self.current_frame();
-        let mut template = Arc::clone(&frame.template);
+        let mut code = frame.code;
         let mut pc = frame.pc;
-        if let Some(done) = self.continue_slow(entry, start, &mut template, &mut pc) {
+        if let Some(done) = self.continue_slow(entry, start, &mut code, &mut pc) {
             return done;
         }
-        self.run_loop(entry, template, pc)
+        self.run_loop(entry, code, pc)
     }
 
-    /// The loop of [`Context::run`], from `pc` of `template` in the top
-    /// frame.
-    #[inline(always)]
-    fn run_loop(
-        &mut self,
-        entry: usize,
-        mut template: Arc<FunctionTemplate>,
-        mut pc: usize,
-    ) -> JsResult<Value> {
+    /// The loop of [`Context::run`], from `pc` of `code` in the top frame.
+    fn run_loop(&mut self, entry: usize, mut code: Gc<Code>, mut pc: usize) -> JsResult<Value> {
         loop {
-            // Kept current so that code re-entered from this instruction
-            // (and the unwinder) sees where every frame is.
-            self.vm.frames.last_mut().expect("a running frame").pc = pc;
-            let instruction = template
-                .code
-                .instructions
-                .get(pc)
-                .expect("code ends with Halt or Return");
-            let flow = match self.step(&template, instruction) {
-                // Backward jumps and entries into functions are safepoints:
-                // everything live is in a frame, a local or on the stack.
-                Ok(Flow::Jump(target)) if target <= pc => self
-                    .safepoint()
-                    .and_then(|()| self.poll_interrupt())
-                    .map(|()| Flow::Jump(target)),
-                Ok(Flow::Enter) => self
-                    .safepoint()
-                    .and_then(|()| self.poll_interrupt())
-                    .map(|()| Flow::Enter),
-                other => other,
-            };
-            match flow {
-                Ok(Flow::Next) => pc += 1,
-                Ok(Flow::Jump(target)) => pc = target,
-                Ok(Flow::Enter) => {
-                    template = Arc::clone(&self.current_frame().template);
-                    pc = 0;
+            // The instructions of one activation, until another continues.
+            let current = code;
+            let ops = current.ops();
+            let locals = self.current_frame().locals_base;
+            loop {
+                let op = *ops.get(pc).expect("code ends with Halt or Return");
+                if self.step_fast(op, &current, locals, &mut pc) {
+                    continue;
                 }
-                Err(Thrown) => {
-                    let Some(target) = self.unwind(entry) else {
-                        return Err(Thrown);
-                    };
-                    template = Arc::clone(&self.current_frame().template);
-                    pc = target;
-                }
-                // Returns, generators and the end of the script, out of
-                // line, keeping this frame, which every call from native
-                // code repeats, small.
-                flow => {
-                    if let Some(done) = self.continue_slow(entry, flow, &mut template, &mut pc) {
-                        return done;
+                // Kept current so that code re-entered from this instruction
+                // (and the unwinder) sees where every frame is.
+                self.vm.frames.last_mut().expect("a running frame").pc = pc;
+                let flow = match op.code {
+                    OpCode::Jump | OpCode::JumpIfFalse | OpCode::JumpIfTrue => {
+                        // `step_fast` left the jump: it goes backward.
+                        Ok(Flow::Jump(op.index()))
+                    }
+                    _ => self.step(&current, &current.code.instructions[pc]),
+                };
+                let flow = match flow {
+                    // Backward jumps and entries into functions are safepoints:
+                    // everything live is in a frame, a local or on the stack.
+                    Ok(Flow::Jump(target)) if target <= pc => self
+                        .safepoint()
+                        .and_then(|()| self.poll_interrupt())
+                        .map(|()| Flow::Jump(target)),
+                    Ok(Flow::Enter) => self
+                        .safepoint()
+                        .and_then(|()| self.poll_interrupt())
+                        .map(|()| Flow::Enter),
+                    other => other,
+                };
+                match flow {
+                    Ok(Flow::Next) => pc += 1,
+                    Ok(Flow::Jump(target)) => pc = target,
+                    Ok(Flow::Enter) => {
+                        code = self.current_frame().code;
+                        pc = 0;
+                        break;
+                    }
+                    // Returns, exceptions, generators and the end of the
+                    // script, out of line, keeping this frame, which every
+                    // call from native code repeats, small.
+                    flow => {
+                        if let Some(done) = self.continue_slow(entry, flow, &mut code, &mut pc) {
+                            return done;
+                        }
+                        break;
                     }
                 }
             }
         }
     }
 
-    /// Acts on the outcome `flow` of the instruction at `pc` of `template`,
+    /// Runs `op`, the instruction at `pc` of `code`, if it is a common one
+    /// on operands that need no conversion, and moves `pc` past it. Returns
+    /// whether it did; otherwise nothing has changed, except that a
+    /// conditional jump taken backward has popped its operand. What runs
+    /// here can neither throw, call, collect nor look at the frame's `pc`.
+    #[inline(always)]
+    fn step_fast(&mut self, op: Op, code: &Code, locals: usize, pc: &mut usize) -> bool {
+        /// The top two operands, if both are numbers.
+        macro_rules! numbers {
+            () => {{
+                let (Some(a), Some(b)) = (self.peek(1).as_number(), self.peek(0).as_number())
+                else {
+                    return false;
+                };
+                (a, b)
+            }};
+        }
+        macro_rules! binary {
+            ($result:expr) => {{
+                let result = $result;
+                self.vm.stack.pop();
+                self.set_peek(0, result);
+            }};
+        }
+        match op.code {
+            OpCode::LoadLocal => {
+                let v = match self.vm.locals[locals + op.index()] {
+                    LocalSlot::Value(v) => v,
+                    LocalSlot::Cell(cell) => cell.get(),
+                };
+                self.push(v);
+            }
+            OpCode::StoreLocal => {
+                let v = self.pop();
+                match &mut self.vm.locals[locals + op.index()] {
+                    LocalSlot::Value(slot) => *slot = v,
+                    LocalSlot::Cell(cell) => cell.set(v),
+                }
+            }
+            OpCode::LoadConst => match code.value(self, op.index()) {
+                Some(v) => self.push(v),
+                None => return false,
+            },
+            OpCode::LoadUndefined => self.push(Value::UNDEFINED),
+            OpCode::LoadNull => self.push(Value::NULL),
+            OpCode::LoadTrue => self.push(Value::TRUE),
+            OpCode::LoadFalse => self.push(Value::FALSE),
+            OpCode::Pop => {
+                self.pop();
+            }
+            OpCode::Dup => self.push(self.peek(0)),
+            OpCode::Add => {
+                let (a, b) = numbers!();
+                binary!(Value::number(a + b));
+            }
+            OpCode::Sub => {
+                let (a, b) = numbers!();
+                binary!(Value::number(a - b));
+            }
+            OpCode::Mul => {
+                let (a, b) = numbers!();
+                binary!(Value::number(a * b));
+            }
+            OpCode::Div => {
+                let (a, b) = numbers!();
+                binary!(Value::number(a / b));
+            }
+            OpCode::Lt => {
+                let (a, b) = numbers!();
+                binary!(Value::boolean(a < b));
+            }
+            OpCode::Le => {
+                let (a, b) = numbers!();
+                binary!(Value::boolean(a <= b));
+            }
+            OpCode::Gt => {
+                let (a, b) = numbers!();
+                binary!(Value::boolean(a > b));
+            }
+            OpCode::Ge => {
+                let (a, b) = numbers!();
+                binary!(Value::boolean(a >= b));
+            }
+            OpCode::BitAnd => {
+                let (a, b) = numbers!();
+                binary!(Value::number(f64::from(f64_to_int32(a) & f64_to_int32(b))));
+            }
+            OpCode::BitOr => {
+                let (a, b) = numbers!();
+                binary!(Value::number(f64::from(f64_to_int32(a) | f64_to_int32(b))));
+            }
+            OpCode::StrictEq | OpCode::StrictNe => {
+                let (a, b) = (self.peek(1), self.peek(0));
+                let equal = self.strict_equals(a, b);
+                binary!(Value::boolean(equal == (op.code == OpCode::StrictEq)));
+            }
+            // An operand already converted.
+            OpCode::ToNumber if self.peek(0).is_number() => {}
+            OpCode::Jump => {
+                if op.index() <= *pc {
+                    return false;
+                }
+                *pc = op.index();
+                return true;
+            }
+            OpCode::JumpIfFalse | OpCode::JumpIfTrue => {
+                let v = self.pop();
+                let truth = v.as_boolean().unwrap_or_else(|| self.to_boolean(v));
+                if truth == (op.code == OpCode::JumpIfTrue) {
+                    if op.index() <= *pc {
+                        return false;
+                    }
+                    *pc = op.index();
+                    return true;
+                }
+            }
+            OpCode::LoadThis => self.push(self.current_frame().this),
+            OpCode::LoadUpvalue => {
+                let v = self.upvalue(op.index()).get();
+                self.push(v);
+            }
+            OpCode::StoreUpvalue => {
+                let v = self.pop();
+                self.upvalue(op.index()).set(v);
+            }
+            OpCode::Nop => {}
+            _ => return false,
+        }
+        *pc += 1;
+        true
+    }
+
+    /// Acts on the outcome `flow` of the instruction at `pc` of `code`,
     /// moving both to what runs next, or returns the result of the run
     /// that `entry` began when it ends.
     #[inline(never)]
@@ -970,20 +1099,20 @@ impl Context {
         &mut self,
         entry: usize,
         flow: JsResult<Flow>,
-        template: &mut Arc<FunctionTemplate>,
+        code: &mut Gc<Code>,
         pc: &mut usize,
     ) -> Option<JsResult<Value>> {
         match flow {
             Ok(Flow::Next) => *pc += 1,
             Ok(Flow::Jump(target)) => *pc = target,
             Ok(Flow::Enter) => {
-                *template = Arc::clone(&self.current_frame().template);
+                *code = self.current_frame().code;
                 *pc = 0;
             }
             Ok(Flow::Return) => {
                 let mut value = self.pop();
-                if self.current_frame().template.is_async {
-                    return self.return_async(entry, value, template, pc);
+                if self.current_frame().code.is_async {
+                    return self.return_async(entry, value, code, pc);
                 }
                 if self.current_frame().generator.is_some() {
                     // A generator's return is its last result (ES2015
@@ -993,9 +1122,9 @@ impl Context {
                         self, value, true,
                     ));
                 }
-                if self.current_frame().template.this_slot.is_some() {
+                if self.current_frame().code.this_slot.is_some() {
                     // A derived constructor, whose `this` is a local.
-                    return self.return_derived(entry, value, template, pc);
+                    return self.return_derived(entry, value, code, pc);
                 }
                 let frame = self.pop_frame();
                 let value = if frame.construct && !value.is_object() {
@@ -1003,17 +1132,17 @@ impl Context {
                 } else {
                     value
                 };
-                return self.return_to_caller(entry, value, template, pc);
+                return self.return_to_caller(entry, value, code, pc);
             }
             Ok(Flow::Switch) => {
                 // A generator was resumed above the running frame.
                 let frame = self.current_frame();
-                *template = Arc::clone(&frame.template);
+                *code = frame.code;
                 *pc = frame.pc;
             }
             Ok(Flow::Suspend(value)) => {
                 // The frame is gone, as after a return.
-                return self.return_to_caller(entry, value, template, pc);
+                return self.return_to_caller(entry, value, code, pc);
             }
             Ok(Flow::Halt) => {
                 let frame = self.current_frame();
@@ -1030,7 +1159,7 @@ impl Context {
                 let Some(target) = self.unwind(entry) else {
                     return Some(Err(Thrown));
                 };
-                *template = Arc::clone(&self.current_frame().template);
+                *code = self.current_frame().code;
                 *pc = target;
             }
         }
@@ -1044,12 +1173,12 @@ impl Context {
         &mut self,
         entry: usize,
         value: Value,
-        template: &mut Arc<FunctionTemplate>,
+        code: &mut Gc<Code>,
         pc: &mut usize,
     ) -> Option<JsResult<Value>> {
         match self.async_return(value) {
-            Ok(promise) => self.return_to_caller(entry, promise, template, pc),
-            Err(thrown) => self.continue_slow(entry, Err(thrown), template, pc),
+            Ok(promise) => self.return_to_caller(entry, promise, code, pc),
+            Err(thrown) => self.continue_slow(entry, Err(thrown), code, pc),
         }
     }
 
@@ -1060,12 +1189,12 @@ impl Context {
         &mut self,
         entry: usize,
         value: Value,
-        template: &mut Arc<FunctionTemplate>,
+        code: &mut Gc<Code>,
         pc: &mut usize,
     ) -> Option<JsResult<Value>> {
         match self.pop_derived_frame(value) {
-            Ok(value) => self.return_to_caller(entry, value, template, pc),
-            Err(thrown) => self.continue_slow(entry, Err(thrown), template, pc),
+            Ok(value) => self.return_to_caller(entry, value, code, pc),
+            Err(thrown) => self.continue_slow(entry, Err(thrown), code, pc),
         }
     }
 
@@ -1077,7 +1206,7 @@ impl Context {
         &mut self,
         entry: usize,
         value: Value,
-        template: &mut Arc<FunctionTemplate>,
+        code: &mut Gc<Code>,
         pc: &mut usize,
     ) -> Option<JsResult<Value>> {
         if self.vm.frames.len() == entry {
@@ -1085,7 +1214,7 @@ impl Context {
         }
         self.push(value);
         let caller = self.current_frame();
-        *template = Arc::clone(&caller.template);
+        *code = caller.code;
         *pc = caller.pc + 1;
         None
     }
@@ -1108,7 +1237,7 @@ impl Context {
                 let frame = self.current_frame();
                 let pc = frame.pc;
                 let handler = frame
-                    .template
+                    .code
                     .code
                     .handlers
                     .iter()
@@ -1343,13 +1472,13 @@ impl Context {
         {
             let line = frame.line();
             if i == 0 {
-                data.origin.clone_from(&frame.script.name);
+                data.origin.clone_from(&frame.code.script.name);
                 data.line = line;
             } else {
                 data.stack.push('\n');
             }
-            let name = frame.template.name.as_deref().unwrap_or("");
-            let _ = write!(data.stack, "{name}@{}:{line}", frame.script.name);
+            let name = frame.code.name.as_deref().unwrap_or("");
+            let _ = write!(data.stack, "{name}@{}:{line}", frame.code.script.name);
         }
         data
     }
@@ -1472,11 +1601,7 @@ impl Context {
     }
 
     /// Executes one instruction of the top frame.
-    fn step(
-        &mut self,
-        template: &Arc<FunctionTemplate>,
-        instruction: &Instruction,
-    ) -> JsResult<Flow> {
+    fn step(&mut self, template: &Code, instruction: &Instruction) -> JsResult<Flow> {
         let op = instruction.opcode;
         match op {
             OpCode::LoadConst => {
@@ -1569,13 +1694,18 @@ impl Context {
             }
             OpCode::LoadGlobal => {
                 let name = property_name(template, instruction);
-                let key = self.key(name);
+                let key = template.key(self, index_operand(instruction));
                 if let Some(lexical) = self.realm.lexical(key) {
                     let v = self.initialized(lexical.cell.get(), name)?;
                     self.push(v);
                     return Ok(Flow::Next);
                 }
                 let global = self.global();
+                // Own properties of a global come before any hook of its.
+                if let Some(v) = global.own_data_value(key) {
+                    self.push(v);
+                    return Ok(Flow::Next);
+                }
                 if !self.has(global, key)? {
                     let message = format!("{name} is not defined");
                     return Err(self.throw_error(ErrorKind::Reference, &message));
@@ -1586,7 +1716,7 @@ impl Context {
             OpCode::StoreGlobal => self.op_store_global(template, instruction)?,
             OpCode::TypeOfGlobal => {
                 let name = property_name(template, instruction);
-                let key = self.key(name);
+                let key = template.key(self, index_operand(instruction));
                 let global = self.global();
                 let type_name = if let Some(lexical) = self.realm.lexical(key) {
                     let v = self.initialized(lexical.cell.get(), name)?;
@@ -1601,7 +1731,7 @@ impl Context {
                 self.push(Value::string(s));
             }
             OpCode::DeleteGlobal => {
-                let key = self.key(property_name(template, instruction));
+                let key = template.key(self, index_operand(instruction));
                 let deleted = if self.realm.lexical(key).is_some() {
                     false
                 } else {
@@ -1624,8 +1754,7 @@ impl Context {
             }
             OpCode::DeclareGlobals => self.op_declare_globals(template, instruction)?,
             OpCode::InitGlobalLex => {
-                let name = property_name(template, instruction);
-                let key = self.key(name);
+                let key = template.key(self, index_operand(instruction));
                 let lexical = self
                     .realm
                     .lexical(key)
@@ -1705,12 +1834,8 @@ impl Context {
             }
             OpCode::Return => return Ok(self.op_return(template)),
             OpCode::Closure => {
-                let Constant::Function(function) =
-                    &template.code.constants[index_operand(instruction)]
-                else {
-                    panic!("Closure names a function constant");
-                };
-                let f = self.new_script_function(function);
+                let function = template.function(self, index_operand(instruction));
+                let f = self.new_closure(function);
                 self.push(Value::object(f));
             }
             OpCode::LoadCallee => {
@@ -1991,20 +2116,22 @@ impl Context {
         }
     }
 
-    fn load_constant(&mut self, template: &Arc<FunctionTemplate>, index: usize) -> JsResult<Value> {
+    fn load_constant(&mut self, template: &Code, index: usize) -> JsResult<Value> {
         match &template.code.constants[index] {
-            Constant::Number(n) => Ok(Value::number(*n)),
-            Constant::String(s) => Ok(Value::string(self.intern(s))),
-            Constant::StringUnits(units) => Ok(Value::string(self.intern_units(units))),
+            Constant::Number(_) | Constant::String(_) | Constant::StringUnits(_) => Ok(template
+                .value(self, index)
+                .expect("numbers and strings are cached")),
             Constant::BigInt(digits) => match digits.parse::<num_bigint::BigInt>() {
                 Ok(n) => Ok(Value::bigint(
                     self.heap.alloc(crate::machine::BigInt::new(n)),
                 )),
                 Err(_) => Err(self.throw_error(ErrorKind::Syntax, "Invalid BigInt literal")),
             },
-            Constant::RegExp { .. } => {
-                crate::machine::builtins::regexp::regexp_from_literal(self, template, index)
-            }
+            Constant::RegExp { .. } => crate::machine::builtins::regexp::regexp_from_literal(
+                self,
+                template.template(),
+                index,
+            ),
             Constant::Function(_) => Err(self.throw_named_error(
                 "InternalError",
                 "LoadConst of a function constant; functions are made by Closure",
@@ -2028,13 +2155,9 @@ impl Context {
     /// constant `index` of `template` (ES2015 12.2.9.3 GetTemplateObject):
     /// made the first time the site is evaluated in this realm, the same
     /// object each time after.
-    fn template_object(
-        &mut self,
-        template: &Arc<FunctionTemplate>,
-        index: usize,
-    ) -> JsResult<Gc<Object>> {
+    fn template_object(&mut self, template: &Code, index: usize) -> JsResult<Gc<Object>> {
         let index32 = u32::try_from(index).expect("constant indices fit u32");
-        if let Some(object) = self.realm.template_object(template, index32) {
+        if let Some(object) = self.realm.template_object(template.template(), index32) {
             return Ok(object);
         }
         let Constant::Template(strings) = &template.code.constants[index] else {
@@ -2073,7 +2196,8 @@ impl Context {
             );
             debug_assert!(defined, "a fresh array accepts `raw`");
             crate::machine::builtins::object::set_integrity(cx, object, true)?;
-            cx.realm.set_template_object(template, index32, object);
+            cx.realm
+                .set_template_object(template.template(), index32, object);
             Ok(object)
         })
     }
@@ -2081,11 +2205,7 @@ impl Context {
     /// `SetFunctionName` (ES2015 9.2.11): `[key, f] -> [key, f]`, names `f`
     /// after the property key `key`, with the prefix of the operand, if
     /// any.
-    fn op_set_function_name(
-        &mut self,
-        template: &FunctionTemplate,
-        instruction: &Instruction,
-    ) -> JsResult<()> {
+    fn op_set_function_name(&mut self, template: &Code, instruction: &Instruction) -> JsResult<()> {
         let key = self.peek(1);
         let function = self
             .peek(0)
@@ -2209,13 +2329,9 @@ impl Context {
 
     /// `StoreGlobal`: `[value] -> []`.
     #[inline]
-    fn op_store_global(
-        &mut self,
-        template: &FunctionTemplate,
-        instruction: &Instruction,
-    ) -> JsResult<()> {
+    fn op_store_global(&mut self, template: &Code, instruction: &Instruction) -> JsResult<()> {
         let name = property_name(template, instruction);
-        let key = self.key(name);
+        let key = template.key(self, index_operand(instruction));
         if let Some(lexical) = self.realm.lexical(key) {
             self.initialized(lexical.cell.get(), name)?;
             if lexical.constant {
@@ -2243,11 +2359,7 @@ impl Context {
     /// `DeclareGlobals`: checks the global declarations of script or eval
     /// code against the realm, then instantiates them (ES2015 15.1.8,
     /// 18.2.1.2).
-    fn op_declare_globals(
-        &mut self,
-        template: &FunctionTemplate,
-        instruction: &Instruction,
-    ) -> JsResult<()> {
+    fn op_declare_globals(&mut self, template: &Code, instruction: &Instruction) -> JsResult<()> {
         let Constant::GlobalDeclarations(decls) =
             &template.code.constants[index_operand(instruction)]
         else {
@@ -2518,11 +2630,7 @@ impl Context {
 
     /// `GetProperty`: `[obj] -> [v]` with a name operand, `[obj, key] ->
     /// [v]` without.
-    fn op_get_property(
-        &mut self,
-        template: &FunctionTemplate,
-        instruction: &Instruction,
-    ) -> JsResult<()> {
+    fn op_get_property(&mut self, template: &Code, instruction: &Instruction) -> JsResult<()> {
         let named = instruction.operand.is_some();
         let base_depth = usize::from(!named);
         let base = self.peek(base_depth);
@@ -2536,7 +2644,7 @@ impl Context {
             return Err(self.throw_error(ErrorKind::Type, &message));
         }
         let key = if named {
-            self.key(property_name(template, instruction))
+            template.key(self, index_operand(instruction))
         } else {
             self.key_operand(0)?
         };
@@ -2548,11 +2656,7 @@ impl Context {
 
     /// `SetProperty`: `[obj, value] -> [value]` with a name operand,
     /// `[obj, value, key] -> [value]` without.
-    fn op_set_property(
-        &mut self,
-        template: &FunctionTemplate,
-        instruction: &Instruction,
-    ) -> JsResult<()> {
+    fn op_set_property(&mut self, template: &Code, instruction: &Instruction) -> JsResult<()> {
         let named = instruction.operand.is_some();
         let (base_depth, value_depth) = if named { (1, 0) } else { (2, 1) };
         let base = self.peek(base_depth);
@@ -2566,7 +2670,7 @@ impl Context {
             return Err(self.throw_error(ErrorKind::Type, &message));
         }
         let key = if named {
-            self.key(property_name(template, instruction))
+            template.key(self, index_operand(instruction))
         } else {
             self.key_operand(0)?
         };
@@ -2659,11 +2763,7 @@ impl Context {
     /// `DeleteProperty` (ES3 11.4.1): `[obj] -> [bool]` with a name operand,
     /// `[obj, key] -> [bool]` without. A primitive base is converted to an
     /// object; in strict code a refused deletion throws a `TypeError`.
-    fn op_delete_property(
-        &mut self,
-        template: &FunctionTemplate,
-        instruction: &Instruction,
-    ) -> JsResult<()> {
+    fn op_delete_property(&mut self, template: &Code, instruction: &Instruction) -> JsResult<()> {
         let named = instruction.operand.is_some();
         let base_depth = usize::from(!named);
         let base = self.peek(base_depth);
@@ -2680,7 +2780,7 @@ impl Context {
             return Err(self.throw_error(ErrorKind::Type, &message));
         }
         let key = if named {
-            self.key(property_name(template, instruction))
+            template.key(self, index_operand(instruction))
         } else {
             self.key_operand(0)?
         };
@@ -2703,14 +2803,14 @@ impl Context {
     /// object literal being built.
     fn op_define_field(
         &mut self,
-        template: &FunctionTemplate,
+        template: &Code,
         instruction: &Instruction,
         descriptor: impl FnOnce(Value) -> PropertyDescriptor,
     ) -> JsResult<()> {
         let named = instruction.operand.is_some();
         let (object_depth, value_depth) = if named { (1, 0) } else { (2, 1) };
         let key = if named {
-            self.key(property_name(template, instruction))
+            template.key(self, index_operand(instruction))
         } else {
             self.key_operand(0)?
         };
@@ -2749,11 +2849,7 @@ impl Context {
     /// `WithBase { name, count }`: pushes the first of the first `count`
     /// objects of the running frame's with chain that has `name`, or
     /// `undefined`.
-    fn op_with_base(
-        &mut self,
-        template: &FunctionTemplate,
-        instruction: &Instruction,
-    ) -> JsResult<()> {
+    fn op_with_base(&mut self, template: &Code, instruction: &Instruction) -> JsResult<()> {
         let Operand::With { name, count } = *operand(instruction) else {
             panic!("WithBase has operand {:?}", instruction.operand);
         };
@@ -3633,13 +3729,14 @@ pub(crate) mod tests {
             line: 1,
             text: "".into(),
         });
-        cx.push_frame(std::sync::Arc::new(template), script);
+        let code = cx.heap.alloc(Code::new(Arc::new(template), script));
+        cx.push_frame(code);
         let o = cx.new_object();
         cx.vm.stack.push(Value::object(o));
         cx.store_local(0, Value::object(o));
         cx.collect_garbage();
-        // The object and the cell of the captured local are both alive.
-        assert_eq!(cx.heap_live_count(), base + 2);
+        // The object, the cell of the captured local and the code are alive.
+        assert_eq!(cx.heap_live_count(), base + 3);
         cx.vm.stack.pop();
         cx.collect_garbage();
         assert_eq!(cx.load_local(0), Value::object(o));

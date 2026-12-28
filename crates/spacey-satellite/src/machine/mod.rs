@@ -63,6 +63,7 @@
 pub(crate) mod bigint;
 pub(crate) mod builtins;
 pub(crate) mod class;
+pub(crate) mod code;
 pub(crate) mod collection;
 pub(crate) mod context;
 pub(crate) mod convert;

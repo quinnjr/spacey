@@ -19,6 +19,7 @@ use std::sync::Arc;
 use crate::ast::{ExportEntry, ImportEntry, ImportName, Module};
 use crate::compiler::{Compiler, FunctionTemplate, ModuleBindingKind};
 use crate::machine::builtins::regexp::check_literals;
+use crate::machine::code::Code;
 use crate::machine::heap::{Gc, Trace, Tracer};
 use crate::machine::host::HostClass;
 use crate::machine::interp::{ScriptSource, VarCell, compile_error_message};
@@ -666,7 +667,8 @@ impl Context {
                     Rc::clone(&r.script),
                 )
             });
-            let closure = self.new_module_closure(&template, &cells, script);
+            let code = self.heap.alloc(Code::new(template, script));
+            let closure = self.new_module_closure(code, &cells);
             self.call(Value::object(closure), Value::UNDEFINED, &[])?;
             with_record_mut(m, |r| r.status = Status::Linked);
         }
@@ -968,7 +970,8 @@ impl Context {
         let (template, cells, script) = with_record(m, |r| {
             (Arc::clone(&r.body), r.cells.clone(), Rc::clone(&r.script))
         });
-        let closure = self.new_module_closure(&template, &cells, script);
+        let code = self.heap.alloc(Code::new(template, script));
+        let closure = self.new_module_closure(code, &cells);
         self.call(Value::object(closure), Value::UNDEFINED, &[])?;
         stack[position].1 = true;
         // The first module of a cycle finishes the whole cycle.
