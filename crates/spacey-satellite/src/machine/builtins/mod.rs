@@ -293,7 +293,7 @@ pub(crate) fn species_constructor(
     default: Gc<Object>,
 ) -> JsResult<Value> {
     cx.root_scope(|cx| {
-        let key = cx.key("constructor");
+        let key = cx.common_key(crate::machine::context::CommonKey::Constructor);
         let c = cx.get(o, key)?;
         if c.is_undefined() {
             return Ok(Value::object(default));

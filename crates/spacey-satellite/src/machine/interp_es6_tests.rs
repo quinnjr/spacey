@@ -2840,3 +2840,210 @@ fn test_termination_in_an_async_resumption_leaves_nothing_behind() {
         "a terminated async function's promise stays pending"
     );
 }
+
+/// What `script` logs with the built-in promise steps run directly, and with
+/// a `then` of script's own around the built-in one, which rules that out.
+fn both_ways(script: &str) -> [String; 2] {
+    [
+        "",
+        "var then = Promise.prototype.then; \
+          Promise.prototype.then = function (f, r) { return then.call(this, f, r); };",
+    ]
+    .map(|setup| {
+        after_jobs(
+            &format!("var log = []; {setup} {script}"),
+            "log.join();",
+            true,
+        )
+    })
+}
+
+#[test]
+fn test_promises_settled_directly_keep_the_order_of_jobs() {
+    // Following a promise takes two more jobs than a value, and an element
+    // of `all` one, whether or not script could see the functions.
+    let script = "function count(n) { log.push(n); return n + 1; } \
+        Promise.resolve(1).then(count).then(count).then(count).then(count).then(count); \
+        Promise.resolve().then(function () { return Promise.resolve('v'); }) \
+            .then(function (v) { log.push(v); }); \
+        Promise.all(['a', Promise.resolve('b')]) \
+            .then(function (v) { return v; }).then(function (v) { log.push('all:' + v.join('+')); }); \
+        Promise.race([Promise.resolve('a'), 'b']) \
+            .then().then().then(function (v) { log.push('race:' + v); });";
+    let [direct, seen] = both_ways(script);
+    assert_eq!(direct, seen);
+    // The order V8 gives.
+    assert_eq!(direct, "1,2,3,all:a+b,4,v,race:a,5");
+}
+
+#[test]
+fn test_promise_combinators_settle_once() {
+    let [direct, seen] = both_ways(
+        "Promise.all([Promise.reject(1), Promise.reject(2), 3]) \
+             .then(function () { log.push('no'); }, function (e) { log.push('all:' + e); }); \
+         Promise.race([Promise.reject(4), 5, Promise.reject(6)]) \
+             .then(function () { log.push('no'); }, function (e) { log.push('race:' + e); }); \
+         var early = { then: function (f) { f('early'); f('twice'); } }; \
+         Promise.resolve = function (x) { return x; }; \
+         Promise.race([early, early, new Promise(function (f) { f('late'); })]) \
+             .then(function (v) { log.push(v); }); \
+         Promise.all([early, new Promise(function (f) { f('late'); })]) \
+             .then(function (v) { log.push(v.join('+')); });",
+    );
+    let sorted = |s: &str| {
+        let mut parts: Vec<_> = s.split(',').map(str::to_owned).collect();
+        parts.sort();
+        parts.join(",")
+    };
+    assert_eq!(direct, seen);
+    assert_eq!(sorted(&direct), "all:1,early,early+late,race:4");
+}
+
+/// Resolving functions work once, also when they resolved their promise with
+/// a thenable, whose own pair then settles it.
+#[test]
+fn test_resolving_functions_work_for_one_turn() {
+    assert_eq!(
+        after_jobs(
+            "var log = [], f, r, inner; \
+             var p = new Promise(function (a, b) { f = a; r = b; }); \
+             f({ then: function (a) { inner = a; log.push('then'); } }); \
+             r('stale'); \
+             p.then(function (v) { log.push(v); }, function () { log.push('no'); }); \
+             Promise.resolve().then(function () { \
+                 f('stale'); r('stale'); inner('fresh'); inner('again'); f('stale'); });",
+            "log.join();",
+            true
+        ),
+        "then,fresh"
+    );
+}
+
+#[test]
+fn test_promises_notice_a_changed_constructor_or_species() {
+    // Each change makes `then` read what script put there.
+    let log = |change: &str| {
+        after_jobs(
+            &format!(
+                "var log = [], p = Promise.resolve(1); \
+                 function C(executor) {{ log.push('C'); executor(function () {{}}, function () {{}}); }} \
+                 {change} \
+                 p.then(); new Promise(function (f) {{ f(p); }});"
+            ),
+            "log.join();",
+            false,
+        )
+    };
+    assert_eq!(log(""), "");
+    let own = "p.constructor = {}; p.constructor[Symbol.species] = C;";
+    assert_eq!(log(own), "C,C");
+    let inherited = "Promise.prototype.constructor = {[Symbol.species]: C};";
+    assert_eq!(log(inherited), "C,C");
+    let getter = "Object.defineProperty(p, 'constructor', \
+                  {get: function () { log.push('get'); return Promise; }});";
+    assert_eq!(log(getter), "get,get");
+    let species = "Object.defineProperty(Promise, Symbol.species, {value: C});";
+    assert_eq!(log(species), "C,C");
+    let prototype = "Object.setPrototypeOf(p, {then: Promise.prototype.then, constructor: C}); \
+                     C[Symbol.species] = C;";
+    assert_eq!(log(prototype), "C,C");
+}
+
+/// `Promise.all` makes its array in its own realm, whichever realm settled
+/// the last element.
+#[test]
+fn test_promise_all_makes_its_array_in_its_own_realm() {
+    use crate::machine::Value;
+
+    let mut cx = Context::new();
+    eval_in(
+        &mut cx,
+        "var p = new Promise(function () {}), out; \
+         Promise.all([p]).then(function (v) { out = v instanceof Array; });",
+    )
+    .unwrap();
+    let key = cx.key("p");
+    let p = cx.get(cx.global(), key).unwrap().as_object().unwrap();
+    let other = cx.create_realm();
+    cx.enter_realm(other, |cx| {
+        crate::machine::builtins::promise::resolve_promise(cx, p, Value::UNDEFINED)
+    })
+    .unwrap();
+    cx.scope(|s| s.run_jobs()).unwrap();
+    assert_eq!(eval_in(&mut cx, "String(out);").unwrap(), "true");
+}
+
+/// The resolving functions share their property table until one changes.
+#[test]
+fn test_resolving_functions_have_properties_of_their_own() {
+    assert_eq!(
+        ok("var a, b, c, d; \
+            new Promise(function (f, r) { a = f; b = r; }); \
+            new Promise(function (f, r) { c = f; d = r; }); \
+            Object.defineProperty(a, 'length', {value: 7}); a.extra = 1; delete b.name; \
+            [a.length, b.length, c.length, 'extra' in a, 'extra' in c, \
+             Object.getOwnPropertyNames(b), Object.getOwnPropertyNames(d), \
+             JSON.stringify(Object.getOwnPropertyDescriptor(d, 'name'))].join('|');"),
+        "7|1|1|true|false|length|length,name|\
+         {\"value\":\"\",\"writable\":false,\"enumerable\":false,\"configurable\":true}"
+    );
+}
+
+#[test]
+fn test_function_own_properties_keep_their_order_and_attributes() {
+    assert_eq!(
+        ok("function sloppy(a, b) {} \
+            function strict(a) { 'use strict'; } \
+            var names = Object.getOwnPropertyNames; \
+            [names(sloppy), names(strict), sloppy.length, strict.name, \
+             sloppy.prototype.constructor === sloppy, sloppy.caller, \
+             Object.keys(sloppy).length, delete sloppy.prototype, delete sloppy.name].join('|');"),
+        "length,name,prototype,caller,arguments|length,name,prototype|2|strict|true||0|false|true"
+    );
+}
+
+/// A long run of jobs without script in it still collects.
+#[test]
+fn test_jobs_of_built_in_handlers_collect_garbage() {
+    let mut cx = Context::new();
+    eval_in(
+        &mut cx,
+        "var p = Promise.resolve(); for (var i = 0; i < 20000; i++) { p = p.then(); } p = null;",
+    )
+    .unwrap();
+    let before = cx.heap_live_count();
+    cx.set_gc_zeal(1000);
+    cx.scope(|s| s.run_jobs()).unwrap();
+    assert!(cx.heap_live_count() < before / 2);
+}
+
+/// A panic in a job (here from the uncaught error hook) leaves the context
+/// usable and the rest of the queue in place.
+#[test]
+fn test_panic_in_a_job_restores_the_context() {
+    let mut cx = Context::new();
+    let realm = cx.realm;
+    let f = eval_in(&mut cx, "(function () { throw 1; });");
+    assert!(f.is_ok());
+    cx.scope(|s| {
+        let origin = crate::machine::ScriptOrigin {
+            name: "t.js",
+            line: 1,
+        };
+        s.set_uncaught_error_hook(Some(Box::new(|_| panic!("in the hook"))));
+        let f = s
+            .evaluate("var ran = 0; (function () { throw 1; });", &origin)
+            .unwrap();
+        let f = s.to_object_local(f).unwrap();
+        s.enqueue_job(f).unwrap();
+        s.evaluate("Promise.resolve().then(function () { ran++; });", &origin)
+            .unwrap();
+    });
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cx.scope(|s| s.run_jobs())));
+    assert!(ran.is_err());
+    assert!(cx.realm == realm);
+    assert!(cx.jobs.current.is_none() && !cx.jobs.running);
+    assert_eq!(cx.jobs.jobs.len(), 1);
+    cx.scope(|s| s.run_jobs()).unwrap();
+    assert_eq!(eval_in(&mut cx, "String(ran);").unwrap(), "1");
+}

@@ -28,3 +28,6 @@ crates/spacey-browser/assets/ui/
 
 # Test262 checkout (scripts/fetch-test262.sh)
 /tests/test262/
+
+# Bluebird, for the promise benchmark (scripts/bench-promises.sh)
+/crates/spacey-satellite/benches/promises/bluebird/

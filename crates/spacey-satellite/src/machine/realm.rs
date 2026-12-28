@@ -184,6 +184,14 @@ pub(crate) enum Intrinsic {
     /// `Promise` and `Promise.prototype` (ES2015 25.4).
     Promise,
     PromisePrototype,
+    /// `Promise.prototype.then`, whose steps the built-ins run directly on
+    /// a promise whose `then` is still it.
+    PromiseThen,
+    /// `Promise.resolve`, which `Promise.all` and `Promise.race` run
+    /// directly when `this.resolve` is still it.
+    PromiseResolve,
+    /// The getter `Promise[Symbol.species]`.
+    PromiseSpecies,
     /// %Proxy% (ES2015 26.2.1).
     Proxy,
     /// `ArrayBuffer` and `ArrayBuffer.prototype` (ES2015 24.1).
