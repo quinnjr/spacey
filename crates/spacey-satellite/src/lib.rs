@@ -102,7 +102,7 @@ pub mod async_engine;
 
 pub use machine::{
     AccessorSpec, AnyValue, Args, Class, ConsoleLevel, ConsoleSink, ConstantSpec, ConstantValue,
-    Context, DefineHook, Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, ErrorReport,
+    Context, DeferCollection, DefineHook, Descriptor, EMBEDDER_DATA_SLOTS, ErrorKind, ErrorReport,
     ExtensibilityHook, GlobalHandle, HostFn, HostObject, InterruptHandle, InterruptHandler,
     IntoKey, JsResult, Key, Kind, LoadedModule, Local, MethodSpec, ModuleLoader, Obj,
     OwnPropertyHook, PinnedKey, PromiseStatus, PrototypeHook, RealmHandle, RegistrySlot, Scope,

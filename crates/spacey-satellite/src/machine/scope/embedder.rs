@@ -670,7 +670,9 @@ impl<'s> Scope<'s> {
     }
 
     /// Collects garbage now. Every [`Local`] of every open scope, and
-    /// every [`GlobalHandle`], stays valid.
+    /// every [`GlobalHandle`], stays valid. While a
+    /// [`DeferCollection`](crate::machine::DeferCollection) guard is alive on
+    /// the thread it does nothing.
     ///
     /// # Examples
     ///

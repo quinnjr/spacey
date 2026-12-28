@@ -23,6 +23,7 @@ use std::rc::Rc;
 use crate::machine::HostClass;
 use crate::machine::builtins::console::ConsoleSink;
 use crate::machine::builtins::regexp::LiteralTable;
+use crate::machine::collection_deferred;
 use crate::machine::exception::{ErrorKind, ErrorReport, JsResult, Thrown};
 use crate::machine::function::FunctionImpl;
 use crate::machine::host::{host_class_of, is_host_global};
@@ -1735,9 +1736,10 @@ impl Context {
     /// });
     /// ```
     pub(crate) fn collect_garbage(&mut self) {
-        if self.interrupt.gc_deferred > 0 {
+        if self.interrupt.gc_deferred > 0 || collection_deferred() {
             // A built-in paused for the interrupt handler holds values in
-            // Rust locals; the next safepoint collects instead.
+            // Rust locals, or the embedder holds collection off while its
+            // own state is mid-change; the next safepoint collects instead.
             return;
         }
         let Context {
