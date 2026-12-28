@@ -75,6 +75,7 @@ use crate::Error;
 use crate::compiler::{
     Compiler, Constant, EvalScope, FunctionTemplate, Handler, Instruction, OpCode, Operand,
 };
+use crate::machine::collection_deferred;
 use crate::machine::context::{WellKnown, is_length_key};
 use crate::machine::convert::{f64_to_int32, f64_to_uint32, number_to_string};
 use crate::machine::function::{Called, DEFAULT_STACK_LIMIT};
@@ -1373,8 +1374,9 @@ impl Context {
     /// Allocation never collects nor checks the limit, so one allocation
     /// may take the heap past it; that is caught here, at the next
     /// collection point. While collection is deferred (an interrupt
-    /// handler running inside a built-in's loop) the limit is not
-    /// enforced, since nothing could be freed.
+    /// handler running inside a built-in's loop, or a
+    /// [`DeferCollection`](crate::machine::DeferCollection) guard alive) the
+    /// limit is not enforced, since nothing could be freed.
     #[inline]
     pub(crate) fn check_heap_limit(&mut self) -> JsResult<()> {
         if !self.heap.over_limit() {
@@ -1386,7 +1388,7 @@ impl Context {
     /// [`Context::check_heap_limit`] once the heap is over its limit.
     #[cold]
     fn heap_over_limit(&mut self) -> JsResult<()> {
-        if self.interrupt.gc_deferred > 0 || self.interrupt.terminating {
+        if self.interrupt.gc_deferred > 0 || collection_deferred() || self.interrupt.terminating {
             return Ok(());
         }
         self.collect_garbage();
