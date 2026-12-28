@@ -70,6 +70,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::compiler::{FunctionTemplate, TemplateKind};
+use crate::machine::context::CommonKey;
 use crate::machine::interp::{Frame, LocalSlot, ScriptSource, VarCell};
 use crate::machine::realm::Intrinsic;
 use crate::machine::scope::{HostFn, call_host};
@@ -87,6 +88,28 @@ fn bound_target(function: Gc<Object>) -> Option<Gc<Object>> {
             ..
         }) => Some(*target),
         _ => None,
+    }
+}
+
+/// The most arguments of a native call that are copied without allocating.
+const INLINE_ARGUMENTS: usize = 4;
+
+/// Copies a native call's arguments off the operand stack, into `inline` if
+/// they fit, for a view that does not borrow the context.
+fn copy_arguments<'a>(
+    slots: &[Value],
+    inline: &'a mut [Value; INLINE_ARGUMENTS],
+    spilled: &'a mut Vec<Value>,
+) -> &'a [Value] {
+    match inline.get_mut(..slots.len()) {
+        Some(args) => {
+            args.copy_from_slice(slots);
+            args
+        }
+        None => {
+            spilled.extend_from_slice(slots);
+            spilled
+        }
     }
 }
 
@@ -440,6 +463,30 @@ impl Context {
         function
     }
 
+    /// Creates a function like [`Context::new_native_method`] with an empty
+    /// name and `length` 1, as the promise built-ins make for script by the
+    /// pair. All of a context's share one property table until script
+    /// changes one of them. The result is not rooted.
+    pub(crate) fn new_anonymous_method<const N: usize>(
+        &mut self,
+        f: NativeFn,
+        slots: [Value; N],
+    ) -> Gc<Object> {
+        let function = self.new_function_object(FunctionImpl::Native {
+            f: NativeCode::Raw(f),
+            slots: Box::new(slots),
+            constructor: false,
+        });
+        match &self.anonymous_method_props {
+            Some(props) => function.share_properties(props),
+            None => {
+                self.define_function_properties(function, "", 1);
+                self.anonymous_method_props = Some(function.shared_properties());
+            }
+        }
+        function
+    }
+
     /// Creates a bound function (ES5 15.3.4.5 steps 4-14, without the
     /// `length` property, which `Function.prototype.bind` defines).
     pub(crate) fn new_bound_function(
@@ -542,11 +589,12 @@ impl Context {
         // Allocation never collects: the cells and `with` objects stay
         // reachable from the frame until the function object holds them.
         let function = self.new_function_object(imp);
-        self.define_function_properties(
-            function,
-            template.name.as_deref().unwrap_or(""),
-            template.length,
-        );
+        let name = template.name.as_deref().unwrap_or("");
+        if template.kind.is_constructor() && !template.kind.is_class_constructor() {
+            self.define_constructor_properties(function, name, template);
+            return function;
+        }
+        self.define_function_properties(function, name, template.length);
         if template.is_async {
             // ES2017 14.6.11-14.7: an %AsyncFunction% function, not a
             // constructor, with no `prototype`.
@@ -566,7 +614,7 @@ impl Context {
                 Some(self.realm.intrinsic(Intrinsic::GeneratorPrototype)),
                 ObjectKind::Ordinary,
             ));
-            let key = self.key("prototype");
+            let key = self.common_key(CommonKey::Prototype);
             let defined = function.define_own_property(
                 key,
                 PropertyDescriptor::data(Value::object(prototype), true, false, false),
@@ -574,43 +622,50 @@ impl Context {
             debug_assert!(defined, "a fresh function accepts new properties");
             return function;
         }
-        // A class definition makes its constructor's `prototype`
-        // (`OpCode::CreateClass`).
-        if !template.kind.is_constructor() || template.kind.is_class_constructor() {
-            // Arrows and methods have no `prototype` (ES2015 9.2.8), nor
-            // the poisoned `caller` and `arguments` of ES5 strict
-            // functions, which later editions dropped.
-            return function;
-        }
+        // Arrows and methods have no `prototype` (ES2015 9.2.8), nor the
+        // poisoned `caller` and `arguments` of ES5 strict functions, which
+        // later editions dropped. A class definition makes its
+        // constructor's `prototype` (`OpCode::CreateClass`).
+        function
+    }
+
+    /// Defines the properties of the closure `function` of an ordinary
+    /// function's `template`, which `new` can be applied to: `length`,
+    /// `name` and a fresh `prototype`.
+    fn define_constructor_properties(
+        &mut self,
+        function: Gc<Object>,
+        name: &str,
+        template: &FunctionTemplate,
+    ) {
+        let name = Value::string(self.intern(name));
         let prototype = self.new_object();
-        let constructor = self.key("constructor");
-        let defined = prototype.define_own_property(
-            constructor,
+        prototype.init_properties(&[(
+            self.common_key(CommonKey::Constructor),
             PropertyDescriptor::data(Value::object(function), true, false, true),
-        );
-        debug_assert!(defined, "a fresh object accepts new properties");
-        let key = self.key("prototype");
-        let defined = function.define_own_property(
-            key,
-            PropertyDescriptor::data(Value::object(prototype), true, false, false),
-        );
-        debug_assert!(defined, "a fresh function accepts new properties");
+        )]);
+        let hidden = |v| PropertyDescriptor::data(v, false, false, true);
+        let null = PropertyDescriptor::data(Value::NULL, false, false, false);
+        let properties = [
+            (
+                self.common_key(CommonKey::Length),
+                hidden(Value::number(f64::from(template.length))),
+            ),
+            (self.common_key(CommonKey::Name), hidden(name)),
+            (
+                self.common_key(CommonKey::Prototype),
+                PropertyDescriptor::data(Value::object(prototype), true, false, false),
+            ),
+            (self.common_key(CommonKey::Caller), null),
+            (self.common_key(CommonKey::Arguments), null),
+        ];
         // ES2015 drops the poisoned own `caller` and `arguments` of ES5 13.2
         // steps 19-20: strict functions inherit the throwing accessors of
         // `Function.prototype` (16.1 AddRestrictedFunctionProperties).
         // Sloppy ones may have their own (16.1 leaves them to the
         // implementation), which old scripts read: `null`, as in V8.
-        if !template.strict {
-            for name in ["caller", "arguments"] {
-                let key = self.key(name);
-                let defined = function.define_own_property(
-                    key,
-                    PropertyDescriptor::data(Value::NULL, false, false, false),
-                );
-                debug_assert!(defined, "a fresh function accepts new properties");
-            }
-        }
-        function
+        let count = if template.strict { 3 } else { 5 };
+        function.init_properties(&properties[..count]);
     }
 
     /// Defines each of `names` on the fresh object `object` as an accessor
@@ -651,8 +706,8 @@ impl Context {
         name: &str,
         arity: u32,
     ) {
-        let length = self.key("length");
-        let name_key = self.key("name");
+        let length = self.common_key(CommonKey::Length);
+        let name_key = self.common_key(CommonKey::Name);
         let name = Value::string(self.intern(name));
         for (key, desc) in [
             (
@@ -853,6 +908,28 @@ impl Context {
         result
     }
 
+    /// Runs `f`, which may run script other than by [`Context::call`], as an
+    /// entry from Rust into the VM of its own: it counts towards the
+    /// nesting limits, and a termination or a panic in it ends as in a call.
+    ///
+    /// # Errors
+    ///
+    /// As [`Context::call`].
+    pub(crate) fn rust_entry<T>(
+        &mut self,
+        f: impl FnOnce(&mut Context) -> JsResult<T>,
+    ) -> JsResult<T> {
+        let entry = self.begin_entry();
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _scope = StackScope::enter();
+            self.enter_rust_call()?;
+            let result = f(self);
+            self.leave_rust_call();
+            result
+        }));
+        self.end_entry(entry, result)
+    }
+
     /// Counts a call from Rust into script, throwing the `RangeError` when
     /// [`MAX_RUST_DEPTH`] such calls are already active or the stack budget
     /// is spent. Pair with [`Context::leave_rust_call`].
@@ -995,10 +1072,13 @@ impl Context {
                     }
                     // The arguments stay on the stack; this is only a view
                     // that does not borrow the context.
-                    let args = self.vm.stack[base + 2..].to_vec();
+                    let mut inline = [Value::UNDEFINED; INLINE_ARGUMENTS];
+                    let mut spilled = Vec::new();
+                    let args =
+                        copy_arguments(&self.vm.stack[base + 2..], &mut inline, &mut spilled);
                     let call_args = CallArgs {
                         this: self.vm.stack[base],
-                        args: &args,
+                        args,
                         callee,
                         new_target: construct.then_some(new_target.unwrap_or(callee)),
                     };
@@ -1027,10 +1107,13 @@ impl Context {
                 Target::Host(f, name, realm) => {
                     // `this` stays as the caller passed it: `undefined` for
                     // `new`, which the hook answers with the object.
-                    let args = self.vm.stack[base + 2..].to_vec();
+                    let mut inline = [Value::UNDEFINED; INLINE_ARGUMENTS];
+                    let mut spilled = Vec::new();
+                    let args =
+                        copy_arguments(&self.vm.stack[base + 2..], &mut inline, &mut spilled);
                     let call_args = CallArgs {
                         this: self.vm.stack[base],
-                        args: &args,
+                        args,
                         callee,
                         new_target: construct.then_some(new_target.unwrap_or(callee)),
                     };
@@ -1166,7 +1249,7 @@ impl Context {
         let proto = match default {
             Some(default) => Some(self.prototype_from_constructor(new_target, default)?),
             None => {
-                let key = self.key("prototype");
+                let key = self.common_key(CommonKey::Prototype);
                 self.get(new_target, key)?.as_object()
             }
         };
@@ -1186,7 +1269,7 @@ impl Context {
         new_target: Gc<Object>,
         default: Intrinsic,
     ) -> JsResult<Gc<Object>> {
-        let key = self.key("prototype");
+        let key = self.common_key(CommonKey::Prototype);
         if let Some(proto) = self.get(new_target, key)?.as_object() {
             return Ok(proto);
         }

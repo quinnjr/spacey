@@ -527,7 +527,7 @@ impl<'s> Scope<'s> {
         let p = as_promise(self.raw(promise))?;
         let settled = match &*p.kind() {
             ObjectKind::Promise(data) => match data.state {
-                PromiseState::Pending { .. } => None,
+                PromiseState::Pending(_) => None,
                 PromiseState::Fulfilled(v) => Some(Ok(v)),
                 PromiseState::Rejected(v) => Some(Err(v)),
             },

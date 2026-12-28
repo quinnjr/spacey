@@ -114,7 +114,7 @@ pub(crate) enum ObjectKind {
     /// A `Map` or `Set` iterator (ES2015 23.1.5, 23.2.5).
     CollectionIterator(Box<CollectionIteratorData>),
     /// A promise (ES2015 25.4.6).
-    Promise(Box<PromiseData>),
+    Promise(PromiseData),
     /// State the promise built-ins share between functions they make,
     /// never seen by script.
     PromiseRecord(Box<PromiseRecord>),
@@ -279,50 +279,92 @@ fn validate_and_apply(
     })
 }
 
-/// Insertion-ordered property storage with tombstones for deletions.
-#[derive(Default)]
-struct PropertyMap {
-    positions: FxHashMap<PropertyKey, usize>,
+/// The most properties a [`PropertyMap`] searches one by one.
+const MAX_UNINDEXED: usize = 8;
+
+/// Insertion-ordered property storage. A few properties are searched one by
+/// one, which is quicker than hashing and needs no table; more of them get a
+/// [`PropertyIndex`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PropertyMap {
+    /// The properties in insertion order. With an index, a deleted one
+    /// leaves a tombstone.
     entries: Vec<Option<(PropertyKey, Property)>>,
+    index: Option<Box<PropertyIndex>>,
+}
+
+/// Where each key of a [`PropertyMap`] is among its entries.
+#[derive(Clone, Debug, Default)]
+struct PropertyIndex {
+    positions: FxHashMap<PropertyKey, usize>,
     /// The index keys among `positions`, ordered, so that the indices
     /// present in a range can be found without scanning every key.
     indices: BTreeSet<u32>,
 }
 
+impl PropertyIndex {
+    fn add(&mut self, key: PropertyKey, position: usize) {
+        self.positions.insert(key, position);
+        if let PropertyKey::Index(i) = key {
+            self.indices.insert(i);
+        }
+    }
+}
+
 impl PropertyMap {
+    fn position(&self, key: PropertyKey) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.positions.get(&key).copied(),
+            None => self
+                .entries
+                .iter()
+                .position(|entry| matches!(entry, Some((k, _)) if *k == key)),
+        }
+    }
+
     fn get(&self, key: PropertyKey) -> Option<Property> {
-        let pos = *self.positions.get(&key)?;
-        self.entries[pos].map(|(_, p)| p)
+        self.entries[self.position(key)?].map(|(_, p)| p)
     }
 
     fn contains(&self, key: PropertyKey) -> bool {
-        self.positions.contains_key(&key)
+        self.position(key).is_some()
     }
 
     fn insert(&mut self, key: PropertyKey, prop: Property) {
-        if let Some(&pos) = self.positions.get(&key) {
+        if let Some(pos) = self.position(key) {
             self.entries[pos] = Some((key, prop));
-        } else {
-            self.positions.insert(key, self.entries.len());
-            self.entries.push(Some((key, prop)));
-            if let PropertyKey::Index(i) = key {
-                self.indices.insert(i);
-            }
+            return;
         }
+        if self.index.is_none() && self.entries.len() >= MAX_UNINDEXED {
+            // Without an index there are no tombstones.
+            let mut index = PropertyIndex::default();
+            for (i, (k, _)) in self.iter().enumerate() {
+                index.add(*k, i);
+            }
+            self.index = Some(Box::new(index));
+        }
+        if let Some(index) = &mut self.index {
+            index.add(key, self.entries.len());
+        }
+        self.entries.push(Some((key, prop)));
     }
 
     fn remove(&mut self, key: PropertyKey) -> Option<Property> {
-        let pos = self.positions.remove(&key)?;
+        let pos = self.position(key)?;
+        let Some(index) = &mut self.index else {
+            return self.entries.remove(pos).map(|(_, p)| p);
+        };
+        index.positions.remove(&key);
         if let PropertyKey::Index(i) = key {
-            self.indices.remove(&i);
+            index.indices.remove(&i);
         }
         let removed = self.entries[pos].take().map(|(_, p)| p);
-        let tombstones = self.entries.len() - self.positions.len();
-        if tombstones > 16 && tombstones > self.positions.len() {
+        let tombstones = self.entries.len() - index.positions.len();
+        if tombstones > 16 && tombstones > index.positions.len() {
             self.entries.retain(Option::is_some);
             for (i, entry) in self.entries.iter().enumerate() {
                 if let Some((k, _)) = entry {
-                    self.positions.insert(*k, i);
+                    index.positions.insert(*k, i);
                 }
             }
         }
@@ -332,26 +374,93 @@ impl PropertyMap {
     fn iter(&self) -> impl Iterator<Item = &(PropertyKey, Property)> {
         self.entries.iter().flatten()
     }
+
+    /// The index keys of a map that has no [`PropertyIndex`].
+    fn unindexed_indices(&self) -> impl Iterator<Item = u32> {
+        self.iter().filter_map(|(key, _)| match key {
+            PropertyKey::Index(i) => Some(*i),
+            PropertyKey::String(_) | PropertyKey::Symbol(_) => None,
+        })
+    }
+
+    /// The smallest index key at least `from`.
+    fn next_index(&self, from: u32) -> Option<u32> {
+        match &self.index {
+            Some(index) => index.indices.range(from..).next().copied(),
+            None => self.unindexed_indices().filter(|&i| i >= from).min(),
+        }
+    }
+
+    /// The largest index key at most `to`.
+    fn prev_index(&self, to: u32) -> Option<u32> {
+        match &self.index {
+            Some(index) => index.indices.range(..=to).next_back().copied(),
+            None => self.unindexed_indices().filter(|&i| i <= to).max(),
+        }
+    }
+
+    /// The heap memory the map holds, roughly: the entries' capacity, the
+    /// hash table's buckets and the index set's entries.
+    fn heap_size(&self) -> usize {
+        use std::mem::size_of;
+        let index = self.index.as_ref().map_or(0, |index| {
+            size_of::<PropertyIndex>()
+                + index.positions.capacity() * (size_of::<(PropertyKey, usize)>() + 1)
+                // A B-tree node holds up to 11 keys; count each at twice its size.
+                + index.indices.len() * 2 * size_of::<u32>()
+        });
+        self.entries.capacity() * size_of::<Option<(PropertyKey, Property)>>() + index
+    }
+
+    /// Marks the keys and the values.
+    pub(crate) fn trace(&self, tracer: &mut Tracer) {
+        for (key, prop) in self.iter() {
+            match key {
+                PropertyKey::String(s) => tracer.mark(*s),
+                PropertyKey::Symbol(s) => tracer.mark(*s),
+                PropertyKey::Index(_) => {}
+            }
+            match prop.slot {
+                Slot::Data { value, .. } => tracer.mark_value(value),
+                Slot::Accessor { get, set } => {
+                    tracer.mark_value(get);
+                    tracer.mark_value(set);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct Props {
     /// Array elements `0..elements.len()`; no map key is below `elements.len()`.
     elements: Vec<Value>,
-    map: PropertyMap,
+    /// The object's own table; empty while `shared` is set.
+    own: PropertyMap,
+    /// A table shared with other objects, copied at the first change (see
+    /// [`Object::share_properties`]).
+    shared: Option<Rc<PropertyMap>>,
 }
 
 impl Props {
-    /// The heap memory the storage holds, roughly: the vectors' capacity,
-    /// the hash table's buckets and the index set's entries.
+    fn map(&self) -> &PropertyMap {
+        match &self.shared {
+            Some(shared) => shared,
+            None => &self.own,
+        }
+    }
+
+    fn map_mut(&mut self) -> &mut PropertyMap {
+        if let Some(shared) = self.shared.take() {
+            self.own = Rc::unwrap_or_clone(shared);
+        }
+        &mut self.own
+    }
+
+    /// The heap memory the storage holds, roughly. A shared table is not
+    /// any one object's.
     fn heap_size(&self) -> usize {
-        use std::mem::size_of;
-        let map = &self.map;
-        self.elements.capacity() * size_of::<Value>()
-            + map.entries.capacity() * size_of::<Option<(PropertyKey, Property)>>()
-            + map.positions.capacity() * (size_of::<(PropertyKey, usize)>() + 1)
-            // A B-tree node holds up to 11 keys; count each at twice its size.
-            + map.indices.len() * 2 * size_of::<u32>()
+        self.elements.capacity() * std::mem::size_of::<Value>() + self.own.heap_size()
     }
 }
 
@@ -547,7 +656,7 @@ impl Object {
                 if let Some(cell) = arguments.cell(key) {
                     // A mapped index reads its parameter (ES5 10.6
                     // [[GetOwnProperty]] step 5).
-                    let mut prop = self.props.borrow().map.get(key)?;
+                    let mut prop = self.props.borrow().map().get(key)?;
                     if let Slot::Data { value, .. } = &mut prop.slot {
                         *value = cell.get();
                     }
@@ -556,7 +665,65 @@ impl Object {
             }
             _ => {}
         }
-        self.props.borrow().map.get(key)
+        self.props.borrow().map().get(key)
+    }
+
+    /// Whether `key` is an own property; for an object whose kind gives it
+    /// no properties of its own.
+    pub(crate) fn has_own(&self, key: PropertyKey) -> bool {
+        self.lookup(key).is_some()
+    }
+
+    /// The value of the own data property `key`, if it is one.
+    pub(crate) fn own_data_value(&self, key: PropertyKey) -> Option<Value> {
+        match self.lookup(key)?.slot {
+            Slot::Data { value, .. } => Some(value),
+            Slot::Accessor { .. } => None,
+        }
+    }
+
+    /// The getter of the own accessor property `key`, if it is one.
+    pub(crate) fn own_getter(&self, key: PropertyKey) -> Option<Value> {
+        match self.lookup(key)?.slot {
+            Slot::Data { .. } => None,
+            Slot::Accessor { get, .. } => Some(get),
+        }
+    }
+
+    /// Defines `properties`, whose keys are distinct names, on a fresh
+    /// ordinary or function object, in one allocation.
+    pub(crate) fn init_properties(&self, properties: &[(PropertyKey, PropertyDescriptor)]) {
+        let mut props = self.props.borrow_mut();
+        let map = props.map_mut();
+        debug_assert!(map.entries.is_empty(), "the object is fresh");
+        debug_assert!(properties.len() <= MAX_UNINDEXED);
+        map.entries.reserve_exact(properties.len());
+        for &(key, desc) in properties {
+            key.debug_assert_interned();
+            debug_assert!(!matches!(key, PropertyKey::Index(_)), "a name");
+            let prop = validate_and_apply(None, true, &desc)
+                .expect("a data or accessor descriptor, not both");
+            map.entries.push(Some((key, prop)));
+        }
+        report_external_growth(props.heap_size());
+    }
+
+    /// Turns the object's properties into a table other objects can share
+    /// with [`Object::share_properties`]. The caller keeps what the table
+    /// refers to alive ([`PropertyMap::trace`]) while it holds it.
+    pub(crate) fn shared_properties(&self) -> Rc<PropertyMap> {
+        let mut props = self.props.borrow_mut();
+        let map = Rc::new(std::mem::take(props.map_mut()));
+        props.shared = Some(Rc::clone(&map));
+        map
+    }
+
+    /// Gives a fresh object the properties of `map` without copying them:
+    /// the first change to one of the object's properties copies the table.
+    pub(crate) fn share_properties(&self, map: &Rc<PropertyMap>) {
+        let mut props = self.props.borrow_mut();
+        debug_assert!(props.map().entries.is_empty(), "the object is fresh");
+        props.shared = Some(Rc::clone(map));
     }
 
     /// The parameter cell a mapped index of an arguments object aliases.
@@ -606,7 +773,7 @@ impl Object {
                     Some(v) => props.elements[i] = v,
                     None => {
                         Self::spill_from(props, i);
-                        props.map.insert(key, prop);
+                        props.map_mut().insert(key, prop);
                     }
                 }
                 return;
@@ -614,13 +781,13 @@ impl Object {
             if let Some(v) = dense
                 && i == props.elements.len()
                 && i < MAX_DENSE_ELEMENTS
-                && !props.map.contains(key)
+                && !props.map().contains(key)
             {
                 props.elements.push(v);
                 return;
             }
         }
-        props.map.insert(key, prop);
+        props.map_mut().insert(key, prop);
     }
 
     /// Moves dense elements `from..` into the map and shortens the dense part.
@@ -629,7 +796,7 @@ impl Object {
         for (offset, v) in tail.into_iter().enumerate() {
             let index = (from + offset) as u32;
             props
-                .map
+                .map_mut()
                 .insert(PropertyKey::Index(index), Property::element(v));
         }
     }
@@ -754,7 +921,7 @@ impl Object {
     fn truncate_elements(&self, new_len: u32) -> Option<u32> {
         let mut props = self.props.borrow_mut();
         let mut sparse: Vec<u32> = props
-            .map
+            .map()
             .iter()
             .filter_map(|(k, _)| match k {
                 PropertyKey::Index(i) if *i >= new_len => Some(*i),
@@ -764,10 +931,10 @@ impl Object {
         sparse.sort_unstable_by(|a, b| b.cmp(a));
         for i in sparse {
             let key = PropertyKey::Index(i);
-            if props.map.get(key).is_some_and(|p| !p.configurable) {
+            if props.map().get(key).is_some_and(|p| !p.configurable) {
                 return Some(i);
             }
-            props.map.remove(key);
+            props.map_mut().remove(key);
         }
         props.elements.truncate(new_len as usize);
         None
@@ -802,7 +969,7 @@ impl Object {
                         return true;
                     }
                 }
-                props.map.remove(key);
+                props.map_mut().remove(key);
                 true
             }
         }
@@ -828,7 +995,7 @@ impl Object {
         let mut strings = Vec::new();
         let mut symbols = Vec::new();
         let mut sparse = Vec::new();
-        for (key, _) in props.map.iter() {
+        for (key, _) in props.map().iter() {
             match key {
                 PropertyKey::Index(i) => sparse.push(*i),
                 PropertyKey::String(_) => strings.push(*key),
@@ -880,7 +1047,7 @@ impl Object {
         if u64::from(from) < dense {
             return Some(from);
         }
-        props.map.indices.range(from..).next().copied()
+        props.map().next_index(from)
     }
 
     /// The largest index at most `to` that is an own property, if any.
@@ -890,7 +1057,7 @@ impl Object {
     /// The example is the unit test `tests::doc_object_prev_own_index`.
     pub fn prev_own_index(&self, to: u32) -> Option<u32> {
         let props = self.props.borrow();
-        if let Some(&i) = props.map.indices.range(..=to).next_back() {
+        if let Some(i) = props.map().prev_index(to) {
             return Some(i);
         }
         let dense = (props.elements.len() + self.string_len()) as u64;
@@ -972,20 +1139,7 @@ impl Trace for Object {
         for v in &props.elements {
             tracer.mark_value(*v);
         }
-        for (key, prop) in props.map.iter() {
-            match key {
-                PropertyKey::String(s) => tracer.mark(*s),
-                PropertyKey::Symbol(s) => tracer.mark(*s),
-                PropertyKey::Index(_) => {}
-            }
-            match prop.slot {
-                Slot::Data { value, .. } => tracer.mark_value(value),
-                Slot::Accessor { get, set } => {
-                    tracer.mark_value(get);
-                    tracer.mark_value(set);
-                }
-            }
-        }
+        props.map().trace(tracer);
     }
 
     fn has_weak(&self) -> bool {
@@ -1064,6 +1218,91 @@ mod tests {
         assert!(got.get.is_none() && got.set.is_none());
         let missing = env.key("y");
         assert!(o.get_own_property(missing).is_none());
+    }
+
+    #[test]
+    fn test_property_map_is_the_same_with_and_without_an_index() {
+        // Past `MAX_UNINDEXED` properties the map gets an index; deleting
+        // some keeps it, tombstones included.
+        for count in [3, MAX_UNINDEXED, MAX_UNINDEXED + 1, 60] {
+            let mut env = Env::new();
+            let o = env.obj(ObjectKind::Ordinary);
+            let keys: Vec<_> = (0..count)
+                .map(|i| match i % 3 {
+                    0 => PropertyKey::Index(100 - i as u32),
+                    _ => env.key(&format!("k{i}")),
+                })
+                .collect();
+            for (i, &key) in keys.iter().enumerate() {
+                assert!(o.define_own_property(key, data(i as f64, true, true, true)));
+            }
+            assert!(o.delete_own(keys[1]));
+            assert!(o.define_own_property(keys[2], data(-1.0, true, true, true)));
+            assert!(o.define_own_property(keys[1], data(-2.0, true, true, true)));
+            for (i, &key) in keys.iter().enumerate() {
+                let expected = match i {
+                    1 => -2.0,
+                    2 => -1.0,
+                    _ => i as f64,
+                };
+                assert_eq!(o.own_data_value(key), Some(num(expected)), "{count}: {i}");
+            }
+            let lowest = 100 - (count as u32 - 1) / 3 * 3;
+            assert_eq!(o.next_own_index(0), Some(lowest), "{count}");
+            assert_eq!(o.next_own_index(lowest + 1).is_some(), count > 3);
+            assert_eq!(o.next_own_index(101), None);
+            assert_eq!(o.prev_own_index(u32::MAX), Some(100));
+            assert_eq!(o.prev_own_index(lowest - 1), None);
+            let own = o.own_keys();
+            assert_eq!(own.len(), count);
+            assert_eq!(own[0], PropertyKey::Index(lowest));
+            // A key deleted and defined again comes last.
+            assert_eq!(own.last(), Some(&keys[1]));
+        }
+    }
+
+    #[test]
+    fn test_shared_properties_are_copied_at_the_first_change() {
+        let mut env = Env::new();
+        let (x, y) = (env.key("x"), env.key("y"));
+        let first = env.obj(ObjectKind::Ordinary);
+        assert!(first.define_own_property(x, data(1.0, true, true, true)));
+        let shared = first.shared_properties();
+        let [second, third] = [(); 2].map(|()| {
+            let o = env.obj(ObjectKind::Ordinary);
+            o.share_properties(&shared);
+            o
+        });
+        assert_eq!(Rc::strong_count(&shared), 4);
+        assert!(second.define_own_property(y, data(2.0, true, true, true)));
+        assert!(third.delete_own(x));
+        assert_eq!(Rc::strong_count(&shared), 2);
+        assert_eq!(first.own_keys(), [x]);
+        assert_eq!(second.own_keys(), [x, y]);
+        assert!(third.own_keys().is_empty());
+        assert!(first.has_own(x) && !first.has_own(y));
+    }
+
+    #[test]
+    fn test_own_getter_and_data_value_tell_the_kinds_apart() {
+        let mut env = Env::new();
+        let (x, y) = (env.key("x"), env.key("y"));
+        let o = env.obj(ObjectKind::Ordinary);
+        let accessor = PropertyDescriptor::accessor(num(5.0), Value::UNDEFINED, true, true);
+        o.init_properties(&[(x, data(1.0, true, false, true)), (y, accessor)]);
+        assert_eq!(
+            (o.own_data_value(x), o.own_getter(x)),
+            (Some(num(1.0)), None)
+        );
+        assert_eq!(
+            (o.own_data_value(y), o.own_getter(y)),
+            (None, Some(num(5.0)))
+        );
+        let missing = env.key("z");
+        assert_eq!(
+            (o.own_data_value(missing), o.own_getter(missing)),
+            (None, None)
+        );
     }
 
     #[test]

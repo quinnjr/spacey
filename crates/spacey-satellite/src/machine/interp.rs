@@ -1358,10 +1358,16 @@ impl Context {
     /// (see [`Context::check_heap_limit`]). Called only where every live
     /// value is on the stack or in a local.
     fn safepoint(&mut self) -> JsResult<()> {
+        self.collect_if_due();
+        self.check_heap_limit()
+    }
+
+    /// The collection of [`Context::safepoint`]. Call only where every live
+    /// value is rooted.
+    pub(crate) fn collect_if_due(&mut self) {
         if !self.zeal_point() && self.heap.total_bytes() >= self.vm.gc_threshold {
             self.collect_garbage();
         }
-        self.check_heap_limit()
     }
 
     /// Enforces the heap limit at a collection point, where every live

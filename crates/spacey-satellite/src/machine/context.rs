@@ -28,6 +28,7 @@ use crate::machine::function::FunctionImpl;
 use crate::machine::host::{host_class_of, is_host_global};
 use crate::machine::interp::VmState;
 use crate::machine::interrupt::InterruptState;
+use crate::machine::object::PropertyMap;
 use crate::machine::proxy::proxy_parts;
 use crate::machine::realm::{EmbedderData, Intrinsic, Realm};
 use crate::machine::roots::{
@@ -111,6 +112,32 @@ pub(crate) fn is_constructor(v: Value) -> bool {
         };
         o = next;
     }
+}
+
+/// A property name the engine itself reads or defines often, whose key the
+/// context keeps (see [`Context::common_key`]).
+#[derive(Clone, Copy)]
+pub(crate) enum CommonKey {
+    Length,
+    Name,
+    Prototype,
+    Constructor,
+    Then,
+    Caller,
+    Arguments,
+}
+
+impl CommonKey {
+    /// The names, in the order of the variants.
+    const NAMES: [&'static str; 7] = [
+        "length",
+        "name",
+        "prototype",
+        "constructor",
+        "then",
+        "caller",
+        "arguments",
+    ];
 }
 
 /// A seed for a context's `Math.random`: the time, a per-process counter
@@ -328,6 +355,10 @@ pub struct Context {
     pub(crate) out_of_memory_hook: Option<OutOfMemoryHook>,
     /// The job queue (ES2015 8.4) and the promise rejections it tracks.
     pub(crate) jobs: crate::machine::promise::JobQueue,
+    /// The interned names of [`CommonKey`], in its order.
+    common_keys: [Gc<JsString>; CommonKey::NAMES.len()],
+    /// The property table of [`Context::new_anonymous_method`]'s functions.
+    pub(crate) anonymous_method_props: Option<Rc<PropertyMap>>,
     /// The host hook that loads the modules a module imports.
     pub(crate) module_loader: Option<crate::machine::module::ModuleLoader>,
     /// Whether a module graph is being loaded or linked: its records are
@@ -374,11 +405,13 @@ impl Context {
                 description: Some(description),
             })
         });
+        let mut interner = Interner::new();
+        let common_keys = CommonKey::NAMES.map(|name| interner.intern(&mut heap, name));
         let mut cx = Context {
             heap,
             well_known,
             symbol_registry: rustc_hash::FxHashMap::default(),
-            interner: Interner::new(),
+            interner,
             realm,
             default_realm: realm,
             realm_stack: Vec::new(),
@@ -403,6 +436,8 @@ impl Context {
             uncaught_error_hook: None,
             out_of_memory_hook: None,
             jobs: Default::default(),
+            common_keys,
+            anonymous_method_props: None,
             module_loader: None,
             linking_modules: false,
             module_evaluations: 0,
@@ -1468,6 +1503,13 @@ impl Context {
         }
     }
 
+    /// The property key [`Context::key`] makes for a common name, without
+    /// looking the name up.
+    #[inline]
+    pub(crate) fn common_key(&self, key: CommonKey) -> PropertyKey {
+        PropertyKey::String(self.common_keys[key as usize])
+    }
+
     /// [`Context::key`] for a string already on the heap.
     pub(crate) fn key_from_string(&mut self, s: Gc<JsString>) -> PropertyKey {
         let units = s.code_units();
@@ -1777,6 +1819,8 @@ impl Context {
             linking_modules: _,
             module_evaluations: _,
             jobs,
+            common_keys,
+            anonymous_method_props,
         } = self;
         let handles: &HandleTable = handles;
         // From before the roots are traced until the weak slots are
@@ -1804,6 +1848,12 @@ impl Context {
                     t.mark_value(v);
                 }
                 jobs.trace(t);
+                for key in common_keys.iter() {
+                    t.mark(*key);
+                }
+                if let Some(props) = anonymous_method_props {
+                    props.trace(t);
+                }
                 if let Some(f) = embedder_tracer {
                     f(t);
                 }
