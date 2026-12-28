@@ -189,6 +189,25 @@ impl Trace for Symbol {
 #[derive(Debug, Default)]
 pub(crate) struct Interner {
     table: FxHashMap<u64, Vec<Gc<JsString>>>,
+    /// The strings [`Interner::intern`] gave last, by where the text they
+    /// were asked for with is in memory: bytecode asks for the same names
+    /// from the same place again and again. An entry is used only if its
+    /// text matches, so one for memory since reused does no harm. Emptied
+    /// by each collection, as it does not keep its strings alive.
+    recent: Vec<Option<Gc<JsString>>>,
+}
+
+/// The entries of [`Interner::recent`], a power of two.
+const RECENT: usize = 256;
+
+/// Whether `s` is ASCII and has the code units `units`. False for text that
+/// is not ASCII, equal or not.
+fn is_ascii_text(units: &[u16], s: &str) -> bool {
+    units.len() == s.len()
+        && units
+            .iter()
+            .zip(s.as_bytes())
+            .all(|(&unit, &byte)| byte.is_ascii() && unit == u16::from(byte))
 }
 
 impl Interner {
@@ -199,8 +218,20 @@ impl Interner {
 
     /// Interns a Rust string.
     pub(crate) fn intern(&mut self, heap: &mut Heap, s: &str) -> Gc<JsString> {
+        if self.recent.is_empty() {
+            self.recent.resize(RECENT, None);
+        }
+        let address = s.as_ptr().addr();
+        let slot = (address ^ (address >> 8)) % RECENT;
+        if let Some(found) = self.recent[slot]
+            && is_ascii_text(found.code_units(), s)
+        {
+            return found;
+        }
         let units: Vec<u16> = s.encode_utf16().collect();
-        self.intern_units(heap, &units)
+        let gc = self.intern_units(heap, &units);
+        self.recent[slot] = Some(gc);
+        gc
     }
 
     /// Interns UTF-16 code units; equal content always yields the same handle.
@@ -219,6 +250,7 @@ impl Interner {
     /// Drops every entry whose string `is_marked` reports dead. Call after
     /// marking and before the sweep.
     pub(crate) fn trace_weak(&mut self, is_marked: &dyn Fn(Gc<JsString>) -> bool) {
+        self.recent.fill(None);
         self.table.retain(|_, bucket| {
             bucket.retain(|&s| is_marked(s));
             !bucket.is_empty()
@@ -280,6 +312,30 @@ mod tests {
         assert!(e != l);
         assert!(e.is_empty());
         assert!(l == interner.intern_units(&mut heap, &[0xD800]));
+    }
+
+    #[test]
+    fn test_intern_checks_the_text_of_a_recent_entry() {
+        let (mut heap, mut interner) = (Heap::new(), Interner::new());
+        // The same place in memory holds one text after another.
+        let mut buffer = String::with_capacity(16);
+        let mut seen = Vec::new();
+        for text in ["name", "then", "n\u{e9}", "abc", "name"] {
+            buffer.clear();
+            buffer.push_str(text);
+            let s = interner.intern(&mut heap, &buffer);
+            assert_eq!(s.to_rust_string_lossy(), text);
+            assert!(s == interner.intern(&mut heap, &buffer));
+            seen.push(s);
+        }
+        assert!(seen[0] == seen[4]);
+        // A collection forgets the entries, whose strings it may free.
+        heap.collect_with(&mut |_| {}, &mut |m| {
+            interner.trace_weak(&|s| m.is_marked(s))
+        });
+        let again = interner.intern(&mut heap, &buffer);
+        assert_eq!(again.to_rust_string_lossy(), "name");
+        assert_eq!(heap.live_count(), 1);
     }
 
     #[test]
