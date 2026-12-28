@@ -551,6 +551,9 @@ Stage D part 2a (Spacey side of `docs/specs/2026-12-27-stage-d-part2-plan.md`):
   alive on a thread, no context there collects, so an embedder can trace
   host objects that keep their values behind a `RefCell` without meeting a
   mutable borrow; Satellite's `DomRefCell` holds one for each mutable borrow
+- [x] `Scope::json_stringify`: the engine's own `JSON.stringify` steps,
+  which script cannot replace, for Infra's "serialize a JavaScript value to
+  a JSON string"
 
 Stage D part 2 (Satellite side of `docs/specs/2026-12-03-stage-d-crow-bindings-design.md`):
 

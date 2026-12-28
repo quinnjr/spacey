@@ -968,6 +968,46 @@ impl<'s> Scope<'s> {
         self.boundary_then(r)
     }
 
+    /// `JSON.stringify(v)`, run by the engine's own `JSON.stringify` steps,
+    /// which script cannot replace, as Infra's [serialize a JavaScript value
+    /// to a JSON string] asks: the JSON text, or `None` when `v` has none
+    /// (`undefined`, a function, a symbol). May run script: `toJSON`
+    /// methods and getters.
+    ///
+    /// [serialize a JavaScript value to a JSON string]: https://infra.spec.whatwg.org/#serialize-a-javascript-value-to-a-json-string
+    ///
+    /// # Errors
+    ///
+    /// Propagates an exception thrown by a `toJSON` method or a getter, and
+    /// throws a `TypeError` for a cyclic structure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use spacey_satellite::machine::{Context, ScriptOrigin};
+    ///
+    /// let mut cx = Context::new();
+    /// let origin = ScriptOrigin { name: "a.js", line: 1 };
+    /// cx.scope(|s| {
+    ///     let v = s.evaluate("JSON.stringify = null; ({a: [1, 'x']})", &origin).unwrap();
+    ///     let json = s.json_stringify(v).unwrap().unwrap();
+    ///     assert_eq!(s.to_rust_string(json.value()).unwrap(), r#"{"a":[1,"x"]}"#);
+    ///     let u = s.undefined();
+    ///     assert!(s.json_stringify(u).unwrap().is_none());
+    /// });
+    /// ```
+    pub fn json_stringify(&mut self, v: Local<'_>) -> JsResult<Option<Local<'s, Str>>> {
+        let raw = self.raw(v);
+        let r = crate::machine::builtins::json::stringify_value(
+            self.cx,
+            raw,
+            Value::UNDEFINED,
+            Value::UNDEFINED,
+        );
+        let r = r.map(|json| json.as_string().map(|_| self.root_local(json)));
+        self.boundary_then(r)
+    }
+
     /// ToObject (ES5 9.9): wraps a primitive in a new wrapper object; an
     /// object comes back as the same object.
     ///
@@ -1483,5 +1523,46 @@ mod tests {
     fn test_script_location_outside_script_is_none() {
         let mut cx = Context::new();
         cx.scope(|s| assert_eq!(s.script_location(), None));
+    }
+
+    #[test]
+    fn test_json_stringify_runs_tojson_and_ignores_the_global() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let v = s
+                .evaluate(
+                    "JSON = undefined; \
+                     ({d: {toJSON() { return 'D'; }}, s: '\"', n: [null, NaN], f() {}})",
+                    &ORIGIN,
+                )
+                .unwrap();
+            let json = s
+                .json_stringify(v)
+                .unwrap()
+                .expect("an object has JSON text");
+            assert_eq!(
+                s.to_rust_string(json.value()).unwrap(),
+                r#"{"d":"D","s":"\"","n":[null,null]}"#
+            );
+            let f = s.evaluate("(function () {})", &ORIGIN).unwrap();
+            assert!(s.json_stringify(f).unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn test_json_stringify_propagates_exceptions() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let cyclic = s.evaluate("var o = {}; o.self = o; o", &ORIGIN).unwrap();
+            assert!(s.json_stringify(cyclic).is_err());
+            let e = s.take_exception().unwrap();
+            assert_eq!(s.error_report(e).name, "TypeError");
+            let throws = s
+                .evaluate("({toJSON() { throw new RangeError('no'); }})", &ORIGIN)
+                .unwrap();
+            assert!(s.json_stringify(throws).is_err());
+            let e = s.take_exception().unwrap();
+            assert_eq!(s.error_report(e).message, "no");
+        });
     }
 }
