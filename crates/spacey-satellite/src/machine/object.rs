@@ -37,8 +37,9 @@ use crate::machine::generator::GeneratorData;
 use crate::machine::heap::{Marks, report_external_growth};
 use crate::machine::promise::{PromiseData, PromiseRecord};
 use crate::machine::regex::Regex;
+use crate::machine::shape::{Attributes, Entry, Shape};
 use crate::machine::{
-    ArgumentsData, ErrorData, FunctionData, Gc, HostData, JsString, PropertyDescriptor,
+    ArgumentsData, ErrorData, FunctionData, Gc, Heap, HostData, JsString, PropertyDescriptor,
     PropertyKey, Realm, Symbol, Trace, Tracer, Value, same_value,
 };
 
@@ -431,42 +432,249 @@ impl PropertyMap {
     }
 }
 
+/// Whether an object of this kind finds and assigns its properties by the
+/// ordinary algorithms (an array's `length` aside).
+fn has_plain_lookups(kind: &ObjectKind) -> bool {
+    matches!(
+        kind,
+        ObjectKind::Ordinary
+            | ObjectKind::Array
+            | ObjectKind::Function(_)
+            | ObjectKind::Error(_)
+            | ObjectKind::Promise(_)
+            | ObjectKind::Generator(_)
+            | ObjectKind::Map(_)
+            | ObjectKind::Set(_)
+            | ObjectKind::Math
+            | ObjectKind::Json
+    )
+}
+
 /// What [`Object::plain_get`] finds on one object.
 enum Found {
     Data(Value),
     Absent,
 }
 
-#[derive(Default)]
+/// How many slots an object has room for in itself: enough for a function's
+/// properties, and for most objects a program makes.
+const INLINE_SLOTS: usize = 5;
+
+/// An object's properties. The named ones are described by a shape and have
+/// their values in slots, until the object changes in a way shapes do not
+/// describe (see [`Props::use_table`]): from then on they are in a table.
 struct Props {
-    /// Array elements `0..elements.len()`; no map key is below `elements.len()`.
+    /// The elements `0..elements.len()` of an array or arguments object; no
+    /// table key is below `elements.len()`.
     elements: Vec<Value>,
-    /// The object's own table; empty while `shared` is set.
-    own: PropertyMap,
-    /// A table shared with other objects, copied at the first change (see
-    /// [`Object::share_properties`]).
-    shared: Option<Rc<PropertyMap>>,
+    /// The layout of the slots; `None` without named properties, or with
+    /// [`Extra::named_in_table`].
+    shape: Option<Gc<Shape>>,
+    /// The first slots, so that most objects need no memory beyond a cell.
+    inline: [Value; INLINE_SLOTS],
+    /// What most objects do without.
+    extra: Option<Box<Extra>>,
+}
+
+#[derive(Default)]
+struct Extra {
+    /// The slots after the inline ones.
+    slots: Vec<Value>,
+    /// The other index keys, and with `named_in_table` the names.
+    table: PropertyMap,
+    named_in_table: bool,
+}
+
+impl Default for Props {
+    fn default() -> Props {
+        Props {
+            elements: Vec::new(),
+            shape: None,
+            inline: [Value::UNDEFINED; INLINE_SLOTS],
+            extra: None,
+        }
+    }
+}
+
+/// The attributes of `prop`, and the values its slots hold; the second only
+/// for an accessor.
+fn split(prop: Property) -> (Attributes, Value, Option<Value>) {
+    let (writable, first, second) = match prop.slot {
+        Slot::Data { value, writable } => (Some(writable), value, None),
+        Slot::Accessor { get, set } => (None, get, Some(set)),
+    };
+    let attributes = Attributes::new(writable, prop.enumerable, prop.configurable);
+    (attributes, first, second)
 }
 
 impl Props {
-    fn map(&self) -> &PropertyMap {
-        match &self.shared {
-            Some(shared) => shared,
-            None => &self.own,
+    #[inline]
+    fn slot(&self, slot: usize) -> Value {
+        match (self.inline.get(slot), &self.extra) {
+            (Some(v), _) => *v,
+            (None, Some(extra)) => extra.slots[slot - INLINE_SLOTS],
+            (None, None) => panic!("the object has no slot {slot}"),
         }
     }
 
-    fn map_mut(&mut self) -> &mut PropertyMap {
-        if let Some(shared) = self.shared.take() {
-            self.own = Rc::unwrap_or_clone(shared);
+    /// Sets `slot`, one in use or the first one after those.
+    #[inline]
+    fn set_slot(&mut self, slot: usize, value: Value) {
+        if let Some(v) = self.inline.get_mut(slot) {
+            *v = value;
+            return;
         }
-        &mut self.own
+        let slots = &mut self.extra.get_or_insert_default().slots;
+        match slots.get_mut(slot - INLINE_SLOTS) {
+            Some(v) => *v = value,
+            None => {
+                debug_assert_eq!(slots.len(), slot - INLINE_SLOTS);
+                slots.push(value);
+            }
+        }
     }
 
-    /// The heap memory the storage holds, roughly. A shared table is not
-    /// any one object's.
+    /// Forgets the slots from `count` on.
+    fn truncate_slots(&mut self, count: usize) {
+        for v in self.inline.iter_mut().skip(count) {
+            *v = Value::UNDEFINED;
+        }
+        if let Some(extra) = &mut self.extra {
+            extra.slots.truncate(count.saturating_sub(INLINE_SLOTS));
+        }
+    }
+
+    fn table(&self) -> Option<&PropertyMap> {
+        self.extra.as_ref().map(|extra| &extra.table)
+    }
+
+    fn named_in_table(&self) -> bool {
+        self.extra
+            .as_ref()
+            .is_some_and(|extra| extra.named_in_table)
+    }
+
+    /// The property a shape describes by `entry`.
+    #[inline]
+    fn property(&self, entry: Entry) -> Property {
+        let slot = entry.slot as usize;
+        let attributes = entry.attributes;
+        Property {
+            slot: if attributes.is_accessor() {
+                Slot::Accessor {
+                    get: self.slot(slot),
+                    set: self.slot(slot + 1),
+                }
+            } else {
+                Slot::Data {
+                    value: self.slot(slot),
+                    writable: attributes.writable(),
+                }
+            },
+            enumerable: attributes.enumerable(),
+            configurable: attributes.configurable(),
+        }
+    }
+
+    /// The property `key`, elements aside.
+    #[inline]
+    fn get(&self, key: PropertyKey) -> Option<Property> {
+        if let Some(shape) = self.shape
+            && let Some(entry) = shape.find(key)
+        {
+            return Some(self.property(entry));
+        }
+        self.table()?.get(key)
+    }
+
+    fn table_mut(&mut self) -> &mut PropertyMap {
+        &mut self.extra.get_or_insert_default().table
+    }
+
+    /// Moves the named properties into the table, for good.
+    fn use_table(&mut self) {
+        self.extra.get_or_insert_default().named_in_table = true;
+        let Some(shape) = self.shape.take() else {
+            return;
+        };
+        for entry in shape.entries() {
+            let prop = self.property(entry);
+            self.table_mut().insert(entry.key, prop);
+        }
+        self.inline = [Value::UNDEFINED; INLINE_SLOTS];
+        self.extra.get_or_insert_default().slots = Vec::new();
+    }
+
+    /// Sets the property `key`, elements aside.
+    fn insert(&mut self, key: PropertyKey, prop: Property, heap: &mut Heap) {
+        if self.named_in_table() || matches!(key, PropertyKey::Index(_)) {
+            self.table_mut().insert(key, prop);
+            return;
+        }
+        let (attributes, first, second) = split(prop);
+        match self.shape.and_then(|shape| shape.find(key)) {
+            Some(entry) if entry.attributes == attributes => {
+                let slot = entry.slot as usize;
+                self.set_slot(slot, first);
+                if let Some(second) = second {
+                    self.set_slot(slot + 1, second);
+                }
+                return;
+            }
+            Some(_) => {}
+            None => {
+                if let Some(shape) = heap.shape_with(self.shape, key, attributes) {
+                    let slot = self.shape.map_or(0, |shape| shape.slots());
+                    self.shape = Some(shape);
+                    self.set_slot(slot, first);
+                    if let Some(second) = second {
+                        self.set_slot(slot + 1, second);
+                    }
+                    return;
+                }
+            }
+        }
+        self.use_table();
+        self.table_mut().insert(key, prop);
+    }
+
+    /// Removes the property `key`, elements aside.
+    fn remove(&mut self, key: PropertyKey) {
+        if let Some(shape) = self.shape
+            && !matches!(key, PropertyKey::Index(_))
+        {
+            if let Some(before) = shape.without_last(key) {
+                self.shape = before;
+                self.truncate_slots(before.map_or(0, |shape| shape.slots()));
+                return;
+            }
+            if shape.find(key).is_none() {
+                return;
+            }
+            self.use_table();
+        }
+        if let Some(extra) = &mut self.extra {
+            extra.table.remove(key);
+        }
+    }
+
+    /// The keys, elements aside: the names in the order they were added.
+    fn keys(&self) -> Vec<PropertyKey> {
+        let named = self.shape.map_or_else(Vec::new, |shape| shape.entries());
+        let other = self.table().into_iter().flat_map(|table| table.iter());
+        let named = named.into_iter().map(|entry| entry.key);
+        named.chain(other.map(|(key, _)| *key)).collect()
+    }
+
+    /// The heap memory the storage holds, roughly.
     fn heap_size(&self) -> usize {
-        self.elements.capacity() * std::mem::size_of::<Value>() + self.own.heap_size()
+        let value = std::mem::size_of::<Value>();
+        self.elements.capacity() * value
+            + self.extra.as_ref().map_or(0, |extra| {
+                std::mem::size_of::<Extra>()
+                    + extra.slots.capacity() * value
+                    + extra.table.heap_size()
+            })
     }
 }
 
@@ -591,6 +799,14 @@ impl Object {
         matches!(*self.kind.borrow(), ObjectKind::Array)
     }
 
+    /// Whether the object may keep its first indices as dense elements.
+    fn has_elements(&self) -> bool {
+        matches!(
+            *self.kind.borrow(),
+            ObjectKind::Array | ObjectKind::Arguments(_)
+        )
+    }
+
     /// The object's prototype.
     ///
     /// # Examples
@@ -659,19 +875,26 @@ impl Object {
                 return Some(string_length_property(s.len()));
             }
             ObjectKind::Arguments(arguments) => {
-                if let Some(cell) = arguments.cell(key) {
-                    // A mapped index reads its parameter (ES5 10.6
-                    // [[GetOwnProperty]] step 5).
-                    let mut prop = self.props.borrow().map().get(key)?;
-                    if let Slot::Data { value, .. } = &mut prop.slot {
-                        *value = cell.get();
-                    }
-                    return Some(prop);
+                let PropertyKey::Index(i) = key else {
+                    return self.props.borrow().get(key);
+                };
+                let props = self.props.borrow();
+                let mut prop = match props.elements.get(i as usize) {
+                    Some(v) => Property::element(*v),
+                    None => props.get(key)?,
+                };
+                // A mapped index reads its parameter (ES5 10.6
+                // [[GetOwnProperty]] step 5).
+                if let Some(cell) = arguments.cell(key)
+                    && let Slot::Data { value, .. } = &mut prop.slot
+                {
+                    *value = cell.get();
                 }
+                return Some(prop);
             }
             _ => {}
         }
-        self.props.borrow().map().get(key)
+        self.props.borrow().get(key)
     }
 
     /// Whether `key` is an own property; for an object whose kind gives it
@@ -711,18 +934,8 @@ impl Object {
 
     /// One step of [`Object::plain_get`].
     fn plain_own(&self, key: PropertyKey) -> Option<Found> {
-        match &*self.kind.borrow() {
-            ObjectKind::Ordinary
-            | ObjectKind::Array
-            | ObjectKind::Function(_)
-            | ObjectKind::Error(_)
-            | ObjectKind::Promise(_)
-            | ObjectKind::Generator(_)
-            | ObjectKind::Map(_)
-            | ObjectKind::Set(_)
-            | ObjectKind::Math
-            | ObjectKind::Json => {}
-            _ => return None,
+        if !has_plain_lookups(&self.kind.borrow()) {
+            return None;
         }
         match self.lookup(key) {
             None => Some(Found::Absent),
@@ -742,40 +955,123 @@ impl Object {
         }
     }
 
-    /// Defines `properties`, whose keys are distinct names, on a fresh
-    /// ordinary or function object, in one allocation.
-    pub(crate) fn init_properties(&self, properties: &[(PropertyKey, PropertyDescriptor)]) {
+    /// The layout of the named properties, or `None` without any or with a
+    /// table instead, whatever the object's kind.
+    pub(crate) fn layout(&self) -> Option<Gc<Shape>> {
+        self.props.borrow().shape
+    }
+
+    /// Whether [`Object::layout`] is `shape`, which is one.
+    #[inline]
+    pub(crate) fn is_laid_out(&self, shape: Option<Gc<Shape>>) -> bool {
+        shape.is_some() && self.props.borrow().shape == shape
+    }
+
+    /// The shape that says all there is to know about which named
+    /// properties the object has (`None` inside for none), an array's
+    /// `length` aside. `None` if no shape does: the object has a table, or
+    /// is of a kind with lookups of its own.
+    pub(crate) fn named_shape(&self) -> Option<Option<Gc<Shape>>> {
+        let props = self.props.borrow();
+        (has_plain_lookups(&self.kind.borrow()) && !props.named_in_table()).then_some(props.shape)
+    }
+
+    /// Whether [`Object::named_shape`] is `Some(shape)`.
+    #[inline]
+    pub(crate) fn has_shape(&self, shape: Option<Gc<Shape>>) -> bool {
+        let props = self.props.borrow();
+        props.shape == shape
+            && has_plain_lookups(&self.kind.borrow())
+            && (shape.is_some() || !props.named_in_table())
+    }
+
+    /// The value in `slot` of the object's shape.
+    #[inline]
+    pub(crate) fn slot(&self, slot: usize) -> Value {
+        self.props.borrow().slot(slot)
+    }
+
+    /// Sets the value in `slot` of the object's shape.
+    #[inline]
+    pub(crate) fn set_slot(&self, slot: usize, value: Value) {
+        self.props.borrow_mut().set_slot(slot, value);
+    }
+
+    /// Adds a data property: `shape` is the object's with it, and `slot`
+    /// the last of that.
+    #[inline]
+    pub(crate) fn add_slot(&self, shape: Gc<Shape>, slot: usize, value: Value) {
         let mut props = self.props.borrow_mut();
-        let map = props.map_mut();
-        debug_assert!(map.entries.is_empty(), "the object is fresh");
-        debug_assert!(properties.len() <= MAX_UNINDEXED);
-        map.entries.reserve_exact(properties.len());
-        for &(key, desc) in properties {
-            key.debug_assert_interned();
-            debug_assert!(!matches!(key, PropertyKey::Index(_)), "a name");
-            let prop = validate_and_apply(None, true, &desc)
-                .expect("a data or accessor descriptor, not both");
-            map.entries.push(Some((key, prop)));
+        debug_assert_eq!(slot + 1, shape.slots());
+        props.shape = Some(shape);
+        if slot < INLINE_SLOTS {
+            props.inline[slot] = value;
+            return;
         }
-        report_external_growth(props.heap_size());
+        let before = props.heap_size();
+        props.set_slot(slot, value);
+        report_external_growth(props.heap_size() - before);
     }
 
-    /// Turns the object's properties into a table other objects can share
-    /// with [`Object::share_properties`]. The caller keeps what the table
-    /// refers to alive ([`PropertyMap::trace`]) while it holds it.
-    pub(crate) fn shared_properties(&self) -> Rc<PropertyMap> {
-        let mut props = self.props.borrow_mut();
-        let map = Rc::new(std::mem::take(props.map_mut()));
-        props.shared = Some(Rc::clone(&map));
-        map
+    /// An array's `length`; `None` for other objects.
+    #[inline]
+    pub(crate) fn array_length(&self) -> Option<Value> {
+        self.is_array()
+            .then(|| Value::number(f64::from(self.array_length.get())))
     }
 
-    /// Gives a fresh object the properties of `map` without copying them:
-    /// the first change to one of the object's properties copies the table.
-    pub(crate) fn share_properties(&self, map: &Rc<PropertyMap>) {
+    /// Gives a fresh object the properties of `shape`, with `values` in its
+    /// slots.
+    #[inline]
+    pub(crate) fn init_shape(&self, shape: Gc<Shape>, values: &[Value]) {
         let mut props = self.props.borrow_mut();
-        debug_assert!(props.map().entries.is_empty(), "the object is fresh");
-        props.shared = Some(Rc::clone(map));
+        debug_assert!(props.shape.is_none() && !props.named_in_table(), "fresh");
+        debug_assert_eq!(shape.slots(), values.len());
+        props.shape = Some(shape);
+        for (slot, &value) in values.iter().enumerate() {
+            props.set_slot(slot, value);
+        }
+        if values.len() > INLINE_SLOTS {
+            report_external_growth(props.heap_size());
+        }
+    }
+
+    /// Gives a fresh arguments object `values` as its first indices.
+    pub(crate) fn init_elements(&self, values: &[Value]) {
+        let mut props = self.props.borrow_mut();
+        debug_assert!(self.has_elements() && props.elements.is_empty(), "fresh");
+        // The rest, if any, take the general way.
+        debug_assert!(values.len() <= MAX_DENSE_ELEMENTS);
+        props.elements = values.to_vec();
+        report_external_growth(std::mem::size_of_val(values));
+    }
+
+    /// `[[Set]]` of `key` on the object itself where it is a writable data
+    /// property of its own and its kind has no say in it. Returns whether
+    /// it was; otherwise nothing has changed.
+    pub(crate) fn plain_set(&self, key: PropertyKey, value: Value) -> bool {
+        let kind = self.kind.borrow();
+        if !has_plain_lookups(&kind) {
+            return false;
+        }
+        let mut props = self.props.borrow_mut();
+        if let PropertyKey::Index(i) = key {
+            if matches!(*kind, ObjectKind::Array)
+                && let Some(element) = props.elements.get_mut(i as usize)
+            {
+                *element = value;
+                return true;
+            }
+            return false;
+        }
+        if let Some(shape) = props.shape
+            && let Some(entry) = shape.find(key)
+            && entry.attributes.writable()
+        {
+            props.set_slot(entry.slot as usize, value);
+            return true;
+        }
+        false
     }
 
     /// The parameter cell a mapped index of an arguments object aliases.
@@ -805,19 +1101,19 @@ impl Object {
 
     /// Stores `prop` under `key`, choosing dense or map storage, and
     /// reports any growth of the storage to the collector.
-    fn store(&self, key: PropertyKey, prop: Property) {
+    fn store(&self, key: PropertyKey, prop: Property, heap: &mut Heap) {
         key.debug_assert_interned();
         let mut props = self.props.borrow_mut();
         let before = props.heap_size();
-        self.store_in(&mut props, key, prop);
+        self.store_in(&mut props, key, prop, heap);
         let after = props.heap_size();
         if after > before {
             report_external_growth(after - before);
         }
     }
 
-    fn store_in(&self, props: &mut Props, key: PropertyKey, prop: Property) {
-        if let (true, PropertyKey::Index(i)) = (self.is_array(), key) {
+    fn store_in(&self, props: &mut Props, key: PropertyKey, prop: Property, heap: &mut Heap) {
+        if let (true, PropertyKey::Index(i)) = (self.has_elements(), key) {
             let i = i as usize;
             let dense = prop.dense_value();
             if i < props.elements.len() {
@@ -825,7 +1121,7 @@ impl Object {
                     Some(v) => props.elements[i] = v,
                     None => {
                         Self::spill_from(props, i);
-                        props.map_mut().insert(key, prop);
+                        props.table_mut().insert(key, prop);
                     }
                 }
                 return;
@@ -833,13 +1129,13 @@ impl Object {
             if let Some(v) = dense
                 && i == props.elements.len()
                 && i < MAX_DENSE_ELEMENTS
-                && !props.map().contains(key)
+                && !props.table().is_some_and(|table| table.contains(key))
             {
                 props.elements.push(v);
                 return;
             }
         }
-        props.map_mut().insert(key, prop);
+        props.insert(key, prop, heap);
     }
 
     /// Moves dense elements `from..` into the map and shortens the dense part.
@@ -848,7 +1144,7 @@ impl Object {
         for (offset, v) in tail.into_iter().enumerate() {
             let index = (from + offset) as u32;
             props
-                .map_mut()
+                .table_mut()
                 .insert(PropertyKey::Index(index), Property::element(v));
         }
     }
@@ -873,14 +1169,19 @@ impl Object {
     /// # Examples
     ///
     /// The example is the unit test `tests::doc_object_define_own_property`.
-    pub fn define_own_property(&self, key: PropertyKey, mut desc: PropertyDescriptor) -> bool {
+    pub fn define_own_property(
+        &self,
+        key: PropertyKey,
+        mut desc: PropertyDescriptor,
+        heap: &mut Heap,
+    ) -> bool {
         if let Some(cell) = self.mapped_cell(key) {
             // ES5 10.6 [[DefineOwnProperty]], with the ES2015 fix that keeps
             // the parameter's value when the index becomes read-only.
             if desc.is_data_descriptor() && desc.value.is_none() && desc.writable == Some(false) {
                 desc.value = Some(cell.get());
             }
-            if !self.define_ordinary(key, desc) {
+            if !self.define_ordinary(key, desc, heap) {
                 return false;
             }
             if desc.is_accessor_descriptor() {
@@ -912,26 +1213,26 @@ impl Object {
             if let PropertyKey::Index(i) = key
                 && i < u32::MAX
             {
-                return self.define_array_index(i, desc);
+                return self.define_array_index(i, desc, heap);
             }
         }
-        self.define_ordinary(key, desc)
+        self.define_ordinary(key, desc, heap)
     }
 
-    fn define_ordinary(&self, key: PropertyKey, desc: PropertyDescriptor) -> bool {
+    fn define_ordinary(&self, key: PropertyKey, desc: PropertyDescriptor, heap: &mut Heap) -> bool {
         let Some(next) = validate_and_apply(self.lookup(key), self.extensible.get(), &desc) else {
             return false;
         };
-        self.store(key, next);
+        self.store(key, next, heap);
         true
     }
 
-    fn define_array_index(&self, index: u32, desc: PropertyDescriptor) -> bool {
+    fn define_array_index(&self, index: u32, desc: PropertyDescriptor, heap: &mut Heap) -> bool {
         let old_len = self.array_length.get();
         if index >= old_len && !self.array_length_writable.get() {
             return false;
         }
-        if !self.define_ordinary(PropertyKey::Index(index), desc) {
+        if !self.define_ordinary(PropertyKey::Index(index), desc, heap) {
             return false;
         }
         if index >= old_len {
@@ -972,21 +1273,23 @@ impl Object {
     /// the first non-configurable element that stopped it.
     fn truncate_elements(&self, new_len: u32) -> Option<u32> {
         let mut props = self.props.borrow_mut();
-        let mut sparse: Vec<u32> = props
-            .map()
-            .iter()
-            .filter_map(|(k, _)| match k {
-                PropertyKey::Index(i) if *i >= new_len => Some(*i),
-                _ => None,
-            })
-            .collect();
-        sparse.sort_unstable_by(|a, b| b.cmp(a));
-        for i in sparse {
-            let key = PropertyKey::Index(i);
-            if props.map().get(key).is_some_and(|p| !p.configurable) {
-                return Some(i);
+        if let Some(extra) = &mut props.extra {
+            let table = &mut extra.table;
+            let mut sparse: Vec<u32> = table
+                .iter()
+                .filter_map(|(k, _)| match k {
+                    PropertyKey::Index(i) if *i >= new_len => Some(*i),
+                    _ => None,
+                })
+                .collect();
+            sparse.sort_unstable_by(|a, b| b.cmp(a));
+            for i in sparse {
+                let key = PropertyKey::Index(i);
+                if table.get(key).is_some_and(|p| !p.configurable) {
+                    return Some(i);
+                }
+                table.remove(key);
             }
-            props.map_mut().remove(key);
         }
         props.elements.truncate(new_len as usize);
         None
@@ -1008,7 +1311,7 @@ impl Object {
             Some(_) => {
                 self.unmap(key);
                 let mut props = self.props.borrow_mut();
-                if let (true, PropertyKey::Index(i)) = (self.is_array(), key) {
+                if let (true, PropertyKey::Index(i)) = (self.has_elements(), key) {
                     let i = i as usize;
                     if i < props.elements.len() {
                         let before = props.heap_size();
@@ -1021,7 +1324,7 @@ impl Object {
                         return true;
                     }
                 }
-                props.map_mut().remove(key);
+                props.remove(key);
                 true
             }
         }
@@ -1047,11 +1350,11 @@ impl Object {
         let mut strings = Vec::new();
         let mut symbols = Vec::new();
         let mut sparse = Vec::new();
-        for (key, _) in props.map().iter() {
+        for key in props.keys() {
             match key {
-                PropertyKey::Index(i) => sparse.push(*i),
-                PropertyKey::String(_) => strings.push(*key),
-                PropertyKey::Symbol(_) => symbols.push(*key),
+                PropertyKey::Index(i) => sparse.push(i),
+                PropertyKey::String(_) => strings.push(key),
+                PropertyKey::Symbol(_) => symbols.push(key),
             }
         }
         sparse.sort_unstable();
@@ -1099,7 +1402,7 @@ impl Object {
         if u64::from(from) < dense {
             return Some(from);
         }
-        props.map().next_index(from)
+        props.table()?.next_index(from)
     }
 
     /// The largest index at most `to` that is an own property, if any.
@@ -1109,7 +1412,7 @@ impl Object {
     /// The example is the unit test `tests::doc_object_prev_own_index`.
     pub fn prev_own_index(&self, to: u32) -> Option<u32> {
         let props = self.props.borrow();
-        if let Some(i) = props.map().prev_index(to) {
+        if let Some(i) = props.table().and_then(|table| table.prev_index(to)) {
             return Some(i);
         }
         let dense = (props.elements.len() + self.string_len()) as u64;
@@ -1191,7 +1494,18 @@ impl Trace for Object {
         for v in &props.elements {
             tracer.mark_value(*v);
         }
-        props.map().trace(tracer);
+        if let Some(shape) = props.shape {
+            tracer.mark(shape);
+        }
+        for v in &props.inline {
+            tracer.mark_value(*v);
+        }
+        if let Some(extra) = &props.extra {
+            for v in &extra.slots {
+                tracer.mark_value(*v);
+            }
+            extra.table.trace(tracer);
+        }
     }
 
     fn has_weak(&self) -> bool {
@@ -1220,7 +1534,7 @@ impl Trace for Object {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::{Heap, Interner, JsString, Symbol};
+    use crate::machine::{Interner, JsString, Symbol};
 
     struct Env {
         heap: Heap,
@@ -1261,7 +1575,7 @@ mod tests {
             value: Some(num(1.0)),
             ..Default::default()
         };
-        assert!(o.define_own_property(k, desc));
+        assert!(o.define_own_property(k, desc, &mut env.heap));
         let got = o.get_own_property(k).unwrap();
         assert_eq!(got.value, Some(num(1.0)));
         assert_eq!(got.writable, Some(false));
@@ -1286,11 +1600,15 @@ mod tests {
                 })
                 .collect();
             for (i, &key) in keys.iter().enumerate() {
-                assert!(o.define_own_property(key, data(i as f64, true, true, true)));
+                assert!(o.define_own_property(
+                    key,
+                    data(i as f64, true, true, true),
+                    &mut env.heap
+                ));
             }
             assert!(o.delete_own(keys[1]));
-            assert!(o.define_own_property(keys[2], data(-1.0, true, true, true)));
-            assert!(o.define_own_property(keys[1], data(-2.0, true, true, true)));
+            assert!(o.define_own_property(keys[2], data(-1.0, true, true, true), &mut env.heap));
+            assert!(o.define_own_property(keys[1], data(-2.0, true, true, true), &mut env.heap));
             for (i, &key) in keys.iter().enumerate() {
                 let expected = match i {
                     1 => -2.0,
@@ -1314,25 +1632,67 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_properties_are_copied_at_the_first_change() {
+    fn test_changes_shapes_do_not_describe_keep_order_and_values() {
         let mut env = Env::new();
-        let (x, y) = (env.key("x"), env.key("y"));
-        let first = env.obj(ObjectKind::Ordinary);
-        assert!(first.define_own_property(x, data(1.0, true, true, true)));
-        let shared = first.shared_properties();
-        let [second, third] = [(); 2].map(|()| {
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| env.key(name));
+        let make = |env: &mut Env| {
             let o = env.obj(ObjectKind::Ordinary);
-            o.share_properties(&shared);
+            for (i, key) in [a, b, c].into_iter().enumerate() {
+                assert!(o.define_own_property(
+                    key,
+                    data(i as f64, true, true, true),
+                    &mut env.heap
+                ));
+            }
             o
-        });
-        assert_eq!(Rc::strong_count(&shared), 4);
-        assert!(second.define_own_property(y, data(2.0, true, true, true)));
-        assert!(third.delete_own(x));
-        assert_eq!(Rc::strong_count(&shared), 2);
-        assert_eq!(first.own_keys(), [x]);
-        assert_eq!(second.own_keys(), [x, y]);
-        assert!(third.own_keys().is_empty());
-        assert!(first.has_own(x) && !first.has_own(y));
+        };
+        let shape = |o: Gc<Object>| o.props.borrow().shape;
+        let (first, second) = (make(&mut env), make(&mut env));
+        assert!(shape(first).is_some() && shape(first) == shape(second));
+        // Deleting the last property goes back a shape.
+        assert!(first.delete_own(c));
+        assert!(first.define_own_property(c, data(9.0, true, true, true), &mut env.heap));
+        assert!(shape(first) == shape(second));
+        assert_eq!(first.own_data_value(c), Some(num(9.0)));
+        // Deleting another, or changing attributes, gives a table.
+        assert!(first.delete_own(a));
+        assert!(second.define_own_property(b, data(7.0, false, true, true), &mut env.heap));
+        for o in [first, second] {
+            assert!(shape(o).is_none());
+            assert!(o.define_own_property(d, data(4.0, true, true, true), &mut env.heap));
+            assert_eq!(o.own_data_value(d), Some(num(4.0)));
+        }
+        assert_eq!(first.own_keys(), [b, c, d]);
+        assert_eq!(second.own_keys(), [a, b, c, d]);
+        assert_eq!(first.own_data_value(b), Some(num(1.0)));
+        assert_eq!(second.own_data_value(b), Some(num(7.0)));
+        assert_eq!(second.get_own_property(b).unwrap().writable, Some(false));
+    }
+
+    #[test]
+    fn test_plain_set_writes_only_own_writable_data() {
+        let mut env = Env::new();
+        let [a, b, c] = ["a", "b", "c"].map(|name| env.key(name));
+        let o = env.obj(ObjectKind::Ordinary);
+        assert!(o.define_own_property(a, data(1.0, true, true, true), &mut env.heap));
+        assert!(o.define_own_property(b, data(2.0, false, true, true), &mut env.heap));
+        assert!(o.plain_set(a, num(5.0)));
+        assert_eq!(o.own_data_value(a), Some(num(5.0)));
+        assert!(!o.plain_set(b, num(5.0)) && !o.plain_set(c, num(5.0)));
+        assert!(!o.has_own(c));
+        let arr = env.obj(ObjectKind::Array);
+        assert!(arr.define_own_property(
+            PropertyKey::Index(0),
+            data(1.0, true, true, true),
+            &mut env.heap
+        ));
+        assert!(arr.plain_set(PropertyKey::Index(0), num(3.0)));
+        assert_eq!(arr.own_data_value(PropertyKey::Index(0)), Some(num(3.0)));
+        assert!(!arr.plain_set(PropertyKey::Index(1), num(3.0)));
+        let length = env.key("length");
+        assert!(!arr.plain_set(length, num(0.0)));
+        let args = env.obj(ObjectKind::Date(0.0));
+        assert!(!args.plain_set(a, num(1.0)));
     }
 
     #[test]
@@ -1342,13 +1702,13 @@ mod tests {
         let proto = env.obj(ObjectKind::Ordinary);
         let o = env.obj(ObjectKind::Ordinary);
         assert!(o.set_prototype(Some(proto)));
-        assert!(o.define_own_property(x, data(1.0, false, false, false)));
-        assert!(proto.define_own_property(y, data(2.0, true, true, true)));
+        assert!(o.define_own_property(x, data(1.0, false, false, false), &mut env.heap));
+        assert!(proto.define_own_property(y, data(2.0, true, true, true), &mut env.heap));
         assert_eq!(o.plain_get(x), Some(num(1.0)));
         assert_eq!(o.plain_get(y), Some(num(2.0)));
         assert_eq!(o.plain_get(z), Some(Value::UNDEFINED));
         let getter = PropertyDescriptor::accessor(Value::UNDEFINED, Value::UNDEFINED, true, true);
-        assert!(proto.define_own_property(z, getter));
+        assert!(proto.define_own_property(z, getter, &mut env.heap));
         assert_eq!(o.plain_get(z), None);
         // An own property hides what is further up.
         let date = env.obj(ObjectKind::Date(0.0));
@@ -1364,7 +1724,8 @@ mod tests {
         let (x, y) = (env.key("x"), env.key("y"));
         let o = env.obj(ObjectKind::Ordinary);
         let accessor = PropertyDescriptor::accessor(num(5.0), Value::UNDEFINED, true, true);
-        o.init_properties(&[(x, data(1.0, true, false, true)), (y, accessor)]);
+        assert!(o.define_own_property(x, data(1.0, true, false, true), &mut env.heap));
+        assert!(o.define_own_property(y, accessor, &mut env.heap));
         assert_eq!(
             (o.own_data_value(x), o.own_getter(x)),
             (Some(num(1.0)), None)
@@ -1381,18 +1742,36 @@ mod tests {
     }
 
     #[test]
+    fn test_arguments_keep_their_indices_as_elements() {
+        let mut env = Env::new();
+        let o = env.obj(ObjectKind::Arguments(ArgumentsData::default()));
+        o.init_elements(&[num(1.0), num(2.0), num(3.0)]);
+        let index = PropertyKey::Index;
+        assert_eq!(o.own_data_value(index(1)), Some(num(2.0)));
+        assert!(o.define_own_property(index(1), data(5.0, true, true, true), &mut env.heap));
+        assert_eq!(o.props.borrow().elements.len(), 3);
+        // An index that is not a plain element ends the dense part.
+        assert!(o.define_own_property(index(1), data(6.0, false, true, true), &mut env.heap));
+        assert_eq!(o.props.borrow().elements.len(), 1);
+        assert_eq!(o.get_own_property(index(1)).unwrap().writable, Some(false));
+        assert!(o.delete_own(index(0)));
+        assert_eq!(o.own_keys(), [index(1), index(2)]);
+        assert_eq!(o.own_data_value(index(2)), Some(num(3.0)));
+    }
+
+    #[test]
     fn test_define_rejects_change_to_non_configurable() {
         let mut env = Env::new();
         let o = env.obj(ObjectKind::Ordinary);
         let k = env.key("x");
-        assert!(o.define_own_property(k, data(1.0, false, false, false)));
-        assert!(!o.define_own_property(k, data(2.0, false, false, false)));
-        assert!(o.define_own_property(k, data(1.0, false, false, false)));
-        assert!(!o.define_own_property(k, data(1.0, true, false, false)));
-        assert!(!o.define_own_property(k, data(1.0, false, true, false)));
-        assert!(!o.define_own_property(k, data(1.0, false, false, true)));
+        assert!(o.define_own_property(k, data(1.0, false, false, false), &mut env.heap));
+        assert!(!o.define_own_property(k, data(2.0, false, false, false), &mut env.heap));
+        assert!(o.define_own_property(k, data(1.0, false, false, false), &mut env.heap));
+        assert!(!o.define_own_property(k, data(1.0, true, false, false), &mut env.heap));
+        assert!(!o.define_own_property(k, data(1.0, false, true, false), &mut env.heap));
+        assert!(!o.define_own_property(k, data(1.0, false, false, true), &mut env.heap));
         let acc = PropertyDescriptor::accessor(Value::UNDEFINED, Value::UNDEFINED, false, false);
-        assert!(!o.define_own_property(k, acc));
+        assert!(!o.define_own_property(k, acc, &mut env.heap));
         assert_eq!(o.get_own_property(k).unwrap().value, Some(num(1.0)));
     }
 
@@ -1401,15 +1780,15 @@ mod tests {
         let mut env = Env::new();
         let o = env.obj(ObjectKind::Ordinary);
         let k = env.key("x");
-        assert!(o.define_own_property(k, data(1.0, true, false, false)));
+        assert!(o.define_own_property(k, data(1.0, true, false, false), &mut env.heap));
         let d = PropertyDescriptor {
             value: Some(num(2.0)),
             writable: Some(false),
             ..Default::default()
         };
-        assert!(o.define_own_property(k, d));
+        assert!(o.define_own_property(k, d, &mut env.heap));
         assert_eq!(o.get_own_property(k).unwrap().value, Some(num(2.0)));
-        assert!(!o.define_own_property(k, data(3.0, false, false, false)));
+        assert!(!o.define_own_property(k, data(3.0, false, false, false), &mut env.heap));
     }
 
     #[test]
@@ -1417,11 +1796,11 @@ mod tests {
         let mut env = Env::new();
         let o = env.obj(ObjectKind::Ordinary);
         let k = env.key("x");
-        assert!(o.define_own_property(k, data(0.0, false, false, false)));
-        assert!(!o.define_own_property(k, data(-0.0, false, false, false)));
+        assert!(o.define_own_property(k, data(0.0, false, false, false), &mut env.heap));
+        assert!(!o.define_own_property(k, data(-0.0, false, false, false), &mut env.heap));
         let n = env.key("n");
-        assert!(o.define_own_property(n, data(f64::NAN, false, false, false)));
-        assert!(o.define_own_property(n, data(f64::NAN, false, false, false)));
+        assert!(o.define_own_property(n, data(f64::NAN, false, false, false), &mut env.heap));
+        assert!(o.define_own_property(n, data(f64::NAN, false, false, false), &mut env.heap));
     }
 
     #[test]
@@ -1432,18 +1811,30 @@ mod tests {
         let s1 = Value::string(env.heap.alloc(JsString::from_str("same")));
         let s2 = Value::string(env.heap.alloc(JsString::from_str("same")));
         let s3 = Value::string(env.heap.alloc(JsString::from_str("diff")));
-        assert!(o.define_own_property(k, PropertyDescriptor::data(s1, false, false, false)));
-        assert!(o.define_own_property(k, PropertyDescriptor::data(s2, false, false, false)));
-        assert!(!o.define_own_property(k, PropertyDescriptor::data(s3, false, false, false)));
+        assert!(o.define_own_property(
+            k,
+            PropertyDescriptor::data(s1, false, false, false),
+            &mut env.heap
+        ));
+        assert!(o.define_own_property(
+            k,
+            PropertyDescriptor::data(s2, false, false, false),
+            &mut env.heap
+        ));
+        assert!(!o.define_own_property(
+            k,
+            PropertyDescriptor::data(s3, false, false, false),
+            &mut env.heap
+        ));
         // Accessor functions compare the same way.
         let k2 = env.key("y");
         let acc = PropertyDescriptor::accessor(s1, Value::UNDEFINED, false, false);
-        assert!(o.define_own_property(k2, acc));
+        assert!(o.define_own_property(k2, acc, &mut env.heap));
         let same = PropertyDescriptor {
             get: Some(s2),
             ..Default::default()
         };
-        assert!(o.define_own_property(k2, same));
+        assert!(o.define_own_property(k2, same, &mut env.heap));
     }
 
     #[test]
@@ -1452,12 +1843,12 @@ mod tests {
         let o = env.obj(ObjectKind::Ordinary);
         let getter = Value::object(env.obj(ObjectKind::Ordinary));
         let k = env.key("x");
-        assert!(o.define_own_property(k, data(1.0, true, true, true)));
+        assert!(o.define_own_property(k, data(1.0, true, true, true), &mut env.heap));
         let acc = PropertyDescriptor {
             get: Some(getter),
             ..Default::default()
         };
-        assert!(o.define_own_property(k, acc));
+        assert!(o.define_own_property(k, acc, &mut env.heap));
         let got = o.get_own_property(k).unwrap();
         assert_eq!(got.get, Some(getter));
         assert_eq!(got.set, Some(Value::UNDEFINED));
@@ -1471,7 +1862,7 @@ mod tests {
             get: Some(getter),
             ..Default::default()
         };
-        assert!(!o.define_own_property(k, mixed));
+        assert!(!o.define_own_property(k, mixed, &mut env.heap));
 
         // Converting back works while configurable, keeping enumerable.
         assert!(o.define_own_property(
@@ -1479,7 +1870,8 @@ mod tests {
             PropertyDescriptor {
                 value: Some(num(5.0)),
                 ..Default::default()
-            }
+            },
+            &mut env.heap
         ));
         let got = o.get_own_property(k).unwrap();
         assert_eq!(got.value, Some(num(5.0)));
@@ -1489,20 +1881,20 @@ mod tests {
         // A non-configurable accessor cannot become data, nor change its getter.
         let k2 = env.key("y");
         let acc = PropertyDescriptor::accessor(getter, Value::UNDEFINED, false, false);
-        assert!(o.define_own_property(k2, acc));
-        assert!(!o.define_own_property(k2, data(1.0, true, false, false)));
+        assert!(o.define_own_property(k2, acc, &mut env.heap));
+        assert!(!o.define_own_property(k2, data(1.0, true, false, false), &mut env.heap));
         let other = Value::object(env.obj(ObjectKind::Ordinary));
         let changed = PropertyDescriptor {
             get: Some(other),
             ..Default::default()
         };
-        assert!(!o.define_own_property(k2, changed));
+        assert!(!o.define_own_property(k2, changed, &mut env.heap));
         let same = PropertyDescriptor {
             get: Some(getter),
             set: Some(Value::UNDEFINED),
             ..Default::default()
         };
-        assert!(o.define_own_property(k2, same));
+        assert!(o.define_own_property(k2, same, &mut env.heap));
     }
 
     #[test]
@@ -1510,8 +1902,8 @@ mod tests {
         let mut env = Env::new();
         let o = env.obj(ObjectKind::Ordinary);
         let k = env.key("x");
-        assert!(o.define_own_property(k, data(1.0, false, false, false)));
-        assert!(o.define_own_property(k, PropertyDescriptor::default()));
+        assert!(o.define_own_property(k, data(1.0, false, false, false), &mut env.heap));
+        assert!(o.define_own_property(k, PropertyDescriptor::default(), &mut env.heap));
     }
 
     #[test]
@@ -1522,7 +1914,7 @@ mod tests {
         let sym = PropertyKey::Symbol(env.heap.alloc(Symbol::default()));
         let all = data(0.0, true, true, true);
         for k in [a, PropertyKey::Index(2), b, PropertyKey::Index(1), sym] {
-            assert!(o.define_own_property(k, all));
+            assert!(o.define_own_property(k, all, &mut env.heap));
         }
         let keys = o.own_keys();
         assert_eq!(
@@ -1536,13 +1928,13 @@ mod tests {
         let mut env = Env::new();
         let o = env.obj(ObjectKind::Ordinary);
         let (a, b, c) = (env.key("a"), env.key("b"), env.key("c"));
-        assert!(o.define_own_property(a, data(1.0, true, true, true)));
-        assert!(o.define_own_property(b, data(2.0, true, true, false)));
-        assert!(o.define_own_property(c, data(3.0, true, true, true)));
+        assert!(o.define_own_property(a, data(1.0, true, true, true), &mut env.heap));
+        assert!(o.define_own_property(b, data(2.0, true, true, false), &mut env.heap));
+        assert!(o.define_own_property(c, data(3.0, true, true, true), &mut env.heap));
         assert!(o.delete_own(a));
         assert!(!o.delete_own(b));
         assert!(o.delete_own(a), "deleting a missing key succeeds");
-        assert!(o.define_own_property(a, data(4.0, true, true, true)));
+        assert!(o.define_own_property(a, data(4.0, true, true, true), &mut env.heap));
         assert_eq!(o.own_keys(), vec![b, c, a]);
     }
 
@@ -1552,7 +1944,7 @@ mod tests {
         let o = env.obj(ObjectKind::Ordinary);
         let keys: Vec<_> = (0..200).map(|i| env.key(&format!("k{i}"))).collect();
         for k in &keys {
-            assert!(o.define_own_property(*k, data(0.0, true, true, true)));
+            assert!(o.define_own_property(*k, data(0.0, true, true, true), &mut env.heap));
         }
         for k in &keys[..190] {
             assert!(o.delete_own(*k));
@@ -1592,11 +1984,11 @@ mod tests {
         let o = env.obj(ObjectKind::Ordinary);
         let (x, y) = (env.key("x"), env.key("y"));
         assert!(o.is_extensible());
-        assert!(o.define_own_property(x, data(1.0, true, true, true)));
+        assert!(o.define_own_property(x, data(1.0, true, true, true), &mut env.heap));
         o.prevent_extensions();
         assert!(!o.is_extensible());
-        assert!(!o.define_own_property(y, data(1.0, true, true, true)));
-        assert!(o.define_own_property(x, data(2.0, true, true, true)));
+        assert!(!o.define_own_property(y, data(1.0, true, true, true), &mut env.heap));
+        assert!(o.define_own_property(x, data(2.0, true, true, true), &mut env.heap));
         assert!(o.get_own_property(y).is_none());
     }
 
@@ -1622,9 +2014,11 @@ mod tests {
         let arr = env.obj(ObjectKind::Array);
         let length = env.key("length");
         for i in 0..3 {
-            assert!(
-                arr.define_own_property(PropertyKey::Index(i), data(i as f64, true, true, true))
-            );
+            assert!(arr.define_own_property(
+                PropertyKey::Index(i),
+                data(i as f64, true, true, true),
+                &mut env.heap
+            ));
         }
         assert_eq!(arr.get_own_property(length).unwrap().value, Some(num(3.0)));
         assert_eq!(arr.props.borrow().elements.len(), 3);
@@ -1632,15 +2026,27 @@ mod tests {
         assert_eq!(d.value, Some(num(1.0)));
         assert_eq!(d.configurable, Some(true));
         // Overwrite in place keeps it dense.
-        assert!(arr.define_own_property(PropertyKey::Index(1), data(9.0, true, true, true)));
+        assert!(arr.define_own_property(
+            PropertyKey::Index(1),
+            data(9.0, true, true, true),
+            &mut env.heap
+        ));
         assert_eq!(arr.props.borrow().elements.len(), 3);
         // A hole goes to the map, the length still follows.
-        assert!(arr.define_own_property(PropertyKey::Index(10), data(1.0, true, true, true)));
+        assert!(arr.define_own_property(
+            PropertyKey::Index(10),
+            data(1.0, true, true, true),
+            &mut env.heap
+        ));
         assert_eq!(arr.props.borrow().elements.len(), 3);
         assert_eq!(arr.get_own_property(length).unwrap().value, Some(num(11.0)));
         // Filling in the gap reaches the sparse entry without duplicating it.
         for i in 3..11 {
-            assert!(arr.define_own_property(PropertyKey::Index(i), data(0.0, true, true, true)));
+            assert!(arr.define_own_property(
+                PropertyKey::Index(i),
+                data(0.0, true, true, true),
+                &mut env.heap
+            ));
         }
         let keys = arr.own_keys();
         assert_eq!(keys.len(), 11);
@@ -1652,11 +2058,17 @@ mod tests {
         let mut env = Env::new();
         let arr = env.obj(ObjectKind::Array);
         for i in 0..4 {
-            assert!(
-                arr.define_own_property(PropertyKey::Index(i), data(i as f64, true, true, true))
-            );
+            assert!(arr.define_own_property(
+                PropertyKey::Index(i),
+                data(i as f64, true, true, true),
+                &mut env.heap
+            ));
         }
-        assert!(arr.define_own_property(PropertyKey::Index(1), data(1.0, false, true, false)));
+        assert!(arr.define_own_property(
+            PropertyKey::Index(1),
+            data(1.0, false, true, false),
+            &mut env.heap
+        ));
         assert_eq!(arr.props.borrow().elements.len(), 1);
         for i in 0..4 {
             let d = arr.get_own_property(PropertyKey::Index(i)).unwrap();
@@ -1676,9 +2088,11 @@ mod tests {
         let mut env = Env::new();
         let arr = env.obj(ObjectKind::Array);
         for i in 0..5 {
-            assert!(
-                arr.define_own_property(PropertyKey::Index(i), data(i as f64, true, true, true))
-            );
+            assert!(arr.define_own_property(
+                PropertyKey::Index(i),
+                data(i as f64, true, true, true),
+                &mut env.heap
+            ));
         }
         assert!(arr.delete_own(PropertyKey::Index(2)));
         assert!(arr.delete_own(PropertyKey::Index(4)));
@@ -1700,15 +2114,17 @@ mod tests {
         let arr = env.obj(ObjectKind::Array);
         let length = env.key("length");
         for i in 0..5 {
-            assert!(
-                arr.define_own_property(PropertyKey::Index(i), data(i as f64, true, true, true))
-            );
+            assert!(arr.define_own_property(
+                PropertyKey::Index(i),
+                data(i as f64, true, true, true),
+                &mut env.heap
+            ));
         }
         let set = PropertyDescriptor {
             value: Some(num(2.0)),
             ..Default::default()
         };
-        assert!(arr.define_own_property(length, set));
+        assert!(arr.define_own_property(length, set, &mut env.heap));
         assert_eq!(arr.get_own_property(length).unwrap().value, Some(num(2.0)));
         for i in 2..5 {
             assert!(arr.get_own_property(PropertyKey::Index(i)).is_none());
@@ -1720,7 +2136,7 @@ mod tests {
             value: Some(num(10.0)),
             ..Default::default()
         };
-        assert!(arr.define_own_property(length, grow));
+        assert!(arr.define_own_property(length, grow, &mut env.heap));
         assert_eq!(arr.get_own_property(length).unwrap().value, Some(num(10.0)));
         assert_eq!(arr.own_keys().len(), 2);
     }
@@ -1734,7 +2150,8 @@ mod tests {
             let configurable = i != 2;
             assert!(arr.define_own_property(
                 PropertyKey::Index(i),
-                data(i as f64, true, true, configurable)
+                data(i as f64, true, true, configurable),
+                &mut env.heap
             ));
         }
         let set = PropertyDescriptor {
@@ -1742,19 +2159,23 @@ mod tests {
             writable: Some(false),
             ..Default::default()
         };
-        assert!(!arr.define_own_property(length, set));
+        assert!(!arr.define_own_property(length, set, &mut env.heap));
         let d = arr.get_own_property(length).unwrap();
         assert_eq!(d.value, Some(num(3.0)));
         assert_eq!(d.writable, Some(false));
         assert!(arr.get_own_property(PropertyKey::Index(2)).is_some());
         assert!(arr.get_own_property(PropertyKey::Index(3)).is_none());
         // Non-writable length rejects growth by index and by value.
-        assert!(!arr.define_own_property(PropertyKey::Index(3), data(0.0, true, true, true)));
+        assert!(!arr.define_own_property(
+            PropertyKey::Index(3),
+            data(0.0, true, true, true),
+            &mut env.heap
+        ));
         let grow = PropertyDescriptor {
             value: Some(num(9.0)),
             ..Default::default()
         };
-        assert!(!arr.define_own_property(length, grow));
+        assert!(!arr.define_own_property(length, grow, &mut env.heap));
     }
 
     #[test]
@@ -1767,23 +2188,23 @@ mod tests {
                 value: Some(num(bad)),
                 ..Default::default()
             };
-            assert!(!arr.define_own_property(length, d), "{bad}");
+            assert!(!arr.define_own_property(length, d, &mut env.heap), "{bad}");
         }
         let not_number = PropertyDescriptor {
             value: Some(Value::UNDEFINED),
             ..Default::default()
         };
-        assert!(!arr.define_own_property(length, not_number));
+        assert!(!arr.define_own_property(length, not_number, &mut env.heap));
         let enumerable = PropertyDescriptor {
             enumerable: Some(true),
             ..Default::default()
         };
-        assert!(!arr.define_own_property(length, enumerable));
+        assert!(!arr.define_own_property(length, enumerable, &mut env.heap));
         let lock = PropertyDescriptor {
             writable: Some(false),
             ..Default::default()
         };
-        assert!(arr.define_own_property(length, lock));
+        assert!(arr.define_own_property(length, lock, &mut env.heap));
         assert_eq!(arr.get_own_property(length).unwrap().writable, Some(false));
     }
 
@@ -1793,9 +2214,11 @@ mod tests {
         let arr = env.obj(ObjectKind::Array);
         let length = env.key("length");
         let before = env.heap.bytes_allocated();
-        assert!(
-            arr.define_own_property(PropertyKey::Index(4294967294), data(1.0, true, true, true))
-        );
+        assert!(arr.define_own_property(
+            PropertyKey::Index(4294967294),
+            data(1.0, true, true, true),
+            &mut env.heap
+        ));
         assert_eq!(
             arr.get_own_property(length).unwrap().value,
             Some(num(4294967295.0))
@@ -1812,7 +2235,7 @@ mod tests {
             value: Some(num(5.0)),
             ..Default::default()
         };
-        assert!(arr.define_own_property(length, set));
+        assert!(arr.define_own_property(length, set, &mut env.heap));
         assert!(
             arr.get_own_property(PropertyKey::Index(4294967294))
                 .is_none()
@@ -1825,9 +2248,13 @@ mod tests {
         let arr = env.obj(ObjectKind::Array);
         let all = data(0.0, true, true, true);
         for i in 0..MAX_DENSE_ELEMENTS as u32 {
-            assert!(arr.define_own_property(PropertyKey::Index(i), all));
+            assert!(arr.define_own_property(PropertyKey::Index(i), all, &mut env.heap));
         }
-        assert!(arr.define_own_property(PropertyKey::Index(MAX_DENSE_ELEMENTS as u32), all));
+        assert!(arr.define_own_property(
+            PropertyKey::Index(MAX_DENSE_ELEMENTS as u32),
+            all,
+            &mut env.heap
+        ));
         assert_eq!(arr.props.borrow().elements.len(), MAX_DENSE_ELEMENTS);
         assert!(
             arr.get_own_property(PropertyKey::Index(MAX_DENSE_ELEMENTS as u32))
@@ -1840,7 +2267,11 @@ mod tests {
         let mut env = Env::new();
         let arr = env.obj(ObjectKind::Array);
         let length = env.key("length");
-        assert!(arr.define_own_property(PropertyKey::Index(u32::MAX), data(1.0, true, true, true)));
+        assert!(arr.define_own_property(
+            PropertyKey::Index(u32::MAX),
+            data(1.0, true, true, true),
+            &mut env.heap
+        ));
         assert_eq!(arr.get_own_property(length).unwrap().value, Some(num(0.0)));
     }
 
@@ -1848,7 +2279,11 @@ mod tests {
     fn test_non_array_index_keys_live_in_map() {
         let mut env = Env::new();
         let o = env.obj(ObjectKind::Ordinary);
-        assert!(o.define_own_property(PropertyKey::Index(0), data(1.0, true, true, true)));
+        assert!(o.define_own_property(
+            PropertyKey::Index(0),
+            data(1.0, true, true, true),
+            &mut env.heap
+        ));
         assert!(o.props.borrow().elements.is_empty());
         assert!(o.get_own_property(PropertyKey::Index(0)).is_some());
         assert!(o.delete_own(PropertyKey::Index(0)));
@@ -1883,15 +2318,18 @@ mod tests {
             .alloc(Object::new(None, ObjectKind::String(wrapped)));
         assert!(o.define_own_property(
             name,
-            PropertyDescriptor::data(Value::string(val), true, true, true)
+            PropertyDescriptor::data(Value::string(val), true, true, true),
+            &mut env.heap
         ));
         assert!(o.define_own_property(
             PropertyKey::Symbol(sym),
-            PropertyDescriptor::accessor(Value::object(getter), Value::object(setter), true, true)
+            PropertyDescriptor::accessor(Value::object(getter), Value::object(setter), true, true),
+            &mut env.heap
         ));
         assert!(o.define_own_property(
             PropertyKey::Index(0),
-            PropertyDescriptor::data(Value::object(elem), true, true, true)
+            PropertyDescriptor::data(Value::object(elem), true, true, true),
+            &mut env.heap
         ));
         let garbage = env.obj(ObjectKind::Ordinary);
         let live_before = env.heap.live_count();
@@ -1946,7 +2384,7 @@ mod tests {
         let o = cx.new_object();
         let key = PropertyKey::String(cx.intern("x"));
         let desc = PropertyDescriptor::data(Value::number(1.0), true, true, true);
-        assert!(o.define_own_property(key, desc));
+        assert!(o.define_own_property(key, desc, &mut cx.heap));
         assert_eq!(
             o.get_own_property(key).unwrap().value,
             Some(Value::number(1.0))
@@ -2040,10 +2478,11 @@ mod tests {
         let key = PropertyKey::Index(0);
         assert!(o.define_own_property(
             key,
-            PropertyDescriptor::data(Value::TRUE, false, false, false)
+            PropertyDescriptor::data(Value::TRUE, false, false, false),
+            &mut crate::machine::Heap::new()
         ));
         let other = PropertyDescriptor::data(Value::FALSE, false, false, false);
-        assert!(!o.define_own_property(key, other));
+        assert!(!o.define_own_property(key, other, &mut crate::machine::Heap::new()));
     }
 
     /// Moved from the doc example of `Object::delete_own`.
@@ -2053,7 +2492,11 @@ mod tests {
 
         let o = Object::default();
         let key = PropertyKey::Index(0);
-        o.define_own_property(key, PropertyDescriptor::data(Value::TRUE, true, true, true));
+        o.define_own_property(
+            key,
+            PropertyDescriptor::data(Value::TRUE, true, true, true),
+            &mut crate::machine::Heap::new(),
+        );
         assert!(o.delete_own(key));
         assert!(o.get_own_property(key).is_none());
     }
@@ -2068,6 +2511,7 @@ mod tests {
             o.define_own_property(
                 PropertyKey::Index(i),
                 PropertyDescriptor::data(Value::TRUE, true, true, true),
+                &mut crate::machine::Heap::new(),
             );
         }
         assert_eq!(
@@ -2096,7 +2540,11 @@ mod tests {
 
         let o = Object::default();
         let desc = PropertyDescriptor::data(Value::TRUE, true, true, true);
-        o.define_own_property(PropertyKey::Index(4_000_000_000), desc);
+        o.define_own_property(
+            PropertyKey::Index(4_000_000_000),
+            desc,
+            &mut crate::machine::Heap::new(),
+        );
         assert_eq!(o.next_own_index(5), Some(4_000_000_000));
         assert_eq!(o.next_own_index(4_000_000_001), None);
     }
@@ -2108,7 +2556,11 @@ mod tests {
 
         let o = Object::default();
         let desc = PropertyDescriptor::data(Value::TRUE, true, true, true);
-        o.define_own_property(PropertyKey::Index(7), desc);
+        o.define_own_property(
+            PropertyKey::Index(7),
+            desc,
+            &mut crate::machine::Heap::new(),
+        );
         assert_eq!(o.prev_own_index(1_000), Some(7));
         assert_eq!(o.prev_own_index(6), None);
     }

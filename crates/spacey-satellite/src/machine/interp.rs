@@ -1075,6 +1075,48 @@ impl Context {
                     return true;
                 }
             }
+            OpCode::GetProperty => {
+                let Some(o) = self.peek(0).as_object() else {
+                    return false;
+                };
+                let Some(v) = code.site(op).and_then(|site| site.get(o)) else {
+                    return false;
+                };
+                #[cfg(debug_assertions)]
+                self.check_cached(code, op, o, v);
+                self.set_peek(0, v);
+            }
+            OpCode::SetProperty => {
+                let (Some(o), Some(site)) = (self.peek(1).as_object(), code.site(op)) else {
+                    return false;
+                };
+                let v = self.peek(0);
+                if !site.set(o, v) {
+                    return false;
+                }
+                #[cfg(debug_assertions)]
+                self.check_cached(code, op, o, v);
+                self.vm.stack.pop();
+                self.set_peek(0, v);
+            }
+            OpCode::DefineField => {
+                let (Some(o), Some(site)) = (self.peek(1).as_object(), code.site(op)) else {
+                    return false;
+                };
+                let v = self.peek(0);
+                if !site.set(o, v) {
+                    return false;
+                }
+                #[cfg(debug_assertions)]
+                self.check_cached(code, op, o, v);
+                self.vm.stack.pop();
+            }
+            OpCode::LoadGlobal => {
+                match code.site(op).and_then(|site| site.get_global(self.realm)) {
+                    Some(v) => self.push(v),
+                    None => return false,
+                }
+            }
             OpCode::LoadThis => self.push(self.current_frame().this),
             OpCode::LoadUpvalue => {
                 let v = self.upvalue(op.index()).get();
@@ -1089,6 +1131,18 @@ impl Context {
         }
         *pc += 1;
         true
+    }
+
+    /// Checks that the property `op` names of `o` is `v`, as its inline cache
+    /// says, by looking it up.
+    #[cfg(debug_assertions)]
+    fn check_cached(&mut self, code: &Code, op: Op, o: Gc<Object>, v: Value) {
+        let key = code.key(self, op.index());
+        let found = o.plain_get(key);
+        assert!(
+            found.is_some_and(|found| crate::machine::same_value(found, v)),
+            "a stale inline cache: {found:?} is not {v:?}"
+        );
     }
 
     /// Acts on the outcome `flow` of the instruction at `pc` of `code`,
@@ -1696,9 +1750,15 @@ impl Context {
                 let name = property_name(template, instruction);
                 let key = template.key(self, index_operand(instruction));
                 if let Some(lexical) = self.realm.lexical(key) {
+                    if let Some(site) = template.site_at(self.current_frame().pc) {
+                        site.fill_lexical(self.realm, lexical.cell);
+                    }
                     let v = self.initialized(lexical.cell.get(), name)?;
                     self.push(v);
                     return Ok(Flow::Next);
+                }
+                if let Some(site) = template.site_at(self.current_frame().pc) {
+                    site.fill_global(self.realm, key);
                 }
                 let global = self.global();
                 // Own properties of a global come before any hook of its.
@@ -2193,6 +2253,7 @@ impl Context {
             let defined = object.define_own_property(
                 key,
                 PropertyDescriptor::data(Value::object(raw_array), false, false, false),
+                &mut cx.heap,
             );
             debug_assert!(defined, "a fresh array accepts `raw`");
             crate::machine::builtins::object::set_integrity(cx, object, true)?;
@@ -2231,8 +2292,11 @@ impl Context {
         }
         let name = Value::string(self.intern_units(&name));
         let key = self.key("name");
-        let defined =
-            function.define_own_property(key, PropertyDescriptor::data(name, false, false, true));
+        let defined = function.define_own_property(
+            key,
+            PropertyDescriptor::data(name, false, false, true),
+            &mut self.heap,
+        );
         debug_assert!(defined, "a function's `name` is configurable");
         Ok(())
     }
@@ -2648,7 +2712,16 @@ impl Context {
         } else {
             self.key_operand(0)?
         };
-        let value = self.get_value(base, key)?;
+        let known = match (named, base.as_object()) {
+            (true, Some(o)) => template
+                .site_at(self.current_frame().pc)
+                .and_then(|site| site.fill_get(o, key)),
+            _ => None,
+        };
+        let value = match known {
+            Some(value) => value,
+            None => self.get_value(base, key)?,
+        };
         self.pop_n(base_depth + 1);
         self.push(value);
         Ok(())
@@ -2676,6 +2749,15 @@ impl Context {
         };
         let value = self.peek(value_depth);
         let stored = match base.as_object() {
+            Some(object) if named => {
+                let site = template.site_at(self.current_frame().pc);
+                let adding = site.and_then(|site| site.fill_set(object, key, false));
+                let stored = self.set(object, key, value)?;
+                if let (Some(site), Some(adding)) = (site, adding) {
+                    site.fill_add(&adding, object, key);
+                }
+                stored
+            }
             Some(object) => self.set(object, key, value)?,
             None => self.put_primitive(base, key, value)?,
         };
@@ -2819,11 +2901,16 @@ impl Context {
             .as_object()
             .expect("DefineField applies to the object literal being built");
         let desc = descriptor(self.peek(value_depth));
+        let site = template.site_at(self.current_frame().pc);
+        let adding = site.and_then(|site| site.fill_set(object, key, true));
         let defined = self.define_property(object, key, desc)?;
         debug_assert!(
             defined,
             "a fresh ordinary object accepts its literal's properties"
         );
+        if let (Some(site), Some(adding)) = (site, adding) {
+            site.fill_add(&adding, object, key);
+        }
         self.pop_n(object_depth);
         Ok(())
     }

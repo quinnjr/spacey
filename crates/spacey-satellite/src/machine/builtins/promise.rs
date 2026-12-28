@@ -61,7 +61,11 @@ pub(crate) fn install(cx: &mut Context) {
     cx.realm.set_intrinsic(Intrinsic::PromiseThen, then);
     let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
     let tag = Value::string(cx.intern("Promise"));
-    let defined = proto.define_own_property(key, PropertyDescriptor::data(tag, false, false, true));
+    let defined = proto.define_own_property(
+        key,
+        PropertyDescriptor::data(tag, false, false, true),
+        &mut cx.heap,
+    );
     debug_assert!(defined, "a built-in object accepts its properties");
 }
 

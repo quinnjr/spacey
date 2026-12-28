@@ -27,6 +27,7 @@ pub(crate) fn install_async(cx: &mut Context) {
     let defined = constructor.define_own_property(
         key,
         PropertyDescriptor::data(Value::object(prototype), false, false, false),
+        &mut cx.heap,
     );
     debug_assert!(defined, "a fresh function accepts new properties");
     define_readonly(cx, prototype, "constructor", Value::object(constructor));
@@ -79,6 +80,7 @@ pub(crate) fn install(cx: &mut Context) {
     let defined = constructor.define_own_property(
         key,
         PropertyDescriptor::data(Value::object(generator), false, false, false),
+        &mut cx.heap,
     );
     debug_assert!(defined, "a fresh function accepts new properties");
     define_readonly(cx, generator, "constructor", Value::object(constructor));
@@ -91,8 +93,11 @@ pub(crate) fn install(cx: &mut Context) {
 /// of 25.2.3 and 25.3.1 are.
 fn define_readonly(cx: &mut Context, object: Gc<Object>, name: &str, value: Value) {
     let key = cx.key(name);
-    let defined =
-        object.define_own_property(key, PropertyDescriptor::data(value, false, false, true));
+    let defined = object.define_own_property(
+        key,
+        PropertyDescriptor::data(value, false, false, true),
+        &mut cx.heap,
+    );
     debug_assert!(defined, "a built-in object accepts its properties");
 }
 
@@ -101,8 +106,11 @@ fn define_readonly(cx: &mut Context, object: Gc<Object>, name: &str, value: Valu
 fn define_tag(cx: &mut Context, object: Gc<Object>, tag: &str) {
     let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
     let tag = Value::string(cx.intern(tag));
-    let defined =
-        object.define_own_property(key, PropertyDescriptor::data(tag, false, false, true));
+    let defined = object.define_own_property(
+        key,
+        PropertyDescriptor::data(tag, false, false, true),
+        &mut cx.heap,
+    );
     debug_assert!(defined, "a built-in object accepts its properties");
 }
 

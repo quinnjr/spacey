@@ -22,7 +22,11 @@ pub(crate) fn install(cx: &mut Context) {
     // ES2015 20.2.1.9: `Math[@@toStringTag]` is "Math".
     let tag = cx.new_string("Math");
     let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
-    let defined = math.define_own_property(key, PropertyDescriptor::data(tag, false, false, true));
+    let defined = math.define_own_property(
+        key,
+        PropertyDescriptor::data(tag, false, false, true),
+        &mut cx.heap,
+    );
     debug_assert!(defined, "a fresh object accepts new properties");
     for (name, value) in [
         ("E", std::f64::consts::E),

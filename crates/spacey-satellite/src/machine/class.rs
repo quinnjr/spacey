@@ -181,12 +181,14 @@ impl Context {
         let defined = function.define_own_property(
             key,
             PropertyDescriptor::data(Value::object(proto), false, false, false),
+            &mut self.heap,
         );
         debug_assert!(defined, "a class constructor has no `prototype` yet");
         let key = self.key("constructor");
         let defined = proto.define_own_property(
             key,
             PropertyDescriptor::data(Value::object(function), true, false, true),
+            &mut self.heap,
         );
         debug_assert!(defined, "a fresh object accepts new properties");
         set_home_object(function, proto);

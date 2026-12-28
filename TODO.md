@@ -337,6 +337,21 @@ Found while reviewing the embedding core; not yet scheduled in a phase.
 - [ ] BigInt literals (`10n`) are a `SyntaxError`
 - [ ] Computed keys in object literals (`{ [k]: v }`) are a `SyntaxError`
 
+## Performance: matching V8
+
+The parts of [the performance roadmap](docs/specs/2026-12-28-v8-performance-design.md),
+each with its own spec.
+
+- [ ] Part 0: benchmark suite run against V8 on the same machine
+- [ ] Part 1: shapes and inline caches
+  ([spec](docs/specs/2026-12-28-shapes-inline-caches-design.md))
+- [ ] Part 2: calls and frames
+  ([spec](docs/specs/2026-12-28-calls-frames-design.md))
+- [ ] Part 3: allocation and generational collection
+- [ ] Part 4: baseline JIT
+- [ ] Part 5: optimizing JIT
+- [ ] Part 6: built-ins, strings and regular expressions
+
 ## Stage E: ES2015
 
 ES2015 in full plus async functions, in the slices of

@@ -490,7 +490,7 @@ fn array_constructor(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             value: Some(Value::number(n)),
             ..PropertyDescriptor::default()
         };
-        let defined = a.define_own_property(key, desc);
+        let defined = a.define_own_property(key, desc, &mut cx.heap);
         debug_assert!(defined, "a fresh array accepts any valid length");
         return Ok(Value::object(a));
     }

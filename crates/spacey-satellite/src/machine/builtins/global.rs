@@ -47,6 +47,7 @@ pub(crate) fn install(cx: &mut Context) {
     let defined = global.define_own_property(
         key,
         PropertyDescriptor::data(Value::object(global), true, false, true),
+        &mut cx.heap,
     );
     debug_assert!(defined, "a fresh global object accepts new properties");
 }

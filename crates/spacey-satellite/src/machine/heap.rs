@@ -578,6 +578,8 @@ pub(crate) struct Heap {
     /// Not counted in [`Heap::total_bytes`]; a collection leaves at most as
     /// many as there are live cells, or [`MIN_SPARE`].
     spare: Vec<NonNull<GcHeader>>,
+    /// The shapes objects without properties lead to.
+    pub(crate) root_shapes: crate::machine::shape::RootShapes,
     /// Swept cells whose values were dropped but whose memory is kept,
     /// oldest first (see the [module documentation](self)).
     #[cfg(debug_assertions)]
@@ -599,6 +601,7 @@ impl Heap {
             owner: None,
             limit: None,
             spare: Vec::new(),
+            root_shapes: Default::default(),
             #[cfg(debug_assertions)]
             quarantine: VecDeque::new(),
             #[cfg(debug_assertions)]
@@ -708,6 +711,7 @@ impl Heap {
             // SAFETY: as above.
             unsafe { (header.as_ref().vtable.prune_weak)(header, &marks) };
         }
+        self.root_shapes.prune(&marks);
         after_mark(&marks);
         self.sweep();
     }
@@ -1223,6 +1227,7 @@ mod tests {
             o.define_own_property(
                 k,
                 crate::machine::PropertyDescriptor::data(Value::NULL, true, true, true),
+                &mut heap,
             );
         }
         let grown = heap.external_bytes() - before;
@@ -1237,7 +1242,8 @@ mod tests {
             }
         });
         assert!(heap.external_bytes() >= o.external_bytes() + strings / 2);
-        assert!(heap.external_bytes() <= o.external_bytes() + strings);
+        let shapes = keys.len() * std::mem::size_of::<crate::machine::shape::Entry>();
+        assert!(heap.external_bytes() <= o.external_bytes() + strings + shapes);
     }
 
     #[test]

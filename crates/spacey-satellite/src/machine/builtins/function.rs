@@ -72,6 +72,7 @@ pub(crate) fn install(cx: &mut Context) {
     let defined = thrower.define_own_property(
         key,
         PropertyDescriptor::data(Value::number(0.0), false, false, false),
+        &mut cx.heap,
     );
     debug_assert!(defined, "a fresh function's `length` is configurable");
     thrower.prevent_extensions();
@@ -336,8 +337,11 @@ fn function_bind(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     };
     for (key, value) in [("length", Value::number(length)), ("name", name)] {
         let key = cx.key(key);
-        let defined =
-            bound.define_own_property(key, PropertyDescriptor::data(value, false, false, true));
+        let defined = bound.define_own_property(
+            key,
+            PropertyDescriptor::data(value, false, false, true),
+            &mut cx.heap,
+        );
         debug_assert!(defined, "a fresh function accepts new properties");
     }
     Ok(Value::object(bound))

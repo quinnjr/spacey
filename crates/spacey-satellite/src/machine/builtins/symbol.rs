@@ -87,8 +87,11 @@ pub(crate) fn install(cx: &mut Context) {
     for which in WellKnown::ALL {
         let key = cx.key(which.name());
         let symbol = Value::symbol(cx.well_known(which));
-        let defined = constructor
-            .define_own_property(key, PropertyDescriptor::data(symbol, false, false, false));
+        let defined = constructor.define_own_property(
+            key,
+            PropertyDescriptor::data(symbol, false, false, false),
+            &mut cx.heap,
+        );
         debug_assert!(defined, "a fresh constructor accepts new properties");
     }
     let proto = cx.realm.intrinsic(Intrinsic::SymbolPrototype);
@@ -110,7 +113,11 @@ pub(crate) fn install(cx: &mut Context) {
     // `Symbol.prototype[@@toStringTag]` is "Symbol" (ES2015 19.4.3.5).
     let tag = cx.new_string("Symbol");
     let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
-    let defined = proto.define_own_property(key, PropertyDescriptor::data(tag, false, false, true));
+    let defined = proto.define_own_property(
+        key,
+        PropertyDescriptor::data(tag, false, false, true),
+        &mut cx.heap,
+    );
     debug_assert!(defined, "a built-in object accepts its properties");
 }
 

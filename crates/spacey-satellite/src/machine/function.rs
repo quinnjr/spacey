@@ -71,8 +71,10 @@ use crate::compiler::{FunctionTemplate, TemplateKind};
 use crate::machine::code::Code;
 use crate::machine::context::CommonKey;
 use crate::machine::interp::{Frame, LocalSlot, VarCell};
+use crate::machine::object::MAX_DENSE_ELEMENTS;
 use crate::machine::realm::Intrinsic;
 use crate::machine::scope::{HostFn, call_host};
+use crate::machine::shape::{Attributes, Ready, Shape};
 use crate::machine::{
     Context, ErrorKind, Gc, JsResult, Object, ObjectKind, PropertyDescriptor, PropertyKey, Realm,
     Thrown, Tracer, Value, WellKnown,
@@ -463,8 +465,7 @@ impl Context {
 
     /// Creates a function like [`Context::new_native_method`] with an empty
     /// name and `length` 1, as the promise built-ins make for script by the
-    /// pair. All of a context's share one property table until script
-    /// changes one of them. The result is not rooted.
+    /// pair. The result is not rooted.
     pub(crate) fn new_anonymous_method<const N: usize>(
         &mut self,
         f: NativeFn,
@@ -475,13 +476,7 @@ impl Context {
             slots: Box::new(slots),
             constructor: false,
         });
-        match &self.anonymous_method_props {
-            Some(props) => function.share_properties(props),
-            None => {
-                self.define_function_properties(function, "", 1);
-                self.anonymous_method_props = Some(function.shared_properties());
-            }
-        }
+        self.define_function_properties(function, "", 1);
         function
     }
 
@@ -603,6 +598,7 @@ impl Context {
             let defined = function.define_own_property(
                 key,
                 PropertyDescriptor::data(Value::object(prototype), true, false, false),
+                &mut self.heap,
             );
             debug_assert!(defined, "a fresh function accepts new properties");
             return function;
@@ -625,32 +621,89 @@ impl Context {
     ) {
         let name = Value::string(self.intern(name));
         let prototype = self.new_object();
-        prototype.init_properties(&[(
-            self.common_key(CommonKey::Constructor),
-            PropertyDescriptor::data(Value::object(function), true, false, true),
-        )]);
-        let hidden = |v| PropertyDescriptor::data(v, false, false, true);
-        let null = PropertyDescriptor::data(Value::NULL, false, false, false);
-        let properties = [
-            (
-                self.common_key(CommonKey::Length),
-                hidden(Value::number(f64::from(template.length))),
-            ),
-            (self.common_key(CommonKey::Name), hidden(name)),
-            (
-                self.common_key(CommonKey::Prototype),
-                PropertyDescriptor::data(Value::object(prototype), true, false, false),
-            ),
-            (self.common_key(CommonKey::Caller), null),
-            (self.common_key(CommonKey::Arguments), null),
+        let shape = self.ready_shape(Ready::Prototype);
+        prototype.init_shape(shape, &[Value::object(function)]);
+        let values = [
+            Value::number(f64::from(template.length)),
+            name,
+            Value::object(prototype),
+            Value::NULL,
+            Value::NULL,
         ];
         // ES2015 drops the poisoned own `caller` and `arguments` of ES5 13.2
         // steps 19-20: strict functions inherit the throwing accessors of
         // `Function.prototype` (16.1 AddRestrictedFunctionProperties).
         // Sloppy ones may have their own (16.1 leaves them to the
         // implementation), which old scripts read: `null`, as in V8.
-        let count = if template.strict { 3 } else { 5 };
-        function.init_properties(&properties[..count]);
+        if template.strict {
+            let shape = self.ready_shape(Ready::StrictConstructor);
+            function.init_shape(shape, &values[..3]);
+        } else {
+            let shape = self.ready_shape(Ready::SloppyConstructor);
+            function.init_shape(shape, &values);
+        }
+    }
+
+    /// The shape of the objects `which` describes.
+    #[inline]
+    pub(crate) fn ready_shape(&mut self, which: Ready) -> Gc<Shape> {
+        match self.heap.root_shapes.ready(which) {
+            Some(shape) => shape,
+            None => self.make_ready_shape(which),
+        }
+    }
+
+    #[cold]
+    fn make_ready_shape(&mut self, which: Ready) -> Gc<Shape> {
+        // Allocation never collects: the keys live until the shape holds them.
+        let hidden = Attributes::new(Some(false), false, true);
+        let method = Attributes::new(Some(true), false, true);
+        let plain = Attributes::new(Some(true), true, true);
+        let null = Attributes::new(Some(false), false, false);
+        let poisoned = Attributes::new(None, false, false);
+        let iterator = PropertyKey::Symbol(self.well_known(WellKnown::Iterator));
+        let [length, name, prototype, constructor, caller, arguments] = [
+            CommonKey::Length,
+            CommonKey::Name,
+            CommonKey::Prototype,
+            CommonKey::Constructor,
+            CommonKey::Caller,
+            CommonKey::Arguments,
+        ]
+        .map(|key| self.common_key(key));
+        let closure = [
+            // Configurable since ES2015 (9.2.4, 17).
+            (length, hidden),
+            (name, hidden),
+            (prototype, Attributes::new(Some(true), false, false)),
+            (caller, null),
+            (arguments, null),
+        ];
+        match which {
+            Ready::Function => self.heap.make_ready_shape(which, &closure[..2]),
+            Ready::StrictConstructor => self.heap.make_ready_shape(which, &closure[..3]),
+            Ready::SloppyConstructor => self.heap.make_ready_shape(which, &closure),
+            Ready::Prototype => self.heap.make_ready_shape(which, &[(constructor, method)]),
+            Ready::IterResult => {
+                let properties = [(self.key("value"), plain), (self.key("done"), plain)];
+                self.heap.make_ready_shape(which, &properties)
+            }
+            Ready::Arguments => {
+                let callee = self.key("callee");
+                let properties = [(length, method), (callee, method), (iterator, method)];
+                self.heap.make_ready_shape(which, &properties)
+            }
+            Ready::StrictArguments => {
+                // ES5 10.6 step 14.
+                let properties = [
+                    (length, method),
+                    (self.key("callee"), poisoned),
+                    (caller, poisoned),
+                    (iterator, method),
+                ];
+                self.heap.make_ready_shape(which, &properties)
+            }
+        }
     }
 
     /// Defines each of `names` on the fresh object `object` as an accessor
@@ -668,6 +721,7 @@ impl Context {
             let defined = object.define_own_property(
                 key,
                 PropertyDescriptor::accessor(thrower, thrower, false, configurable),
+                &mut self.heap,
             );
             debug_assert!(defined, "a fresh object accepts new properties");
         }
@@ -683,28 +737,17 @@ impl Context {
         self.heap.alloc(Object::new(proto, kind))
     }
 
-    /// Defines `length` (read-only, non-enumerable, non-configurable as in
-    /// ES5 15.3.5.1) and `name` (read-only, non-enumerable, configurable).
+    /// Defines `length` and `name` on a fresh function: `length` (read-only,
+    /// non-enumerable, configurable) and `name` (read-only, non-enumerable, configurable).
     pub(crate) fn define_function_properties(
         &mut self,
         function: Gc<Object>,
         name: &str,
         arity: u32,
     ) {
-        let length = self.common_key(CommonKey::Length);
-        let name_key = self.common_key(CommonKey::Name);
         let name = Value::string(self.intern(name));
-        for (key, desc) in [
-            (
-                length,
-                // Configurable since ES2015 (9.2.4, 17).
-                PropertyDescriptor::data(Value::number(f64::from(arity)), false, false, true),
-            ),
-            (name_key, PropertyDescriptor::data(name, false, false, true)),
-        ] {
-            let defined = function.define_own_property(key, desc);
-            debug_assert!(defined, "a fresh function accepts new properties");
-        }
+        let shape = self.ready_shape(Ready::Function);
+        function.init_shape(shape, &[Value::number(f64::from(arity)), name]);
     }
 
     /// Whether `v` is callable: a function object of any kind, or a host
@@ -1371,30 +1414,29 @@ impl Context {
         let proto = Some(self.realm.object_prototype());
         let kind = ObjectKind::Arguments(ArgumentsData { mapped: cells });
         let arguments = self.heap.alloc(Object::new(proto, kind));
-        for i in 0..argc {
-            let index = u32::try_from(i).expect("too many arguments");
-            let v = self.vm.stack[base + 2 + i];
+        let values = &self.vm.stack[base + 2..base + 2 + argc];
+        let (dense, rest) = values.split_at(argc.min(MAX_DENSE_ELEMENTS));
+        arguments.init_elements(dense);
+        for (i, &v) in rest.iter().enumerate() {
+            let index = u32::try_from(dense.len() + i).expect("too many arguments");
             let defined = arguments.define_own_property(
                 PropertyKey::Index(index),
                 PropertyDescriptor::data(v, true, true, true),
+                &mut self.heap,
             );
             debug_assert!(defined, "a fresh object accepts new properties");
         }
-        let length = self.key("length");
-        let mut properties = vec![(length, Value::number(argc as f64))];
-        if !strict {
-            properties.push((self.key("callee"), Value::object(callee)));
-        }
-        for (key, v) in properties {
-            let defined =
-                arguments.define_own_property(key, PropertyDescriptor::data(v, true, false, true));
-            debug_assert!(defined, "a fresh object accepts new properties");
-        }
+        let length = Value::number(argc as f64);
+        let iterator = Value::object(self.realm.intrinsic(Intrinsic::ArrayProtoValues));
         if strict {
-            // ES5 10.6 step 14.
-            self.define_poisoned(arguments, ["callee", "caller"], false);
+            let thrower = Value::object(self.realm.intrinsic(Intrinsic::ThrowTypeError));
+            let shape = self.ready_shape(Ready::StrictArguments);
+            let values = [length, thrower, thrower, thrower, thrower, iterator];
+            arguments.init_shape(shape, &values);
+        } else {
+            let shape = self.ready_shape(Ready::Arguments);
+            arguments.init_shape(shape, &[length, Value::object(callee), iterator]);
         }
-        crate::machine::builtins::iterator::define_arguments_iterator(self, arguments);
         arguments
     }
 

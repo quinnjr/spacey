@@ -29,7 +29,6 @@ use crate::machine::function::FunctionImpl;
 use crate::machine::host::{host_class_of, is_host_global};
 use crate::machine::interp::VmState;
 use crate::machine::interrupt::InterruptState;
-use crate::machine::object::PropertyMap;
 use crate::machine::proxy::proxy_parts;
 use crate::machine::realm::{EmbedderData, Intrinsic, Realm};
 use crate::machine::roots::{
@@ -358,8 +357,6 @@ pub struct Context {
     pub(crate) jobs: crate::machine::promise::JobQueue,
     /// The interned names of [`CommonKey`], in its order.
     common_keys: [Gc<JsString>; CommonKey::NAMES.len()],
-    /// The property table of [`Context::new_anonymous_method`]'s functions.
-    pub(crate) anonymous_method_props: Option<Rc<PropertyMap>>,
     /// The host hook that loads the modules a module imports.
     pub(crate) module_loader: Option<crate::machine::module::ModuleLoader>,
     /// Whether a module graph is being loaded or linked: its records are
@@ -438,7 +435,6 @@ impl Context {
             out_of_memory_hook: None,
             jobs: Default::default(),
             common_keys,
-            anonymous_method_props: None,
             module_loader: None,
             linking_modules: false,
             module_evaluations: 0,
@@ -466,8 +462,11 @@ impl Context {
             ("undefined", Value::UNDEFINED),
         ] {
             let key = self.key(name);
-            let defined = global
-                .define_own_property(key, PropertyDescriptor::data(value, false, false, false));
+            let defined = global.define_own_property(
+                key,
+                PropertyDescriptor::data(value, false, false, false),
+                &mut self.heap,
+            );
             debug_assert!(defined, "a fresh global object accepts new properties");
         }
     }
@@ -893,6 +892,7 @@ impl Context {
             let defined = arr.define_own_property(
                 PropertyKey::Index(index),
                 PropertyDescriptor::data(v, true, true, true),
+                &mut self.heap,
             );
             debug_assert!(defined, "a fresh array accepts its elements");
         }
@@ -1105,6 +1105,9 @@ impl Context {
         key: PropertyKey,
         value: Value,
     ) -> JsResult<bool> {
+        if obj.plain_set(key, value) {
+            return Ok(true);
+        }
         self.put(obj, key, value, Value::object(obj))
     }
 
@@ -1383,7 +1386,7 @@ impl Context {
                 self.array_length_value(obj, key, v)?,
             )));
         }
-        Ok(obj.define_own_property(key, desc))
+        Ok(obj.define_own_property(key, desc, &mut self.heap))
     }
 
     /// ES5 15.4.5.1 steps 3.c-3.d: the new length `v` denotes for `array`.
@@ -1825,7 +1828,6 @@ impl Context {
             module_evaluations: _,
             jobs,
             common_keys,
-            anonymous_method_props,
         } = self;
         let handles: &HandleTable = handles;
         // From before the roots are traced until the weak slots are
@@ -1855,9 +1857,6 @@ impl Context {
                 jobs.trace(t);
                 for key in common_keys.iter() {
                     t.mark(*key);
-                }
-                if let Some(props) = anonymous_method_props {
-                    props.trace(t);
                 }
                 if let Some(f) = embedder_tracer {
                     f(t);

@@ -20,13 +20,29 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::compiler::{Constant, FunctionTemplate, Instruction, OpCode, Operand};
+use crate::machine::cache::Site;
+use crate::machine::heap::Marks;
 use crate::machine::interp::ScriptSource;
 use crate::machine::{Context, Gc, PropertyKey, Trace, Tracer, Value};
+
+/// The site number of an instruction without one.
+const NO_SITE: u16 = u16::MAX;
+
+/// Whether `instruction` names a property and remembers where it was.
+fn has_site(instruction: &Instruction) -> bool {
+    instruction.operand.is_some()
+        && matches!(
+            instruction.opcode,
+            OpCode::GetProperty | OpCode::SetProperty | OpCode::DefineField | OpCode::LoadGlobal
+        )
+}
 
 /// An instruction in eight bytes, for the interpreter's fast path.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Op {
     pub(crate) code: OpCode,
+    /// Which of the code's sites is the instruction's; [`NO_SITE`] if none.
+    pub(crate) site: u16,
     /// The index, jump target or count of an operand that is one number; 0
     /// for no operand and for the others, whose instructions the fast path
     /// leaves to `Context::step`.
@@ -45,6 +61,7 @@ impl Op {
         };
         Op {
             code: instruction.opcode,
+            site: NO_SITE,
             operand,
         }
     }
@@ -76,6 +93,8 @@ pub(crate) struct Code {
     ops: OnceCell<Box<[Op]>>,
     /// One entry per constant, made when the first is asked for.
     cached: OnceCell<Box<[Cached]>>,
+    /// The inline caches, made when the first is filled.
+    sites: OnceCell<Box<[Site]>>,
 }
 
 impl Deref for Code {
@@ -93,6 +112,7 @@ impl Code {
             script,
             ops: OnceCell::new(),
             cached: OnceCell::new(),
+            sites: OnceCell::new(),
         }
     }
 
@@ -106,8 +126,39 @@ impl Code {
         self.ops.get_or_init(|| {
             let instructions = &self.template.code.instructions;
             crate::machine::heap::report_external_growth(instructions.len() * size_of::<Op>());
-            instructions.iter().map(Op::new).collect()
+            let mut sites = 0;
+            let numbered = instructions.iter().map(|instruction| {
+                let mut op = Op::new(instruction);
+                if has_site(instruction) && sites < NO_SITE {
+                    op.site = sites;
+                    sites += 1;
+                }
+                op
+            });
+            numbered.collect()
         })
+    }
+
+    /// The inline cache of `op`, if it has one that may be filled.
+    #[inline]
+    pub(crate) fn site(&self, op: Op) -> Option<&Site> {
+        self.sites.get()?.get(usize::from(op.site))
+    }
+
+    /// The inline cache of the instruction at `pc`, to be filled after it
+    /// missed, unless it does so too often.
+    pub(crate) fn site_at(&self, pc: usize) -> Option<&Site> {
+        let ops = self.ops();
+        let site = ops[pc].site;
+        if site == NO_SITE {
+            return None;
+        }
+        let sites = self.sites.get_or_init(|| {
+            let count = ops.iter().filter(|op| op.site != NO_SITE).count();
+            crate::machine::heap::report_external_growth(count * size_of::<Site>());
+            (0..count).map(|_| Site::default()).collect()
+        });
+        sites.get(usize::from(site)).filter(|site| site.may_fill())
     }
 
     fn cached(&self, index: usize) -> &Cached {
@@ -189,6 +240,20 @@ impl Trace for Code {
                 .cached
                 .get()
                 .map_or(0, |cached| size_of_val::<[Cached]>(cached))
+            + self
+                .sites
+                .get()
+                .map_or(0, |sites| size_of_val::<[Site]>(sites))
+    }
+
+    fn has_weak(&self) -> bool {
+        self.sites.get().is_some()
+    }
+
+    fn prune_weak(&self, marks: &Marks) {
+        for site in self.sites.get().into_iter().flatten() {
+            site.prune(marks);
+        }
     }
 }
 

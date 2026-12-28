@@ -874,8 +874,11 @@ impl Context {
         self.set_host_slot(namespace, 0, Value::object(m));
         let tag = PropertyKey::Symbol(self.well_known(WellKnown::ToStringTag));
         let module = Value::string(self.intern("Module"));
-        let defined = namespace
-            .define_own_property(tag, PropertyDescriptor::data(module, false, false, false));
+        let defined = namespace.define_own_property(
+            tag,
+            PropertyDescriptor::data(module, false, false, false),
+            &mut self.heap,
+        );
         debug_assert!(defined, "a fresh object accepts new properties");
         namespace.prevent_extensions();
         let cell = with_record_mut(m, |r| {

@@ -47,8 +47,11 @@ fn new_prototype(cx: &mut Context, intrinsic: Intrinsic, parent: Gc<Object>) -> 
 fn define_tag(cx: &mut Context, object: Gc<Object>, tag: &str) {
     let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
     let tag = Value::string(cx.intern(tag));
-    let defined =
-        object.define_own_property(key, PropertyDescriptor::data(tag, false, false, true));
+    let defined = object.define_own_property(
+        key,
+        PropertyDescriptor::data(tag, false, false, true),
+        &mut cx.heap,
+    );
     debug_assert!(defined, "a built-in object accepts its properties");
 }
 
@@ -235,6 +238,7 @@ fn install_typed_arrays(cx: &mut Context) {
     let defined = proto.define_own_property(
         key,
         PropertyDescriptor::accessor(Value::object(get), Value::UNDEFINED, false, true),
+        &mut cx.heap,
     );
     debug_assert!(defined, "a built-in object accepts its properties");
 
@@ -278,6 +282,7 @@ fn install_typed_arrays(cx: &mut Context) {
     let defined = proto.define_own_property(
         key,
         PropertyDescriptor::data(Value::object(values_fn), true, false, true),
+        &mut cx.heap,
     );
     debug_assert!(defined, "a built-in object accepts its properties");
     let array_proto = cx.realm.intrinsic(Intrinsic::ArrayPrototype);

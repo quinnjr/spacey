@@ -23,7 +23,9 @@ use std::rc::Rc;
 use super::parser::{CORE_PREFIX, Event, EventKind, Parser};
 use super::scanner::{Mark, ScalarStyle, YResult, YamlError};
 use crate::machine::convert::digits_to_f64;
-use crate::machine::{Context, Gc, Object, ObjectKind, PropertyDescriptor, PropertyKey, Value};
+use crate::machine::{
+    Context, Gc, Heap, Object, ObjectKind, PropertyDescriptor, PropertyKey, Value,
+};
 
 /// The kind of node an anchor names, and a scalar's text (its key form).
 /// The text is shared, so an alias costs the same however long it is.
@@ -208,7 +210,7 @@ impl Composer<'_> {
                             .is_some_and(|(node, _)| node.value == Value::object(object))
                     {
                         let (node, mark) = pending_merge.take().expect("checked above");
-                        merge(*target, &node, mark, self.merge_budget)?;
+                        merge(*target, &node, mark, self.merge_budget, &mut self.cx.heap)?;
                     }
                     continue;
                 }
@@ -273,7 +275,12 @@ impl Composer<'_> {
                 if index == u32::MAX - 1 {
                     return Err(YamlError::new(mark, "too many sequence entries"));
                 }
-                define(*array, PropertyKey::Index(index), node.value);
+                define(
+                    *array,
+                    PropertyKey::Index(index),
+                    node.value,
+                    &mut self.cx.heap,
+                );
                 *length += 1;
             }
             Frame::Mapping {
@@ -313,7 +320,7 @@ impl Composer<'_> {
                             format!("duplicate mapping key '{}'", name.text),
                         ));
                     }
-                    define(*object, property, node.value);
+                    define(*object, property, node.value, &mut self.cx.heap);
                 }
                 Some(Key::Merge(key_mark)) => {
                     if *merged {
@@ -322,7 +329,7 @@ impl Composer<'_> {
                     *merged = true;
                     if complete {
                         let object = *object;
-                        merge(object, &node, mark, self.merge_budget)?;
+                        merge(object, &node, mark, self.merge_budget, &mut self.cx.heap)?;
                     } else {
                         *pending_merge = Some((node, mark));
                     }
@@ -333,16 +340,22 @@ impl Composer<'_> {
     }
 }
 
-fn define(object: Gc<Object>, key: PropertyKey, value: Value) {
+fn define(object: Gc<Object>, key: PropertyKey, value: Value, heap: &mut Heap) {
     let defined =
-        object.define_own_property(key, PropertyDescriptor::data(value, true, true, true));
+        object.define_own_property(key, PropertyDescriptor::data(value, true, true, true), heap);
     debug_assert!(defined, "an object being composed accepts its properties");
 }
 
 /// Copies into `target` the properties of the mapping (or each mapping of
 /// the sequence) `node`, skipping keys `target` already has: explicit keys
 /// win over merged ones, and earlier merged mappings over later ones.
-fn merge(target: Gc<Object>, node: &Node, mark: Mark, budget: &mut usize) -> YResult<()> {
+fn merge(
+    target: Gc<Object>,
+    node: &Node,
+    mark: Mark,
+    budget: &mut usize,
+    heap: &mut Heap,
+) -> YResult<()> {
     let bad = || {
         YamlError::new(
             mark,
@@ -397,7 +410,7 @@ fn merge(target: Gc<Object>, node: &Node, mark: Mark, budget: &mut usize) -> YRe
         *budget -= keys.len();
         for key in keys {
             if target.get_own_property(key).is_none() {
-                define(target, key, data_value(source, key));
+                define(target, key, data_value(source, key), heap);
             }
         }
     }
