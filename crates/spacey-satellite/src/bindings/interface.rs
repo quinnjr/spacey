@@ -1930,6 +1930,17 @@ mod tests {
             let r = DomRoot::<Viewed>::from_js(s, other, ()).unwrap();
             let reason = "Value does not implement interface Viewed.";
             assert!(matches!(r, ConversionResult::Failure(m) if m == reason));
+            // A `Viewed` that was never reflected has no reflector set.
+            let unreflected = s
+                .new_host_object(
+                    None,
+                    Box::new(Viewed {
+                        reflector: crate::bindings::Reflector::new(),
+                    }),
+                )
+                .value();
+            let r = DomRoot::<Viewed>::from_js(s, unreflected, ()).unwrap();
+            assert!(matches!(r, ConversionResult::Failure(m) if m == reason));
             let viewed = crate::bindings::reflect_dom_object(
                 s,
                 Box::new(Viewed {
