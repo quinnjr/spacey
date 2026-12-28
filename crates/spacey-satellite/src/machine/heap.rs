@@ -59,6 +59,7 @@
 //! use spacey_satellite::machine::Marks;
 //! ```
 
+use std::alloc::Layout;
 use std::cell::Cell;
 #[cfg(debug_assertions)]
 use std::collections::VecDeque;
@@ -67,13 +68,21 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::NonNull;
 
-use crate::machine::Value;
 use crate::machine::roots::ContextId;
+use crate::machine::{Object, Value};
 
 /// The most bytes of dead cells a heap keeps quarantined in debug builds
 /// (see the [module documentation](self)).
 #[cfg(debug_assertions)]
 pub(crate) const QUARANTINE_BYTES: usize = 4 << 20;
+
+/// The layout of an object's cell, the most common one by far: the heap
+/// keeps swept cells of it to allocate again (see [`Heap::spare`]).
+const SPARE_LAYOUT: Layout = Layout::new::<GcBox<Object>>();
+
+/// The fewest spare cells a collection leaves the heap, if it has them:
+/// about as many as fit in the smallest collection threshold.
+const MIN_SPARE: usize = 4096;
 
 /// The panic message for a handle used after its cell was collected.
 #[cfg(debug_assertions)]
@@ -188,13 +197,13 @@ struct GcVTable {
     /// Drops and frees the cell.
     free: unsafe fn(NonNull<GcHeader>),
     /// Drops the cell's value in place, leaving its memory allocated.
-    #[cfg(debug_assertions)]
     drop_value: unsafe fn(NonNull<GcHeader>),
     /// Frees the memory of a cell whose value was already dropped.
-    #[cfg(debug_assertions)]
     dealloc: unsafe fn(NonNull<GcHeader>),
     /// The size of the whole cell in bytes.
     size: usize,
+    /// Whether the cell's layout is [`SPARE_LAYOUT`].
+    spare: bool,
 }
 
 /// A heap cell: the header followed by the value. `repr(C)` keeps the header
@@ -206,17 +215,22 @@ struct GcBox<T> {
 }
 
 impl<T: Trace> GcBox<T> {
+    /// Whether a spare object cell can hold this one.
+    const SPARE: bool = {
+        let layout = Layout::new::<Self>();
+        layout.size() == SPARE_LAYOUT.size() && layout.align() == SPARE_LAYOUT.align()
+    };
+
     const VTABLE: GcVTable = GcVTable {
         trace: Self::trace_erased,
         trace_weak: Self::trace_weak_erased,
         prune_weak: Self::prune_weak_erased,
         external: Self::external_erased,
         free: Self::free_erased,
-        #[cfg(debug_assertions)]
         drop_value: Self::drop_value_erased,
-        #[cfg(debug_assertions)]
         dealloc: Self::dealloc_erased,
         size: std::mem::size_of::<Self>(),
+        spare: Self::SPARE,
     };
 
     /// # Safety
@@ -276,7 +290,6 @@ impl<T: Trace> GcBox<T> {
     /// `Heap::alloc`, already unlinked from the heap's list, whose value
     /// has not been dropped; the value is dropped here and must not be used
     /// again, while the memory stays allocated.
-    #[cfg(debug_assertions)]
     unsafe fn drop_value_erased(header: NonNull<GcHeader>) {
         let cell = header.cast::<GcBox<T>>().as_ptr();
         // SAFETY: the caller guarantees the cell is allocated and its value
@@ -290,17 +303,13 @@ impl<T: Trace> GcBox<T> {
     /// `header` must point at the header of a `GcBox<T>` allocated by
     /// `Heap::alloc` whose value was dropped by `drop_value_erased`; its
     /// memory is freed here and must not be used again.
-    #[cfg(debug_assertions)]
     unsafe fn dealloc_erased(header: NonNull<GcHeader>) {
         // SAFETY: the cell was allocated by `Box::new` of a `GcBox<T>`, so
         // with the global allocator and this layout; `GcHeader` has no drop
         // glue and the value was already dropped, so freeing the memory is
         // all that is left.
         unsafe {
-            std::alloc::dealloc(
-                header.cast::<u8>().as_ptr(),
-                std::alloc::Layout::new::<GcBox<T>>(),
-            );
+            std::alloc::dealloc(header.cast::<u8>().as_ptr(), Layout::new::<GcBox<T>>());
         }
     }
 }
@@ -563,6 +572,12 @@ pub(crate) struct Heap {
     /// The most bytes ([`Heap::total_bytes`]) the heap may hold at a
     /// collection point; `None` for no limit.
     limit: Option<usize>,
+    /// Memory of swept cells of [`SPARE_LAYOUT`], their values dropped, for
+    /// the next cells of that layout: most of what a script allocates dies
+    /// young, and this is much cheaper than a trip through the allocator.
+    /// Not counted in [`Heap::total_bytes`]; a collection leaves at most as
+    /// many as there are live cells, or [`MIN_SPARE`].
+    spare: Vec<NonNull<GcHeader>>,
     /// Swept cells whose values were dropped but whose memory is kept,
     /// oldest first (see the [module documentation](self)).
     #[cfg(debug_assertions)]
@@ -583,6 +598,7 @@ impl Heap {
             epoch: 0,
             owner: None,
             limit: None,
+            spare: Vec::new(),
             #[cfg(debug_assertions)]
             quarantine: VecDeque::new(),
             #[cfg(debug_assertions)]
@@ -599,7 +615,7 @@ impl Heap {
     /// Moves `value` into a new cell and returns its handle. Never collects.
     pub(crate) fn alloc<T: Trace + 'static>(&mut self, value: T) -> Gc<T> {
         let external = value.external_bytes();
-        let cell = Box::new(GcBox {
+        let cell = GcBox {
             header: GcHeader {
                 next: self.head,
                 mark_epoch: Cell::new(0),
@@ -608,8 +624,18 @@ impl Heap {
                 dead: Cell::new(false),
             },
             value,
-        });
-        let ptr = NonNull::from(Box::leak(cell));
+        };
+        let ptr = match self.spare.pop_if(|_| GcBox::<T>::SPARE) {
+            Some(spare) => {
+                let ptr = spare.cast::<GcBox<T>>();
+                // SAFETY: a spare cell is memory from the global allocator
+                // of `GcBox<T>`'s layout (checked by `SPARE`), whose value
+                // was dropped and which nothing else refers to.
+                unsafe { ptr.write(cell) };
+                ptr
+            }
+            None => NonNull::from(Box::leak(Box::new(cell))),
+        };
         let gc = Gc { ptr };
         // A `Value` stores a cell's address in its 48-bit NaN-box payload.
         // That holds on the 64-bit targets the engine supports, whose user
@@ -700,7 +726,7 @@ impl Heap {
         // `&mut self`, including method calls), which would invalidate
         // `link` under Stacked or Tree Borrows. Only fields disjoint from
         // `head` are touched, each by its own place expression: `live`,
-        // `bytes`, and the quarantine fields passed to `release`.
+        // `bytes`, and the spare cells and quarantine passed to `release`.
         // SAFETY: `link` always points at either `self.head` or the `next`
         // field of a live, linked cell; freed cells are unlinked before they
         // are freed, so no pointer into them is followed afterwards.
@@ -718,17 +744,31 @@ impl Heap {
                     // The header was unlinked just above and is released
                     // once; `cell` is not used again.
                     #[cfg(not(debug_assertions))]
-                    Self::release(header);
+                    Self::release(&mut self.spare, header);
                     #[cfg(debug_assertions)]
-                    Self::release(&mut self.quarantine, &mut self.quarantine_bytes, header);
+                    Self::release(
+                        &mut self.spare,
+                        &mut self.quarantine,
+                        &mut self.quarantine_bytes,
+                        header,
+                    );
                 }
             }
+        }
+        for spare in self
+            .spare
+            .drain(self.live.max(MIN_SPARE).min(self.spare.len())..)
+        {
+            // SAFETY: a spare cell's value was dropped, and it leaves the
+            // list as it is freed.
+            unsafe { (spare.as_ref().vtable.dealloc)(spare) };
         }
         self.external = external;
         EXTERNAL_GROWTH.with(|g| g.set(0));
     }
 
-    /// Frees a cell the sweep has unlinked and counted out. An associated
+    /// Frees a cell the sweep has unlinked and counted out, or keeps its
+    /// memory if it can be a spare. An associated
     /// function, so that the sweep can call it without borrowing the heap
     /// (see the aliasing rule in `sweep`).
     ///
@@ -737,13 +777,23 @@ impl Heap {
     /// `header` must head a cell allocated by [`Heap::alloc`], unlinked
     /// from the list, that is released exactly once.
     #[cfg(not(debug_assertions))]
-    unsafe fn release(header: NonNull<GcHeader>) {
-        // SAFETY: guaranteed by the caller.
-        unsafe { (header.as_ref().vtable.free)(header) };
+    unsafe fn release(spare: &mut Vec<NonNull<GcHeader>>, header: NonNull<GcHeader>) {
+        // SAFETY: guaranteed by the caller. The cell is listed before its
+        // value is dropped, so a panicking `Drop` leaks no memory; only
+        // the memory is used again. Its header stays intact until then.
+        unsafe {
+            let vtable = header.as_ref().vtable;
+            if vtable.spare {
+                spare.push(header);
+                (vtable.drop_value)(header);
+            } else {
+                (vtable.free)(header);
+            }
+        }
     }
 
-    /// Drops a cell's value and quarantines its shell, freeing the oldest
-    /// shells beyond `QUARANTINE_BYTES` (see the
+    /// Drops a cell's value and quarantines its shell, freeing (or keeping as
+    /// spares) the oldest shells beyond `QUARANTINE_BYTES` (see the
     /// [module documentation](self)). Takes the heap's quarantine fields
     /// rather than the heap, so that the sweep's `link` into `head` stays
     /// valid (see the aliasing rule in `sweep`).
@@ -753,6 +803,7 @@ impl Heap {
     /// As the release-build `release`.
     #[cfg(debug_assertions)]
     unsafe fn release(
+        spare: &mut Vec<NonNull<GcHeader>>,
         quarantine: &mut VecDeque<NonNull<GcHeader>>,
         quarantine_bytes: &mut usize,
         header: NonNull<GcHeader>,
@@ -774,7 +825,11 @@ impl Heap {
                 let oldest = quarantine.pop_front().expect("more than one shell");
                 let old_vtable = oldest.as_ref().vtable;
                 *quarantine_bytes -= old_vtable.size;
-                (old_vtable.dealloc)(oldest);
+                if old_vtable.spare {
+                    spare.push(oldest);
+                } else {
+                    (old_vtable.dealloc)(oldest);
+                }
             }
         }
     }
@@ -844,6 +899,11 @@ impl Drop for Heap {
             // its value dropped by the sweep; each is freed once, here or
             // when it left the quarantine.
             unsafe { (shell.as_ref().vtable.dealloc)(shell) };
+        }
+        for spare in std::mem::take(&mut self.spare) {
+            // SAFETY: a spare cell's value was dropped, and it is freed
+            // once, here.
+            unsafe { (spare.as_ref().vtable.dealloc)(spare) };
         }
         // No pointer into the heap's fields is held across this loop: the
         // list is taken out of `head` first and walked through the cells.
@@ -1178,6 +1238,66 @@ mod tests {
         });
         assert!(heap.external_bytes() >= o.external_bytes() + strings / 2);
         assert!(heap.external_bytes() <= o.external_bytes() + strings);
+    }
+
+    #[test]
+    fn test_swept_object_cells_are_allocated_again() {
+        let mut heap = Heap::new();
+        let keep = heap.alloc(Object::default());
+        for _ in 0..10 {
+            heap.alloc(Object::default());
+            heap.alloc(Leaf(1));
+        }
+        heap.collect(&mut |t| t.mark(keep));
+        // A debug build quarantines them first.
+        #[cfg(debug_assertions)]
+        {
+            let shells = std::mem::take(&mut heap.quarantine);
+            heap.quarantine_bytes = 0;
+            for shell in shells {
+                // SAFETY: the shell's value was dropped by the sweep, and it
+                // has just left the quarantine.
+                unsafe {
+                    if shell.as_ref().vtable.spare {
+                        heap.spare.push(shell);
+                    } else {
+                        (shell.as_ref().vtable.dealloc)(shell);
+                    }
+                }
+            }
+        }
+        assert_eq!(heap.spare.len(), 10, "only the objects' cells");
+        let spares: Vec<usize> = heap.spare.iter().map(|p| p.addr().get()).collect();
+        let bytes = heap.bytes_allocated();
+        let leaf = heap.alloc(Leaf(2));
+        assert_eq!(heap.spare.len(), 10, "another layout takes none");
+        for i in 0..10 {
+            let o = heap.alloc(Object::new(
+                Some(keep),
+                crate::machine::ObjectKind::Ordinary,
+            ));
+            assert!(spares.contains(&o.addr()), "cell {i}");
+            assert!(o.prototype() == Some(keep));
+        }
+        assert!(heap.spare.is_empty());
+        assert!(!spares.contains(&heap.alloc(Object::default()).addr()));
+        assert!(heap.bytes_allocated() > bytes);
+        assert_eq!(leaf.0, 2);
+        heap.collect(&mut |t| t.mark(keep));
+        assert_eq!(heap.live_count(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "thousands of cells")]
+    fn test_collection_bounds_the_spare_cells() {
+        let mut heap = Heap::new();
+        for _ in 0..3 {
+            for _ in 0..50_000 {
+                heap.alloc(Object::default());
+            }
+            heap.collect(&mut |_| {});
+            assert!(heap.spare.len() <= MIN_SPARE);
+        }
     }
 
     #[test]
