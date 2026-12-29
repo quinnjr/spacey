@@ -1569,7 +1569,8 @@ mod tests {
     }
 
     #[test]
-    fn test_json_stringify_throws_on_deep_nesting_and_bigint() {
+    #[cfg_attr(miri, ignore = "Miri cannot measure the stack (see stack_used)")]
+    fn test_json_stringify_throws_on_deep_nesting() {
         let mut cx = Context::new();
         cx.scope(|s| {
             let deep = s
@@ -1584,6 +1585,13 @@ mod tests {
             assert!(s.json_stringify(deep).is_err());
             let e = s.take_exception().unwrap();
             assert_eq!(s.error_report(e).name, "RangeError");
+        });
+    }
+
+    #[test]
+    fn test_json_stringify_throws_on_bigint() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
             // Script cannot make a BigInt yet.
             let raw = s.cx.new_bigint_for_test(1);
             let big: Local<'_> = s.root_local(raw);
