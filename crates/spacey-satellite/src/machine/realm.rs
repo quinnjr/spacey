@@ -928,6 +928,32 @@ mod tests {
     }
 
     #[test]
+    fn test_warm_functions_see_their_own_realms_globals_change() {
+        let mut cx = Context::new();
+        let (a, b) = two_realms(&mut cx);
+        for (realm, name) in [(a, "A"), (b, "B")] {
+            let src = format!(
+                "this.name = '{name}'; function read() {{ return name; }} \
+                 for (var i = 0; i < 5; i++) {{ read(); }} read();"
+            );
+            assert_eq!(ok_at(&mut cx, realm, &src), name);
+        }
+        let read = get_global(&mut cx, a, "read");
+        set_global(&mut cx, b, "other", read);
+        assert_eq!(ok_at(&mut cx, b, "read() + other() + read();"), "BAB");
+        // A `let` hides the global of its own realm only.
+        ok_at(&mut cx, a, "let name = 'let';");
+        assert_eq!(ok_at(&mut cx, b, "read() + other() + read();"), "BletB");
+        ok_at(&mut cx, b, "delete this.name; this.name = 'new';");
+        assert_eq!(ok_at(&mut cx, b, "read() + other() + read();"), "newletnew");
+        let key = cx.key("name");
+        assert!(b.global().delete_own(key));
+        assert_eq!(ok_at(&mut cx, a, "name = 'set'; read();"), "set");
+        let thrown = eval_at(&mut cx, b, "read();").unwrap_err();
+        assert!(thrown.starts_with("ReferenceError"), "{thrown}");
+    }
+
+    #[test]
     fn test_function_constructor_and_eval_use_their_realm() {
         let mut cx = Context::new();
         let (a, b) = two_realms(&mut cx);

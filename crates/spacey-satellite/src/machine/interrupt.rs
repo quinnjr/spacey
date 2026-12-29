@@ -878,6 +878,57 @@ mod tests {
     }
 
     #[test]
+    fn test_interrupt_in_recursion_without_a_loop() {
+        let mut cx = Context::new();
+        terminate(
+            &mut cx,
+            "function f(n) { if (n) { f(n - 1); f(n - 1); } } f(60);",
+        );
+        terminate(
+            &mut cx,
+            "var o = {m: function (n) { if (n) { this.m(n - 1); this.m(n - 1); } }}; o.m(60);",
+        );
+        assert_eq!(eval_in(&mut cx, "f(3); o.m(3); 1;"), Ok("1".into()));
+    }
+
+    #[test]
+    fn test_interrupted_function_sees_what_the_handler_changed() {
+        let mut cx = Context::new();
+        let again = cx.interrupt_handle();
+        let mut calls = 0;
+        cx.set_interrupt_handler(Some(Box::new(move |s: &mut Scope<'_>| {
+            calls += 1;
+            if calls < 20 {
+                // By then the loop has run often enough to be cached.
+                again.request();
+            } else {
+                let cx = s.cx();
+                cx.evaluate(
+                    "delete o.own; delete proto.inherited; delete this.name; \
+                     Object.defineProperty(proto, 'inherited', {get: function () { return 8; }}); \
+                     Object.defineProperty(this, 'name', {get: function () { return 7; }});",
+                    &ORIGIN,
+                )
+                .unwrap();
+                cx.collect_garbage();
+            }
+            true
+        })));
+        cx.interrupt_handle().request();
+        let src = "this.name = 1; var proto = {inherited: 1}, o = Object.create(proto); \
+                   o.own = 1; \
+                   function run() { \
+                       var seen = [], now; \
+                       for (var i = 0; i < 60; i++) { \
+                           now = name + ',' + o.own + ',' + o.inherited; \
+                           if (seen[seen.length - 1] !== now) { seen[seen.length] = now; } \
+                       } \
+                       return seen.join(' '); \
+                   } run();";
+        assert_eq!(eval_in(&mut cx, src), Ok("1,1,1 7,undefined,8".into()));
+    }
+
+    #[test]
     fn test_interrupt_handler_uses_its_scope() {
         let mut cx = Context::new();
         let seen = Rc::new(Cell::new(None));

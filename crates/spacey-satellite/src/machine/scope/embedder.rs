@@ -886,6 +886,30 @@ mod tests {
         });
     }
 
+    #[test]
+    fn test_warm_function_sees_a_host_global_change() {
+        let mut cx = Context::new();
+        let (w, _) = window("main");
+        cx.scope(|s| {
+            let realm = s.create_realm_with_global(w);
+            s.enter_realm(&realm, |n| {
+                let warm = "for (var i = 0; i < 5; i++) { read(); } read();";
+                let define = "this.shadowed = 'own'; function read() { return shadowed; }";
+                eval_string(n, define);
+                assert_eq!(eval_string(n, warm), "own");
+                assert_eq!(
+                    eval_string(n, "delete this.shadowed; read();"),
+                    "from the hook"
+                );
+                assert_eq!(eval_string(n, warm), "from the hook");
+                assert_eq!(eval_string(n, "this.shadowed = 'again'; read();"), "again");
+                assert_eq!(eval_string(n, warm), "again");
+                assert_eq!(eval_string(n, "let shadowed = 'let'; read();"), "let");
+                assert_eq!(eval_string(n, warm), "let");
+            });
+        });
+    }
+
     thread_local! {
         /// Whether the `Vault` hooks refuse `expando`.
         static VAULT_REFUSES: Cell<bool> = const { Cell::new(false) };
