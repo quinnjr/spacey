@@ -153,7 +153,7 @@ mod tests {
         let o = cx.new_object();
         let s = cx.new_string("x").as_string().unwrap();
         let desc = PropertyDescriptor::data(Value::number(1.0), true, true, true);
-        o.define_own_property(PropertyKey::String(s), desc);
+        o.define_own_property(PropertyKey::String(s), desc, &mut cx.heap);
     }
 
     #[test]

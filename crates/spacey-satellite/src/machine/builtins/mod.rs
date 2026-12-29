@@ -93,7 +93,7 @@ pub(crate) fn define(
     attributes: PropertyDescriptor,
 ) {
     let key = cx.key(name);
-    let defined = object.define_own_property(key, attributes);
+    let defined = object.define_own_property(key, attributes, &mut cx.heap);
     debug_assert!(defined, "a built-in object accepts its properties");
 }
 
@@ -154,6 +154,7 @@ pub(crate) fn define_symbol_method(
     let defined = object.define_own_property(
         key,
         PropertyDescriptor::data(Value::object(function), writable, false, configurable),
+        &mut cx.heap,
     );
     debug_assert!(defined, "a built-in object accepts its properties");
     function
@@ -194,6 +195,7 @@ pub(crate) fn define_species(cx: &mut Context, constructor: Gc<Object>) {
     let defined = constructor.define_own_property(
         key,
         PropertyDescriptor::accessor(Value::object(get), Value::UNDEFINED, false, true),
+        &mut cx.heap,
     );
     debug_assert!(defined, "a built-in constructor accepts its properties");
 }

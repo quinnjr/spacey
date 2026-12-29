@@ -96,6 +96,7 @@ pub(crate) fn install(cx: &mut Context) {
     let defined = proto.define_own_property(
         key,
         PropertyDescriptor::data(Value::object(values), true, false, true),
+        &mut cx.heap,
     );
     debug_assert!(defined, "a built-in object accepts its properties");
     define_symbol_value(cx, proto, WellKnown::Iterator, Value::object(values), true);
@@ -175,8 +176,11 @@ fn define_symbol_value(
     writable: bool,
 ) {
     let key = PropertyKey::Symbol(cx.well_known(which));
-    let defined =
-        object.define_own_property(key, PropertyDescriptor::data(value, writable, false, true));
+    let defined = object.define_own_property(
+        key,
+        PropertyDescriptor::data(value, writable, false, true),
+        &mut cx.heap,
+    );
     debug_assert!(defined, "a built-in object accepts its properties");
 }
 

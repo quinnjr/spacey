@@ -1162,7 +1162,7 @@ impl<'s> Scope<'s> {
     pub fn script_location(&self) -> Option<ScriptLocation> {
         let frame = self.cx.vm.frames.last()?;
         Some(ScriptLocation {
-            origin: frame.script.name.clone(),
+            origin: frame.code.script.name.clone(),
             line: frame.line(),
         })
     }

@@ -62,7 +62,9 @@
 
 pub(crate) mod bigint;
 pub(crate) mod builtins;
+pub(crate) mod cache;
 pub(crate) mod class;
+pub(crate) mod code;
 pub(crate) mod collection;
 pub(crate) mod context;
 pub(crate) mod convert;
@@ -83,6 +85,7 @@ mod realm;
 mod regex;
 pub(crate) mod roots;
 pub mod scope;
+pub(crate) mod shape;
 pub(crate) mod string;
 pub(crate) mod typed_array;
 pub(crate) mod unicode;

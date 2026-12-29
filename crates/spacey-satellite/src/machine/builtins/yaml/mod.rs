@@ -97,7 +97,11 @@ pub(crate) fn install(cx: &mut Context) {
     define_hidden(cx, global, "YAML", Value::object(yaml));
     let tag = cx.new_string("YAML");
     let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
-    let defined = yaml.define_own_property(key, PropertyDescriptor::data(tag, false, false, true));
+    let defined = yaml.define_own_property(
+        key,
+        PropertyDescriptor::data(tag, false, false, true),
+        &mut cx.heap,
+    );
     debug_assert!(defined, "a fresh object accepts new properties");
     define_method(cx, yaml, "parse", 2, parse);
     define_method(cx, yaml, "parseAll", 2, parse_all);
@@ -176,7 +180,11 @@ fn revive(cx: &mut Context, value: Value, reviver: Value) -> JsResult<Value> {
         let root = cx.new_object();
         cx.root(Value::object(root));
         let empty = cx.key("");
-        root.define_own_property(empty, PropertyDescriptor::data(value, true, true, true));
+        root.define_own_property(
+            empty,
+            PropertyDescriptor::data(value, true, true, true),
+            &mut cx.heap,
+        );
         walk(cx, root, empty, reviver, &mut HashSet::new())
     })
 }

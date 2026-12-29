@@ -40,7 +40,11 @@ pub(crate) fn install(cx: &mut Context) {
     // ES2015 24.3.3: `JSON[@@toStringTag]` is "JSON".
     let tag = cx.new_string("JSON");
     let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
-    let defined = json.define_own_property(key, PropertyDescriptor::data(tag, false, false, true));
+    let defined = json.define_own_property(
+        key,
+        PropertyDescriptor::data(tag, false, false, true),
+        &mut cx.heap,
+    );
     debug_assert!(defined, "a fresh object accepts new properties");
     define_method(cx, json, "parse", 2, parse);
     define_method(cx, json, "stringify", 3, stringify);

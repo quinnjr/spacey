@@ -361,6 +361,8 @@ pub(crate) struct Realm {
     /// the top-level `let` and `const` bindings of every script run in the
     /// realm, which are not properties of the global object.
     lexicals: RefCell<FxHashMap<PropertyKey, GlobalLexical>>,
+    /// See [`Realm::lexical_version`].
+    lexical_version: Cell<u64>,
     /// The template objects of tagged templates (ES2015 12.2.9.3
     /// GetTemplateObject), one per site: keyed by the address of the
     /// template holding the site's strings and their constant index. The
@@ -390,6 +392,17 @@ pub(crate) struct GlobalLexical {
     pub(crate) constant: bool,
 }
 
+/// A [`Realm::lexical_version`] not used yet on this thread, which the
+/// contexts a realm can be seen from never leave.
+fn next_lexical_version() -> u64 {
+    thread_local! {
+        static LAST: Cell<u64> = const { Cell::new(0) };
+    }
+    let next = LAST.get() + 1;
+    LAST.set(next);
+    next
+}
+
 /// The embedder data slots of a context or a realm.
 pub(crate) type EmbedderData = [Option<Box<dyn std::any::Any>>; EMBEDDER_DATA_SLOTS];
 
@@ -412,14 +425,23 @@ impl Realm {
         lexicals.get(&key).copied()
     }
 
+    /// A number that stands for the bindings the realm's global lexical
+    /// environment has: no other realm has it, nor this one with others.
+    #[inline]
+    pub(crate) fn lexical_version(&self) -> u64 {
+        self.lexical_version.get()
+    }
+
     /// Adds the global lexical binding `key`, in place of any there is.
     pub(crate) fn add_lexical(&self, key: PropertyKey, binding: GlobalLexical) {
         self.lexicals.borrow_mut().insert(key, binding);
+        self.lexical_version.set(next_lexical_version());
     }
 
     /// Removes the global lexical binding `key`, if there is one.
     pub(crate) fn remove_lexical(&self, key: PropertyKey) {
         self.lexicals.borrow_mut().remove(&key);
+        self.lexical_version.set(next_lexical_version());
     }
 
     /// The module record the realm has under the resolved name `name`.
@@ -527,6 +549,7 @@ impl Realm {
             registry: RefCell::new(HashMap::new()),
             embedder_data: RefCell::new(Default::default()),
             lexicals: RefCell::new(FxHashMap::default()),
+            lexical_version: Cell::new(next_lexical_version()),
             template_objects: RefCell::new(FxHashMap::default()),
             modules: RefCell::new(FxHashMap::default()),
         });
@@ -905,6 +928,32 @@ mod tests {
     }
 
     #[test]
+    fn test_warm_functions_see_their_own_realms_globals_change() {
+        let mut cx = Context::new();
+        let (a, b) = two_realms(&mut cx);
+        for (realm, name) in [(a, "A"), (b, "B")] {
+            let src = format!(
+                "this.name = '{name}'; function read() {{ return name; }} \
+                 for (var i = 0; i < 5; i++) {{ read(); }} read();"
+            );
+            assert_eq!(ok_at(&mut cx, realm, &src), name);
+        }
+        let read = get_global(&mut cx, a, "read");
+        set_global(&mut cx, b, "other", read);
+        assert_eq!(ok_at(&mut cx, b, "read() + other() + read();"), "BAB");
+        // A `let` hides the global of its own realm only.
+        ok_at(&mut cx, a, "let name = 'let';");
+        assert_eq!(ok_at(&mut cx, b, "read() + other() + read();"), "BletB");
+        ok_at(&mut cx, b, "delete this.name; this.name = 'new';");
+        assert_eq!(ok_at(&mut cx, b, "read() + other() + read();"), "newletnew");
+        let key = cx.key("name");
+        assert!(b.global().delete_own(key));
+        assert_eq!(ok_at(&mut cx, a, "name = 'set'; read();"), "set");
+        let thrown = eval_at(&mut cx, b, "read();").unwrap_err();
+        assert!(thrown.starts_with("ReferenceError"), "{thrown}");
+    }
+
+    #[test]
     fn test_function_constructor_and_eval_use_their_realm() {
         let mut cx = Context::new();
         let (a, b) = two_realms(&mut cx);
@@ -1180,9 +1229,10 @@ mod tests {
         assert_eq!(eval_in(&mut cx, "fromB();"), Ok("kept0".to_owned()));
         eval_in(&mut cx, "delete fromB; fromB = undefined;").unwrap();
         cx.collect_garbage();
-        // Only the property's name, interned while it lives, may remain.
+        // Only the property's name, interned while it lives, and the shape
+        // it gives the global object may remain.
         assert!(
-            cx.heap_live_count() <= base + 1,
+            cx.heap_live_count() <= base + 2,
             "{} vs {base}",
             cx.heap_live_count()
         );

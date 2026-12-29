@@ -18,6 +18,7 @@
 use crate::machine::builtins::array::index_key;
 use crate::machine::builtins::{define_method, define_symbol_method, type_error};
 use crate::machine::realm::Intrinsic;
+use crate::machine::shape::Ready;
 use crate::machine::{
     CallArgs, Context, Gc, JsResult, JsString, NativeFn, Object, ObjectKind, PropertyDescriptor,
     PropertyKey, Value, WellKnown,
@@ -110,6 +111,7 @@ pub(crate) fn install(cx: &mut Context) {
             let defined = array_prototype.define_own_property(
                 key,
                 PropertyDescriptor::data(Value::object(function), true, false, true),
+                &mut cx.heap,
             );
             debug_assert!(defined, "a built-in object accepts its properties");
         }
@@ -147,14 +149,18 @@ fn define_array_unscopables(cx: &mut Context, array_prototype: Gc<Object>) {
         "values",
     ] {
         let key = cx.key(name);
-        let defined =
-            list.define_own_property(key, PropertyDescriptor::data(Value::TRUE, true, true, true));
+        let defined = list.define_own_property(
+            key,
+            PropertyDescriptor::data(Value::TRUE, true, true, true),
+            &mut cx.heap,
+        );
         debug_assert!(defined, "a new object accepts its properties");
     }
     let key = PropertyKey::Symbol(cx.well_known(WellKnown::Unscopables));
     let defined = array_prototype.define_own_property(
         key,
         PropertyDescriptor::data(Value::object(list), false, false, true),
+        &mut cx.heap,
     );
     debug_assert!(defined, "a built-in object accepts its properties");
 }
@@ -168,8 +174,11 @@ fn iterator_kind_prototype(cx: &mut Context, parent: Gc<Object>, tag: &str) -> G
         .alloc(Object::new(Some(parent), ObjectKind::Ordinary));
     let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
     let tag = Value::string(cx.intern(tag));
-    let defined =
-        prototype.define_own_property(key, PropertyDescriptor::data(tag, false, false, true));
+    let defined = prototype.define_own_property(
+        key,
+        PropertyDescriptor::data(tag, false, false, true),
+        &mut cx.heap,
+    );
     debug_assert!(defined, "a built-in object accepts its properties");
     prototype
 }
@@ -360,12 +369,8 @@ pub(crate) fn create_iter_result(cx: &mut Context, step: Option<Value>) -> Gc<Ob
 /// `value` rooted, or makes no allocation that may collect before.
 pub(crate) fn iter_result(cx: &mut Context, value: Value, done: bool) -> Gc<Object> {
     let result = cx.new_object();
-    for (name, v) in [("value", value), ("done", Value::boolean(done))] {
-        let key = cx.key(name);
-        let defined =
-            result.define_own_property(key, PropertyDescriptor::data(v, true, true, true));
-        debug_assert!(defined, "a fresh object accepts its properties");
-    }
+    let shape = cx.ready_shape(Ready::IterResult);
+    result.init_shape(shape, &[value, Value::boolean(done)]);
     result
 }
 
@@ -681,19 +686,6 @@ fn from_element(
         return Err(type_error(cx, "Array.from: cannot add an element"));
     }
     Ok(())
-}
-
-/// Gives a fresh arguments object its own `@@iterator`,
-/// `%ArrayProto_values%`, writable and configurable, not enumerable
-/// (ES2015 9.4.4.6 step 21, 9.4.4.7 step 21).
-pub(crate) fn define_arguments_iterator(cx: &mut Context, arguments: Gc<Object>) {
-    let values = cx.realm.intrinsic(Intrinsic::ArrayProtoValues);
-    let key = PropertyKey::Symbol(cx.well_known(WellKnown::Iterator));
-    let defined = arguments.define_own_property(
-        key,
-        PropertyDescriptor::data(Value::object(values), true, false, true),
-    );
-    debug_assert!(defined, "a fresh arguments object accepts its properties");
 }
 
 #[cfg(test)]

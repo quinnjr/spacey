@@ -182,6 +182,14 @@ impl Value {
         self.0 == TAG_UNDEFINED
     }
 
+    /// The array index this number is, if it is one.
+    #[inline]
+    pub(crate) fn as_index(self) -> Option<u32> {
+        let n = self.as_number()?;
+        let index = n as u32;
+        (f64::from(index) == n && index != u32::MAX).then_some(index)
+    }
+
     /// Whether this is the [`Value::UNINITIALIZED`] marker.
     pub fn is_uninitialized(self) -> bool {
         self == Value::UNINITIALIZED

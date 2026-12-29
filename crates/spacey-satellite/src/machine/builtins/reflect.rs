@@ -38,8 +38,11 @@ pub(crate) fn install(cx: &mut Context) {
     }
     let key = PropertyKey::Symbol(cx.well_known(WellKnown::ToStringTag));
     let tag = Value::string(cx.intern("Reflect"));
-    let defined =
-        reflect.define_own_property(key, PropertyDescriptor::data(tag, false, false, true));
+    let defined = reflect.define_own_property(
+        key,
+        PropertyDescriptor::data(tag, false, false, true),
+        &mut cx.heap,
+    );
     debug_assert!(defined, "a built-in object accepts its properties");
     let global = cx.global();
     crate::machine::builtins::define_hidden(cx, global, "Reflect", Value::object(reflect));

@@ -13,7 +13,6 @@
 //! (see docs/specs/2026-12-24-es2015-slice11-async-functions.md).
 
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
 
 use crate::compiler::bytecode::{FunctionTemplate, OpCode};
 use crate::machine::builtins::iterator::iter_result;
@@ -21,6 +20,7 @@ use crate::machine::builtins::promise::{
     new_promise, perform_await, promise_resolve_with, reject_promise, resolve_promise,
 };
 use crate::machine::builtins::type_error;
+use crate::machine::code::Code;
 use crate::machine::function::STACK_OVERFLOW;
 use crate::machine::interp::{Flow, Frame, LocalSlot};
 use crate::machine::promise::ReactionKind;
@@ -213,7 +213,7 @@ impl Context {
     /// Moves the suspended frame of `generator` back on top of the VM,
     /// running in the current realm's place, and marks it executing.
     /// Returns its template and the pc it suspended at.
-    fn resume_frame(&mut self, generator: Gc<Object>) -> (Arc<FunctionTemplate>, usize) {
+    fn resume_frame(&mut self, generator: Gc<Object>) -> (Gc<Code>, usize) {
         let suspended = match &mut *generator.kind_mut() {
             ObjectKind::Generator(data) => {
                 data.state = GeneratorState::Executing;
@@ -237,14 +237,14 @@ impl Context {
         self.vm.stack.extend(stack);
         self.vm.locals.extend(locals);
         self.vm.with_stack.extend(with);
-        let template = Arc::clone(&frame.template);
+        let code = frame.code;
         let pc = frame.pc;
         // It runs in its function's realm, as a call does.
         if let Some(callee) = frame.callee {
             self.realm = self.realm_of(callee);
         }
         self.vm.frames.push(frame);
-        (template, pc)
+        (code, pc)
     }
 
     /// `GeneratorStart`: makes the running generator function's generator

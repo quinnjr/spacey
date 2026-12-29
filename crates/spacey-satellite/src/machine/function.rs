@@ -66,14 +66,15 @@
 
 use std::fmt;
 use std::panic::AssertUnwindSafe;
-use std::rc::Rc;
-use std::sync::Arc;
 
 use crate::compiler::{FunctionTemplate, TemplateKind};
+use crate::machine::code::Code;
 use crate::machine::context::CommonKey;
-use crate::machine::interp::{Frame, LocalSlot, ScriptSource, VarCell};
+use crate::machine::interp::{Frame, LocalSlot, VarCell};
+use crate::machine::object::MAX_DENSE_ELEMENTS;
 use crate::machine::realm::Intrinsic;
 use crate::machine::scope::{HostFn, call_host};
+use crate::machine::shape::{Attributes, Ready, Shape};
 use crate::machine::{
     Context, ErrorKind, Gc, JsResult, Object, ObjectKind, PropertyDescriptor, PropertyKey, Realm,
     Thrown, Tracer, Value, WellKnown,
@@ -223,13 +224,11 @@ pub(crate) enum NativeCode {
 pub(crate) enum FunctionImpl {
     /// A compiled function and the cells its captures resolved to.
     Script {
-        template: Arc<FunctionTemplate>,
+        code: Gc<Code>,
         captures: Box<[Gc<VarCell>]>,
         /// The `with` objects active where the function was created,
         /// innermost first (see `OpCode::WithBase`).
         withs: Box<[Gc<Object>]>,
-        /// The script the function was defined in, for error locations.
-        script: Rc<ScriptSource>,
         /// For an arrow function or direct eval code (see
         /// [`TemplateKind::has_lexical_new_target`]), the `new.target` of
         /// the frame that made it; `undefined` otherwise.
@@ -288,12 +287,13 @@ impl FunctionData {
         tracer.mark(self.realm);
         match &self.imp {
             FunctionImpl::Script {
+                code,
                 captures,
                 withs,
                 new_target,
                 home,
-                ..
             } => {
+                tracer.mark(*code);
                 for &cell in captures.iter() {
                     tracer.mark(cell);
                 }
@@ -390,7 +390,7 @@ pub(crate) enum Called {
 enum Target {
     /// A script function: its code, script and realm, and the `new.target`
     /// it recorded (see `FunctionImpl::Script`).
-    Script(Arc<FunctionTemplate>, Rc<ScriptSource>, Gc<Realm>, Value),
+    Script(Gc<Code>, Gc<Realm>, Value),
     Native(NativeCode, Gc<Realm>),
     Bound(Gc<Object>, Value, Box<[Value]>),
     /// A host object's `call` or `construct` hook, the class name and the
@@ -465,8 +465,7 @@ impl Context {
 
     /// Creates a function like [`Context::new_native_method`] with an empty
     /// name and `length` 1, as the promise built-ins make for script by the
-    /// pair. All of a context's share one property table until script
-    /// changes one of them. The result is not rooted.
+    /// pair. The result is not rooted.
     pub(crate) fn new_anonymous_method<const N: usize>(
         &mut self,
         f: NativeFn,
@@ -477,13 +476,7 @@ impl Context {
             slots: Box::new(slots),
             constructor: false,
         });
-        match &self.anonymous_method_props {
-            Some(props) => function.share_properties(props),
-            None => {
-                self.define_function_properties(function, "", 1);
-                self.anonymous_method_props = Some(function.shared_properties());
-            }
-        }
+        self.define_function_properties(function, "", 1);
         function
     }
 
@@ -503,19 +496,12 @@ impl Context {
         })
     }
 
-    /// Instantiates `template` as a closure of the running frame (the
-    /// `Closure` instruction), with a fresh `prototype` object.
-    pub(crate) fn new_script_function(&mut self, template: &Arc<FunctionTemplate>) -> Gc<Object> {
-        self.new_closure(template, None)
-    }
-
     /// A closure of a module's `template` (see `machine::module`), whose
     /// captures are the module's binding `cells`.
     pub(crate) fn new_module_closure(
         &mut self,
-        template: &Arc<FunctionTemplate>,
+        template: Gc<Code>,
         cells: &[Gc<VarCell>],
-        script: Rc<ScriptSource>,
     ) -> Gc<Object> {
         let captures: Box<[Gc<VarCell>]> = template
             .captures
@@ -526,10 +512,9 @@ impl Context {
             })
             .collect();
         let imp = FunctionImpl::Script {
-            template: Arc::clone(template),
+            code: template,
             captures,
             withs: Box::new([]),
-            script,
             new_target: Value::UNDEFINED,
             home: None,
         };
@@ -540,13 +525,9 @@ impl Context {
         function
     }
 
-    /// [`Context::new_script_function`] for code from `script`, or from the
-    /// running frame's script when `None`.
-    pub(crate) fn new_closure(
-        &mut self,
-        template: &Arc<FunctionTemplate>,
-        script: Option<Rc<ScriptSource>>,
-    ) -> Gc<Object> {
+    /// Instantiates `template` as a closure of the running frame (the
+    /// `Closure` instruction), with a fresh `prototype` object.
+    pub(crate) fn new_closure(&mut self, template: Gc<Code>) -> Gc<Object> {
         let frame = self.vm.frames.last().expect("a running frame");
         let captures: Box<[Gc<VarCell>]> = template
             .captures
@@ -579,10 +560,9 @@ impl Context {
             Value::UNDEFINED
         };
         let imp = FunctionImpl::Script {
-            template: Arc::clone(template),
+            code: template,
             captures,
             withs: withs.into(),
-            script: script.unwrap_or_else(|| Rc::clone(&frame.script)),
             new_target,
             home: None,
         };
@@ -591,7 +571,7 @@ impl Context {
         let function = self.new_function_object(imp);
         let name = template.name.as_deref().unwrap_or("");
         if template.kind.is_constructor() && !template.kind.is_class_constructor() {
-            self.define_constructor_properties(function, name, template);
+            self.define_constructor_properties(function, name, &template);
             return function;
         }
         self.define_function_properties(function, name, template.length);
@@ -618,6 +598,7 @@ impl Context {
             let defined = function.define_own_property(
                 key,
                 PropertyDescriptor::data(Value::object(prototype), true, false, false),
+                &mut self.heap,
             );
             debug_assert!(defined, "a fresh function accepts new properties");
             return function;
@@ -640,32 +621,89 @@ impl Context {
     ) {
         let name = Value::string(self.intern(name));
         let prototype = self.new_object();
-        prototype.init_properties(&[(
-            self.common_key(CommonKey::Constructor),
-            PropertyDescriptor::data(Value::object(function), true, false, true),
-        )]);
-        let hidden = |v| PropertyDescriptor::data(v, false, false, true);
-        let null = PropertyDescriptor::data(Value::NULL, false, false, false);
-        let properties = [
-            (
-                self.common_key(CommonKey::Length),
-                hidden(Value::number(f64::from(template.length))),
-            ),
-            (self.common_key(CommonKey::Name), hidden(name)),
-            (
-                self.common_key(CommonKey::Prototype),
-                PropertyDescriptor::data(Value::object(prototype), true, false, false),
-            ),
-            (self.common_key(CommonKey::Caller), null),
-            (self.common_key(CommonKey::Arguments), null),
+        let shape = self.ready_shape(Ready::Prototype);
+        prototype.init_shape(shape, &[Value::object(function)]);
+        let values = [
+            Value::number(f64::from(template.length)),
+            name,
+            Value::object(prototype),
+            Value::NULL,
+            Value::NULL,
         ];
         // ES2015 drops the poisoned own `caller` and `arguments` of ES5 13.2
         // steps 19-20: strict functions inherit the throwing accessors of
         // `Function.prototype` (16.1 AddRestrictedFunctionProperties).
         // Sloppy ones may have their own (16.1 leaves them to the
         // implementation), which old scripts read: `null`, as in V8.
-        let count = if template.strict { 3 } else { 5 };
-        function.init_properties(&properties[..count]);
+        if template.strict {
+            let shape = self.ready_shape(Ready::StrictConstructor);
+            function.init_shape(shape, &values[..3]);
+        } else {
+            let shape = self.ready_shape(Ready::SloppyConstructor);
+            function.init_shape(shape, &values);
+        }
+    }
+
+    /// The shape of the objects `which` describes.
+    #[inline]
+    pub(crate) fn ready_shape(&mut self, which: Ready) -> Gc<Shape> {
+        match self.heap.root_shapes.ready(which) {
+            Some(shape) => shape,
+            None => self.make_ready_shape(which),
+        }
+    }
+
+    #[cold]
+    fn make_ready_shape(&mut self, which: Ready) -> Gc<Shape> {
+        // Allocation never collects: the keys live until the shape holds them.
+        let hidden = Attributes::new(Some(false), false, true);
+        let method = Attributes::new(Some(true), false, true);
+        let plain = Attributes::new(Some(true), true, true);
+        let null = Attributes::new(Some(false), false, false);
+        let poisoned = Attributes::new(None, false, false);
+        let iterator = PropertyKey::Symbol(self.well_known(WellKnown::Iterator));
+        let [length, name, prototype, constructor, caller, arguments] = [
+            CommonKey::Length,
+            CommonKey::Name,
+            CommonKey::Prototype,
+            CommonKey::Constructor,
+            CommonKey::Caller,
+            CommonKey::Arguments,
+        ]
+        .map(|key| self.common_key(key));
+        let closure = [
+            // Configurable since ES2015 (9.2.4, 17).
+            (length, hidden),
+            (name, hidden),
+            (prototype, Attributes::new(Some(true), false, false)),
+            (caller, null),
+            (arguments, null),
+        ];
+        match which {
+            Ready::Function => self.heap.make_ready_shape(which, &closure[..2]),
+            Ready::StrictConstructor => self.heap.make_ready_shape(which, &closure[..3]),
+            Ready::SloppyConstructor => self.heap.make_ready_shape(which, &closure),
+            Ready::Prototype => self.heap.make_ready_shape(which, &[(constructor, method)]),
+            Ready::IterResult => {
+                let properties = [(self.key("value"), plain), (self.key("done"), plain)];
+                self.heap.make_ready_shape(which, &properties)
+            }
+            Ready::Arguments => {
+                let callee = self.key("callee");
+                let properties = [(length, method), (callee, method), (iterator, method)];
+                self.heap.make_ready_shape(which, &properties)
+            }
+            Ready::StrictArguments => {
+                // ES5 10.6 step 14.
+                let properties = [
+                    (length, method),
+                    (self.key("callee"), poisoned),
+                    (caller, poisoned),
+                    (iterator, method),
+                ];
+                self.heap.make_ready_shape(which, &properties)
+            }
+        }
     }
 
     /// Defines each of `names` on the fresh object `object` as an accessor
@@ -683,6 +721,7 @@ impl Context {
             let defined = object.define_own_property(
                 key,
                 PropertyDescriptor::accessor(thrower, thrower, false, configurable),
+                &mut self.heap,
             );
             debug_assert!(defined, "a fresh object accepts new properties");
         }
@@ -698,28 +737,17 @@ impl Context {
         self.heap.alloc(Object::new(proto, kind))
     }
 
-    /// Defines `length` (read-only, non-enumerable, non-configurable as in
-    /// ES5 15.3.5.1) and `name` (read-only, non-enumerable, configurable).
+    /// Defines `length` and `name` on a fresh function: `length` (read-only,
+    /// non-enumerable, configurable) and `name` (read-only, non-enumerable, configurable).
     pub(crate) fn define_function_properties(
         &mut self,
         function: Gc<Object>,
         name: &str,
         arity: u32,
     ) {
-        let length = self.common_key(CommonKey::Length);
-        let name_key = self.common_key(CommonKey::Name);
         let name = Value::string(self.intern(name));
-        for (key, desc) in [
-            (
-                length,
-                // Configurable since ES2015 (9.2.4, 17).
-                PropertyDescriptor::data(Value::number(f64::from(arity)), false, false, true),
-            ),
-            (name_key, PropertyDescriptor::data(name, false, false, true)),
-        ] {
-            let defined = function.define_own_property(key, desc);
-            debug_assert!(defined, "a fresh function accepts new properties");
-        }
+        let shape = self.ready_shape(Ready::Function);
+        function.init_shape(shape, &[Value::number(f64::from(arity)), name]);
     }
 
     /// Whether `v` is callable: a function object of any kind, or a host
@@ -977,29 +1005,23 @@ impl Context {
                 Some(callee) => match &*callee.kind() {
                     ObjectKind::Function(data) => match &data.imp {
                         // Only ordinary functions are constructors.
-                        FunctionImpl::Script { template, .. }
+                        FunctionImpl::Script { code: template, .. }
                             if construct && !template.kind.is_constructor() =>
                         {
                             None
                         }
                         // A class constructor needs `new` (ES2015 9.2.1
                         // step 2).
-                        FunctionImpl::Script { template, .. }
+                        FunctionImpl::Script { code: template, .. }
                             if !construct && template.kind.is_class_constructor() =>
                         {
                             return Err(self.throw_class_call(template.name.as_deref()));
                         }
                         FunctionImpl::Script {
-                            template,
-                            script,
+                            code,
                             new_target: lexical,
                             ..
-                        } => Some(Target::Script(
-                            Arc::clone(template),
-                            Rc::clone(script),
-                            data.realm,
-                            *lexical,
-                        )),
+                        } => Some(Target::Script(*code, data.realm, *lexical)),
                         FunctionImpl::Native {
                             constructor: false, ..
                         } if construct => None,
@@ -1140,7 +1162,7 @@ impl Context {
                     self.vm.stack.truncate(base);
                     return Ok(Called::Returned(result));
                 }
-                Target::Script(template, script, realm, lexical) => {
+                Target::Script(template, realm, lexical) => {
                     let frame_new_target = if construct {
                         let target = new_target.unwrap_or(callee);
                         // A derived constructor's `this` waits for `super()`.
@@ -1154,7 +1176,7 @@ impl Context {
                     } else {
                         Value::UNDEFINED
                     };
-                    self.enter_function(base, callee, template, script, construct, realm)?;
+                    self.enter_function(base, callee, template, construct, realm)?;
                     self.vm
                         .frames
                         .last_mut()
@@ -1296,6 +1318,81 @@ impl Context {
         }
     }
 
+    /// Starts the call of the function in stack slot `slot`, with the
+    /// arguments above it and, for a `method`, `this` below it, if it is a
+    /// script function whose call needs nothing but a frame; returns its code.
+    /// Otherwise nothing has changed, and [`Context::begin_call`] does it.
+    #[inline]
+    pub(crate) fn enter_plain_call(&mut self, slot: usize, method: bool) -> Option<Gc<Code>> {
+        let callee = self.vm.stack[slot].as_object()?;
+        let (code, realm, new_target) = match &*callee.kind() {
+            ObjectKind::Function(FunctionData {
+                imp:
+                    FunctionImpl::Script {
+                        code, new_target, ..
+                    },
+                realm,
+            }) if code.called_plainly => (*code, *realm, *new_target),
+            _ => return None,
+        };
+        if self.vm.frames.len() >= self.vm.max_frames {
+            return None;
+        }
+        let (call_base, mut this) = if method {
+            (slot - 1, self.vm.stack[slot - 1])
+        } else {
+            (slot, Value::UNDEFINED)
+        };
+        if !code.strict && !this.is_object() {
+            if !this.is_nullish() {
+                return None;
+            }
+            this = Value::object(realm.global());
+        }
+        let stack_base = self.vm.stack.len();
+        let locals_base = self.vm.locals.len();
+        let count = usize::from(code.local_count);
+        let bound = (stack_base - slot - 1).min(code.params.len()).min(count);
+        let arguments = &self.vm.stack[slot + 1..slot + 1 + bound];
+        self.vm
+            .locals
+            .extend(arguments.iter().map(|&v| LocalSlot::Value(v)));
+        let unset = LocalSlot::Value(Value::UNDEFINED);
+        self.vm.locals.resize(locals_base + count, unset);
+        for &captured in &code.captured_locals {
+            let slot = locals_base + usize::from(captured);
+            if let LocalSlot::Value(v) = self.vm.locals[slot] {
+                // Allocation never collects.
+                self.vm.locals[slot] = LocalSlot::Cell(self.heap.alloc(VarCell::new(v)));
+            }
+        }
+        self.vm.frames.push(Frame {
+            code,
+            pc: 0,
+            stack_base,
+            locals_base,
+            call_base,
+            this,
+            callee: Some(callee),
+            arguments: None,
+            construct: false,
+            exception: Value::UNDEFINED,
+            with_base: self.vm.with_stack.len(),
+            caller_realm: self.realm,
+            refused_annex_b: None,
+            new_target: if code.kind.has_lexical_new_target() {
+                new_target
+            } else {
+                Value::UNDEFINED
+            },
+            generator: None,
+            resume: crate::machine::generator::ResumeMode::Next,
+            delegating: None,
+        });
+        self.realm = realm;
+        Some(code)
+    }
+
     /// Pushes the frame of a script function called with the slots at
     /// `base`: parameters from the arguments, cells for captured and mapped
     /// parameters, and the arguments object if the template uses it.
@@ -1303,8 +1400,7 @@ impl Context {
         &mut self,
         base: usize,
         callee: Gc<Object>,
-        template: Arc<FunctionTemplate>,
-        script: Rc<ScriptSource>,
+        template: Gc<Code>,
         construct: bool,
         realm: Gc<Realm>,
     ) -> JsResult<()> {
@@ -1343,8 +1439,7 @@ impl Context {
         }
         let uses_arguments = template.uses_arguments;
         self.vm.frames.push(Frame {
-            template,
-            script,
+            code: template,
             pc: 0,
             stack_base,
             locals_base,
@@ -1383,7 +1478,7 @@ impl Context {
         // An unmapped arguments object (ES2015 9.4.4.6), of strict code or
         // of a function whose parameters are not simple, has a poisoned
         // `callee` and `caller` (steps 7-8).
-        let strict = frame.template.strict || !frame.template.simple_parameters;
+        let strict = frame.code.strict || !frame.code.simple_parameters;
         let callee = frame.callee.expect("a function frame");
         let cells = (0..mapped)
             .map(|i| match self.vm.locals[locals_base + i] {
@@ -1394,30 +1489,29 @@ impl Context {
         let proto = Some(self.realm.object_prototype());
         let kind = ObjectKind::Arguments(ArgumentsData { mapped: cells });
         let arguments = self.heap.alloc(Object::new(proto, kind));
-        for i in 0..argc {
-            let index = u32::try_from(i).expect("too many arguments");
-            let v = self.vm.stack[base + 2 + i];
+        let values = &self.vm.stack[base + 2..base + 2 + argc];
+        let (dense, rest) = values.split_at(argc.min(MAX_DENSE_ELEMENTS));
+        arguments.init_elements(dense);
+        for (i, &v) in rest.iter().enumerate() {
+            let index = u32::try_from(dense.len() + i).expect("too many arguments");
             let defined = arguments.define_own_property(
                 PropertyKey::Index(index),
                 PropertyDescriptor::data(v, true, true, true),
+                &mut self.heap,
             );
             debug_assert!(defined, "a fresh object accepts new properties");
         }
-        let length = self.key("length");
-        let mut properties = vec![(length, Value::number(argc as f64))];
-        if !strict {
-            properties.push((self.key("callee"), Value::object(callee)));
-        }
-        for (key, v) in properties {
-            let defined =
-                arguments.define_own_property(key, PropertyDescriptor::data(v, true, false, true));
-            debug_assert!(defined, "a fresh object accepts new properties");
-        }
+        let length = Value::number(argc as f64);
+        let iterator = Value::object(self.realm.intrinsic(Intrinsic::ArrayProtoValues));
         if strict {
-            // ES5 10.6 step 14.
-            self.define_poisoned(arguments, ["callee", "caller"], false);
+            let thrower = Value::object(self.realm.intrinsic(Intrinsic::ThrowTypeError));
+            let shape = self.ready_shape(Ready::StrictArguments);
+            let values = [length, thrower, thrower, thrower, thrower, iterator];
+            arguments.init_shape(shape, &values);
+        } else {
+            let shape = self.ready_shape(Ready::Arguments);
+            arguments.init_shape(shape, &[length, Value::object(callee), iterator]);
         }
-        crate::machine::builtins::iterator::define_arguments_iterator(self, arguments);
         arguments
     }
 
@@ -1645,6 +1739,8 @@ mod tests {
         let loose = cx
             .evaluate("(function () { return typeof this; });", &ORIGIN)
             .unwrap();
+        // The next script may collect.
+        cx.root(loose);
         let strict = cx
             .evaluate(
                 "(function () { \"use strict\"; return typeof this; });",
@@ -2027,7 +2123,7 @@ mod tests {
     fn native_caller_pc(cx: &mut Context, _args: &CallArgs) -> JsResult<Value> {
         // The calling frame's pc is the call instruction while it waits.
         let frame = cx.vm.frames.last().expect("a calling frame");
-        let op = frame.template.code.instructions[frame.pc].opcode;
+        let op = frame.code.code.instructions[frame.pc].opcode;
         Ok(Value::boolean(matches!(
             op,
             crate::compiler::OpCode::Call | crate::compiler::OpCode::CallMethod
@@ -2284,6 +2380,8 @@ mod tests {
         let getter = cx
             .evaluate("(function () { return this.base + 1; });", &ORIGIN)
             .unwrap();
+        // The next script may collect.
+        cx.root(getter);
         let setter = cx
             .evaluate("(function (v) { this.base = v * 2; });", &ORIGIN)
             .unwrap();

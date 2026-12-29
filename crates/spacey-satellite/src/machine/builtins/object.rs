@@ -367,8 +367,11 @@ pub(crate) fn from_property_descriptor(cx: &mut Context, desc: PropertyDescripto
     for (name, value) in fields {
         if let Some(value) = value {
             let key = cx.key(name);
-            let defined =
-                result.define_own_property(key, PropertyDescriptor::data(value, true, true, true));
+            let defined = result.define_own_property(
+                key,
+                PropertyDescriptor::data(value, true, true, true),
+                &mut cx.heap,
+            );
             debug_assert!(defined, "a fresh object accepts new properties");
         }
     }

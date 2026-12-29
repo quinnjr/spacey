@@ -113,7 +113,11 @@ pub(crate) fn stringify(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         let wrapper = cx.new_object();
         cx.root(Value::object(wrapper));
         let empty = cx.key("");
-        wrapper.define_own_property(empty, PropertyDescriptor::data(value, true, true, true));
+        wrapper.define_own_property(
+            empty,
+            PropertyDescriptor::data(value, true, true, true),
+            &mut cx.heap,
+        );
         let mut serializer = Serializer {
             replacer,
             stack: Vec::new(),

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use crate::ast::{ExportEntry, ImportEntry, ImportName, Module};
 use crate::compiler::{Compiler, FunctionTemplate, ModuleBindingKind};
 use crate::machine::builtins::regexp::check_literals;
+use crate::machine::code::Code;
 use crate::machine::heap::{Gc, Trace, Tracer};
 use crate::machine::host::HostClass;
 use crate::machine::interp::{ScriptSource, VarCell, compile_error_message};
@@ -531,11 +532,7 @@ impl Context {
         };
         let record = ModuleRecord {
             name: name.to_owned(),
-            script: Rc::new(ScriptSource {
-                name: name.to_owned(),
-                line,
-                text: source.into(),
-            }),
+            script: Rc::new(ScriptSource::new(name, line, source)),
             bindings,
             instantiation,
             body,
@@ -666,7 +663,8 @@ impl Context {
                     Rc::clone(&r.script),
                 )
             });
-            let closure = self.new_module_closure(&template, &cells, script);
+            let code = self.heap.alloc(Code::new(template, script));
+            let closure = self.new_module_closure(code, &cells);
             self.call(Value::object(closure), Value::UNDEFINED, &[])?;
             with_record_mut(m, |r| r.status = Status::Linked);
         }
@@ -872,8 +870,11 @@ impl Context {
         self.set_host_slot(namespace, 0, Value::object(m));
         let tag = PropertyKey::Symbol(self.well_known(WellKnown::ToStringTag));
         let module = Value::string(self.intern("Module"));
-        let defined = namespace
-            .define_own_property(tag, PropertyDescriptor::data(module, false, false, false));
+        let defined = namespace.define_own_property(
+            tag,
+            PropertyDescriptor::data(module, false, false, false),
+            &mut self.heap,
+        );
         debug_assert!(defined, "a fresh object accepts new properties");
         namespace.prevent_extensions();
         let cell = with_record_mut(m, |r| {
@@ -968,7 +969,8 @@ impl Context {
         let (template, cells, script) = with_record(m, |r| {
             (Arc::clone(&r.body), r.cells.clone(), Rc::clone(&r.script))
         });
-        let closure = self.new_module_closure(&template, &cells, script);
+        let code = self.heap.alloc(Code::new(template, script));
+        let closure = self.new_module_closure(code, &cells);
         self.call(Value::object(closure), Value::UNDEFINED, &[])?;
         stack[position].1 = true;
         // The first module of a cycle finishes the whole cycle.

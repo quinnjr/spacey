@@ -72,6 +72,7 @@ pub(crate) fn install(cx: &mut Context) {
     let defined = thrower.define_own_property(
         key,
         PropertyDescriptor::data(Value::number(0.0), false, false, false),
+        &mut cx.heap,
     );
     debug_assert!(defined, "a fresh function's `length` is configurable");
     thrower.prevent_extensions();
@@ -182,11 +183,9 @@ fn function_to_string(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     };
     let source = match &*function.kind() {
         ObjectKind::Function(data) => match &data.imp {
-            FunctionImpl::Script {
-                template, script, ..
-            } => template
+            FunctionImpl::Script { code, .. } => code
                 .source
-                .and_then(|span| script.text.get(span.start..span.end))
+                .and_then(|span| code.script.text.get(span.start..span.end))
                 // Source text may encode lone surrogates.
                 .map(crate::lexer::source_text::decode_units),
             FunctionImpl::Native { .. } | FunctionImpl::Bound { .. } => None,
@@ -338,8 +337,11 @@ fn function_bind(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
     };
     for (key, value) in [("length", Value::number(length)), ("name", name)] {
         let key = cx.key(key);
-        let defined =
-            bound.define_own_property(key, PropertyDescriptor::data(value, false, false, true));
+        let defined = bound.define_own_property(
+            key,
+            PropertyDescriptor::data(value, false, false, true),
+            &mut cx.heap,
+        );
         debug_assert!(defined, "a fresh function accepts new properties");
     }
     Ok(Value::object(bound))

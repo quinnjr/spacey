@@ -331,6 +331,7 @@ fn initialize(cx: &mut Context, o: Gc<Object>, regex: Rc<Regex>) -> JsResult<()>
         let defined = o.define_own_property(
             key,
             PropertyDescriptor::data(Value::number(0.0), true, false, false),
+            &mut cx.heap,
         );
         debug_assert!(defined, "a new RegExp object accepts lastIndex");
         return Ok(());
@@ -349,6 +350,7 @@ fn new_regexp(cx: &mut Context, regex: Rc<Regex>) -> Gc<Object> {
     let defined = o.define_own_property(
         key,
         PropertyDescriptor::data(Value::number(0.0), true, false, false),
+        &mut cx.heap,
     );
     debug_assert!(defined, "a fresh RegExp accepts lastIndex");
     o
@@ -754,8 +756,11 @@ fn exec_result(cx: &mut Context, s: Gc<JsString>, caps: &Captures) -> Value {
         ("input", Value::string(s)),
     ] {
         let key = cx.key(name);
-        let defined =
-            array.define_own_property(key, PropertyDescriptor::data(value, true, true, true));
+        let defined = array.define_own_property(
+            key,
+            PropertyDescriptor::data(value, true, true, true),
+            &mut cx.heap,
+        );
         debug_assert!(defined, "a fresh array accepts new properties");
     }
     Value::object(array)
