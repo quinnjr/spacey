@@ -643,9 +643,14 @@ impl Context {
             // A native ignored a termination and evaluates more code.
             return Err(Thrown);
         }
-        // A script without a loop or call reaches no other safepoint, and
-        // each leaves its code behind.
-        self.safepoint()?;
+        // A script without a loop or call reaches no safepoint, and each
+        // leaves its code behind. The heap limit is not enforced here: the
+        // script may be what frees the memory.
+        if self.heap.over_limit() {
+            self.collect_garbage();
+        } else {
+            self.collect_if_due();
+        }
         let _scope = StackScope::enter();
         self.enter_rust_call()?;
         let template = match self.compile_source(source, kind, None) {
@@ -4063,6 +4068,31 @@ pub(crate) mod tests {
             eval_in(&mut cx, &long).unwrap();
         }
         assert!(cx.heap_bytes() < 12 << 20);
+    }
+
+    #[test]
+    fn test_script_that_frees_memory_starts_over_the_heap_limit() {
+        let mut cx = Context::new();
+        let limit = cx.heap_bytes() + (4 << 20);
+        cx.scope(|s| s.set_heap_limit(Some(limit)));
+        let grow = "var a = 'ab'.repeat(1 << 22); for (;;) {}";
+        let thrown = eval_in(&mut cx, grow).unwrap_err();
+        assert!(thrown.contains("Out of memory"), "{thrown}");
+        // The string alone is over the limit, and alive.
+        cx.collect_garbage();
+        assert!(cx.heap_bytes() > limit);
+        eval_in(&mut cx, "a = null;").unwrap();
+        assert_eq!(
+            eval_in(&mut cx, "for (var i = 0; i < 9; i++) {} i;"),
+            Ok("9".to_owned())
+        );
+        assert!(cx.heap_bytes() < limit);
+        // Scripts that run after each other are collected by then.
+        let long = format!("/*{}*/ 1", "-".repeat(1 << 19));
+        for _ in 0..40 {
+            eval_in(&mut cx, &long).unwrap();
+        }
+        assert!(cx.heap_bytes() < limit + (1 << 20));
     }
 
     #[test]

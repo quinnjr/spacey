@@ -1739,6 +1739,8 @@ mod tests {
         let loose = cx
             .evaluate("(function () { return typeof this; });", &ORIGIN)
             .unwrap();
+        // The next script may collect.
+        cx.root(loose);
         let strict = cx
             .evaluate(
                 "(function () { \"use strict\"; return typeof this; });",
@@ -2378,6 +2380,8 @@ mod tests {
         let getter = cx
             .evaluate("(function () { return this.base + 1; });", &ORIGIN)
             .unwrap();
+        // The next script may collect.
+        cx.root(getter);
         let setter = cx
             .evaluate("(function (v) { this.base = v * 2; });", &ORIGIN)
             .unwrap();
