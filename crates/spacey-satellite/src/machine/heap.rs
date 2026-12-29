@@ -1242,7 +1242,8 @@ mod tests {
             }
         });
         assert!(heap.external_bytes() >= o.external_bytes() + strings / 2);
-        let shapes = keys.len() * std::mem::size_of::<crate::machine::shape::Entry>();
+        // The shapes' table and the step from each to the next.
+        let shapes = keys.len() * 128;
         assert!(heap.external_bytes() <= o.external_bytes() + strings + shapes);
     }
 

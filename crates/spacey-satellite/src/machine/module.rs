@@ -532,11 +532,7 @@ impl Context {
         };
         let record = ModuleRecord {
             name: name.to_owned(),
-            script: Rc::new(ScriptSource {
-                name: name.to_owned(),
-                line,
-                text: source.into(),
-            }),
+            script: Rc::new(ScriptSource::new(name, line, source)),
             bindings,
             instantiation,
             body,

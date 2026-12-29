@@ -116,7 +116,7 @@ pub(crate) const MAX_STACK_FRAMES: usize = 128;
 
 /// The script a frame's code came from: its [`ScriptOrigin`] and its
 /// text, owned.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct ScriptSource {
     /// The origin name.
     pub(crate) name: String,
@@ -125,9 +125,36 @@ pub(crate) struct ScriptSource {
     /// The source text, which the functions defined in it slice for
     /// `Function.prototype.toString` (see `FunctionTemplate::source`).
     pub(crate) text: Box<str>,
+    /// Whether some code of the script has counted the text's memory since
+    /// the last collection began.
+    counted: Cell<bool>,
 }
 
 impl ScriptSource {
+    pub(crate) fn new(name: &str, line: u32, text: &str) -> ScriptSource {
+        ScriptSource {
+            name: name.to_owned(),
+            line,
+            text: text.into(),
+            counted: Cell::new(false),
+        }
+    }
+
+    /// The bytes of memory of the script that no code of it has counted
+    /// yet, which the caller now does.
+    pub(crate) fn count(&self) -> usize {
+        if self.counted.replace(true) {
+            0
+        } else {
+            self.text.len()
+        }
+    }
+
+    /// Has the memory counted again, by code that survives a collection.
+    pub(crate) fn uncount(&self) {
+        self.counted.set(false);
+    }
+
     /// The absolute line of relative line `line` of the script's code (0,
     /// unknown, counts as its first line).
     fn absolute_line(&self, line: u32) -> u32 {
@@ -616,6 +643,9 @@ impl Context {
             // A native ignored a termination and evaluates more code.
             return Err(Thrown);
         }
+        // A script without a loop or call reaches no other safepoint, and
+        // each leaves its code behind.
+        self.safepoint()?;
         let _scope = StackScope::enter();
         self.enter_rust_call()?;
         let template = match self.compile_source(source, kind, None) {
@@ -629,11 +659,7 @@ impl Context {
                 return Err(thrown);
             }
         };
-        let script = Rc::new(ScriptSource {
-            name: origin.name.to_owned(),
-            line: origin.line,
-            text: source.into(),
-        });
+        let script = Rc::new(ScriptSource::new(origin.name, origin.line, source));
         let entry = self.vm.frames.len();
         let code = self.heap.alloc(Code::new(template, script));
         self.push_frame(code);
@@ -715,11 +741,7 @@ impl Context {
             Ok(template) => template,
             Err(message) => return Err(self.throw_syntax_error_at(&message, &origin)),
         };
-        let script = Rc::new(ScriptSource {
-            name: name.clone(),
-            line,
-            text: source.into(),
-        });
+        let script = Rc::new(ScriptSource::new(&name, line, source));
         let closure = {
             let code = self.heap.alloc(Code::new(template, script));
             self.new_closure(code)
@@ -4004,13 +4026,43 @@ pub(crate) mod tests {
         let mut empty = (**f).clone();
         empty.lines.clear();
         assert_eq!(empty.line_at(0), 0);
-        let source = ScriptSource {
-            name: "s".to_owned(),
-            line: 10,
-            text: "".into(),
-        };
+        let source = ScriptSource::new("s", 10, "");
         assert_eq!(source.absolute_line(0), 10);
         assert_eq!(source.absolute_line(3), 12);
+    }
+
+    #[test]
+    fn test_named_accesses_beyond_the_inline_caches() {
+        // More of them than there are numbers for caches; the ones under
+        // test have an array and an index-like number on the stack.
+        let mut src =
+            String::from("function second(a, b) { return b; } var o = {x: 0}, list = [7, 8];");
+        src.push_str(&"o.x;".repeat(usize::from(u16::MAX) + 1));
+        src.push_str(
+            "var read = second(list, (1).foo); var wrote = second(list, o.x = 1);
+             read + ' ' + wrote + ' ' + o.x + ' ' + list + ' ' + list[1];",
+        );
+        assert_eq!(ok(&src), "undefined 1 1 7,8 8");
+        assert_eq!(ok(&format!("{src} o.x = 1; o.x;")), "1");
+    }
+
+    #[test]
+    fn test_running_many_scripts_collects_their_code() {
+        // Scripts without a loop or call, which reach no other safepoint.
+        let mut cx = Context::new();
+        for i in 0..20_000 {
+            eval_in(&mut cx, &format!("x = {i}")).unwrap();
+        }
+        let live = cx.heap_live_count();
+        assert!(live < 15_000, "{live}");
+        // Their source text counts, though none of it ran.
+        let long = format!("/*{}*/ x = 1", "-".repeat(1 << 20));
+        eval_in(&mut cx, &long).unwrap();
+        assert!(cx.heap_bytes() >= 1 << 20);
+        for _ in 0..20 {
+            eval_in(&mut cx, &long).unwrap();
+        }
+        assert!(cx.heap_bytes() < 12 << 20);
     }
 
     #[test]
@@ -4044,11 +4096,7 @@ pub(crate) mod tests {
         assert_eq!(template.captured_locals, vec![0]);
         cx.collect_garbage();
         let base = cx.heap_live_count();
-        let script = Rc::new(ScriptSource {
-            name: "t.js".to_owned(),
-            line: 1,
-            text: "".into(),
-        });
+        let script = Rc::new(ScriptSource::new("t.js", 1, ""));
         let code = cx.heap.alloc(Code::new(Arc::new(template), script));
         cx.push_frame(code);
         let o = cx.new_object();

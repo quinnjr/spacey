@@ -16,12 +16,12 @@
 //! do not describe keeps its properties in a table of its own (see
 //! `machine::object`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
-use crate::machine::heap::Marks;
+use crate::machine::heap::{Marks, report_external_growth};
 use crate::machine::{Gc, Heap, PropertyKey, Trace, Tracer};
 
 /// The most properties a shape describes; an object with more has its own
@@ -38,6 +38,12 @@ const MAX_ROOT_TRANSITIONS: usize = 4096;
 
 /// The most properties, or transitions, searched one by one.
 const MAX_LINEAR: usize = 8;
+
+/// The bytes of memory `map` owns: each place of a table is an entry and a
+/// byte of its hash.
+fn map_bytes<K, V>(map: &FxHashMap<K, V>) -> usize {
+    map.capacity() * (size_of::<(K, V)>() + 1)
+}
 
 /// A property's attributes, and whether it is an accessor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -104,9 +110,17 @@ struct Table {
     entries: Vec<Entry>,
     /// Where each key is, once there are more than [`MAX_LINEAR`].
     positions: FxHashMap<PropertyKey, u32>,
+    /// Whether one of the shapes has counted the table's memory since the
+    /// last collection began.
+    counted: Cell<bool>,
 }
 
 impl Table {
+    /// The bytes of memory the table owns.
+    fn bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<Entry>() + map_bytes(&self.positions)
+    }
+
     fn push(&mut self, entry: Entry) {
         self.entries.push(entry);
         if self.entries.len() > MAX_LINEAR {
@@ -147,6 +161,11 @@ impl Transitions {
         self.few.len() + self.many.len()
     }
 
+    /// The bytes of memory the transitions own.
+    fn bytes(&self) -> usize {
+        self.few.capacity() * size_of::<(Step, Gc<Shape>)>() + map_bytes(&self.many)
+    }
+
     fn get(&self, step: Step) -> Option<Gc<Shape>> {
         if self.many.is_empty() {
             return self
@@ -160,6 +179,10 @@ impl Transitions {
 
     fn insert(&mut self, step: Step, shape: Gc<Shape>) {
         if self.many.is_empty() && self.few.len() < MAX_LINEAR {
+            if self.few.capacity() == 0 {
+                // Most shapes lead to one other.
+                self.few.reserve_exact(1);
+            }
             self.few.push((step, shape));
         } else {
             self.many.extend(self.few.drain(..));
@@ -225,8 +248,10 @@ impl Trace for Shape {
         if let Some(parent) = self.parent {
             tracer.mark(parent);
         }
+        let table = self.table.borrow();
+        table.counted.set(false);
         // The parent has marked the others.
-        match self.table.borrow().entries[self.count as usize - 1].key {
+        match table.entries[self.count as usize - 1].key {
             PropertyKey::String(s) => tracer.mark(s),
             PropertyKey::Symbol(s) => tracer.mark(s),
             PropertyKey::Index(_) => {}
@@ -234,7 +259,13 @@ impl Trace for Shape {
     }
 
     fn external_bytes(&self) -> usize {
-        size_of::<Entry>()
+        let table = self.table.borrow();
+        let table = if table.counted.replace(true) {
+            0
+        } else {
+            table.bytes()
+        };
+        table + self.transitions.borrow().bytes()
     }
 
     fn has_weak(&self) -> bool {
@@ -371,7 +402,10 @@ impl Heap {
             Rc::new(RefCell::new(table))
         };
         let shape = self.new_shape(Some(parent), table, parent.count, parent.slots, step);
-        parent.transitions.borrow_mut().insert(step, shape);
+        let mut transitions = parent.transitions.borrow_mut();
+        let before = transitions.bytes();
+        transitions.insert(step, shape);
+        report_external_growth(transitions.bytes().saturating_sub(before));
         shape
     }
 
@@ -385,11 +419,18 @@ impl Heap {
         slots: u32,
         (key, attributes): Step,
     ) -> Gc<Shape> {
-        table.borrow_mut().push(Entry {
-            key,
-            attributes,
-            slot: slots,
-        });
+        {
+            let mut table = table.borrow_mut();
+            let before = table.bytes();
+            table.push(Entry {
+                key,
+                attributes,
+                slot: slots,
+            });
+            if table.counted.get() {
+                report_external_growth(table.bytes() - before);
+            }
+        }
         self.alloc(Shape {
             parent,
             table,
@@ -541,6 +582,51 @@ mod tests {
         env.names(again, &["x", "z"]);
         collect(&mut env, None);
         assert_eq!(env.heap.live_count(), 0);
+    }
+
+    #[test]
+    fn test_tables_and_transitions_are_counted_once() {
+        let mut env = Env::new();
+        let names: Vec<String> = (0..20).map(|i| format!("k{i}")).collect();
+        let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let line = env.shape(&names);
+        // A second line copies the table.
+        names.pop();
+        let parent = env.shape(&names);
+        names.push("other");
+        let other = env.shape(&names);
+        assert!(!Rc::ptr_eq(&line.table, &other.table));
+        let before = env.heap.external_bytes();
+        let key = env.key("third");
+        let third = env.heap.shape_with(Some(parent), key, PLAIN).unwrap();
+        let copy = third.table.borrow().bytes();
+        assert!(copy >= 20 * size_of::<Entry>());
+        assert!(env.heap.external_bytes() - before >= copy);
+
+        for _ in 0..2 {
+            let Env { heap, interner } = &mut env;
+            let roots = [line, other, third];
+            heap.collect_with(
+                &mut |t| roots.iter().for_each(|&shape| t.mark(shape)),
+                &mut |m| interner.trace_weak(&|s| m.is_marked(s)),
+            );
+            let tables = roots.map(|shape| shape.table.borrow().bytes());
+            let mut transitions = 0;
+            let mut shape = parent;
+            loop {
+                transitions += shape.transitions.borrow().bytes();
+                match shape.parent {
+                    Some(next) => shape = next,
+                    None => break,
+                }
+            }
+            let keys: usize = names.iter().map(|name| 2 * name.len()).sum();
+            let keys = keys + 2 * ("k19".len() + "third".len());
+            assert_eq!(
+                heap.external_bytes(),
+                tables.iter().sum::<usize>() + transitions + keys
+            );
+        }
     }
 
     #[test]

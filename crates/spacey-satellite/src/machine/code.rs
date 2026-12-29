@@ -26,11 +26,16 @@ use crate::machine::heap::Marks;
 use crate::machine::interp::ScriptSource;
 use crate::machine::{Context, Gc, PropertyKey, Trace, Tracer, Value};
 
-/// The site number of an instruction without one.
+/// The site number of an instruction that has no use for one: for a
+/// property access, one whose key is computed.
 pub(crate) const NO_SITE: u16 = u16::MAX;
 
+/// The site number of an instruction that names a property but came after
+/// all the numbers were given out. No code has a site with this number.
+const UNNUMBERED: u16 = NO_SITE - 1;
+
 /// Whether `instruction` names a property and remembers where it was.
-fn has_site(instruction: &Instruction) -> bool {
+fn names_property(instruction: &Instruction) -> bool {
     instruction.operand.is_some()
         && matches!(
             instruction.opcode,
@@ -132,12 +137,53 @@ pub(crate) fn number_operation(code: OpCode, a: f64, b: f64) -> Option<Value> {
     })
 }
 
+/// The bytes of memory `template` takes without the functions within it.
+fn own_bytes(template: &FunctionTemplate) -> usize {
+    let bytecode = &template.code;
+    let constants = bytecode.constants.iter().map(|constant| match constant {
+        Constant::String(s) | Constant::BigInt(s) => s.capacity(),
+        Constant::StringUnits(units) => size_of_val::<[u16]>(units),
+        Constant::RegExp { pattern, flags } => pattern.capacity() + flags.capacity(),
+        Constant::Template(strings) => {
+            let cooked = strings.cooked.iter().flatten();
+            let strings = cooked.chain(&strings.raw);
+            strings.map(|units| size_of_val::<[u16]>(units)).sum()
+        }
+        // Scopes and declarations are lists of names, which are short.
+        Constant::Number(_)
+        | Constant::Function(_)
+        | Constant::EvalScope(_)
+        | Constant::GlobalDeclarations(_) => 0,
+    });
+    size_of::<FunctionTemplate>()
+        + size_of_val::<[Instruction]>(&bytecode.instructions)
+        + size_of_val::<[Constant]>(&bytecode.constants)
+        + constants.sum::<usize>()
+        + size_of_val::<[(u32, u32)]>(&template.lines)
+}
+
+/// The bytes of memory the functions within `template` take, at any depth.
+fn nested_bytes(template: &FunctionTemplate) -> usize {
+    let mut bytes = 0;
+    let mut templates = vec![template];
+    while let Some(template) = templates.pop() {
+        for constant in &template.code.constants {
+            if let Constant::Function(nested) = constant {
+                bytes += own_bytes(nested);
+                templates.push(nested);
+            }
+        }
+    }
+    bytes
+}
+
 /// An instruction in eight bytes, for the interpreter's fast path.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Op {
     pub(crate) code: OpCode,
     pub(crate) fused: Fused,
-    /// Which of the code's sites is the instruction's; [`NO_SITE`] if none.
+    /// Which of the code's sites is the instruction's; [`NO_SITE`] or
+    /// [`UNNUMBERED`] if none.
     pub(crate) site: u16,
     /// The index, jump target or count of an operand that is one number; 0
     /// for no operand and for the others, whose instructions the fast path
@@ -197,6 +243,9 @@ pub(crate) struct Code {
     cached: OnceCell<Box<[Cached]>>,
     /// The inline caches, made when the first is filled.
     sites: OnceCell<Box<[Site]>>,
+    /// The bytes of the template that no other code counts: the functions
+    /// within it count their own once they have code.
+    template_bytes: Cell<usize>,
 }
 
 impl Deref for Code {
@@ -223,6 +272,7 @@ impl Code {
                 .any(|instruction| instruction.opcode == OpCode::RestArguments);
         let called_plainly =
             !template.kind.is_class_constructor() && !template.uses_arguments && !takes_rest;
+        let template_bytes = Cell::new(own_bytes(&template) + nested_bytes(&template));
         Code {
             returns_plainly,
             called_plainly,
@@ -231,6 +281,7 @@ impl Code {
             ops: OnceCell::new(),
             cached: OnceCell::new(),
             sites: OnceCell::new(),
+            template_bytes,
         }
     }
 
@@ -248,9 +299,9 @@ impl Code {
             let numbered = instructions.iter().enumerate().map(|(pc, instruction)| {
                 let mut op = Op::new(instruction);
                 op.fused = Fused::of(&instructions[pc..], pc);
-                if has_site(instruction) && sites < NO_SITE {
+                if names_property(instruction) {
                     op.site = sites;
-                    sites += 1;
+                    sites = (sites + 1).min(UNNUMBERED);
                 }
                 op
             });
@@ -269,11 +320,11 @@ impl Code {
     pub(crate) fn site_at(&self, pc: usize) -> Option<&Site> {
         let ops = self.ops();
         let site = ops[pc].site;
-        if site == NO_SITE {
+        if site >= UNNUMBERED {
             return None;
         }
         let sites = self.sites.get_or_init(|| {
-            let count = ops.iter().filter(|op| op.site != NO_SITE).count();
+            let count = ops.iter().filter(|op| op.site < UNNUMBERED).count();
             crate::machine::heap::report_external_growth(count * size_of::<Site>());
             (0..count).map(|_| Site::default()).collect()
         });
@@ -331,6 +382,8 @@ impl Code {
         let code = cx
             .heap
             .alloc(Code::new(Arc::clone(template), Rc::clone(&self.script)));
+        let counted = self.template_bytes.get() - code.template_bytes.get();
+        self.template_bytes.set(counted);
         self.cached(index).code.set(Some(code));
         code
     }
@@ -338,6 +391,7 @@ impl Code {
 
 impl Trace for Code {
     fn trace(&self, tracer: &mut Tracer) {
+        self.script.uncount();
         for cached in self.cached.get().into_iter().flatten() {
             if let Some(value) = cached.value.get() {
                 tracer.mark_value(value);
@@ -354,7 +408,9 @@ impl Trace for Code {
     }
 
     fn external_bytes(&self) -> usize {
-        self.ops.get().map_or(0, |ops| size_of_val::<[Op]>(ops))
+        self.template_bytes.get()
+            + self.script.count()
+            + self.ops.get().map_or(0, |ops| size_of_val::<[Op]>(ops))
             + self
                 .cached
                 .get()
@@ -385,11 +441,7 @@ mod tests {
     fn code_of(cx: &mut Context, source: &str) -> Gc<Code> {
         let program = Parser::new(source).parse_program().unwrap();
         let template = Compiler::new().compile_script(&program).unwrap();
-        let script = Rc::new(ScriptSource {
-            name: "t.js".to_owned(),
-            line: 1,
-            text: source.into(),
-        });
+        let script = Rc::new(ScriptSource::new("t.js", 1, source));
         cx.heap.alloc(Code::new(Arc::new(template), script))
     }
 
@@ -475,6 +527,72 @@ mod tests {
         assert_eq!(made.2.name.as_deref(), Some("f"));
         assert!(code.external_bytes() > 0);
         cx.pop_frame();
+    }
+
+    #[test]
+    fn test_templates_and_source_text_are_counted_once() {
+        let mut cx = Context::new();
+        cx.collect_garbage();
+        let base = cx.heap.external_bytes();
+        let comment = "-".repeat(10_000);
+        let source =
+            format!("(function f() {{ /*{comment}*/ (function g() {{ 'long text'; }}); }});");
+        let code = code_of(&mut cx, &source);
+        let whole = own_bytes(&code) + nested_bytes(&code);
+        assert!(nested_bytes(&code) > 2 * size_of::<FunctionTemplate>());
+        assert_eq!(cx.heap.external_bytes() - base, whole + source.len());
+        cx.push_frame(code);
+        let is_function = |c: &Constant| matches!(c, Constant::Function(_));
+        let f = code.function(&mut cx, constant(&code, is_function));
+        let g = f.function(&mut cx, constant(&f, is_function));
+        let counts = [code, f, g].map(|code| code.template_bytes.get());
+        assert_eq!(counts, [own_bytes(&code), own_bytes(&f), own_bytes(&g)]);
+        let caches = |code: Gc<Code>| size_of_val::<[Cached]>(code.cached.get().unwrap());
+        // Every collection counts them again, the text once.
+        for _ in 0..2 {
+            cx.collect_garbage();
+            let grown = cx.heap.external_bytes() - base;
+            assert_eq!(grown, whole + source.len() + caches(code) + caches(f));
+        }
+        cx.pop_frame();
+        // The text stays as long as one function does.
+        cx.push_frame(g);
+        cx.collect_garbage();
+        assert_eq!(
+            cx.heap.external_bytes() - base,
+            own_bytes(&g) + source.len()
+        );
+        cx.pop_frame();
+    }
+
+    #[test]
+    fn test_sites_run_out_without_looking_like_computed_keys() {
+        let mut cx = Context::new();
+        let count = usize::from(u16::MAX) + 2;
+        let code = code_of(&mut cx, &format!("{}o[0];", "o;".repeat(count)));
+        let sites: Vec<u16> = code
+            .ops()
+            .iter()
+            .filter(|op| matches!(op.code, OpCode::LoadGlobal | OpCode::GetProperty))
+            .map(|op| op.site)
+            .collect();
+        assert_eq!(sites[..2], [0, 1]);
+        assert_eq!(sites[usize::from(UNNUMBERED) - 1], UNNUMBERED - 1);
+        assert!(
+            sites[usize::from(UNNUMBERED)..count]
+                .iter()
+                .all(|&s| s == UNNUMBERED)
+        );
+        assert_eq!(*sites.last().unwrap(), NO_SITE);
+        assert!(code.site_at(0).is_some());
+        let last = code
+            .ops()
+            .iter()
+            .rposition(|op| op.site == UNNUMBERED)
+            .unwrap();
+        assert!(code.site_at(last).is_none());
+        assert!(code.site(code.ops()[last]).is_none());
+        assert_eq!(code.sites.get().unwrap().len(), usize::from(UNNUMBERED));
     }
 
     #[test]
