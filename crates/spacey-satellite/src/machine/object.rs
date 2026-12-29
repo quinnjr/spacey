@@ -1336,20 +1336,18 @@ impl Object {
             Some(_) => {
                 self.unmap(key);
                 let mut props = self.props.borrow_mut();
-                if let (true, PropertyKey::Index(i)) = (self.has_elements(), key) {
-                    let i = i as usize;
-                    if i < props.elements.len() {
-                        let before = props.heap_size();
-                        Self::spill_from(&mut props, i + 1);
-                        let after = props.heap_size();
-                        if after > before {
-                            report_external_growth(after - before);
-                        }
+                // What is left may move from elements or slots to a table.
+                let before = props.heap_size();
+                match key {
+                    PropertyKey::Index(i)
+                        if self.has_elements() && (i as usize) < props.elements.len() =>
+                    {
+                        Self::spill_from(&mut props, i as usize + 1);
                         props.elements.pop();
-                        return true;
                     }
+                    _ => props.remove(key),
                 }
-                props.remove(key);
+                report_external_growth(props.heap_size().saturating_sub(before));
                 true
             }
         }
@@ -1654,6 +1652,24 @@ mod tests {
             // A key deleted and defined again comes last.
             assert_eq!(own.last(), Some(&keys[1]));
         }
+    }
+
+    #[test]
+    fn test_delete_reports_the_table_it_makes() {
+        let mut cx = crate::machine::Context::new();
+        let o = cx.new_object();
+        let keys: Vec<PropertyKey> = (0..100).map(|i| cx.key(&format!("k{i}"))).collect();
+        for &key in &keys {
+            cx.set(o, key, Value::NULL).unwrap();
+        }
+        let size = || o.props.borrow().heap_size();
+        let (counted, before) = (cx.heap.external_bytes(), size());
+        // The last one added only makes the object smaller.
+        assert!(o.delete_own(keys[99]));
+        assert_eq!((cx.heap.external_bytes(), size()), (counted, before));
+        assert!(o.delete_own(keys[0]));
+        assert!(size() > 3 * before);
+        assert_eq!(cx.heap.external_bytes() - counted, size() - before);
     }
 
     #[test]
