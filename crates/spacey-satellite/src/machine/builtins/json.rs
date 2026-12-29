@@ -495,6 +495,21 @@ struct Serializer {
 
 /// `JSON.stringify(value, replacer, space)` (ES5 15.12.3).
 fn stringify(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
+    stringify_value(cx, args.get(0), args.get(1), args.get(2))
+}
+
+/// The steps of `JSON.stringify(value, replacer, space)`: the JSON text as a
+/// string, or `undefined` when `value` has none. The caller keeps `value`,
+/// `replacer` and `space` rooted.
+pub(crate) fn stringify_value(
+    cx: &mut Context,
+    value: Value,
+    replacer: Value,
+    space: Value,
+) -> JsResult<Value> {
+    // A Rust caller has no interpreter entry around it: open the stack
+    // scope here so `check_depth` measures the recursion below.
+    let _stack = stack_budget::StackScope::enter();
     cx.root_scope(|cx| {
         let mut s = Serializer {
             replacer: Value::UNDEFINED,
@@ -503,7 +518,6 @@ fn stringify(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
             indent: Vec::new(),
             stack: Vec::new(),
         };
-        let replacer = args.get(1);
         if cx.is_callable(replacer) {
             s.replacer = replacer;
         } else if let Some(list) = replacer.as_object()
@@ -511,12 +525,11 @@ fn stringify(cx: &mut Context, args: &CallArgs) -> JsResult<Value> {
         {
             s.property_list = Some(property_list(cx, list)?);
         }
-        s.gap = gap(cx, args.get(2))?;
+        s.gap = gap(cx, space)?;
 
         let wrapper = cx.new_object();
         cx.root(Value::object(wrapper));
         let empty = cx.key("");
-        let value = args.get(0);
         cx.define_property(
             wrapper,
             empty,

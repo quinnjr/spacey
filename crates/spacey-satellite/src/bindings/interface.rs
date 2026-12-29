@@ -50,6 +50,7 @@ use crate::machine::{
 };
 
 use crate::bindings::conversions::{ConversionResult, FromJsVal};
+use crate::bindings::reflector::{DomObject, DomRoot};
 
 /// The realm embedder-data slot (see `Scope::set_realm_data`) this module
 /// uses to remember which interfaces a realm's global has exposed. Other
@@ -1087,6 +1088,82 @@ impl<'s> FromJsVal<'s> for InterfaceRoot<'s> {
     }
 }
 
+/// A converted value of an interface type implemented by the Rust type `T`:
+/// a root of the object, if it implements `T::INTERFACE` (checked with
+/// [`unwrap_interface`]) and its host value has a `T` view (see
+/// [`HostView`](crate::machine::HostView)). `Option<DomRoot<T>>` is the
+/// nullable form. Generated bindings convert with this; [`InterfaceRoot`]
+/// serves an interface no single Rust type implements.
+///
+/// # Examples
+///
+/// ```
+/// use std::any::TypeId;
+///
+/// use spacey_satellite::bindings::{
+///     DomObject, DomRoot, InterfaceSpec, Reflector, convert, reflect_dom_object,
+/// };
+/// use spacey_satellite::machine::{
+///     Class, Context, HostObject, HostView, ViewFn, exact_view,
+/// };
+///
+/// static TEXT_CLASS: Class = Class::new("Text");
+/// static TEXT: InterfaceSpec = InterfaceSpec::new("Text", &TEXT_CLASS);
+///
+/// struct Text {
+///     reflector: Reflector,
+/// }
+/// impl HostObject for Text {
+///     const CLASS: &'static Class = &TEXT_CLASS;
+/// }
+/// impl HostView for Text {
+///     fn view_of(concrete: TypeId) -> Option<ViewFn<Text>> {
+///         exact_view::<Text>(concrete)
+///     }
+/// }
+/// impl DomObject for Text {
+///     const INTERFACE: &'static InterfaceSpec = &TEXT;
+///     fn reflector(&self) -> &Reflector {
+///         &self.reflector
+///     }
+/// }
+///
+/// let mut cx = Context::new();
+/// cx.scope(|s| {
+///     let text = reflect_dom_object(s, Box::new(Text { reflector: Reflector::new() })).unwrap();
+///     let v = text.reflector().get_jsobject(s).value();
+///     let back: DomRoot<Text> = convert(s, v, (), "Argument 1").unwrap();
+///     assert!(back == text);
+///
+///     let plain = s.new_object().value();
+///     assert!(convert::<DomRoot<Text>>(s, plain, (), "Argument 1").is_err());
+///     let e = s.take_exception().unwrap();
+///     assert_eq!(
+///         s.error_report(e).message,
+///         "Argument 1: Value does not implement interface Text."
+///     );
+///     let null = s.null();
+///     assert!(convert::<Option<DomRoot<Text>>>(s, null, (), "Argument 1").unwrap().is_none());
+/// });
+/// ```
+impl<'s, T: DomObject> FromJsVal<'s> for DomRoot<T> {
+    type Config = ();
+
+    fn from_js(s: &mut Scope<'s>, v: Local<'s>, (): ()) -> JsResult<ConversionResult<Self>> {
+        let not_implemented = || {
+            let reason = format!("Value does not implement interface {}.", T::INTERFACE.name);
+            ConversionResult::Failure(reason.into())
+        };
+        Ok(match unwrap_interface(s, v, T::INTERFACE) {
+            ConversionResult::Success(obj) => match DomRoot::<T>::from_local(s, obj) {
+                Some(root) => ConversionResult::Success(root),
+                None => not_implemented(),
+            },
+            ConversionResult::Failure(reason) => ConversionResult::Failure(reason),
+        })
+    }
+}
+
 /// Throws the `TypeError` for `member` called on an object that does not
 /// implement `spec`.
 pub(crate) fn throw_illegal_receiver(
@@ -1814,6 +1891,66 @@ mod tests {
         let mut cx = Context::new();
         cx.scope(|s| {
             let _ = interface_prototype(s, &CSS);
+        });
+    }
+
+    static VIEWED_CLASS: Class = Class::new("Viewed");
+    static VIEWED: InterfaceSpec = InterfaceSpec::new("Viewed", &VIEWED_CLASS);
+
+    /// The Rust type `Viewed` converts to; it has no view of [`Unviewed`].
+    struct Viewed {
+        reflector: crate::bindings::Reflector,
+    }
+    impl HostObject for Viewed {
+        const CLASS: &'static Class = &VIEWED_CLASS;
+    }
+    impl crate::machine::HostView for Viewed {
+        fn view_of(concrete: std::any::TypeId) -> Option<crate::machine::ViewFn<Viewed>> {
+            crate::machine::exact_view::<Viewed>(concrete)
+        }
+    }
+    impl DomObject for Viewed {
+        const INTERFACE: &'static InterfaceSpec = &VIEWED;
+        fn reflector(&self) -> &crate::bindings::Reflector {
+            &self.reflector
+        }
+    }
+
+    /// Another Rust type of the `Viewed` class.
+    struct Unviewed;
+    impl HostObject for Unviewed {
+        const CLASS: &'static Class = &VIEWED_CLASS;
+    }
+
+    #[test]
+    fn test_dom_root_conversion_needs_a_view_of_the_rust_type() {
+        let mut cx = Context::new();
+        cx.scope(|s| {
+            let other = s.new_host_object(None, Box::new(Unviewed)).value();
+            let r = DomRoot::<Viewed>::from_js(s, other, ()).unwrap();
+            let reason = "Value does not implement interface Viewed.";
+            assert!(matches!(r, ConversionResult::Failure(m) if m == reason));
+            // A `Viewed` that was never reflected has no reflector set.
+            let unreflected = s
+                .new_host_object(
+                    None,
+                    Box::new(Viewed {
+                        reflector: crate::bindings::Reflector::new(),
+                    }),
+                )
+                .value();
+            let r = DomRoot::<Viewed>::from_js(s, unreflected, ()).unwrap();
+            assert!(matches!(r, ConversionResult::Failure(m) if m == reason));
+            let viewed = crate::bindings::reflect_dom_object(
+                s,
+                Box::new(Viewed {
+                    reflector: crate::bindings::Reflector::new(),
+                }),
+            )
+            .unwrap();
+            let v = viewed.reflector().get_jsobject(s).value();
+            let back = convert::<DomRoot<Viewed>>(s, v, (), "Argument 1").unwrap();
+            assert!(back == viewed);
         });
     }
 
